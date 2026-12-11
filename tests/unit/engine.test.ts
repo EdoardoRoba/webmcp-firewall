@@ -669,6 +669,12 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#777777', grey: true }]);
   });
 
+  it('status carries the inactive detail for the popup to explain', async () => {
+    const h = harness();
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'form-raced:pay_form' });
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'hook-error', detail: 'form-raced:pay_form' });
+  });
+
   it('onTopNavigation clears inactive and the tab state', async () => {
     const h = harness();
     await h.send(register(TOOLS.get_balance));

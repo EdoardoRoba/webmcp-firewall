@@ -96,6 +96,8 @@ export interface Sender {
 export interface StatusView {
   status: TabStatus;
   reason?: string;
+  /** The first inactive report's detail (cleaned, cut; may come from the page): text only. */
+  detail?: string;
   tools: number;
   allowed: number;
   asked: number;
@@ -509,7 +511,10 @@ export class Engine {
       killSwitch: rec?.killSwitch ?? false,
       logDropped: rec?.logDropped ?? 0,
     };
-    if (status === 'inactive' && rec?.state.inactive) view.reason = rec.state.inactive.reason;
+    if (status === 'inactive' && rec?.state.inactive) {
+      view.reason = rec.state.inactive.reason;
+      if (rec.state.inactive.detail !== undefined) view.detail = rec.state.inactive.detail;
+    }
     return view;
   }
 

@@ -52,6 +52,13 @@ export default tseslint.config(
     },
   },
   {
+    // The existing property ban does not cover JSX props.
+    files: ['src/ui/**'],
+    rules: {
+      'no-restricted-syntax': ['error', { selector: "JSXAttribute[name.name='dangerouslySetInnerHTML']", message: 'Render page-provided text as text nodes only.' }],
+    },
+  },
+  {
     // The side-effect watch may wrap network APIs, but the HTML-string ban still applies.
     files: [SIDE_EFFECT_WATCH],
     rules: {
