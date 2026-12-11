@@ -32,30 +32,39 @@ interface Span {
   end: number;
 }
 
+/** Longest `{…}` span looked for, so text with many unclosed braces stays linear-ish. */
+const MAX_SPAN = 65_536;
+
 /**
- * Every balanced `{…}` span, nested ones included, in order of their opening brace. Quoted strings
- * inside braces are skipped, so a `}` or `{` inside a JSON string does not count. Braces that never
- * close make no span.
+ * Every balanced `{…}` span, nested ones included, in order of their opening brace. Each `{` is
+ * scanned on its own with fresh string state, so one stray quote cannot hide a later span. Quoted
+ * strings inside a span are skipped, so a `}` or `{` inside a JSON string does not count. A brace
+ * that does not close within MAX_SPAN characters makes no span.
  */
 function braceSpans(text: string): Span[] {
   const spans: Span[] = [];
-  const open: number[] = [];
+  for (let start = text.indexOf('{'); start !== -1; start = text.indexOf('{', start + 1)) {
+    const end = closingBrace(text, start);
+    if (end !== -1) spans.push({ start, end });
+  }
+  return spans;
+}
+
+/** Index just past the `}` that closes the `{` at `start`, or -1. */
+function closingBrace(text: string, start: number): number {
+  const limit = Math.min(text.length, start + MAX_SPAN);
+  let depth = 0;
   let inString = false;
-  for (let i = 0; i < text.length; i++) {
+  for (let i = start; i < limit; i++) {
     const c = text[i];
     if (inString) {
       if (c === '\\') i++;
       else if (c === '"') inString = false;
-      continue;
-    }
-    if (c === '"' && open.length > 0) inString = true;
-    else if (c === '{') open.push(i);
-    else if (c === '}') {
-      const start = open.pop();
-      if (start !== undefined) spans.push({ start, end: i + 1 });
-    }
+    } else if (c === '"') inString = true;
+    else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) return i + 1;
   }
-  return spans.sort((a, b) => a.start - b.start);
+  return -1;
 }
 
 function parseObject(json: string): Record<string, unknown> | null {

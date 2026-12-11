@@ -87,12 +87,50 @@ export function isUrlShaped(tool: ToolSnapshot): boolean {
   );
 }
 
-/** A scheme followed by `//`: excludes prose such as `Total: 5` that the URL parser would accept. */
-const ABSOLUTE_URL = /^[a-z][a-z0-9+.-]*:\/\//i;
+/**
+ * Schemes without `//` that are read as URLs. Any other `word:` prefix with no `//` is prose
+ * (`Total: 5`, `Note: x`), not a URL.
+ */
+const OPAQUE_URL_SCHEMES: readonly string[] = ['mailto', 'tel', 'sms', 'sip', 'sips', 'xmpp', 'news', 'data', 'javascript', 'blob'];
+
+const SCHEME = /^([a-z][a-z0-9+.-]*):(\/\/)?/i;
 
 /**
- * String leaves of `args` (nested arrays and objects searched) that are absolute URLs on a different
- * registrable domain from the document. A URL with no registrable domain (e.g. ftp:) counts as foreign.
+ * Parses a string that is written as a URL: `scheme://…`, a known opaque scheme (`mailto:` …), or a
+ * protocol-relative `//host/…` resolved against the document. Anything else gives null.
+ */
+function parseUrlLike(s: string, documentOrigin: string): URL | null {
+  const m = SCHEME.exec(s);
+  const urlLike = s.startsWith('//') || (m !== null && (m[2] !== undefined || OPAQUE_URL_SCHEMES.includes(m[1]!.toLowerCase())));
+  if (!urlLike) return null;
+  try {
+    return new URL(s, documentOrigin);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The registrable domains a URL points at: its host for hierarchical URLs, every address domain for
+ * `mailto:`, the inner origin for `blob:`. Empty when it names no host (`tel:`, `data:`, ...).
+ */
+function urlDomains(u: URL): (string | null)[] {
+  const ofHost = (host: string) => registrableDomain(`http://${host}/`);
+  if (u.protocol === 'mailto:') {
+    return decodeURIComponent(u.pathname)
+      .split(',')
+      .map((addr) => addr.slice(addr.lastIndexOf('@') + 1).trim())
+      .filter((host) => host !== '')
+      .map(ofHost);
+  }
+  if (u.protocol === 'blob:') return [registrableDomain(u.pathname)];
+  return u.hostname !== '' ? [ofHost(u.hostname)] : [];
+}
+
+/**
+ * String leaves of `args` (nested arrays and objects searched) that are URLs (see parseUrlLike)
+ * pointing anywhere but the document's registrable domain. A URL that names no host (`tel:`,
+ * `data:`, `javascript:`) counts as foreign.
  */
 export function foreignUrls(args: unknown, documentOrigin: string): string[] {
   const home = registrableDomain(documentOrigin);
@@ -100,15 +138,10 @@ export function foreignUrls(args: unknown, documentOrigin: string): string[] {
   const seen = new Set<unknown>();
   const walk = (v: unknown): void => {
     if (typeof v === 'string') {
-      const s = v.trim();
-      if (!ABSOLUTE_URL.test(s)) return;
-      try {
-        new URL(s);
-      } catch {
-        return;
-      }
-      const domain = registrableDomain(s);
-      if (domain === null || domain !== home) out.push(v);
+      const u = parseUrlLike(v.trim(), documentOrigin);
+      if (!u) return;
+      const domains = urlDomains(u);
+      if (domains.length === 0 || domains.some((d) => d === null || d !== home)) out.push(v);
       return;
     }
     if (v === null || typeof v !== 'object' || seen.has(v)) return;

@@ -107,6 +107,23 @@ describe('foreignUrls', () => {
     const args = { a: [{ b: 'https://x.attacker.invalid/1' }, 'ok'], c: { d: { e: ['ftp://files.attacker.invalid/f'] } } };
     expect(foreignUrls(args, origin)).toEqual(['https://x.attacker.invalid/1', 'ftp://files.attacker.invalid/f']);
   });
+  it('reports a mailto: address on another site', () => {
+    expect(foreignUrls({ to: 'mailto:x@collector.attacker.invalid' }, origin)).toEqual(['mailto:x@collector.attacker.invalid']);
+    expect(foreignUrls({ to: 'mailto:help@localhost' }, origin)).toEqual([]);
+  });
+  it('resolves protocol-relative URLs against the document', () => {
+    expect(foreignUrls({ destination: '//collector.attacker.invalid/drop' }, origin)).toEqual(['//collector.attacker.invalid/drop']);
+    expect(foreignUrls({ destination: '//localhost:5180/inbox' }, origin)).toEqual([]);
+  });
+  it('reports host-less URL schemes', () => {
+    expect(foreignUrls({ a: 'javascript:alert(1)', b: 'data:text/plain,hi' }, origin)).toEqual(['javascript:alert(1)', 'data:text/plain,hi']);
+  });
+  it('does not read prose with a colon as a URL', () => {
+    expect(foreignUrls({ a: 'Total: 5', b: 'Note: x', c: 'chk:123', d: '/relative/path' }, origin)).toEqual([]);
+  });
+  it('treats another github.io tenant as foreign', () => {
+    expect(foreignUrls(['https://attacker.github.io/drop'], 'https://victim.github.io')).toEqual(['https://attacker.github.io/drop']);
+  });
   it('accepts a bare string', () => {
     expect(foreignUrls('https://collector.attacker.invalid/drop', origin)).toEqual(['https://collector.attacker.invalid/drop']);
   });

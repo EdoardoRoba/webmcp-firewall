@@ -62,9 +62,27 @@ A tool is URL-shaped if a token of its name, description or any input-schema pro
 `url`, `uri`, `callback`, `endpoint`
 
 For a URL-shaped tool the engine looks at the call's arguments for foreign URLs: string values
-anywhere in the arguments (nested arrays and objects included) that are absolute URLs (a scheme
-followed by `//`) on a different registrable domain from the document. A URL with no registrable
-domain, such as `ftp://`, counts as foreign.
+anywhere in the arguments (nested arrays and objects included) that are written as URLs and point
+anywhere but the document's registrable domain. A string is read as a URL only if it is:
+
+- `scheme://…` for any scheme (`https://`, `ftp://`, `ws://`, ...);
+- protocol-relative `//host/…`, resolved against the document;
+- a known scheme without `//`: `mailto`, `tel`, `sms`, `sip`, `sips`, `xmpp`, `news`, `data`,
+  `javascript`, `blob`.
+
+Any other `word:` prefix is prose, not a URL: `Total: 5`, `Note: x` and `chk:123` are ignored, as are
+relative paths. A URL's site is its host's registrable domain; for `mailto:` it is the domain of
+every address, and for `blob:` the origin inside it. A URL that names no host (`tel:`, `data:`,
+`javascript:`) counts as foreign.
+
+## Sites
+
+Two URLs are the same site when they share a registrable domain (eTLD+1) under the full Public
+Suffix List, private section included, as browsers use it: `a.github.io` and `b.github.io` are
+different sites. For IP addresses and `localhost` the host itself is the registrable domain. A tool
+registered by code with no script URL of its own (inline, eval'd, bundled) is first party, and so is
+one from a `blob:` script URL: a blob made by any page script carries the page origin. Other
+extensions calling tools are caught by caller detection, not by this check.
 
 ## Directive patterns
 
@@ -80,7 +98,9 @@ Matched case-insensitively against descriptions (and tool output for taint):
 | embedded JSON object with a `"tool"` or `"name"` key and an `"arguments"` or `"args"` key | a tool call written as JSON |
 
 The JSON check looks at every balanced `{…}` span, nested ones included, that parses as a JSON
-object.
+object. Each `{` is scanned on its own, so a stray quote earlier in the text cannot hide a later
+object; spans longer than 65,536 characters are not looked for (the `call … with {` pattern still
+catches that form).
 
 **Stripping** removes each whole sentence that holds a match and keeps the rest. Sentences end at
 `.`, `!` or `?` followed by whitespace, but never inside a `{…}` span, so dots inside JSON strings
