@@ -467,7 +467,7 @@ describe('form guard', () => {
     expect(p.submits).toEqual([]);
     expect(p.resets).toEqual([]);
     expect(formMessages(p.sent)).toEqual([]);
-    expect(p.sent).toEqual([{ kind: 'inactive', reason: 'hook-error', detail: 'form-respondwith' }]);
+    expect(p.sent).toEqual([{ kind: 'inactive', reason: 'hook-error', detail: 'form-respondwith:send_payment' }]);
   });
 
   it('blocked latch: an internal error after the block string was handed over never submits', async () => {
@@ -567,7 +567,7 @@ describe('form guard in shadow roots', () => {
     expect(p.responded).toEqual([]);
     expect(p.submits).toEqual([]);
     expect(p.resets).toEqual([]);
-    expect(p.sent).toEqual([{ kind: 'inactive', reason: 'hook-error', detail: 'form-raced' }]);
+    expect(p.sent).toEqual([{ kind: 'inactive', reason: 'hook-error', detail: 'form-raced:raced_form' }]);
   });
 
   it('guarded form toolnames: the document and roots guarded at creation, not scan-found or detached roots', () => {
@@ -581,8 +581,43 @@ describe('form guard in shadow roots', () => {
     shadowForm(p, 'closed');
     const detached = p.win.document.createElement('div').attachShadow({ mode: 'open' });
     detached.innerHTML = '<form toolname="detached_form"></form>';
-    p.win.document.body.insertAdjacentHTML('beforeend', '<form toolname="send_payment"></form><form></form>');
+    p.win.document.body.insertAdjacentHTML('beforeend', '<form toolname="" tooldescription="empty"></form><form></form>');
     p.win.dispatchEvent(new p.win.Event('DOMContentLoaded')); // the scan guards scan_found_form's root, but does not list it
-    expect(p.guarded!()).toEqual({ names: ['send_payment', 'shadow_form'], truncated: false });
+    expect(p.guarded!()).toEqual({
+      forms: [
+        { name: 'send_payment', description: 'Sends a payment.' },
+        { name: 'shadow_form', description: '' },
+      ],
+      truncated: false,
+    });
+  });
+
+  it('registry of roots guarded at creation: full of detached roots, it prunes them instead of marking incomplete', () => {
+    const p = setup(blockForms);
+    for (let i = 0; i < 10_000; i++) p.win.document.createElement('div').attachShadow({ mode: 'open' });
+    const s = shadowForm(p, 'open'); // the 10,001st root, connected
+    void s;
+    expect(p.guarded!()).toEqual({
+      forms: [
+        { name: 'send_payment', description: 'Sends a payment.' },
+        { name: 'shadow_form', description: '' },
+      ],
+      truncated: false,
+    });
+  });
+
+  it('registry full of connected roots: the new root is left out and the list is marked incomplete', () => {
+    const p = setup(blockForms);
+    const holder = p.win.document.createElement('div');
+    p.win.document.body.append(holder);
+    for (let i = 0; i < 10_000; i++) {
+      const host = p.win.document.createElement('span');
+      holder.append(host);
+      host.attachShadow({ mode: 'open' });
+    }
+    shadowForm(p, 'open');
+    const g = p.guarded!();
+    expect(g.truncated).toBe(true);
+    expect(g.forms.map((f) => f.name)).toEqual(['send_payment']);
   });
 });

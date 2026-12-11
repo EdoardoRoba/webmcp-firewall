@@ -1,7 +1,7 @@
 import { push } from '../shared/intrinsics';
 import type { HookMessage } from '../shared/protocol';
-import type { GuardedFormNames } from './forms';
-import { P, getterIn, methodIn } from './pristine';
+import type { GuardedForm, GuardedFormNames } from './forms';
+import { P, bare, dict, getterIn, methodIn } from './pristine';
 
 /*
  * Reconciliation (spike item 5): tells the engine which tools native WebMCP lists for this
@@ -11,9 +11,32 @@ import { P, getterIn, methodIn } from './pristine';
  * of native getTools() entries whose `window` is this window (the LeakyVault listTools ownership
  * rule). The engine keys the list by the sender's documentId and compares per-tab counts by
  * (origin, name) (Task 13), so a frame realm registering on its parent raises no false alert.
- * Declarative form tools are listed by native too. `guardedFormToolNames` lists the form tools
- * whose submits the hook's guard covers for sure (see ./forms), so the engine can compute native
- * minus seen registrations minus guarded forms; `ownToolCount` is the uncapped count of own tools.
+ * Declarative form tools are listed by native too. `ownToolCount` is the uncapped count of own tools
+ * (`truncated`: the name list is incomplete or has cut names). `guardedFormToolNames` lists the form
+ * tools whose submits the hook's guard covers for sure (see ./forms), each name at most once and
+ * only if native lists that exact (cut) name with the form's exact tooldescription
+ * (`guardedTruncated`: the guarded list may be incomplete).
+ *
+ * Name collisions, checked in Chrome for Testing 158:
+ *   - native lists at most one tool per name in a document. An imperative tool wins over a
+ *     `<form toolname>` of the same name in either order (form parsed first, or appended after the
+ *     imperative registration): getTools() lists only the imperative one, neither registration
+ *     fails, and CDP invokeTool runs the imperative execute. Same when the imperative one was
+ *     registered unwrapped through a window[n] srcdoc frame realm (its description came through
+ *     unstripped, and it ran).
+ *   - forms with toolname="" are not exposed; display:none, inert, and DOM-nested forms are.
+ *   - the view of a form tool carries no declarative marker; its description is the tooldescription.
+ * Rule for the engine (Task 13), per (document, name), with every name cut to 128 characters:
+ *     unwrapped(name) = nativeCount(name) - seen(name) - guarded(name), clamped at 0,
+ * where nativeCount is 0 or 1 (from ownToolNames; when `truncated`, names past the list are
+ * unknown, so compare ownToolCount with the count the engine can explain and alert on a surplus),
+ * seen(name) is 1 if the hook saw a live registration of that name for that document (an
+ * imperative tool the hook wrapped takes the name, so a same-name form cannot be what native
+ * lists), and guarded(name) is 1 if the name is in guardedFormToolNames. A decoy form whose
+ * description differs from the unwrapped imperative tool's is not credited. Residual: an unwrapped
+ * imperative tool that copies a guarded form's name and exact description (the form being
+ * shadowed by it) is credited as the guarded form; its calls then run unguarded. `guardedTruncated`
+ * only means some guarded forms may be missing (extra unwrapped alerts, never fewer).
  *
  * The page can dispatch forged `toolchange` events at will. That is harmless: the event only
  * schedules a report, and the report is always re-read from native getTools(). Bursts are debounced
@@ -68,25 +91,29 @@ export function installReconciler(win: Window, send: (m: HookMessage) => boolean
   const toolProto = typeof T === 'function' ? (ownValue(T, 'prototype') as object) : null;
   const viewName = toolProto === null ? null : getterIn(toolProto, 'name');
   const viewWindow = toolProto === null ? null : getterIn(toolProto, 'window');
+  const viewDescription = toolProto === null ? null : getterIn(toolProto, 'description');
 
-  /** Name of a view this window owns, or null. Plain objects (no Tool interface): own data properties. */
-  const ownName = (view: unknown): string | null => {
+  /** Name and description of a view this window owns, or null. Plain objects (no Tool interface): own data properties. */
+  const ownTool = (view: unknown): { name: string; description: unknown } | null => {
     if (typeof view !== 'object' || view === null) return null;
     let name: unknown;
     let owner: unknown;
+    let description: unknown;
     if (viewName !== null && viewWindow !== null) {
       try {
         name = viewName(view);
         owner = viewWindow(view);
+        description = viewDescription === null ? undefined : viewDescription(view);
       } catch {
         return null; // not a genuine view
       }
       if (owner !== win) return null;
     } else {
       name = ownValue(view, 'name');
+      description = ownValue(view, 'description');
       if (ownValue(view, 'window') !== win && ownValue(view, 'source') !== win) return null;
     }
-    return typeof name === 'string' ? name : null;
+    return typeof name === 'string' ? bare({ name, description }) : null;
   };
 
   const report = (list: unknown): void => {
@@ -94,13 +121,18 @@ export function installReconciler(win: Window, send: (m: HookMessage) => boolean
     const len = ownValue(list as object, 'length');
     const n = typeof len === 'number' ? len : 0;
     const names: string[] = [];
+    /** Cut name → native description of every own tool (for matching guarded forms). */
+    const nativeDescription = dict<unknown>();
     // Every own tool is counted (the engine compares counts); only the first names are listed.
     let count = 0;
     let truncated = n > MAX_SCANNED;
     for (let i = 0; i < n && i < MAX_SCANNED; i++) {
-      const name = ownName(ownValue(list as object, `${i}`));
-      if (name === null) continue;
+      const tool = ownTool(ownValue(list as object, `${i}`));
+      if (tool === null) continue;
+      const name = tool.name;
       count++;
+      const key = name.length > MAX_RECONCILE_NAME_CHARS ? P.slice(name, 0, MAX_RECONCILE_NAME_CHARS) : name;
+      if (P.getOwnDescriptor(nativeDescription, key) === undefined) nativeDescription[key] = tool.description;
       if (names.length >= MAX_RECONCILE_TOOLS) {
         truncated = true;
         continue;
@@ -108,19 +140,37 @@ export function installReconciler(win: Window, send: (m: HookMessage) => boolean
       if (name.length > MAX_RECONCILE_NAME_CHARS) truncated = true;
       push(names, name.length > MAX_RECONCILE_NAME_CHARS ? P.slice(name, 0, MAX_RECONCILE_NAME_CHARS) : name);
     }
-    let guarded: string[] = [];
+    // A guarded form counts only if native lists its exact (cut) name with its exact description,
+    // once per name: a decoy form (a name native does not list, or one taken by an imperative tool
+    // with another description) cannot cancel out a tool registered behind the hook's back.
+    const guarded: string[] = [];
+    let guardedTruncated = false;
     try {
       if (guardedForms !== null) {
         const g = guardedForms();
-        guarded = g.names;
-        if (g.truncated) truncated = true;
+        if (g.truncated) guardedTruncated = true;
+        const listed = dict<true>();
+        const forms = g.forms;
+        const m = forms.length;
+        for (let i = 0; i < m; i++) {
+          const f = forms[i] as GuardedForm;
+          if (listed[f.name] === true) continue;
+          const d = P.getOwnDescriptor(nativeDescription, f.name);
+          if (d === undefined || d.value !== f.description) continue;
+          if (guarded.length >= MAX_RECONCILE_TOOLS) {
+            guardedTruncated = true;
+            break;
+          }
+          listed[f.name] = true;
+          push(guarded, f.name);
+        }
       }
     } catch {
       // none listed: the engine then treats every form tool as unguarded
-      guarded = [];
+      guardedTruncated = true;
     }
     try {
-      send({ kind: 'reconcile', ownToolNames: names, ownToolCount: count, guardedFormToolNames: guarded, truncated });
+      send({ kind: 'reconcile', ownToolNames: names, ownToolCount: count, guardedFormToolNames: guarded, guardedTruncated, truncated });
     } catch {
       // no channel
     }

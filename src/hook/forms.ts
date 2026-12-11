@@ -50,7 +50,17 @@ import type { ClientResult, VerdictClient } from './verdict-client';
  *     Such a root may already carry page listeners that run before the guard's. Timing gaps: an
  *     open declarative root has no guard until DOMContentLoaded + SHADOW_SCAN_DELAY_MS, nor for
  *     SHADOW_SCAN_DELAY_MS after the toolchange that follows its insertion. A submit the page's
- *     own root listener already cancelled is left alone and reported (`inactive`, 'form-raced').
+ *     own root listener already cancelled is left alone and reported (`inactive` hook-error with
+ *     detail `form-raced:<toolName>`).
+ *
+ * respondWith (checked in Chrome 158, no extension): it throws InvalidStateError ("you must first
+ * call preventDefault") when called before preventDefault, and on a submit that is not
+ * agent-invoked; a second call does not throw, and the last call made during the dispatch wins.
+ * The guard calls it only for a trusted agent-invoked submit, right after its own preventDefault
+ * and stopImmediatePropagation, as the first listener on window or on a root guarded at creation,
+ * so on those paths it does not throw. If it ever does, the guard reports `inactive` hook-error
+ * with detail `form-respondwith:<toolName>` and does not submit; the default is already cancelled,
+ * so unless something else answered, that agent submit is lost (fail closed, reported).
  * Not covered: closed declarative roots (no JS route to them except the custom element's own
  * ElementInternals); roots created by cloneNode/importNode of a host whose root is clonable (no
  * attachShadow call; open ones are picked up by the scan, closed ones never); roots attached from
@@ -94,8 +104,6 @@ const MIN_OPACITY = 0.05;
 const RESET_DELAY_MS = 0;
 /** At most this many roots guarded at creation are remembered for guardedFormToolNames (past it: truncated). */
 const MAX_REGISTERED_ROOTS = 10_000;
-/** At most this many toolnames are listed by guardedFormToolNames. */
-export const MAX_GUARDED_FORM_NAMES = 500;
 /** At most this many forms are looked at by guardedFormToolNames. */
 const MAX_GUARDED_FORM_SCAN = 50_000;
 /** At most this many elements are looked at per scan for open declarative shadow roots. */
@@ -105,6 +113,8 @@ const SHADOW_SCAN_DELAY_MS = 50;
 /** A form box narrower or shorter than this (CSS px) counts as zero-size. */
 const MIN_SIZE_PX = 2;
 
+const WeakRefCtor = typeof WeakRef === 'function' ? WeakRef : null;
+const weakRefDeref = WeakRefCtor === null ? null : WeakRefCtor.prototype.deref;
 const WeakMapCtor = WeakMap;
 const weakGet = WeakMapCtor.prototype.get;
 const weakSet = WeakMapCtor.prototype.set;
@@ -315,8 +325,18 @@ function cut(s: string, max: number): string {
   return s.length > max ? P.slice(s, 0, max) : s;
 }
 
-/** Toolnames of connected forms the guard covers for sure (see the header), for the reconcile report. */
-export type GuardedFormNames = () => { names: string[]; truncated: boolean };
+/** A connected form the guard covers for sure: its toolname (cut to MAX_NAME_CHARS) and full tooldescription. */
+export interface GuardedForm {
+  name: string;
+  description: string;
+}
+
+/**
+ * The forms the guard covers for sure (see the header), for the reconcile report; `truncated`: some
+ * could not be listed (registry full, scan bound, a cut name). Not deduplicated: the reconciler
+ * keeps a name only if native lists it with the same description.
+ */
+export type GuardedFormNames = () => { forms: GuardedForm[]; truncated: boolean };
 
 /**
  * Adds the guard to `win` (call at document_start, before any page script, so it is the first
@@ -461,6 +481,12 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): GuardedFormN
     };
   };
 
+  /** The form's toolname, cut, for an `inactive` detail ('' if absent). */
+  const toolNameOf = (form: HTMLFormElement): string => {
+    const name = attribute(form, 'toolname');
+    return name === null ? '' : cut(name, MAX_NAME_CHARS);
+  };
+
   const onSubmit = (e: Event): void => {
     let form: HTMLFormElement;
     try {
@@ -473,7 +499,7 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): GuardedFormN
     // A page listener ran first (an open declarative root found late by the scan) and already
     // handled the submit: leave it alone, never submit or reset, and say so.
     if (defaultPrevented(e) === true) {
-      inactive('hook-error', 'form-raced');
+      inactive('hook-error', `form-raced:${toolNameOf(form)}`);
       return;
     }
 
@@ -539,10 +565,10 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): GuardedFormN
       P.apply(stopImmediate, e, []);
       P.apply(respondWith, e, [promise as never]);
     } catch {
-      // The browser refused the hold (e.g. the page already answered it). The form is not
-      // submitted from here: whatever answered keeps the call.
+      // Not expected on this path (see the header). The form is not submitted from here: if
+      // nothing else answered, the agent's submit is lost, which is reported.
       decided = true;
-      inactive('hook-error', 'form-respondwith');
+      inactive('hook-error', `form-respondwith:${toolNameOf(form)}`);
       return;
     }
 
@@ -563,41 +589,60 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): GuardedFormN
     if (typeof root !== 'object' || root === null) return;
     P.apply(addListener, root, ['submit' as never, onSubmit as never, true as never]);
   };
-  /** Roots guarded at creation (first listener for sure), open or closed; bounded. */
-  const createdRoots: unknown[] = [];
+  /**
+   * Roots guarded at creation (first listener for sure), open or closed. Held through WeakRef when
+   * the realm has it (a root lives as long as its host), so removed hosts do not leak. Bounded: when
+   * full, dead and disconnected entries are dropped; only if it is still full is the new root left
+   * out, and `guardedTruncated` is reported from then on.
+   */
+  let createdRoots: unknown[] = [];
   let rootsOverflow = false;
+  const rootOf = (entry: unknown): unknown => (WeakRefCtor === null ? entry : P.apply(weakRefDeref as Fn, entry, []));
+  const pruneRoots = (): void => {
+    const kept: unknown[] = [];
+    const n = createdRoots.length;
+    for (let i = 0; i < n; i++) {
+      const entry = createdRoots[i];
+      const root = rootOf(entry);
+      if (root !== undefined && isConnected(root) === true) push(kept, entry);
+    }
+    createdRoots = kept;
+  };
   wrapNative(elementProto, 'attachShadow', 'method', (root) => {
     guardRoot(root);
-    if (createdRoots.length < MAX_REGISTERED_ROOTS) push(createdRoots, root);
-    else rootsOverflow = true;
+    if (createdRoots.length >= MAX_REGISTERED_ROOTS) pruneRoots();
+    if (createdRoots.length >= MAX_REGISTERED_ROOTS) {
+      rootsOverflow = true;
+      return;
+    }
+    push(createdRoots, WeakRefCtor === null ? root : new WeakRefCtor(root as object));
   });
   const doc = win.document;
 
   const guardedFormToolNames: GuardedFormNames = () => {
-    const names: string[] = [];
-    const seen = dict<true>();
+    const forms: GuardedForm[] = [];
     let truncated = rootsOverflow;
     let budget = MAX_GUARDED_FORM_SCAN;
     const scopes = createdRoots.length + 1;
     for (let s = 0; s < scopes; s++) {
-      const list = s === 0 ? P.apply(docQuery, doc, ['form[toolname]' as never]) : P.apply(fragmentQuery, createdRoots[s - 1], ['form[toolname]' as never]);
+      const scope = s === 0 ? doc : rootOf(createdRoots[s - 1]);
+      if (scope === undefined) continue; // collected with its host
+      const list = P.apply(s === 0 ? docQuery : fragmentQuery, scope, ['form[toolname]' as never]);
       const len = nodeListLength(list);
       const count = typeof len === 'number' ? len : 0;
       for (let i = 0; i < count; i++) {
-        if (budget-- <= 0) return { names, truncated: true };
+        if (budget-- <= 0) return { forms, truncated: true };
         const form = P.apply(nodeListItem, list, [i as never]);
         if (isConnected(form) !== true) continue; // a detached root: its forms are no tools
         const raw = P.apply(getAttribute, form, ['toolname' as never]);
-        if (typeof raw !== 'string') continue;
+        if (typeof raw !== 'string' || raw === '') continue; // Chrome exposes no tool for toolname=""
         const name = cut(raw, MAX_NAME_CHARS);
-        if (seen[name] === true) continue;
-        if (names.length >= MAX_GUARDED_FORM_NAMES) return { names, truncated: true };
         if (name.length !== raw.length) truncated = true;
-        seen[name] = true;
-        push(names, name);
+        const description = P.apply(getAttribute, form, ['tooldescription' as never]);
+        push(forms, bare({ name, description: typeof description === 'string' ? description : '' }));
       }
     }
-    return { names, truncated };
+    return { forms, truncated };
   };
 
   /** Guards every open shadow root in the document (nested ones too), looking at most at MAX_SHADOW_SCAN elements. */
