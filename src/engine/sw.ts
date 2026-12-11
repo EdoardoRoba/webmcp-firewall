@@ -15,8 +15,9 @@ import { ApprovalManager } from './approvals';
 import type { Badge } from './badge';
 import { Engine, RECONNECT, senderFrom } from './engine';
 import { dnrKillSwitch } from './killswitch';
-import { idbLogStore, type LogEvent } from './log';
+import { idbLogStore, idbScanStore, type LogEvent } from './log';
 import { pageMessageListener } from './page-api';
+import type { ScanReport } from './scan';
 import { storagePinStore } from './pins';
 import { loadSettings, noManagedPolicy, settingsWriter, storedKeySet, type LoadedSettings, type Settings } from './settings';
 import { storedTabMemory } from './tab-memory';
@@ -237,6 +238,7 @@ chrome.runtime.onMessage.addListener(
       killSwitch,
       grants,
       log,
+      scans: idbScanStore<ScanReport>(),
       tabOrigin,
       onSettingsWritten: settingsWritten,
       now: () => Date.now(),

@@ -12,14 +12,15 @@ import type { FailOpenSite, PageKind, PageRequest, PageResponses, SettingsGetAns
 import type { Locks } from '../shared/locks';
 import type { InactiveReason } from '../shared/types';
 import type { ApprovalManager } from './approvals';
-import { NOT_FAIL_OPEN_DETAILS, sameHost, type Engine } from './engine';
+import { cleanText, NOT_FAIL_OPEN_DETAILS, plainHost, sameHost, type Engine } from './engine';
 import type { KillSwitch } from './killswitch';
-import { LOG_PAGE_MAX, type LogCursor, type LogEvent, type LogStore } from './log';
+import { LOG_PAGE_MAX, type LogCursor, type LogEvent, type LogStore, type ScanStore } from './log';
 import type { PinStore, PinView } from './pins';
+import { tryBuildScanReport, type ScanReport } from './scan';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SettingsWriter } from './settings';
 
 export interface PageApiDeps {
-  engine: Pick<Engine, 'status' | 'setKillSwitch'>;
+  engine: Pick<Engine, 'status' | 'setKillSwitch' | 'scanInput'>;
   approvals: Pick<ApprovalManager, 'get' | 'answer'>;
   /** The worker's cached settings (what calls are decided with). */
   settings(): Promise<LoadedSettings>;
@@ -29,6 +30,8 @@ export interface PageApiDeps {
   killSwitch: KillSwitch;
   grants: KeySet;
   log: LogStore;
+  /** Scan reports, kept per site (`scan-now` stores, `scan-history` lists). */
+  scans: ScanStore<ScanReport>;
   tabOrigin(tabId: number): Promise<string | undefined>;
   /** Called with the stored settings after every successful write or reset, before the answer is sent. */
   onSettingsWritten(s: Settings): void;
@@ -107,6 +110,8 @@ const FAILED: { [K in PageKind]: () => PageResponses[K] } = {
   'log-page': () => null,
   'log-trace': () => ({ ...STORAGE }),
   'fail-open-history': () => ({ ...STORAGE }),
+  'scan-now': () => ({ ok: false, error: 'failed' }),
+  'scan-history': () => ({ ...STORAGE }),
 };
 
 type Handlers = { [K in PageKind]: (req: Extract<PageRequest, { kind: K }>, deps: PageApiDeps) => Promise<PageResponses[K]> };
@@ -120,6 +125,39 @@ function isHost(h: string): boolean {
   } catch {
     return false;
   }
+}
+
+type PersonBody = Extract<LogEvent, { type: 'kill-switch' | 'pins-reset' | 'grants-revoke' | 'settings-write' | 'settings-reset' }> extends infer E
+  ? E extends LogEvent
+    ? Omit<E, 't' | 'tabId' | 'origin' | 'seq' | 'person' | 'keep' | 'tid'>
+    : never
+  : never;
+
+/** A person's own action, logged in the person class (never throttled). A log that cannot store it undoes nothing. */
+async function personRow(d: PageApiDeps, body: PersonBody): Promise<void> {
+  try {
+    await d.log.append({ t: d.now(), tabId: null, origin: null, ...body, person: true } as LogEvent);
+  } catch {
+    // the action is done; a log that cannot store it does not undo that
+  }
+}
+
+/** The settings fields a page can write, in a fixed order (the order changed fields are logged in). */
+const SETTINGS_FIELDS = ['preset', 'userRules', 'siteActions', 'decoys', 'logRetentionDays', 'advanced'] as const satisfies readonly (keyof Settings)[];
+
+/** The stored settings when readable and valid, else null (then every field written counts as changed). */
+async function storedSettings(d: PageApiDeps): Promise<Settings | null> {
+  try {
+    const read = await d.writer.read();
+    return read.ok ? read.settings : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Names of the fields among `among` whose value differs between `before` and `after` (all of them when `before` is unknown). */
+function changedFields(before: Settings | null, after: Settings, among: readonly string[]): string[] {
+  return SETTINGS_FIELDS.filter((k) => among.includes(k) && (before === null || JSON.stringify(before[k]) !== JSON.stringify(after[k])));
 }
 
 /** The locks, or null when the policy cannot be read. */
@@ -157,6 +195,10 @@ function hostOfSite(site: string): string {
   return m?.[1] ?? site;
 }
 
+/** Page strings in person rows (sites and tool names a person picked from page-made lists) are cleaned and cut to these. */
+const SITE_LOG_CHARS = 300;
+const NAME_LOG_CHARS = 256;
+
 /** Pins read to count them per site for `sites-list` (one storage entry, already read whole). */
 const SITES_PIN_SCAN = 50_000;
 
@@ -176,7 +218,8 @@ const HANDLERS: Handlers = {
     await d.engine.setKillSwitch(r.tabId, r.on, origin, locked);
   },
   'kill-switch-host': async (r, d) => {
-    const host = r.host.toLowerCase();
+    // `example.test.` and `example.test` are one host to the kill switch.
+    const host = plainHost(r.host);
     if (!isHost(host)) return { ok: false, error: 'invalid' };
     if (!r.on) {
       const locks = await locksOf(d);
@@ -189,11 +232,7 @@ const HANDLERS: Handlers = {
       return { ok: false, error: 'storage' };
     }
     // A person's change, never throttled (spec §7: every kill-switch change is logged).
-    try {
-      await d.log.append({ t: d.now(), tabId: null, origin: null, type: 'kill-switch', site: host, on: r.on, person: true });
-    } catch {
-      // the switch is set; a log that cannot store it does not undo that
-    }
+    await personRow(d, { type: 'kill-switch', site: host, on: r.on });
     return { ok: true };
   },
   'settings-get': async (_r, d): Promise<SettingsGetAnswer> => {
@@ -212,13 +251,23 @@ const HANDLERS: Handlers = {
     return { ok: false, error: 'invalid', errors: read.errors, rev: read.rev, ...rawData(read.raw), locks, managedRules };
   },
   'settings-write': async (r, d) => {
+    // Read in order with writes: when the write succeeds at baseRev, this is what it replaced.
+    const stored = await storedSettings(d);
+    const before = stored !== null && stored.rev === r.baseRev ? stored : null;
     const result = await d.writer.write(r.baseRev, r.patch);
-    if (result.ok) written(d, result.settings);
+    if (result.ok) {
+      written(d, result.settings);
+      await personRow(d, { type: 'settings-write', fields: changedFields(before, result.settings, Object.keys(r.patch)) });
+    }
     return result;
   },
   'settings-reset': async (_r, d) => {
+    const before = await storedSettings(d);
     const result = await d.writer.reset();
-    if (result.ok) written(d, result.settings);
+    if (result.ok) {
+      written(d, result.settings);
+      await personRow(d, { type: 'settings-reset', fields: changedFields(before, result.settings, SETTINGS_FIELDS) });
+    }
     return result;
   },
   'sites-list': async (_r, d) => {
@@ -267,13 +316,18 @@ const HANDLERS: Handlers = {
     const items = await d.pins.list(r.site, MAX_PINS_LISTED + 1);
     return { ok: true, items: items.slice(0, MAX_PINS_LISTED), ...(items.length > MAX_PINS_LISTED ? { truncated: true as const } : {}) };
   },
-  'pins-reset': async (r, d) => ({ ok: true, removed: await d.pins.remove(r.site, r.tool) }),
+  'pins-reset': async (r, d) => {
+    const removed = await d.pins.remove(r.site, r.tool);
+    await personRow(d, { type: 'pins-reset', site: cleanText(r.site, SITE_LOG_CHARS), tool: r.tool === undefined ? null : cleanText(r.tool, NAME_LOG_CHARS), removed });
+    return { ok: true, removed };
+  },
   'grants-list': async (_r, d) => {
     const items = await d.grants.list(MAX_GRANTS_LISTED + 1);
     return { ok: true, items: items.slice(0, MAX_GRANTS_LISTED), ...(items.length > MAX_GRANTS_LISTED ? { truncated: true as const } : {}) };
   },
   'grants-revoke': async (r, d) => {
     await d.grants.remove(r.key);
+    await personRow(d, { type: 'grants-revoke', key: cleanText(r.key, SITE_LOG_CHARS + NAME_LOG_CHARS) });
     return { ok: true };
   },
   'log-page': async (r, d) => d.log.page(r.query),
@@ -295,6 +349,20 @@ const HANDLERS: Handlers = {
     const items = failOpenSummary(events.slice(0, FAIL_OPEN_SCAN_MAX), d.now());
     return { ok: true, items, ...(more ? { truncated: true as const } : {}) };
   },
+  'scan-now': async (r, d) => {
+    const got = await d.engine.scanInput(r.tabId);
+    if (!got.ok) return got;
+    const report = tryBuildScanReport(got.input, d.now());
+    if (report === null) return { ok: false, error: 'failed' };
+    let stored = true;
+    try {
+      await d.scans.put(report.site, report.at, report);
+    } catch {
+      stored = false;
+    }
+    return { ok: true, report, stored };
+  },
+  'scan-history': async (r, d) => ({ ok: true, items: await d.scans.list(r.site) }),
 };
 
 function written(d: PageApiDeps, s: Settings): void {

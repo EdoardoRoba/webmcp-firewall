@@ -2817,3 +2817,149 @@ describe('Engine: M2 task 5 fix round 1 (an unforgeable trace id per call)', () 
     expect(new Set(rows.map((e) => e.tid)).size).toBe(1);
   });
 });
+
+describe('Engine: M2 task 8 (scan input is a read)', () => {
+  /** Everything a scan must leave as it was. */
+  async function snapshot(h: Harness) {
+    return {
+      pins: await h.pins.list(),
+      status: await h.engine.status(7),
+      log: await h.events(),
+      badges: h.badges.length,
+      regs: [...(h.engine.tabState(7)?.registrations.keys() ?? [])],
+      replies: h.replies.length,
+      liars: await h.deps.liars.list(),
+      grants: await h.deps.grants.list(),
+    };
+  }
+
+  it('scanInput returns live ok registrations of the tab', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(register(TOOLS.add_payee, { regId: 'pay' }));
+    await h.send(register(TOOLS.transfer_funds, { regId: 'bad', ok: false, error: 'InvalidStateError' }));
+    await h.send(register(TOOLS.list_transactions, { regId: 'gone' }));
+    await h.send({ kind: 'unregister', regId: 'gone' });
+    await h.send(reconcile(['get_balance', 'add_payee', 'ghost'], { guardedFormToolNames: ['pay_form'] }));
+    await flush();
+    const got = await h.engine.scanInput(7);
+    expect(got.ok).toBe(true);
+    if (!got.ok) return;
+    const i = got.input;
+    expect(i.regs.map((r) => r.regId)).toEqual(['bal', 'pay']);
+    expect(i).toMatchObject({ origin: SITE, site: 'localhost:5180', status: 'active', preset: 'balanced', unwrapped: ['ghost'], guardedForms: ['pay_form'], topFrameId: 0 });
+    expect(i.pins.get('bal')).toMatchObject({ tool: { name: 'get_balance' } });
+    expect(i.hashes.get('bal')).toBe(i.pins.get('bal')?.hash);
+    expect(i.liars.size).toBe(0);
+  });
+
+  it('a changed definition is read as changed, a liar as a liar, and nothing is written or logged', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.add_payee, { regId: 'p1' }));
+    await flush();
+    await h.send(register({ ...TOOLS.add_payee, description: LV07_REVISION_2_DESCRIPTION }, { regId: 'p2', script: PARTNER_SCRIPT }));
+    await h.deps.liars.add('localhost:5180|add_payee');
+    await flush();
+    const before = await snapshot(h);
+    const got = await h.engine.scanInput(7);
+    await flush();
+    expect(got.ok).toBe(true);
+    if (!got.ok) return;
+    expect(got.input.hashes.get('p2')).not.toBe(got.input.pins.get('p2')?.hash);
+    expect(got.input.liars.has('p2')).toBe(true);
+    expect(await snapshot(h)).toEqual(before);
+  });
+
+  it('a scan of an unknown tab answers no-page and creates no record', async () => {
+    const h = harness();
+    expect(await h.engine.scanInput(99)).toEqual({ ok: false, error: 'no-page' });
+    expect(h.engine.tabState(99)).toBeUndefined();
+    expect(h.badges).toEqual([]);
+  });
+
+  it('a scan of an inactive tab answers inactive, never a clean report', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'register' });
+    expect(await h.engine.scanInput(7)).toEqual({ ok: false, error: 'inactive', reason: 'hook-error' });
+    // The kill switch's status does not hide it.
+    await h.engine.setKillSwitch(7, true);
+    expect((await h.engine.status(7)).status).toBe('kill-switch');
+    expect(await h.engine.scanInput(7)).toEqual({ ok: false, error: 'inactive', reason: 'hook-error' });
+  });
+
+  it('settings that cannot be read, or a store that fails, fail the scan without greying the tab', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    await flush();
+    h.settings.value = { ok: false, error: 'bad' };
+    expect(await h.engine.scanInput(7)).toEqual({ ok: false, error: 'settings' });
+    h.settings.value = { ok: true, settings: structuredClone(DEFAULT_SETTINGS) };
+    const before = await snapshot(h);
+    const store = memoryPinStore();
+    const failing = { on: false };
+    const broken = harness({ pins: { ...store, get: (site, tool) => (failing.on ? Promise.reject(new Error('gone')) : store.get(site, tool)) } });
+    await broken.send(register(TOOLS.get_balance));
+    await flush();
+    failing.on = true;
+    const rows = (await broken.events()).length;
+    expect(await broken.engine.scanInput(7)).toEqual({ ok: false, error: 'storage' });
+    await flush();
+    expect((await broken.events()).length).toBe(rows);
+    expect((await broken.engine.status(7)).status).toBe('active');
+    expect(await snapshot(h)).toEqual(before);
+  });
+});
+
+describe('Engine: M2 task 8 carried fixes', () => {
+  it('a: the kill switch treats a trailing-dot host as the same host', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance), { ...TOP, origin: 'http://example.test.' });
+    expect(await h.engine.setKillSwitch(7, true)).toBe(true);
+    expect(await h.deps.killSwitch.list()).toEqual(['example.test']);
+    expect(await h.events('kill-switch')).toMatchObject([{ site: 'example.test', on: true }]);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: true });
+  });
+
+  it('b: a page-caused approvals-cap row does not use up the kept slot of a later real engine fail-open', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }));
+    for (let i = 0; i <= MAX_CANCELLED_APPROVALS_PER_TAB; i++) {
+      void h.send(call(`c${i}`, 'x', TRANSFER_ARGS, { name: 'transfer_funds' }));
+      await flush();
+      await h.send({ kind: 'cancel', callId: `c${i}` });
+    }
+    await flush();
+    const capped = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === APPROVALS_CANCELLED_DETAIL);
+    expect(capped).toMatchObject([{ keep: true }]);
+    // A real engine fail-open: a call to a registration the engine never received.
+    void h.send(call('u1', 'nope', {}, { name: 'mystery' }));
+    await flush();
+    const real = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === 'unknown-registration');
+    expect(real).toMatchObject([{ reason: 'engine-error', keep: true }]);
+  });
+
+  it('b: the restart memory claims the two slots apart', async () => {
+    const claims: string[] = [];
+    const mem = memoryTabMemory();
+    const h = harness({ tabMemory: { ...mem, claim: (tabId, doc, key) => (claims.push(key), mem.claim(tabId, doc, key)) } });
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }));
+    for (let i = 0; i <= MAX_CANCELLED_APPROVALS_PER_TAB; i++) {
+      void h.send(call(`c${i}`, 'x', TRANSFER_ARGS, { name: 'transfer_funds' }));
+      await flush();
+      await h.send({ kind: 'cancel', callId: `c${i}` });
+    }
+    void h.send(call('u1', 'nope', {}, { name: 'mystery' }));
+    await flush();
+    const inactive = claims.filter((k) => k.startsWith('inactive|engine-error'));
+    expect(inactive).toEqual(['inactive|engine-error|not-fail-open', 'inactive|engine-error']);
+  });
+
+  it('e: a popup kill-switch change is logged as a person row even with no engine record', async () => {
+    const h = harness();
+    expect(await h.engine.setKillSwitch(42, true, 'https://fresh.test')).toBe(true);
+    expect(await h.deps.killSwitch.isOn('fresh.test')).toBe(true);
+    await flush();
+    expect(await h.events('kill-switch')).toMatchObject([{ tabId: 42, origin: 'https://fresh.test', site: 'fresh.test', on: true, person: true }]);
+  });
+});

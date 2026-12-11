@@ -24,6 +24,8 @@ export function fakeApi<O extends Partial<Fakes>>(over: O = {} as O): Omit<Fakes
     logPage: vi.fn<FirewallApi['logPage']>(none),
     logTrace: vi.fn<FirewallApi['logTrace']>(none),
     failOpenHistory: vi.fn<FirewallApi['failOpenHistory']>(none),
+    scanNow: vi.fn<FirewallApi['scanNow']>(none),
+    scanHistory: vi.fn<FirewallApi['scanHistory']>(none),
   };
   return { ...base, ...over } as Omit<Fakes, keyof O> & O;
 }

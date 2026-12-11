@@ -70,6 +70,7 @@ import { pinHash, type PinnedDef, type PinStore } from './pins';
 import { PRESETS, type Preset } from './presets';
 import { siteKey, type Rule } from './rules';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SiteAction } from './settings';
+import type { ScanInput } from './scan';
 import { isReadOnlyClaim, UNKNOWN_SCHEMA } from './shapes';
 import { isThirdParty } from './site';
 import { memoryTabMemory, type KeptSites, type TabMemory } from './tab-memory';
@@ -151,6 +152,17 @@ export interface StatusView {
   /** The decoy tool called on this tab, if one was (Task 15 fills it; null until then). Text from the page. */
   decoyHit: string | null;
 }
+
+/**
+ * What `Engine.scanInput` answers: the input of a scan report, or why there is none. `no-page`: no
+ * record of the tab, no top origin yet, or an opaque top document (no site to scan or store under);
+ * `inactive`: the firewall failed open on the tab (a report would look clean); `settings`: the
+ * settings cannot be read (calls fail open); `storage`: a pin or liar read failed.
+ */
+export type ScanInputAnswer =
+  | { ok: true; input: ScanInput }
+  | { ok: false; error: 'no-page' | 'settings' | 'storage' }
+  | { ok: false; error: 'inactive'; reason: InactiveReason };
 
 /** Sends to the hook; returns false once its port is gone (heartbeats then stop). */
 export type Reply = (m: EngineMessage) => boolean | void;
@@ -240,6 +252,16 @@ export const OPAQUE_PREFIX = 'opaque:';
 /** engine-error details that grey the tab without failing open: calls are still blocked, or the grey heals itself. */
 export const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, STALE_FRAME_DETAIL]);
 
+/**
+ * The never-throttled slot of a `firewall_inactive` row (its first per tab and top document, its
+ * kept claim per site, its restart-memory claim): the reason, with an engine-error that does not
+ * fail open (NOT_FAIL_OPEN_DETAILS, page-caused) in a slot of its own, so it cannot use up the slot
+ * a later real fail-open needs. `detail` is the cleaned detail.
+ */
+export function inactiveSlot(reason: InactiveReason, detail: string | undefined): string {
+  return reason === 'engine-error' && detail !== undefined && NOT_FAIL_OPEN_DETAILS.has(detail) ? `${reason}|not-fail-open` : reason;
+}
+
 const ARGS_UNREADABLE: Finding = { kind: 'incomplete-input', reason: 'the arguments could not be read, so they were not checked' };
 const FORM_TRUNCATED: Finding = { kind: 'incomplete-input', reason: 'the form was too large to read whole, so part of it was not checked' };
 
@@ -269,8 +291,8 @@ interface TabRecord {
   tamperedDocs: Set<string>;
   killSwitch: boolean;
   inactiveLogs: number;
-  /** Reasons already logged as `firewall_inactive` (the first of each is never throttled). */
-  inactiveLogged: Set<InactiveReason>;
+  /** Slots (`inactiveSlot`) already logged as `firewall_inactive` (the first of each is never throttled). */
+  inactiveLogged: Set<string>;
   registrationsCapped: boolean;
   /**
    * Some registrations of this tab are not known (the engine's cap, or the relay's replay lost some):
@@ -557,16 +579,19 @@ function urlHostOf(url: string | undefined): string | null {
 
 /** The host the tab's kill switch applies to: the top origin's, else (opaque top) its URL host, else `fallback`'s. */
 function killSwitchHost(rec: TabRecord | undefined, fallback: string | null = null): string | null {
-  return hostOf(rec?.topOrigin ?? null) ?? rec?.topHost ?? hostOf(fallback);
+  const h = hostOf(rec?.topOrigin ?? null) ?? rec?.topHost ?? hostOf(fallback);
+  return h === null ? null : plainHost(h);
+}
+
+/** A host as the kill switch stores it: lower-cased, one trailing dot dropped (`example.test.` is `example.test`). */
+export function plainHost(h: string): string {
+  const l = h.toLowerCase();
+  return l.length > 1 && l.endsWith('.') ? l.slice(0, -1) : l;
 }
 
 /** Hosts compared as the kill switch compares them: lower-cased, one trailing dot ignored. */
 export function sameHost(a: string, b: string): boolean {
-  const plain = (h: string): string => {
-    const l = h.toLowerCase();
-    return l.length > 1 && l.endsWith('.') ? l.slice(0, -1) : l;
-  };
-  return plain(a) === plain(b);
+  return plainHost(a) === plainHost(b);
 }
 
 function hostOf(origin: string | null): string | null {
@@ -751,7 +776,7 @@ export class Engine {
    */
   private claimKept(tabId: number, rec: TabRecord, origin: string | null, body: LogBody): boolean {
     const now = this.deps.now();
-    const kind = body.type === 'firewall_inactive' ? `inactive|${body.reason}` : body.type === 'log-throttled' ? `throttled|${body.category}` : null;
+    const kind = body.type === 'firewall_inactive' ? `inactive|${inactiveSlot(body.reason, body.detail)}` : body.type === 'log-throttled' ? `throttled|${body.category}` : null;
     const site = siteKey(rec.topOrigin ?? origin ?? 'null').slice(0, 300);
     if (kind !== null) {
       const last = this.keptSites.get(site)?.[kind];
@@ -942,6 +967,71 @@ export class Engine {
   }
 
   /**
+   * What a scan report of the tab reads: its live (ok) registrations with their pins, current pin
+   * hashes and proven-liar marks, its unwrapped alerts and guarded forms. A read: it creates no
+   * record, writes no pin, marks nothing, logs nothing, greys nothing and sends nothing to the
+   * page (a failed read answers `storage` instead of greying the tab). Never rejects.
+   */
+  async scanInput(tabId: number): Promise<ScanInputAnswer> {
+    try {
+      const rec = this.tabs.get(tabId);
+      if (rec === undefined || rec.topOrigin === null || isOpaque(rec.topOrigin)) return { ok: false, error: 'no-page' };
+      // Inactive wins over the kill switch here: a tab that failed open never gets a report.
+      if (rec.state.inactive !== null) return { ok: false, error: 'inactive', reason: rec.state.inactive.reason };
+      const status = this.statusOf(rec, this.pendingFor(tabId));
+      const regs = [...rec.state.registrations.values()].filter((r) => r.ok);
+      const settings = await this.loadSettings();
+      if (!settings.ok) return { ok: false, error: 'settings' };
+      const pins = new Map<string, PinnedDef | null>();
+      const hashes = new Map<string, string>();
+      const liars = new Set<string>();
+      // One read per (site, name), whatever the number of registrations sharing it.
+      const pinReads = new Map<string, Promise<PinnedDef | null>>();
+      const liarReads = new Map<string, Promise<boolean>>();
+      await Promise.all(
+        regs.map(async (r) => {
+          const opaque = isOpaque(r.documentOrigin);
+          const key = `${siteOf(r.documentOrigin)}|${r.tool.name}`;
+          const once = <T>(m: Map<string, Promise<T>>, read: () => Promise<T>): Promise<T> => {
+            let p = m.get(key);
+            if (p === undefined) m.set(key, (p = read()));
+            return p;
+          };
+          const [pin, liar, hash] = await Promise.all([
+            opaque ? Promise.resolve(null) : once(pinReads, () => this.deps.pins.get(siteOf(r.documentOrigin), r.tool.name)),
+            opaque ? Promise.resolve(rec.opaqueLiars.has(`${r.documentId}|${r.tool.name}`)) : once(liarReads, () => this.deps.liars.has(key)),
+            pinHash(r.tool, r.script),
+          ]);
+          pins.set(r.regId, pin);
+          hashes.set(r.regId, hash);
+          if (liar) liars.add(r.regId);
+        }),
+      );
+      const guarded = new Set<string>();
+      for (const names of rec.guardedByDoc.values()) for (const n of names) guarded.add(n);
+      return {
+        ok: true,
+        input: {
+          origin: rec.topOrigin,
+          site: siteOf(rec.topOrigin),
+          status,
+          preset: settings.settings.preset,
+          regs,
+          tab: rec.state,
+          pins,
+          hashes,
+          liars,
+          unwrapped: [...rec.unwrapped],
+          guardedForms: [...guarded],
+          topFrameId: 0,
+        },
+      };
+    } catch {
+      return { ok: false, error: 'storage' };
+    }
+  }
+
+  /**
    * Turns the kill switch for the tab's top host on or off (`origin` when the tab sent nothing yet).
    * Turning off a host in `locked` (policy keeps its switch on; compared as `sameHost`) is refused.
    * Resolves whether the switch was set. Never rejects.
@@ -960,6 +1050,13 @@ export class Engine {
     if (now) {
       now.killSwitch = on;
       this.log(tabId, now, now.topOrigin, { type: 'kill-switch', site: host, on }, 'person');
+    } else {
+      // A person's change on a tab the engine has no record of yet: logged all the same (spec §7).
+      try {
+        void this.deps.log.append({ t: this.deps.now(), tabId, origin: origin ?? null, type: 'kill-switch', site: host, on, person: true }).catch(() => undefined);
+      } catch {
+        // the switch is set; a log that cannot store it does not undo that
+      }
     }
     this.badge(tabId);
     return true;
@@ -1165,11 +1262,12 @@ export class Engine {
     if (!replayed) return this.markInactive(from.tabId, rec, from.origin, reason, detail, true, true);
     // A replayed report greys at once; it is logged only if no worker logged this reason yet.
     this.markInactive(from.tabId, rec, from.origin, reason, detail, false, true);
-    if (rec.inactiveLogged.has(reason)) return;
-    rec.inactiveLogged.add(reason);
-    void this.memory.claim(from.tabId, rec.topDocumentId, `inactive|${reason}`).then((c) => {
+    const d = detail === undefined ? undefined : cleanText(detail);
+    const slot = inactiveSlot(reason, d);
+    if (rec.inactiveLogged.has(slot)) return;
+    rec.inactiveLogged.add(slot);
+    void this.memory.claim(from.tabId, rec.topDocumentId, `inactive|${slot}`).then((c) => {
       if (c !== 'new' || this.tabs.get(from.tabId) !== rec) return;
-      const d = detail === undefined ? undefined : cleanText(detail);
       this.log(from.tabId, rec, from.origin, d === undefined ? { type: 'firewall_inactive', reason } : { type: 'firewall_inactive', reason, detail: d }, 'always');
     });
   }
@@ -1976,10 +2074,11 @@ export class Engine {
     }
     if (!(reason === 'engine-error' && d === STALE_FRAME_DETAIL)) rec.otherInactive = true;
     if (rec.state.inactive === null) rec.state.inactive = d === undefined ? { reason } : { reason, detail: d };
-    const first = !rec.inactiveLogged.has(reason);
+    const slot = inactiveSlot(reason, d);
+    const first = !rec.inactiveLogged.has(slot);
     if (log && (first || rec.inactiveLogs < MAX_INACTIVE_LOGS_PER_TAB)) {
-      rec.inactiveLogged.add(reason);
-      if (first) void this.memory.claim(tabId, rec.topDocumentId, `inactive|${reason}`);
+      rec.inactiveLogged.add(slot);
+      if (first) void this.memory.claim(tabId, rec.topDocumentId, `inactive|${slot}`);
       else rec.inactiveLogs++;
       this.log(tabId, rec, origin, d === undefined ? { type: 'firewall_inactive', reason } : { type: 'firewall_inactive', reason, detail: d }, first ? 'always' : 'page');
     }

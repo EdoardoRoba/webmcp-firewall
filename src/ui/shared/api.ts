@@ -29,6 +29,8 @@ export interface FirewallApi {
   logPage(query: LogPageQuery): Answer<'log-page'>;
   logTrace(tid: string, tabId: number | null): Answer<'log-trace'>;
   failOpenHistory(since: number): Answer<'fail-open-history'>;
+  scanNow(tabId: number): Answer<'scan-now'>;
+  scanHistory(site: string): Answer<'scan-history'>;
 }
 
 export const api: FirewallApi = {
@@ -49,4 +51,6 @@ export const api: FirewallApi = {
   logPage: (query) => sendPage({ kind: 'log-page', query }),
   logTrace: (tid, tabId) => sendPage({ kind: 'log-trace', tid, tabId }),
   failOpenHistory: (since) => sendPage({ kind: 'fail-open-history', since }),
+  scanNow: (tabId) => sendPage({ kind: 'scan-now', tabId }),
+  scanHistory: (site) => sendPage({ kind: 'scan-history', site }),
 };

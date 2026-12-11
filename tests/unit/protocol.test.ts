@@ -71,6 +71,12 @@ const bad: unknown[] = [
 test.each(good)('accepts %o', (m) => expect(isHookMessage(m)).toBe(true));
 test.each(bad)('rejects %o', (m) => expect(isHookMessage(m)).toBe(false));
 
+test('a hook cannot report engine-error (the fail-open history counts only the engine\'s own)', () => {
+  expect(isHookMessage({ kind: 'inactive', reason: 'engine-error' })).toBe(false);
+  expect(isHookMessage({ kind: 'inactive', reason: 'engine-error', detail: 'approvals-capped' })).toBe(false);
+  expect(isHookMessage({ kind: 'inactive', reason: 'engine-error', detail: 'unknown-registration', replayed: true })).toBe(false);
+});
+
 describe('decidedBy guards', () => {
   /** Every DecidedBy value; the Record type fails typecheck when one is added or removed. */
   const ALL: Record<DecidedBy, true> = {

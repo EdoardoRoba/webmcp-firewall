@@ -15,6 +15,7 @@ import type { ApprovalRequest, Choice } from '../engine/approvals';
 import type { StatusView } from '../engine/engine';
 import type { LogEvent, LogPage, LogPageQuery } from '../engine/log';
 import type { PinView } from '../engine/pins';
+import type { ScanReport } from '../engine/scan';
 import type { Rule } from '../engine/rules';
 import type { Settings, SettingsPatch, SiteAction, WriteResult } from '../engine/settings';
 import type { Locks } from './locks';
@@ -39,7 +40,11 @@ export type PageRequest =
   | { kind: 'log-page'; query: LogPageQuery }
   /** `tid`: the engine-minted trace id on every row of one call (`LogEvent.tid`). */
   | { kind: 'log-trace'; tid: string; tabId: number | null }
-  | { kind: 'fail-open-history'; since: number };
+  | { kind: 'fail-open-history'; since: number }
+  /** Builds a scan report of the tab now, stores it under its site and returns it. A read: it changes no protection state. */
+  | { kind: 'scan-now'; tabId: number }
+  /** The stored scan reports of a site key, newest first (at most MAX_SCANS_PER_SITE). */
+  | { kind: 'scan-history'; site: string };
 
 export type PageKind = PageRequest['kind'];
 
@@ -90,6 +95,18 @@ export interface FailOpenSite {
  */
 export type ListAnswer<T, E extends string = 'storage'> = { ok: true; items: T[]; truncated?: true } | { ok: false; error: E };
 
+/**
+ * A scan, or why there is none (never an empty report standing for a failure). `stored: false`: the
+ * report was built but the store refused or failed it. `no-page`: the engine has no record of the
+ * tab, no top origin yet, or an opaque top document; `inactive`: the firewall failed open on the
+ * tab, so a report would look clean (`reason`: why); `settings`: the settings cannot be read (calls
+ * fail open); `storage`: a pin or liar read failed; `failed`: the report could not be built.
+ */
+export type ScanNowAnswer =
+  | { ok: true; report: ScanReport; stored: boolean }
+  | { ok: false; error: 'no-page' | 'settings' | 'storage' | 'failed' }
+  | { ok: false; error: 'inactive'; reason: InactiveReason };
+
 export interface PageResponses {
   status: StatusView | null;
   'approval-get': ApprovalRequest | null;
@@ -107,6 +124,8 @@ export interface PageResponses {
   'log-page': LogPage | null;
   'log-trace': ListAnswer<LogEvent>;
   'fail-open-history': ListAnswer<FailOpenSite>;
+  'scan-now': ScanNowAnswer;
+  'scan-history': ListAnswer<{ t: number; report: ScanReport }>;
 }
 
 export const MAX_SITES_LISTED = 1000;
@@ -163,6 +182,10 @@ export const LOG_EVENT_TYPES = [
   'log-throttled',
   'tool-lied',
   'decoy-hit',
+  'pins-reset',
+  'grants-revoke',
+  'settings-write',
+  'settings-reset',
 ] as const satisfies readonly LogEvent['type'][];
 // Compile-time: every event type is listed (a new one must be added here to be filterable).
 const ALL_TYPES_LISTED: [Exclude<LogEvent['type'], (typeof LOG_EVENT_TYPES)[number]>] extends [never] ? true : never = true;
@@ -206,6 +229,8 @@ const SHAPES: Record<PageKind, { required: Record<string, Guard>; optional?: Rec
   'log-page': { required: { query: logQuery } },
   'log-trace': { required: { tid: str(MAX_ID_CHARS), tabId: (v) => v === null || tabId(v) } },
   'fail-open-history': { required: { since: finite } },
+  'scan-now': { required: { tabId } },
+  'scan-history': { required: { site: str(MAX_REQUEST_STRING) } },
 };
 
 /** The exact shape of one kind: unknown kinds, missing or extra keys, wrong types, over-long strings and non-finite numbers are refused. Never throws. */

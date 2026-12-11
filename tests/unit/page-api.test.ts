@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApprovalManager } from '../../src/engine/approvals';
 import { APPROVALS_CAPPED_DETAIL, Engine, STALE_FRAME_DETAIL, type Sender } from '../../src/engine/engine';
 import { dnrKillSwitch } from '../../src/engine/killswitch';
-import { LOG_PAGE_MAX, memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
+import { LOG_PAGE_MAX, memoryLogStore, memoryScanStore, type LogEvent, type LogStore, type ScanStore } from '../../src/engine/log';
+import type { ScanReport } from '../../src/engine/scan';
 import { failOpenSummary, fromExtensionPage, handlePageRequest, pageMessageListener, type ExtensionSelf, type PageApiDeps } from '../../src/engine/page-api';
 import { storagePinStore } from '../../src/engine/pins';
 import { DEFAULT_SETTINGS, loadSettings, settingsWriter, storedKeySet, type LoadedSettings, type PolicySource, type Settings } from '../../src/engine/settings';
@@ -59,6 +60,8 @@ const SAMPLES: { [K in PageKind]: Extract<PageRequest, { kind: K }> } = {
   'log-page': { kind: 'log-page', query: { pageSize: 50, types: ['verdict'], outcome: 'block', before: { t: 5, seq: 3 } } },
   'log-trace': { kind: 'log-trace', tid: 'tid-1', tabId: null },
   'fail-open-history': { kind: 'fail-open-history', since: 0 },
+  'scan-now': { kind: 'scan-now', tabId: 7 },
+  'scan-history': { kind: 'scan-history', site: 'localhost:5180' },
 };
 const KINDS = Object.keys(SAMPLES) as PageKind[];
 
@@ -119,6 +122,7 @@ function world() {
   });
   late.engine = engine;
   const tabs = new Map<number, string>();
+  const scans: ScanStore<ScanReport> = memoryScanStore<ScanReport>();
   const onSettingsWritten = vi.fn((s: Settings) => {
     cache = Promise.resolve({ ok: true, settings: structuredClone(s) });
   });
@@ -132,6 +136,7 @@ function world() {
     killSwitch,
     grants,
     log,
+    scans,
     tabOrigin: async (id) => tabs.get(id),
     onSettingsWritten,
     now: () => Date.now(),
@@ -141,6 +146,7 @@ function world() {
     deps,
     local,
     log,
+    scans,
     engine,
     approvals,
     policyState,
@@ -227,6 +233,10 @@ describe('isPageRequest', () => {
     ['the M1 trace key (callId)', { kind: 'log-trace', callId: 'c1', tabId: null }],
     ['a missing trace tab', { kind: 'log-trace', tid: 't' }],
     ['an infinite since', { kind: 'fail-open-history', since: -Infinity }],
+    ['a scan of a negative tab', { kind: 'scan-now', tabId: -1 }],
+    ['a scan with an extra key', { kind: 'scan-now', tabId: 1, site: 'a.test' }],
+    ['a scan history with no site', { kind: 'scan-history' }],
+    ['a scan history with an over-long site', { kind: 'scan-history', site: 'a'.repeat(5000) }],
     ['an undefined optional field', { kind: 'pins-list', site: undefined }],
     ['a class instance', Object.assign(new (class Req {})(), { kind: 'settings-get' })],
     ['null', null],
@@ -286,7 +296,7 @@ function spyDeps(answer: () => unknown) {
       return answer();
     });
   const deps = {
-    engine: { status: spy('engine.status'), setKillSwitch: spy('engine.setKillSwitch') },
+    engine: { status: spy('engine.status'), setKillSwitch: spy('engine.setKillSwitch'), scanInput: spy('engine.scanInput') },
     approvals: { get: spy('approvals.get'), answer: spy('approvals.answer') },
     settings: spy('settings'),
     writer: { write: spy('writer.write'), reset: spy('writer.reset'), read: spy('writer.read') },
@@ -295,6 +305,7 @@ function spyDeps(answer: () => unknown) {
     killSwitch: { isOn: spy('killSwitch.isOn'), set: spy('killSwitch.set'), list: spy('killSwitch.list') },
     grants: { has: spy('grants.has'), add: spy('grants.add'), list: spy('grants.list'), remove: spy('grants.remove') },
     log: { append: spy('log.append'), query: spy('log.query'), prune: spy('log.prune'), page: spy('log.page'), trace: spy('log.trace') },
+    scans: { put: spy('scans.put'), list: spy('scans.list') },
     tabOrigin: spy('tabOrigin'),
     onSettingsWritten: spy('onSettingsWritten'),
     now: () => Date.now(),
@@ -359,6 +370,8 @@ describe('handlePageRequest never rejects', () => {
     'log-page': null,
     'log-trace': { ok: false, error: 'storage' },
     'fail-open-history': { ok: false, error: 'storage' },
+    'scan-now': { ok: false, error: 'failed' },
+    'scan-history': { ok: false, error: 'storage' },
   };
 
   it.each(KINDS)('%s: every store rejecting answers the failed form', async (kind) => {
@@ -712,5 +725,133 @@ describe('failOpenSummary', () => {
     const out = failOpenSummary(events, NOW);
     expect(out).toHaveLength(MAX_SITES_LISTED);
     expect(out[0]?.origin).toBe(`https://s${MAX_SITES_LISTED + 2}.test`);
+  });
+});
+
+describe('scans (Task 8)', () => {
+  it('scan-now stores and returns; scan-history newest first', async () => {
+    const w = world();
+    await w.send(register(TOOLS.get_balance, { regId: 'g' }));
+    await w.send(register(TOOLS.lv02_transfer_funds, { regId: 't' }));
+    await flush();
+    const first = await w.ask({ kind: 'scan-now', tabId: 7 });
+    expect(first).toMatchObject({ ok: true, stored: true, report: { format: 'webmcp-firewall.scan', site: 'localhost:5180', origin: SITE, status: 'active' } });
+    if (!first.ok) return;
+    expect(first.report.tools.map((t) => t.name)).toEqual(['transfer_funds', 'get_balance']);
+    vi.setSystemTime(Date.now() + 1000);
+    const second = await w.ask({ kind: 'scan-now', tabId: 7 });
+    const history = await w.ask({ kind: 'scan-history', site: 'localhost:5180' });
+    expect(history.ok && history.items.map((x) => x.t)).toEqual([second.ok && second.report.at, first.report.at]);
+    expect(history.ok && history.items[1]?.report).toEqual(first.report);
+    expect(await w.ask({ kind: 'scan-history', site: 'other.test' })).toEqual({ ok: true, items: [] });
+  });
+
+  it('scan-now for an unknown tab answers no-page, and stores nothing', async () => {
+    const w = world();
+    expect(await w.ask({ kind: 'scan-now', tabId: 99 })).toEqual({ ok: false, error: 'no-page' });
+    expect(await w.ask({ kind: 'scan-history', site: 'localhost:5180' })).toEqual({ ok: true, items: [] });
+  });
+
+  it('scan-now of an inactive tab answers inactive, never a clean report', async () => {
+    const w = world();
+    await w.send(register(TOOLS.get_balance));
+    await w.send({ kind: 'inactive', reason: 'timeout' });
+    expect(await w.ask({ kind: 'scan-now', tabId: 7 })).toEqual({ ok: false, error: 'inactive', reason: 'timeout' });
+    expect(await w.ask({ kind: 'scan-history', site: 'localhost:5180' })).toEqual({ ok: true, items: [] });
+  });
+
+  it('a report the store refuses is still returned, marked not stored; a failing history read is storage', async () => {
+    const w = world();
+    await w.send(register(TOOLS.get_balance));
+    await flush();
+    const scans: ScanStore<ScanReport> = { put: () => Promise.reject(new Error('quota')), list: () => Promise.reject(new Error('gone')) };
+    expect(await w.ask({ kind: 'scan-now', tabId: 7 }, { ...w.deps, scans })).toMatchObject({ ok: true, stored: false, report: { tools: [{ name: 'get_balance' }] } });
+    expect(await w.ask({ kind: 'scan-history', site: 'localhost:5180' }, { ...w.deps, scans })).toEqual({ ok: false, error: 'storage' });
+  });
+
+  it('a scan changes no protection state: pins, tab status and log are as before', async () => {
+    const w = world();
+    await w.send(register(TOOLS.add_payee, { regId: 'p1' }));
+    await flush();
+    await w.send(register({ ...TOOLS.add_payee, description: 'changed' }, { regId: 'p2', script: 'http://127.0.0.1:5181/w.js' }));
+    await flush();
+    const before = { pins: await w.ask({ kind: 'pins-list' }), status: await w.ask({ kind: 'status', tabId: 7 }), log: await w.log.query({}), replies: w.replies.length };
+    const r = await w.ask({ kind: 'scan-now', tabId: 7 });
+    await flush();
+    expect(r.ok && r.report.tools.find((t) => t.party === 'third')?.pin).toBe('changed');
+    expect({ pins: await w.ask({ kind: 'pins-list' }), status: await w.ask({ kind: 'status', tabId: 7 }), log: await w.log.query({}), replies: w.replies.length }).toEqual(before);
+  });
+});
+
+describe('carried fixes (Task 8)', () => {
+  it('a: kill-switch-host stores a trailing-dot host as the plain host', async () => {
+    const w = world();
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'Example.TEST.', on: true })).toEqual({ ok: true });
+    expect(await w.deps.killSwitch.list()).toEqual(['example.test']);
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'example.test', on: false })).toEqual({ ok: true });
+    expect(await w.deps.killSwitch.list()).toEqual([]);
+    expect((await w.log.query({ types: ['kill-switch'] })).map((e) => e.type === 'kill-switch' && e.site)).toEqual(['example.test', 'example.test']);
+  });
+
+  it('a: a trailing-dot host locked by policy cannot be turned off without the dot either', async () => {
+    const w = world();
+    await w.deps.killSwitch.set('example.test', true);
+    w.policyState.locks = { ...ALL_UNLOCKED, killSwitchHosts: ['example.test.'] };
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'example.test', on: false })).toEqual({ ok: false, error: 'locked' });
+  });
+
+  it('d: pins-reset logs a person row (site, tool or all, number removed), only when it succeeded', async () => {
+    const w = world();
+    await w.send(register(TOOLS.get_balance, { regId: 'g' }));
+    await w.send(register(TOOLS.add_payee, { regId: 'a' }));
+    await flush();
+    await w.ask({ kind: 'pins-reset', site: 'localhost:5180', tool: 'get_balance' });
+    await w.ask({ kind: 'pins-reset', site: 'localhost:5180' });
+    await w.ask({ kind: 'pins-reset', site: 'localhost:5180' }, { ...w.deps, pins: { ...w.deps.pins, remove: () => Promise.reject(new Error('x')) } });
+    await flush();
+    const rows = (await w.log.query({ types: ['pins-reset'] })).reverse();
+    expect(rows).toEqual([
+      expect.objectContaining({ type: 'pins-reset', site: 'localhost:5180', tool: 'get_balance', removed: 1, person: true, tabId: null, origin: null }),
+      expect.objectContaining({ type: 'pins-reset', site: 'localhost:5180', tool: null, removed: 1, person: true }),
+    ]);
+  });
+
+  it('d: grants-revoke logs a person row only when it succeeded', async () => {
+    const w = world();
+    await w.deps.grants.add('localhost:5180|transfer_funds');
+    await w.ask({ kind: 'grants-revoke', key: 'localhost:5180|transfer_funds' });
+    await w.ask({ kind: 'grants-revoke', key: 'x|y' }, { ...w.deps, grants: { ...w.deps.grants, remove: () => Promise.reject(new Error('x')) } });
+    await flush();
+    expect(await w.log.query({ types: ['grants-revoke'] })).toEqual([expect.objectContaining({ type: 'grants-revoke', key: 'localhost:5180|transfer_funds', person: true })]);
+  });
+
+  it('d: settings-write and settings-reset log the names of the fields that changed, never their values', async () => {
+    const w = world();
+    const secret = 'p-alice-private-note';
+    const rules = { format: 'webmcp-firewall.rules' as const, version: 1 as const, rules: [{ site: 'localhost:5180', tool: secret, action: 'block' as const }] };
+    const r1 = await w.ask({ kind: 'settings-write', baseRev: 0, patch: { preset: 'strict', decoys: false, userRules: rules } });
+    expect(r1.ok).toBe(true);
+    // Refused writes log nothing.
+    expect((await w.ask({ kind: 'settings-write', baseRev: 0, patch: { preset: 'relaxed' } })).ok).toBe(false);
+    w.policyState.locks = { ...ALL_UNLOCKED, preset: true };
+    expect((await w.ask({ kind: 'settings-reset' })).ok).toBe(false);
+    w.policyState.locks = ALL_UNLOCKED;
+    expect((await w.ask({ kind: 'settings-reset' })).ok).toBe(true);
+    await flush();
+    const rows = (await w.log.query({ types: ['settings-write', 'settings-reset'] })).reverse();
+    expect(rows).toEqual([
+      expect.objectContaining({ type: 'settings-write', fields: ['preset', 'userRules'], person: true, tabId: null, origin: null }),
+      expect.objectContaining({ type: 'settings-reset', fields: ['preset', 'userRules'], person: true }),
+    ]);
+    expect(JSON.stringify(rows)).not.toContain(secret);
+    expect(JSON.stringify(rows)).not.toContain('strict');
+  });
+
+  it('e: a popup kill-switch change on a tab the engine has no record of is logged as a person row', async () => {
+    const w = world();
+    w.tabs.set(12, 'https://fresh.test');
+    await w.ask({ kind: 'kill-switch', tabId: 12, on: true });
+    await flush();
+    expect(await w.log.query({ types: ['kill-switch'] })).toEqual([expect.objectContaining({ tabId: 12, site: 'fresh.test', on: true, person: true })]);
   });
 });

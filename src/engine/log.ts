@@ -71,7 +71,7 @@ export function capForLog<T>(v: T): T | TruncatedField {
 
 /**
  * `person`: a person's own action (an answered approval: deny, allow once, allow for the site; a
- * verdict a person decided; a kill-switch change). Trimmed by age, past LOG_MAX_PERSON_EVENTS of
+ * verdict a person decided; a kill-switch change; a pins reset, grant revoke, settings write or reset). Trimmed by age, past LOG_MAX_PERSON_EVENTS of
  * them (oldest first), or past LOG_MAX_EVENTS when nothing else is left (see the file header). Nothing a page can cause carries it.
  * `keep`: a never-throttled event a page can cause (the first `firewall_inactive` of each reason,
  * `log-throttled` markers, `approval-requested`, approvals and verdicts nobody answered (timeout,
@@ -122,6 +122,13 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
   | { type: 'tool-lied'; name: string; effect: string; ambiguous: boolean }
   /** A decoy tool was called, or its canary came back in a call's arguments (written from Task 15). */
   | { type: 'decoy-hit'; callId: string; tool: string; via: 'call' | 'canary' }
+  /** A person reset pins (Task 8): one tool, or every pin of the site (`tool: null`); `removed`: how many. */
+  | { type: 'pins-reset'; site: string; tool: string | null; removed: number }
+  /** A person revoked a session grant (`${site}|${tool}`). */
+  | { type: 'grants-revoke'; key: string }
+  /** A person saved or reset the settings: the names of the fields that changed, never their values (rules can hold private data). */
+  | { type: 'settings-write'; fields: string[] }
+  | { type: 'settings-reset'; fields: string[] }
 );
 
 /**

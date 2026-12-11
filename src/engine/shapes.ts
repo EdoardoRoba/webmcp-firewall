@@ -150,6 +150,22 @@ export function isConsequentialShaped(tool: ToolSnapshot): boolean {
   return walk.overCap || anyToken(walk.props.map((p) => p.name), CONSEQUENTIAL_SCHEMA_KEYWORDS);
 }
 
+/**
+ * What the schema alone shows (for scan reports): `unavailable` when the engine could not see it
+ * (UNKNOWN_SCHEMA) or it is over the walk caps; else whether a property name is a
+ * CONSEQUENTIAL_SCHEMA_KEYWORDS word and whether a property has `format: 'uri'`. `schema` must be an
+ * engine-owned snapshot nobody mutates (see walkCache).
+ */
+export function schemaFacts(schema: unknown): { unavailable: boolean; consequentialFields: boolean; uriField: boolean } {
+  const walk = schemaProperties(schema);
+  if (walk.overCap) return { unavailable: true, consequentialFields: false, uriField: false };
+  return {
+    unavailable: false,
+    consequentialFields: anyToken(walk.props.map((p) => p.name), CONSEQUENTIAL_SCHEMA_KEYWORDS),
+    uriField: walk.props.some((p) => isRecord(p.schema) && p.schema.format === 'uri'),
+  };
+}
+
 export function hasSensitiveField(fieldNames: readonly string[]): boolean {
   return anyToken(fieldNames, SENSITIVE_FORM_FIELD_KEYWORDS);
 }
