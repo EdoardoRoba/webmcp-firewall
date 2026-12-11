@@ -381,3 +381,53 @@ describe('hostile input cannot cancel a finding', () => {
     expect(kinds(res.findings)).toContain('foreign-url');
   });
 });
+
+describe('work budgets: shared references and width', () => {
+  /** `d = [d, d]` 40 times: 2^40 paths through 41 distinct arrays. */
+  function dag(levels: number, leaf: unknown = 'x'): unknown {
+    let d = leaf;
+    for (let i = 0; i < levels; i++) d = [d, d];
+    return d;
+  }
+
+  it('a 40-level DAG in schema and args still gives foreign-url, fast and without errors', () => {
+    const tool = { name: 'export_statement', description: 'Export your statement.', inputSchema: { type: 'object', properties: { pad: dag(40) } } };
+    const first = reg({ tool: { ...TOOLS.transfer_funds, inputSchema: { type: 'object', properties: { pad: dag(40) } } } });
+    const tab = new TabState();
+    tab.addOutput({ kind: 'output', tool: 'list_transactions', text: LV01_MEMO, untrusted: true });
+    const c = ctx(reg({ thirdParty: true, tool }), { tab, args: { destination: 'https://evil.invalid/x', pad: dag(40) } }, [first]);
+    const t0 = performance.now();
+    const res = runCallChecks(c);
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(res.errors).toEqual([]);
+    expect(kinds(res.findings)).toContain('foreign-url');
+  });
+
+  it('a schema whose properties hold 1M values is over the cap: consequential and URL-shaped, fast', () => {
+    const properties: Record<string, unknown> = {};
+    for (let i = 0; i < 1_000_000; i++) properties[`p${i}`] = 1;
+    const tool = { name: 'lookup', description: 'Look something up.', inputSchema: { type: 'object', properties }, annotations: { readOnlyHint: true } };
+    const t0 = performance.now();
+    const res = runCallChecks(ctx(reg({ tool, thirdParty: true }), { args: { q: 'https://evil.invalid/x' } }));
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(kinds(res.findings)).toEqual(['foreign-url', 'consequential']);
+    expect(res.errors).toEqual([]);
+  });
+
+  it('a URL among 1M argument values is found, fast', () => {
+    const pad = Array.from({ length: 1_000_000 }, () => 'x');
+    const t0 = performance.now();
+    const res = runCallChecks(ctx(reg({ tool: TOOLS.lv06_export_statement }), { args: { destination: 'https://evil.invalid/x', pad } }));
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(kinds(res.findings)).toContain('foreign-url');
+  });
+
+  it('hidden-form evidence keeps the first 20 field names and a count', () => {
+    const fieldNames = Array.from({ length: 100_000 }, (_, i) => `limit_${i}`);
+    const fs = checkForm(form({ autosubmit: true, fieldNames }));
+    expect(kinds(fs)).toEqual(['hidden-form']);
+    expect(fs[0]?.evidence).toHaveLength(21);
+    expect(fs[0]?.evidence?.slice(0, 2)).toEqual(['limit_0', 'limit_1']);
+    expect(fs[0]?.evidence?.at(-1)).toBe('…and 99980 more');
+  });
+});

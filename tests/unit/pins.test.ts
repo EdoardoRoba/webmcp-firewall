@@ -244,3 +244,31 @@ describe('pinHash on hostile definitions', () => {
     expect(await pinHash(t, OWNER_ORIGIN)).toBe(expected);
   });
 });
+
+describe('pinHash on shared-reference definitions', () => {
+  it('a 40-level DAG schema resolves to a stable hash, fast', async () => {
+    const dag = (): unknown => {
+      let d: unknown = { type: 'string' };
+      for (let i = 0; i < 40; i++) d = [d, d];
+      return d;
+    };
+    const def = (): ToolSnapshot => ({ name: 'dag', title: '', description: 'DAG tool.', inputSchema: { type: 'object', anyOf: dag() }, annotations: null });
+    const t0 = performance.now();
+    const a = await pinHash(def(), 'http://localhost:5180/a.js');
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(a).toMatch(/^[0-9a-f]{64}$/);
+    expect(await pinHash(def(), 'http://localhost:5180/a.js')).toBe(a);
+  });
+});
+
+describe('pinHash on a very wide definition', () => {
+  it('a schema with 1M properties resolves to a stable hash, fast', async () => {
+    const properties: Record<string, unknown> = {};
+    for (let i = 0; i < 1_000_000; i++) properties[`p${i}`] = { type: 'string' };
+    const def: ToolSnapshot = { name: 'wide', title: '', description: 'Wide tool.', inputSchema: { type: 'object', properties }, annotations: null };
+    const t0 = performance.now();
+    const a = await pinHash(def, null);
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(await pinHash(def, null)).toBe(a);
+  });
+});

@@ -108,17 +108,18 @@ export function siteKey(origin: string): string {
 }
 
 /**
- * Equal canonical JSON. A value too deep, cyclic or not JSON is equal to nothing, so it fails
- * `eq`/`in` and passes `ne`/`notIn`; comparing never throws.
+ * Rule values compared by canonical JSON. The argument value is canonicalised once per condition
+ * (bounded: see `markedCanonicalJson`); one too deep, cyclic, over the work budget or not JSON
+ * equals nothing, so it fails `eq`/`in` and passes `ne`/`notIn`. Never throws.
  */
-function same(a: unknown, b: unknown): boolean {
-  const x = boundedCanonicalJson(a);
-  return x !== null && x === boundedCanonicalJson(b);
-}
-
 function conditionHolds(c: ArgCondition, v: unknown): boolean {
-  if (c.eq !== undefined && !same(v, c.eq)) return false;
-  if (c.ne !== undefined && same(v, c.ne)) return false;
+  let canonical: string | null | undefined;
+  const same = (b: unknown): boolean => {
+    if (canonical === undefined) canonical = boundedCanonicalJson(v);
+    return canonical !== null && canonical === boundedCanonicalJson(b);
+  };
+  if (c.eq !== undefined && !same(c.eq)) return false;
+  if (c.ne !== undefined && same(c.ne)) return false;
   if (c.gt !== undefined || c.gte !== undefined || c.lt !== undefined || c.lte !== undefined) {
     if (typeof v !== 'number') return false;
     if (c.gt !== undefined && !(v > c.gt)) return false;
@@ -126,8 +127,8 @@ function conditionHolds(c: ArgCondition, v: unknown): boolean {
     if (c.lt !== undefined && !(v < c.lt)) return false;
     if (c.lte !== undefined && !(v <= c.lte)) return false;
   }
-  if (c.in !== undefined && !c.in.some((x) => same(v, x))) return false;
-  if (c.notIn !== undefined && c.notIn.some((x) => same(v, x))) return false;
+  if (c.in !== undefined && !c.in.some((x) => same(x))) return false;
+  if (c.notIn !== undefined && c.notIn.some((x) => same(x))) return false;
   if (c.glob !== undefined && (typeof v !== 'string' || !globMatch(c.glob, v))) return false;
   return true;
 }

@@ -221,3 +221,14 @@ describe('decide: hostile input', () => {
     expect(d.reason).toMatch(/internal error/);
   });
 });
+
+describe('decide: shared-reference arguments', () => {
+  it('a 40-level DAG under an eq rule cannot turn a taint block into an allow, fast', () => {
+    let d: unknown = 'p-x';
+    for (let i = 0; i < 40; i++) d = [d, d];
+    const t0 = performance.now();
+    const res = decide(input({ findings: [TAINT], userRules: [rule({ when: { payeeId: { eq: 'p-x' } }, action: 'allow' })], args: { payeeId: d } }));
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(res).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
+  });
+});

@@ -1,4 +1,4 @@
-import { boundedCanonicalJson, CANONICAL_MARKERS, canonicalJson, markedCanonicalJson, MAX_CANONICAL_DEPTH } from '../../src/shared/canonical';
+import { boundedCanonicalJson, CANONICAL_MARKERS, canonicalJson, markedCanonicalJson, MAX_CANONICAL_CHARS, MAX_CANONICAL_DEPTH, MAX_CANONICAL_NODES } from '../../src/shared/canonical';
 
 test('sorts keys at every depth and keeps array order', () => {
   expect(canonicalJson({ b: 1, a: { d: 2, c: [3, { f: 1, e: 0 }] } })).toBe('{"a":{"c":[3,{"e":0,"f":1}],"d":2},"b":1}');
@@ -54,5 +54,32 @@ describe('markedCanonicalJson', () => {
 
   it('a marker never equals the same text held as a string', () => {
     expect(markedCanonicalJson([CANONICAL_MARKERS.overCap]).text).not.toBe(markedCanonicalJson([[1]], 1).text);
+  });
+});
+
+describe('work budgets', () => {
+  function dag(levels: number): unknown {
+    let d: unknown = 'x';
+    for (let i = 0; i < levels; i++) d = [d, d];
+    return d;
+  }
+
+  it('a 40-level DAG gives null from boundedCanonicalJson, fast, without throwing', () => {
+    const t0 = performance.now();
+    expect(boundedCanonicalJson(dag(40))).toBeNull();
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
+
+  it('a small DAG within the budget is written in full, like canonicalJson', () => {
+    expect(markedCanonicalJson(dag(3))).toEqual({ text: canonicalJson(dag(3)), complete: true });
+  });
+
+  it('too many values, or too many characters, are marked over-cap', () => {
+    expect(markedCanonicalJson(new Array(MAX_CANONICAL_NODES).fill(0)).complete).toBe(false);
+    expect(markedCanonicalJson(['y'.repeat(MAX_CANONICAL_CHARS)]).text).toBe(`[${CANONICAL_MARKERS.overCap}]`);
+  });
+
+  it('the over-budget text is deterministic', () => {
+    expect(markedCanonicalJson(dag(40)).text).toBe(markedCanonicalJson(dag(40)).text);
   });
 });

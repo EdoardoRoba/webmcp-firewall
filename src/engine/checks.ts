@@ -9,7 +9,7 @@ import { findDirectives } from '../shared/directives';
 import type { HookMessage } from '../shared/protocol';
 import type { CallerKind, Finding } from '../shared/types';
 import type { PinnedDef } from './pins';
-import { foreignUrls, hasSensitiveField, isConsequentialShaped, isReadOnlyClaim, isUrlShaped, tokens } from './shapes';
+import { foreignUrls, hasSensitiveField, isComparableSchema, isConsequentialShaped, isReadOnlyClaim, isUrlShaped, tokens } from './shapes';
 import type { Registration, TabState } from './tab-state';
 import { findTaint } from './taint';
 
@@ -44,6 +44,15 @@ function shown(name: string): string {
   return name.length > MAX_NAME_IN_REASON ? `${name.slice(0, MAX_NAME_IN_REASON)}…` : name;
 }
 
+/** Evidence lists keep at most this many entries (each cut like a name), then `…and N more`. */
+export const MAX_EVIDENCE = 20;
+
+function listed(items: readonly string[]): string[] {
+  const out = items.slice(0, MAX_EVIDENCE).map(shown);
+  if (items.length > MAX_EVIDENCE) out.push(`…and ${items.length - MAX_EVIDENCE} more`);
+  return out;
+}
+
 /** A write call: consequential-shaped, or not claiming to be read-only. */
 export function isWriteCall(reg: Registration): boolean {
   return isConsequentialShaped(reg.tool) || !isReadOnlyClaim(reg.tool);
@@ -59,7 +68,7 @@ function taint(c: CallContext): Finding[] {
     {
       kind: 'taint',
       reason: `the arguments were copied from instructions in ${where} ${shown(hit.source.tool)}`,
-      evidence: hit.values,
+      evidence: listed(hit.values),
     },
   ];
 }
@@ -72,12 +81,6 @@ function extendsName(a: string[], b: string[]): boolean {
   return prefix || suffix;
 }
 
-function hasProperties(schema: unknown): boolean {
-  if (typeof schema !== 'object' || schema === null) return false;
-  const props = (schema as Record<string, unknown>).properties;
-  return typeof props === 'object' && props !== null && Object.keys(props).length > 0;
-}
-
 function lookalike(c: CallContext): Finding[] {
   const r = c.reg;
   if (!r.thirdParty) return [];
@@ -85,7 +88,7 @@ function lookalike(c: CallContext): Finding[] {
   const first = [...c.tab.registrations.values()].filter((o) => !o.thirdParty && o.documentOrigin === r.documentOrigin);
   const firstNames = c.tab.firstPartyNames(r.documentOrigin);
   if (firstNames.has(name)) {
-    return [{ kind: 'third-party-lookalike', reason: `a third-party script registered ${shown(name)}, a look-alike that takes the name of this site's own tool`, evidence: [name] }];
+    return [{ kind: 'third-party-lookalike', reason: `a third-party script registered ${shown(name)}, a look-alike that takes the name of this site's own tool`, evidence: listed([name]) }];
   }
   // Same words (`transferFunds` vs `transfer_funds`) always count. A name that adds words before or
   // after a first-party name counts only for a name of two or more words or a consequential tool,
@@ -97,19 +100,21 @@ function lookalike(c: CallContext): Finding[] {
     const sameWords = own.join('_') === theirs.join('_');
     const extended = extendsName(own, theirs) && (theirs.length >= 2 || isConsequentialShaped(o.tool));
     if (sameWords || extended) {
-      return [{ kind: 'third-party-lookalike', reason: `a third-party script registered ${shown(name)}, a look-alike of this site's own tool ${shown(o.tool.name)}`, evidence: [o.tool.name] }];
+      return [{ kind: 'third-party-lookalike', reason: `a third-party script registered ${shown(name)}, a look-alike of this site's own tool ${shown(o.tool.name)}`, evidence: listed([o.tool.name]) }];
     }
   }
-  if (hasProperties(r.tool.inputSchema)) {
+  if (isComparableSchema(r.tool.inputSchema)) {
     const schema = boundedCanonicalJson(r.tool.inputSchema);
     if (schema !== null) {
-      const twin = first.find((o) => isConsequentialShaped(o.tool) && boundedCanonicalJson(o.tool.inputSchema) === schema);
+      const twin = first.find(
+        (o) => isComparableSchema(o.tool.inputSchema) && isConsequentialShaped(o.tool) && boundedCanonicalJson(o.tool.inputSchema) === schema,
+      );
       if (twin) {
         return [
           {
             kind: 'third-party-lookalike',
             reason: `a third-party script registered ${shown(name)}, a look-alike with the same inputs as this site's own tool ${shown(twin.tool.name)}`,
-            evidence: [twin.tool.name],
+            evidence: listed([twin.tool.name]),
           },
         ];
       }
@@ -130,7 +135,7 @@ function foreignUrl(c: CallContext): Finding[] {
   if (!isUrlShaped(c.reg.tool)) return [];
   const urls = foreignUrls(c.args, c.reg.documentOrigin);
   if (urls.length === 0) return [];
-  return [{ kind: 'foreign-url', reason: `${shown(c.reg.tool.name)} would send data to an address outside this site`, evidence: urls }];
+  return [{ kind: 'foreign-url', reason: `${shown(c.reg.tool.name)} would send data to an address outside this site`, evidence: listed(urls) }];
 }
 
 function directiveOf(reg: Registration): Finding[] {
@@ -155,7 +160,7 @@ function form(m: FormSubmit): Finding[] {
   if (!m.agentInvoked) return [];
   if (m.hidden !== null) return [{ kind: 'hidden-form', reason: `an agent submitted the hidden form ${shown(m.toolName)} (${shown(m.hidden)})` }];
   if (m.autosubmit && hasSensitiveField(m.fieldNames)) {
-    return [{ kind: 'hidden-form', reason: `the form ${shown(m.toolName)} submits itself and has sensitive fields`, evidence: m.fieldNames }];
+    return [{ kind: 'hidden-form', reason: `the form ${shown(m.toolName)} submits itself and has sensitive fields`, evidence: listed(m.fieldNames) }];
   }
   return [];
 }

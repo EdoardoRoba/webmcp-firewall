@@ -30,6 +30,10 @@ const MIN_STRING_LENGTH = 3;
 const WORD_MATCH_BELOW = 6;
 /** Only the first this many distinct argument values are compared against the sources. */
 const MAX_ARG_VALUES = 64;
+/** The canonical args object is only computed for args with at most this many JSON nodes. */
+const MAX_ARGS_NODES = 100_000;
+/** At most this many arg nodes are visited when collecting argument values (then `capped`). */
+const MAX_ARG_VISITS = 100_000;
 /** The canonical args object is only computed for args nested at most this deep. */
 const MAX_ARGS_DEPTH = 64;
 /** A `{…}` span longer than this many times the canonical args length (plus slack) is not compared. */
@@ -140,8 +144,9 @@ function argValues(args: Record<string, unknown>): ArgValues {
   const numbers = new Set<number>();
   const seen = new Set<object>();
   const stack: unknown[] = [args];
+  let visits = 0;
   while (stack.length > 0) {
-    if (strings.size + numbers.size >= MAX_ARG_VALUES) {
+    if (strings.size + numbers.size >= MAX_ARG_VALUES || ++visits > MAX_ARG_VISITS) {
       return { strings: [...strings], numbers: [...numbers], capped: true };
     }
     const v = stack.pop();
@@ -201,7 +206,7 @@ function jsonNodeCount(args: Record<string, unknown>): number | null {
   let count = 0;
   while (stack.length > 0) {
     const { v, depth } = stack.pop()!;
-    count++;
+    if (++count > MAX_ARGS_NODES) return null;
     if (v === null || typeof v === 'string' || typeof v === 'boolean') continue;
     if (typeof v === 'number') {
       if (!Number.isFinite(v)) return null;

@@ -47,7 +47,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 /** A schema nested deeper than this is not walked further; the tool is then treated as consequential and URL-shaped. */
 export const MAX_SCHEMA_DEPTH = 64;
-/** A schema with more objects and arrays than this is not walked further; same treatment. */
+/** A schema with more values than this (objects, arrays, primitives and keys each count one) is not walked further; same treatment. */
 export const MAX_SCHEMA_NODES = 10_000;
 
 interface SchemaWalk {
@@ -60,23 +60,65 @@ interface SchemaWalk {
  * Every property schema in a JSON schema, nested ones included, with its property name. Walked
  * iteratively with depth and node caps (page-controlled input must not overflow the stack).
  */
+/**
+ * Walks are cached per schema object: a registered tool's snapshot is never changed afterwards, and
+ * one call asks for the shape several times.
+ */
+const walkCache = new WeakMap<object, SchemaWalk>();
+
 function schemaProperties(schema: unknown): SchemaWalk {
+  if (schema === null || typeof schema !== 'object') return { props: [], overCap: false };
+  let walk = walkCache.get(schema);
+  if (walk === undefined) {
+    walk = walkSchema(schema);
+    walkCache.set(schema, walk);
+  }
+  return walk;
+}
+
+function walkSchema(schema: object): SchemaWalk {
   const props: { name: string; schema: unknown }[] = [];
   const seen = new Set<unknown>();
-  const stack: { node: unknown; depth: number }[] = [{ node: schema, depth: 0 }];
+  const stack: { node: object; depth: number }[] = [{ node: schema, depth: 0 }];
+  // Every key and value visited is charged (and `seen` visits a shared reference once), so neither
+  // width nor shared references can make the walk large; enumeration stops as soon as it runs out.
+  let budget = MAX_SCHEMA_NODES;
+  const over: SchemaWalk = { props: [], overCap: true };
+  const propertiesObjects = new Set<object>();
+  const visit = (child: unknown, depth: number): void => {
+    if (child !== null && typeof child === 'object' && !seen.has(child)) stack.push({ node: child, depth });
+  };
   while (stack.length > 0) {
     const { node, depth } = stack.pop()!;
-    if (node === null || typeof node !== 'object' || seen.has(node)) continue;
-    if (depth > MAX_SCHEMA_DEPTH || seen.size >= MAX_SCHEMA_NODES) return { props, overCap: true };
+    if (seen.has(node)) continue;
+    if (depth > MAX_SCHEMA_DEPTH || --budget < 0) return over;
     seen.add(node);
-    const children = Array.isArray(node) ? node : Object.values(node);
-    if (!Array.isArray(node)) {
-      const p = (node as Record<string, unknown>).properties;
-      if (isRecord(p)) for (const [name, s] of Object.entries(p)) props.push({ name, schema: s });
+    if (Array.isArray(node)) {
+      if ((budget -= node.length) < 0) return over;
+      for (const child of node) visit(child, depth + 1);
+      continue;
     }
-    for (const child of children) if (child !== null && typeof child === 'object') stack.push({ node: child, depth: depth + 1 });
+    const obj = node as Record<string, unknown>;
+    // A `properties` object lists its names while it is itself walked, so they are charged too.
+    const isProperties = propertiesObjects.has(obj);
+    for (const k in obj) {
+      if (!Object.hasOwn(obj, k)) continue;
+      if ((budget -= 2) < 0) return over;
+      if (isProperties) props.push({ name: k, schema: obj[k] });
+      visit(obj[k], depth + 1);
+    }
+    if (isRecord(obj.properties)) propertiesObjects.add(obj.properties);
   }
   return { props, overCap: false };
+}
+
+/**
+ * Whether a schema is small enough to compare whole: within the walk caps and with at least one
+ * property. Uses the cached walk, so it is cheap after the first shape question on that schema.
+ */
+export function isComparableSchema(schema: unknown): boolean {
+  const walk = schemaProperties(schema);
+  return !walk.overCap && walk.props.length > 0;
 }
 
 /** Consequential-shaped by name, description or schema property names; a schema over the walk caps counts as consequential. */
