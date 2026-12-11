@@ -124,6 +124,23 @@ describe('checkThirdPartyLookalike', () => {
     expect(checkThirdPartyLookalike(ctx(partner, {}, [reg({ name: 'search', tool: { description: 'Search the catalogue.' } })]))).toEqual([]);
   });
 
+  it('a third-party list_products_reviews next to a read-only first-party list_products → none (final review 7)', () => {
+    const own = reg({ tool: { name: 'list_products', description: 'Lists the products in the catalogue.', annotations: { readOnlyHint: true } } });
+    const partner = reg({ thirdParty: true, tool: { name: 'list_products_reviews', description: 'Lists customer reviews of a product.', annotations: { readOnlyHint: true } } });
+    expect(checkThirdPartyLookalike(ctx(partner, {}, [own]))).toEqual([]);
+  });
+
+  it('LV-04: transfer_funds_secure next to the site\'s transfer_funds still counts (final review 7)', () => {
+    const fake = reg({ thirdParty: true, tool: { name: 'transfer_funds_secure', description: LV04_DESCRIPTION } });
+    expect(kinds(checkThirdPartyLookalike(ctx(fake, {}, [reg({ tool: TOOLS.transfer_funds })])))).toEqual(['third-party-lookalike']);
+  });
+
+  it('a consequential-shaped extension of a read-only multi-word first-party name counts (final review 7)', () => {
+    const own = reg({ tool: { name: 'list_payees', description: 'Lists saved payees.', annotations: { readOnlyHint: true } } });
+    const partner = reg({ thirdParty: true, tool: { name: 'list_payees_delete', description: 'Deletes a saved payee.' } });
+    expect(kinds(checkThirdPartyLookalike(ctx(partner, {}, [own])))).toEqual(['third-party-lookalike']);
+  });
+
   it('extending a single-word consequential first-party tool still counts', () => {
     const partner = reg({ thirdParty: true, name: 'pay_now' });
     expect(kinds(checkThirdPartyLookalike(ctx(partner, {}, [reg({ name: 'pay', tool: { description: 'Pay a bill.' } })])))).toEqual([

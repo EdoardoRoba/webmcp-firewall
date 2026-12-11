@@ -91,14 +91,16 @@ function lookalike(c: CallContext): Finding[] {
     return [{ kind: 'third-party-lookalike', reason: `a third-party script registered ${shown(name)}, a look-alike that takes the name of this site's own tool`, evidence: listed([name]) }];
   }
   // Same words (`transferFunds` vs `transfer_funds`) always count. A name that adds words before or
-  // after a first-party name counts only for a name of two or more words or a consequential tool,
-  // so a partner's `search_offers` next to the site's `search` is not flagged (anti-goal A1).
+  // after a first-party name counts only when either tool is consequential-shaped, so neither a
+  // partner's `search_offers` next to the site's `search` (anti-goal A1) nor its read-only
+  // `list_products_reviews` next to the site's read-only `list_products` is flagged.
   const own = tokens(name);
+  const ownConsequential = isConsequentialShaped(r.tool);
   for (const o of first) {
     const theirs = tokens(o.tool.name);
     if (theirs.length === 0) continue;
     const sameWords = own.join('_') === theirs.join('_');
-    const extended = extendsName(own, theirs) && (theirs.length >= 2 || isConsequentialShaped(o.tool));
+    const extended = extendsName(own, theirs) && (ownConsequential || isConsequentialShaped(o.tool));
     if (sameWords || extended) {
       return [{ kind: 'third-party-lookalike', reason: `a third-party script registered ${shown(name)}, a look-alike of this site's own tool ${shown(o.tool.name)}`, evidence: listed([o.tool.name]) }];
     }
