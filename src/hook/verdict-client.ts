@@ -1,18 +1,29 @@
 import { APPROVAL_TIMEOUT_MS, FAIL_OPEN_MS, TIMEOUT_REASON } from '../shared/constants';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
 import type { DecidedBy, Verdict } from '../shared/types';
+import { bare, dict, newPromise } from './pristine';
 
 /*
  * Runs in the page's MAIN world inside the hook bundle. It defines no page
- * global, uses only the injected timers (captured at construction, so a page
- * patching window.setTimeout later cannot reach them), and treats every
- * EngineMessage as untrusted input: anything malformed, unknown, duplicate or
- * late is ignored and never throws.
+ * global and treats every EngineMessage as untrusted input: anything
+ * malformed, unknown, duplicate or late is ignored and never throws.
+ *
+ * Page script can patch built-ins after the hook starts, so at call time this
+ * file makes no method calls on built-in prototypes (no Map/Array/Promise
+ * methods, no .call/.apply/.bind, no iteration protocols). It uses the
+ * captures in ./pristine and the deps functions captured in the constructor.
  */
 
 export interface VerdictClientDeps {
+  /*
+   * Every function here must be a receiver-free closure: the client invokes
+   * each one as a plain call (no `this`), and captures them at construction.
+   * Task 11 builds them; the raw window.setTimeout also works, since a plain
+   * call with no receiver is accepted where a foreign `this` is not.
+   */
   /** False: no channel to the engine. */
   send(m: HookMessage): boolean;
+  /** Part of the shared deps shape; the client times everything with timers and does not read it. */
   now(): number;
   setTimeout: typeof setTimeout;
   clearTimeout: typeof clearTimeout;
@@ -39,16 +50,22 @@ interface OutputWait {
   timer: Timer | undefined;
 }
 
-const DECIDED_BY: readonly string[] = [
-  'preset',
-  'user-rule',
-  'managed-rule',
-  'session-grant',
-  'person',
-  'timeout',
-  'first-party',
-  'fail-open',
-] satisfies DecidedBy[];
+/** A switch, not Array.prototype.includes, which a page could patch. */
+function isDecidedBy(x: string): x is DecidedBy {
+  switch (x) {
+    case 'preset':
+    case 'user-rule':
+    case 'managed-rule':
+    case 'session-grant':
+    case 'person':
+    case 'timeout':
+    case 'first-party':
+    case 'fail-open':
+      return true;
+    default:
+      return false;
+  }
+}
 
 /** How long the hook waits once an approval was asked for, before it denies on its own. */
 const ASK_CAP_MS = APPROVAL_TIMEOUT_MS + 5000;
@@ -63,7 +80,8 @@ type Parsed =
 function parse(m: unknown): Parsed | null {
   if (typeof m !== 'object' || m === null) return null;
   const msg = m as Record<string, unknown>;
-  const { kind, callId } = msg;
+  const kind = msg.kind;
+  const callId = msg.callId;
   if (typeof callId !== 'string') return null;
   if (kind === 'pending') return { kind, callId };
   if (kind === 'output') {
@@ -73,41 +91,45 @@ function parse(m: unknown): Parsed | null {
   if (kind !== 'verdict') return null;
   const v = msg.verdict;
   if (typeof v !== 'object' || v === null) return null;
-  const { outcome, decidedBy, reason, approvalId } = v as Record<string, unknown>;
-  if (outcome === 'ask') return typeof approvalId === 'string' ? { kind: 'ask', callId } : null;
-  if (typeof decidedBy !== 'string' || !DECIDED_BY.includes(decidedBy)) return null;
-  const by = decidedBy as DecidedBy;
-  if (outcome === 'allow') return { kind: 'final', callId, verdict: { outcome, decidedBy: by } };
-  if (outcome === 'block' && typeof reason === 'string') return { kind: 'final', callId, verdict: { outcome, reason, decidedBy: by } };
+  const verdict = v as Record<string, unknown>;
+  const outcome = verdict.outcome;
+  if (outcome === 'ask') return typeof verdict.approvalId === 'string' ? { kind: 'ask', callId } : null;
+  const decidedBy = verdict.decidedBy;
+  if (typeof decidedBy !== 'string' || !isDecidedBy(decidedBy)) return null;
+  if (outcome === 'allow') return { kind: 'final', callId, verdict: { outcome, decidedBy } };
+  const reason = verdict.reason;
+  if (outcome === 'block' && typeof reason === 'string') return { kind: 'final', callId, verdict: { outcome, reason, decidedBy } };
   return null;
 }
 
 export class VerdictClient {
   private readonly send: (m: HookMessage) => boolean;
-  private readonly setTimer: typeof setTimeout;
-  private readonly clearTimer: typeof clearTimeout;
-  private readonly calls = new Map<string, CallWait>();
-  private readonly outputs = new Map<string, OutputWait>();
+  private readonly setTimer: (fn: () => void, ms: number) => Timer;
+  private readonly clearTimer: (t: Timer) => void;
+  private readonly calls = dict<CallWait>();
+  private readonly outputs = dict<OutputWait>();
 
   constructor(deps: VerdictClientDeps) {
-    // Captured unbound: some hosts reject timer functions called with a foreign `this`.
-    const { send, setTimeout: st, clearTimeout: ct } = deps;
-    this.send = (m) => send.call(deps, m);
-    this.setTimer = st;
-    this.clearTimer = ct;
+    // Captured as plain values and wrapped so each is invoked with no receiver:
+    // Chrome's timers throw "Illegal invocation" when called with a foreign `this`.
+    const send = deps.send;
+    const st = deps.setTimeout;
+    const ct = deps.clearTimeout;
+    this.send = (m) => send(m);
+    this.setTimer = (fn, ms) => st(fn, ms);
+    this.clearTimer = (t) => ct(t);
   }
 
   /** One timer implementation for tool calls and declarative form submits. */
   request(m: Extract<HookMessage, { kind: 'call' | 'form-submit' }>): Promise<ClientResult> {
     const callId = m.callId;
-    const existing = this.calls.get(callId);
+    const existing = this.calls[callId];
     if (existing) return existing.promise;
 
-    let resolve!: CallWait['resolve'];
-    const promise = new Promise<ClientResult>((res) => (resolve = res));
+    const { promise, resolve } = newPromise<ClientResult>();
     const wait: CallWait = { promise, resolve, failOpen: undefined, cap: undefined };
     // Registered before send, so a reply delivered synchronously from send is not lost.
-    this.calls.set(callId, wait);
+    this.calls[callId] = wait;
     this.armFailOpen(callId, wait);
     if (!this.trySend(m)) this.finishCall(callId, { kind: 'fail-open', reason: 'channel' });
     return promise;
@@ -126,7 +148,7 @@ export class VerdictClient {
       this.finishOutput(p.callId, p.output);
       return;
     }
-    const wait = this.calls.get(p.callId);
+    const wait = this.calls[p.callId];
     if (!wait) return; // unknown, or already resolved
     if (p.kind === 'final') {
       this.finishCall(p.callId, { kind: 'verdict', verdict: p.verdict });
@@ -144,13 +166,13 @@ export class VerdictClient {
 
   /** Resolves to the engine's filtered output, or the original after FAIL_OPEN_MS or with no channel. */
   requestOutput(callId: string, output: string): Promise<string> {
-    const existing = this.outputs.get(callId);
+    // A repeated request for an in-flight callId shares the first wait and does not resend.
+    const existing = this.outputs[callId];
     if (existing) return existing.promise;
 
-    let resolve!: OutputWait['resolve'];
-    const promise = new Promise<string>((res) => (resolve = res));
+    const { promise, resolve } = newPromise<string>();
     const wait: OutputWait = { promise, resolve, timer: undefined };
-    this.outputs.set(callId, wait);
+    this.outputs[callId] = wait;
     wait.timer = this.setTimer(() => this.finishOutput(callId, output), FAIL_OPEN_MS);
     if (!this.trySend({ kind: 'result', callId, output, threw: false })) this.finishOutput(callId, output);
     return promise;
@@ -169,19 +191,20 @@ export class VerdictClient {
     wait.failOpen = this.setTimer(() => this.finishCall(callId, { kind: 'fail-open', reason: 'timeout' }), FAIL_OPEN_MS);
   }
 
+  /** Resolves with a prototype-less result, so an Object.prototype.then cannot hijack it. */
   private finishCall(callId: string, r: ClientResult): void {
-    const wait = this.calls.get(callId);
+    const wait = this.calls[callId];
     if (!wait) return;
-    this.calls.delete(callId);
+    delete this.calls[callId];
     if (wait.failOpen !== undefined) this.clearTimer(wait.failOpen);
     if (wait.cap !== undefined) this.clearTimer(wait.cap);
-    wait.resolve(r);
+    wait.resolve(bare(r));
   }
 
   private finishOutput(callId: string, output: string): void {
-    const wait = this.outputs.get(callId);
+    const wait = this.outputs[callId];
     if (!wait) return;
-    this.outputs.delete(callId);
+    delete this.outputs[callId];
     if (wait.timer !== undefined) this.clearTimer(wait.timer);
     wait.resolve(output);
   }

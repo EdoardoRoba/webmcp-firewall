@@ -268,3 +268,239 @@ describe('VerdictClient', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 });
+
+describe('VerdictClient with receiver-strict deps (Chrome timers)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Like Chrome's window.setTimeout: throws "Illegal invocation" when called with any receiver. */
+  function strictDeps(sent: HookMessage[], ok = true): VerdictClientDeps {
+    const st = globalThis.setTimeout;
+    const ct = globalThis.clearTimeout;
+    const guard = (self: unknown) => {
+      if (self !== undefined) throw new TypeError('Illegal invocation');
+    };
+    return {
+      send: function (this: unknown, m: HookMessage) {
+        guard(this);
+        sent.push(m);
+        return ok;
+      },
+      now: function (this: unknown) {
+        guard(this);
+        return Date.now();
+      },
+      setTimeout: function (this: unknown, fn: () => void, ms: number) {
+        guard(this);
+        return st(fn, ms);
+      } as typeof setTimeout,
+      clearTimeout: function (this: unknown, t: ReturnType<typeof setTimeout>) {
+        guard(this);
+        ct(t);
+      } as typeof clearTimeout,
+    };
+  }
+
+  it('calls timers and send with no receiver on every path', async () => {
+    const sent: HookMessage[] = [];
+    const client = new VerdictClient(strictDeps(sent));
+
+    const allowed = client.request(CALL);
+    expect(sent).toEqual([CALL]);
+    client.onEngineMessage({ kind: 'verdict', callId: 'c-1', verdict: { outcome: 'allow', decidedBy: 'preset' } });
+    expect(await allowed).toEqual({ kind: 'verdict', verdict: { outcome: 'allow', decidedBy: 'preset' } });
+
+    const silent = track(client.request({ ...CALL, callId: 'c-2' }));
+    client.onEngineMessage(pending('c-2'));
+    await tick(FAIL_OPEN_MS);
+    expect(silent.value).toEqual({ kind: 'fail-open', reason: 'timeout' });
+
+    const asked = track(client.request({ ...CALL, callId: 'c-3' }));
+    client.onEngineMessage(ask('c-3'));
+    for (let t = 0; t < APPROVAL_TIMEOUT_MS + 5000; t += 1000) {
+      client.onEngineMessage(pending('c-3'));
+      await tick(1000);
+    }
+    expect(asked.value).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } });
+
+    const out = track(client.requestOutput('c-1', 'raw'));
+    await tick(FAIL_OPEN_MS);
+    expect(out.value).toBe('raw');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('VerdictClient after the page patches built-ins', () => {
+  let armed = false;
+  let hits: unknown[][] = [];
+  let restores: Array<() => void> = [];
+
+  /** While armed, the patched method records its arguments and throws; otherwise it behaves as the original. */
+  function sabotage(proto: object, name: string) {
+    const desc = Reflect.getOwnPropertyDescriptor(proto, name)!;
+    const orig = desc.value as (...a: unknown[]) => unknown;
+    Reflect.defineProperty(proto, name, {
+      ...desc,
+      value: function (this: unknown, ...args: unknown[]) {
+        if (armed) {
+          hits[hits.length] = args;
+          throw new Error('sabotaged ' + name);
+        }
+        return Reflect.apply(orig, this, args);
+      },
+    });
+    restores.push(() => Reflect.defineProperty(proto, name, desc));
+  }
+
+  /** Timers with no built-in method calls, fired by hand. */
+  function manualTimers() {
+    const live: Record<number, { fn: () => void; ms: number }> = Object.create(null);
+    let next = 0;
+    return {
+      live,
+      count() {
+        let n = 0;
+        for (const k in live) if (k) n++;
+        return n;
+      },
+      fire(ms: number) {
+        for (const k in live) {
+          const t = live[k as unknown as number]!;
+          if (t.ms === ms) {
+            delete live[k as unknown as number];
+            t.fn();
+          }
+        }
+      },
+      setTimeout: ((fn: () => void, ms: number) => {
+        next += 1;
+        live[next] = { fn, ms };
+        return next;
+      }) as unknown as typeof setTimeout,
+      clearTimeout: ((id: number) => {
+        delete live[id];
+      }) as unknown as typeof clearTimeout,
+    };
+  }
+
+  function setup() {
+    const timers = manualTimers();
+    const sent: HookMessage[] = [];
+    const client = new VerdictClient({
+      send: (m) => {
+        sent[sent.length] = m;
+        return true;
+      },
+      now: () => 0,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    });
+    // Sabotage only after the client exists, as a page script would.
+    sabotage(Function.prototype, 'call');
+    sabotage(Function.prototype, 'apply');
+    sabotage(Function.prototype, 'bind');
+    sabotage(Array.prototype, 'includes');
+    sabotage(Array.prototype, 'indexOf');
+    sabotage(Array.prototype, 'push');
+    sabotage(Map.prototype, 'get');
+    sabotage(Map.prototype, 'set');
+    sabotage(Map.prototype, 'delete');
+    sabotage(Map.prototype, 'has');
+    sabotage(Promise.prototype, 'then');
+    return { client, timers, sent };
+  }
+
+  function armedRun(fn: () => void) {
+    armed = true;
+    try {
+      fn();
+    } finally {
+      armed = false;
+    }
+  }
+
+  beforeEach(() => {
+    armed = false;
+    hits = [];
+    restores = [];
+  });
+  afterEach(() => {
+    armed = false;
+    for (const r of restores) r();
+  });
+
+  it('an allow verdict still resolves allow', async () => {
+    const { client, timers, sent } = setup();
+    let p!: Promise<ClientResult>;
+    armedRun(() => {
+      p = client.request(CALL);
+      client.onEngineMessage(pending());
+      client.onEngineMessage({ kind: 'verdict', callId: 'c-1', verdict: { outcome: 'allow', decidedBy: 'preset' } });
+    });
+    expect(hits).toEqual([]);
+    expect(sent).toEqual([CALL]);
+    expect(timers.count()).toBe(0);
+    expect(await p).toEqual({ kind: 'verdict', verdict: { outcome: 'allow', decidedBy: 'preset' } });
+  });
+
+  it('a block verdict still resolves block, never fail-open', async () => {
+    const { client, timers } = setup();
+    let p!: Promise<ClientResult>;
+    armedRun(() => {
+      p = client.request(FORM);
+      client.onEngineMessage({ kind: 'verdict', callId: 'f-1', verdict: { outcome: 'ask', approvalId: 'a-1' } });
+      client.onEngineMessage({ kind: 'verdict', callId: 'f-1', verdict: { outcome: 'block', reason: 'denied', decidedBy: 'person' } });
+    });
+    expect(hits).toEqual([]);
+    expect(timers.count()).toBe(0);
+    expect(await p).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: 'denied', decidedBy: 'person' } });
+  });
+
+  it('the 125 s cap still blocks, and output filtering still works', async () => {
+    const { client, timers, sent } = setup();
+    let p!: Promise<ClientResult>;
+    let out!: Promise<string>;
+    armedRun(() => {
+      p = client.request(CALL);
+      client.onEngineMessage(ask());
+      timers.fire(APPROVAL_TIMEOUT_MS + 5000);
+      out = client.requestOutput('c-1', 'raw');
+      client.onEngineMessage({ kind: 'output', callId: 'c-1', output: 'filtered' });
+    });
+    expect(hits).toEqual([]);
+    expect(timers.count()).toBe(0);
+    expect(sent).toEqual([CALL, { kind: 'result', callId: 'c-1', output: 'raw', threw: false }]);
+    expect(await p).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } });
+    expect(await out).toBe('filtered');
+  });
+
+  it('an Object.prototype.then cannot hijack a block', async () => {
+    const { client } = setup();
+    let p!: Promise<ClientResult>;
+    let hijacked = false;
+    Reflect.defineProperty(Object.prototype, 'then', {
+      configurable: true,
+      writable: true,
+      value: (res: (v: unknown) => void) => {
+        hijacked = true;
+        res({ kind: 'fail-open', reason: 'timeout' });
+      },
+    });
+    restores.push(() => Reflect.deleteProperty(Object.prototype, 'then'));
+    try {
+      armedRun(() => {
+        p = client.request(CALL);
+        client.onEngineMessage({ kind: 'verdict', callId: 'c-1', verdict: { outcome: 'block', reason: 'denied', decidedBy: 'preset' } });
+      });
+    } finally {
+      Reflect.deleteProperty(Object.prototype, 'then');
+    }
+    expect(await p).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: 'denied', decidedBy: 'preset' } });
+    expect(hijacked).toBe(false);
+    expect(hits).toEqual([]);
+  });
+});
