@@ -51,7 +51,7 @@ const str = (x: unknown): string => (typeof x === 'string' ? x : '');
 
 /** Who started the call, in words (final review 3): not the tool's owner, which has its own row. */
 export const CALLER_TEXT: Record<string, string> = {
-  external: 'an outside agent (DevTools, another extension or the browser)',
+  external: 'an outside agent, or page code that hid where it came from',
   'page-third-party': 'a third-party script on this page',
   'page-first-party': "a script of this site",
 };
@@ -193,7 +193,7 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
         <dd class="value">
           {s.tool}
           {s.standIn && <p class="warn">The firewall could not identify this tool.</p>}
-          {!s.standIn && s.noGrant && <p class="warn">This frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
+          {!s.standIn && s.noGrant && <p class="warn">This page or frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
         </dd>
         <dt>Requested by</dt>
         <dd class="value" data-testid="caller">

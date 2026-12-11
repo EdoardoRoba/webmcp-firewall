@@ -60,7 +60,10 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   reports 500; past their budget, asks and blocks of third-party scripts and outside callers are
   kept as up to 5,000 short records. After that, decisions are only counted, and the popup shows
   them as dropped log entries. Approvals, and decisions made by a person or by the approval timeout,
-  are always logged and are kept first when the log is full (up to 10,000 of them).
+  are always logged and are kept first when the log is full (up to 10,000 of them). Those 10,000
+  slots are shared with warnings a page can cause (the first "firewall inactive" report of each
+  kind and the "log throttled" markers, per page load), so a page that reloads itself for long
+  enough (tens of minutes) can push out the oldest approvals and decisions.
 - **A hostile page can make the firewall fail open.** If the engine does not answer within 3 seconds
   (for example because the page keeps it or its own main thread busy), or goes silent while an
   approval window is open, the call runs unchecked. Each such fail-open turns the icon grey with "!"
@@ -68,7 +71,9 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
 - **Who called or registered a tool is read from the JavaScript stack.** A script on the page can
   make its code look first-party, for example with `eval` and a `//# sourceURL` naming the site's
   own script, or with a `blob:` URL. First-party calls are only logged, and a disguised third-party
-  registration also escapes the look-alike checks.
+  registration also escapes the look-alike checks. Page code can also make its call look like it
+  came from an outside agent (for example by calling from a timer), so the approval window's
+  "Requested by" line is a hint, not proof.
 - **Sandboxed pages and frames.** A document with an opaque origin is treated as its own site: its
   tools always get third-party checks, nothing is pinned or remembered for it, and site rules
   written for its real host do not apply. The kill switch does apply to the page's host.
@@ -77,11 +82,15 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   outputs on the tab (outputs of calls the page's own scripts made are not read), non-text output as
   its JSON text.
 - **Very deep input.** Arguments or schemas nested deeper than 256 levels, or with more than 100,000
-  values, are not inspected. Such a call from an agent or a third-party script asks for approval
-  (unless another check blocks it), and such a tool is treated as consequential.
+  values, are not inspected. Such a call from an agent or a third-party script always asks the
+  person (unless a check or a block rule blocks it), even when the tool was allowed for the site
+  earlier or an allow rule matches it. Such a tool is treated as consequential.
 - **A background worker that keeps crashing.** After 5 disconnects within 10 seconds, a frame's relay
   stops reconnecting. Calls in that frame then run unchecked after 3 seconds, and the icon may not
   turn grey because nothing is left to report it.
+- **Look-alike names.** A third-party tool whose name extends one of the site's own tool names (for
+  example `get_balance_v2` next to `get_balance`) is blocked as a look-alike only when either tool
+  is consequential-shaped. Two read-only tools are treated as an ordinary third-party tool.
 - **Stack trace hook.** The firewall makes `Error.prepareStackTrace` a fixed property of `Error`. A
   page script that redefines it with `Object.defineProperty` gets an error; plain assignment still
   works.

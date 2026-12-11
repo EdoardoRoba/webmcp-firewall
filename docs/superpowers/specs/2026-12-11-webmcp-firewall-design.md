@@ -153,6 +153,10 @@ Each check yields a finding with severity. Severity → outcome depends on the p
 | Unwrapped tool detected | evasion | alert + offer kill switch; its calls cannot be gated | same | same |
 | Anything else | | allow + log | read-only allow, writes ask | allow + log |
 
+Look-alike names (amended 2026-12-11, milestone 1 final review): a third-party name that adds words
+before or after a first-party tool's name (`get_balance_v2` next to `get_balance`) counts as a look-alike
+only when either tool is consequential-shaped; the same words in another spelling always count.
+
 Consequential shape and URL shape are decided from tool name, description and schema keywords (a fixed,
 documented keyword list), never from annotations. Pinning is trust-on-first-use per origin + tool name,
 hashing name, description, schema, annotations and owner script origin (scheme+host+port, so redeploys

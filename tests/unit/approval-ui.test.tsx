@@ -101,7 +101,7 @@ describe('Approval', () => {
 
   it('says who requested the call, apart from who registered the tool (final review 3)', async () => {
     await mount(fakeApi(request({ caller: 'external', ownerScript: 'http://localhost:5180/app.js', thirdParty: false })));
-    expect(byId('caller')!.textContent).toBe('an outside agent (DevTools, another extension or the browser)');
+    expect(byId('caller')!.textContent).toBe('an outside agent, or page code that hid where it came from');
     expect(byId('owner-badge')!.textContent).toBe('first party');
     expect([...root.querySelectorAll('dt')].map((d) => d.textContent)).toEqual(['Site', 'Tool', 'Requested by', 'Tool registered by']);
     render(null, root);
@@ -251,7 +251,7 @@ describe('Approval', () => {
     await mount(fakeApi(request({ noGrant: true })));
     expect(byId('allow-site')).toBeNull();
     expect(byId('allow-once')).not.toBeNull();
-    expect(text()).toContain('This frame is sandboxed, so the firewall cannot remember a choice for it.');
+    expect(text()).toContain('This page or frame is sandboxed, so the firewall cannot remember a choice for it.');
     expect(text()).not.toContain('could not identify');
   });
 
