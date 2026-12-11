@@ -29,6 +29,22 @@ Node 22.12 or newer is required. `@puppeteer/browsers` needs it, and so does the
 `package.json`, which lifts `css-what` to 8.1 (a security fix) under `@preact/preset-vite`; that
 version is ESM-only and is loaded through `require(esm)`.
 
+## Running e2e
+
+The e2e suite loads the unpacked test build (`dist-test/`) into Chrome with native WebMCP
+(`--enable-features=WebMCP`), in a fresh profile per test.
+
+```sh
+npm run browser:install   # Chrome for Testing 158.0.8127.107 into .cache/browsers (gitignored)
+npm run e2e:native        # build:test, then Playwright; add `-- --grep @smoke` for the smoke tests
+HEADED=1 npm run e2e:native   # watch the browser
+```
+
+The browser is chosen in this order: the executable in `FIREWALL_CHROME=<path>` if set, then the
+installed Chrome for Testing, then Playwright's Chromium (`channel: 'chromium'`). Never use
+Playwright's default headless shell: it cannot load extensions. The fixture site is served on
+`http://localhost:5190/` and, as a third-party origin, `http://127.0.0.1:5191/`.
+
 ## Secret scanning
 
 Commits are scanned for secrets with [gitleaks](https://github.com/gitleaks/gitleaks). The pre-commit
