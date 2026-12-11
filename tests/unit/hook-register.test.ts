@@ -319,6 +319,18 @@ describe('registration', () => {
     expect(reg!.schemaUnserializable).toBe(true);
     expect(ofKind(h.sent, 'inactive')).toEqual([]);
   });
+  it('an inputSchema nested 2,500 deep registers natively and is reported as unserialisable', async () => {
+    const h = setupHook();
+    let schema: Record<string, unknown> = { type: 'string' };
+    for (let i = 0; i < 2500; i++) schema = { type: 'object', properties: { x: schema } };
+    await h.mc.registerTool(tool('deep', () => 'x', { inputSchema: schema }));
+    await flush();
+    expect(h.tools.get('deep')!.def.inputSchema).toBe(schema);
+    const [reg] = ofKind(h.sent, 'register');
+    expect(reg!.tool.inputSchema).toBeNull();
+    expect(reg!.schemaUnserializable).toBe(true);
+    expect(ofKind(h.sent, 'inactive')).toEqual([]);
+  });
 });
 
 describe('execute wrapper', () => {
@@ -422,6 +434,18 @@ describe('execute wrapper', () => {
     expect(received).toBe(args);
     const [call] = ofKind(h.sent, 'call');
     expect(call).toMatchObject({ args: null, argsUnserializable: true });
+    expect(ofKind(h.sent, 'inactive')).toEqual([]);
+  });
+
+  it('arguments nested 2,500 deep are sent as null with a flag, not a hook error', async () => {
+    const h = setupHook(blockAll);
+    const page = vi.fn(() => 'x');
+    await h.mc.registerTool(tool('transfer_funds', page));
+    let pad: unknown = 'x';
+    for (let i = 0; i < 2500; i++) pad = { pad };
+    await expect(h.mc.executeTool('transfer_funds', { payeeId: 'p-mallory', amount: 1, pad })).resolves.toBe(`${BLOCK_PREFIX}test block`);
+    expect(page).not.toHaveBeenCalled();
+    expect(ofKind(h.sent, 'call')[0]).toMatchObject({ args: null, argsUnserializable: true });
     expect(ofKind(h.sent, 'inactive')).toEqual([]);
   });
 

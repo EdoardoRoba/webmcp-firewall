@@ -1,4 +1,4 @@
-import { P, bare, fromWire, toWire } from '../hook/pristine';
+import { CHANNEL_LIMITS, P, bare, fromWire, toWire } from '../hook/pristine';
 
 /*
  * Private channel between the ISOLATED-world relay and the MAIN-world hook.
@@ -138,7 +138,7 @@ function endpoint(node: EventTarget, inType: string, outType: string, parse: (s:
   );
   return bare({
     send(msg: unknown): void {
-      const event = new P.CustomEvent(outType, bare({ detail: toWire(msg) }));
+      const event = new P.CustomEvent(outType, bare({ detail: toWire(msg, CHANNEL_LIMITS) }));
       P.dispatchEvent(node, event);
     },
     onMessage(fn: (msg: unknown) => void): void {

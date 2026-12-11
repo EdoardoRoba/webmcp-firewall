@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { P, fromWire, newPromise, toWire } from '../../src/hook/pristine';
+import { CHANNEL_LIMITS, P, fromWire, newPromise, toWire } from '../../src/hook/pristine';
+import { MAX_INPUT_DEPTH, MAX_INPUT_NODES } from '../../src/shared/constants';
 import { HOOK_READY, openHookSide, openRelaySide, type Channel } from '../../src/shared/channel';
 
 /*
@@ -360,6 +361,27 @@ describe('pristine', () => {
     expect(Object.getPrototypeOf(v.a)).toBeNull();
     expect(Object.getPrototypeOf(v.a[0])).toBeNull();
     expect(() => toWire(undefined)).toThrow();
+  });
+
+  it('toWire refuses values nested deeper than MAX_INPUT_DEPTH or with more than MAX_INPUT_NODES values, without overflowing', () => {
+    const nest = (n: number): unknown => {
+      let v: unknown = 'leaf';
+      for (let i = 0; i < n; i++) v = { pad: v };
+      return v;
+    };
+    expect(() => toWire(nest(MAX_INPUT_DEPTH))).not.toThrow();
+    expect(() => toWire(nest(MAX_INPUT_DEPTH + 1))).toThrow('not serialisable');
+    expect(() => toWire(nest(3000))).toThrow('not serialisable');
+    const arrays = (n: number): unknown => {
+      let v: unknown = [];
+      for (let i = 0; i < n; i++) v = [v];
+      return v;
+    };
+    expect(() => toWire(arrays(2500))).toThrow('not serialisable');
+    expect(() => toWire(new Array(MAX_INPUT_NODES + 1).fill(0))).toThrow('not serialisable');
+    expect(() => toWire(new Array(MAX_INPUT_NODES - 1).fill(0))).not.toThrow();
+    // The channel envelope fits around a value at the limit.
+    expect(() => toWire({ kind: 'call', args: nest(MAX_INPUT_DEPTH) }, CHANNEL_LIMITS)).not.toThrow();
   });
 
   it('promiseThen works with Promise.prototype.then, constructor and Symbol.species patched', async () => {

@@ -9,6 +9,8 @@
  * Keep it to what is used; Tasks 10-12 extend it.
  */
 
+import { MAX_INPUT_DEPTH, MAX_INPUT_NODES } from '../shared/constants';
+
 const PromiseCtor = Promise;
 const objectCreate = Object.create;
 const setPrototypeOf = Reflect.setPrototypeOf;
@@ -219,37 +221,63 @@ export function wrapNative(obj: object | null, key: string, kind: 'method' | 'ge
   else P.defineProperty(obj, key, { get: proxy, set: d.set, enumerable: d.enumerable, configurable: d.configurable });
 }
 
+/** Bounds of a copy: nesting depth (the outermost object or array is level 1) and values visited. */
+export interface WireLimits {
+  depth: number;
+  nodes: number;
+}
+
+/** For a page value (arguments, schema, annotations, output). */
+const VALUE_LIMITS: WireLimits = bare({ depth: MAX_INPUT_DEPTH, nodes: MAX_INPUT_NODES });
+/**
+ * For a whole channel message: room for the envelope around values already cut to VALUE_LIMITS
+ * (a registration carries a schema and annotations).
+ */
+export const CHANNEL_LIMITS: WireLimits = bare({ depth: MAX_INPUT_DEPTH + 8, nodes: 3 * MAX_INPUT_NODES + 10_000 });
+
 /**
  * A copy of `v` made only of prototype-less objects and arrays, so that
  * JSON.stringify finds no inherited toJSON and assignments hit no inherited
  * setter. Functions, symbols and bigints become undefined, as JSON drops
  * them; objects with a toJSON of their own (Date) are copied by own keys.
- * A cycle overflows the stack and throws, as JSON.stringify would.
+ * Throws past `limits` (a cycle included), so the recursion is at most
+ * `limits.depth` frames deep and can never overflow the stack by itself.
  */
-function nullProtoCopy(v: unknown): unknown {
-  if (typeof v === 'function' || typeof v === 'bigint' || typeof v === 'symbol') return undefined;
-  if (typeof v !== 'object' || v === null) return v;
-  if (isArray(v)) {
-    const out: unknown[] = [];
-    setPrototypeOf(out, null);
-    const n = v.length;
-    for (let i = 0; i < n; i++) out[i] = nullProtoCopy(v[i]);
+function nullProtoCopy(v: unknown, limits: WireLimits): unknown {
+  const count = { n: 0 };
+  setPrototypeOf(count, null);
+  const copy = (x: unknown, depth: number): unknown => {
+    if (++count.n > limits.nodes) throw new P.ErrorCtor('not serialisable');
+    if (typeof x === 'function' || typeof x === 'bigint' || typeof x === 'symbol') return undefined;
+    if (typeof x !== 'object' || x === null) return x;
+    if (depth >= limits.depth) throw new P.ErrorCtor('not serialisable');
+    if (isArray(x)) {
+      const out: unknown[] = [];
+      setPrototypeOf(out, null);
+      const arr = x as unknown[];
+      const n = arr.length;
+      for (let i = 0; i < n; i++) out[i] = copy(arr[i], depth + 1);
+      return out;
+    }
+    const out = objectCreate(null) as Record<string, unknown>;
+    const src = x as Record<string, unknown>;
+    const keys = objectKeys(src);
+    const n = keys.length;
+    for (let i = 0; i < n; i++) {
+      const k = keys[i] as string;
+      out[k] = copy(src[k], depth + 1);
+    }
     return out;
-  }
-  const out = objectCreate(null) as Record<string, unknown>;
-  const src = v as Record<string, unknown>;
-  const keys = objectKeys(src);
-  const n = keys.length;
-  for (let i = 0; i < n; i++) {
-    const k = keys[i] as string;
-    out[k] = nullProtoCopy(src[k]);
-  }
-  return out;
+  };
+  return copy(v, 0);
 }
 
-/** JSON text for `v` that no patched prototype can alter. Throws if `v` cannot be serialised. */
-export function toWire(v: unknown): string {
-  const s = jsonStringify(nullProtoCopy(v)) as string | undefined;
+/**
+ * JSON text for `v` that no patched prototype can alter. Throws if `v` cannot be serialised or is
+ * past `limits` (by default MAX_INPUT_DEPTH levels and MAX_INPUT_NODES values).
+ */
+export function toWire(v: unknown, limits: WireLimits = VALUE_LIMITS): string {
+  const s = jsonStringify(nullProtoCopy(v, limits)) as string | undefined;
   if (typeof s !== 'string') throw new P.ErrorCtor('not serialisable');
   return s;
 }

@@ -33,3 +33,7 @@ export const MAX_APPROVAL_WINDOWS_PER_TAB = 30;
 /** Approval windows a tab may open in any 60 s, across top navigations (a self-reloading page). */
 export const APPROVAL_WINDOWS_PER_TAB_PER_MINUTE = 20;
 export const APPROVAL_RATE_WINDOW_MS = 60_000;
+/** Arguments, schemas and outputs nested deeper than this are not copied or inspected (treated as unserialisable). */
+export const MAX_INPUT_DEPTH = 256;
+/** Arguments, schemas and outputs with more values than this are not copied or inspected (treated as unserialisable). */
+export const MAX_INPUT_NODES = 100_000;
