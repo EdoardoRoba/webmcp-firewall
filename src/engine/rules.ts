@@ -1,4 +1,4 @@
-import { canonicalJson } from '../shared/canonical';
+import { boundedCanonicalJson } from '../shared/canonical';
 import type { Outcome } from '../shared/types';
 
 /**
@@ -107,7 +107,14 @@ export function siteKey(origin: string): string {
   }
 }
 
-const same = (a: unknown, b: unknown): boolean => canonicalJson(a) === canonicalJson(b);
+/**
+ * Equal canonical JSON. A value too deep, cyclic or not JSON is equal to nothing, so it fails
+ * `eq`/`in` and passes `ne`/`notIn`; comparing never throws.
+ */
+function same(a: unknown, b: unknown): boolean {
+  const x = boundedCanonicalJson(a);
+  return x !== null && x === boundedCanonicalJson(b);
+}
 
 function conditionHolds(c: ArgCondition, v: unknown): boolean {
   if (c.eq !== undefined && !same(v, c.eq)) return false;

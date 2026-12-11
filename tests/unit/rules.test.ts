@@ -126,3 +126,32 @@ describe('firstMatchingRule', () => {
     expect(firstMatchingRule([rule({ p: { glob: 'p-*' } })], SITE, 't', { p: 7 })).toBeNull();
   });
 });
+
+describe('firstMatchingRule with hostile argument values', () => {
+  function nested(levels: number, leaf: unknown): unknown {
+    let v = leaf;
+    for (let i = 0; i < levels; i++) v = [v];
+    return v;
+  }
+  const r = (when: Rule['when']): Rule[] => [{ site: '*', tool: '*', when, action: 'block' }];
+  const deep = { v: nested(3000, 'p-x') };
+  const cyclic: Record<string, unknown> = {};
+  cyclic.v = cyclic;
+
+  it('a too-deep or cyclic value matches no eq/in and every ne/notIn, and never throws', () => {
+    for (const args of [deep, cyclic]) {
+      expect(firstMatchingRule(r({ v: { eq: 'p-x' } }), 's', 't', args)).toBeNull();
+      expect(firstMatchingRule(r({ v: { in: ['p-x'] } }), 's', 't', args)).toBeNull();
+      expect(firstMatchingRule(r({ v: { ne: 'p-x' } }), 's', 't', args)).not.toBeNull();
+      expect(firstMatchingRule(r({ v: { notIn: ['p-x'] } }), 's', 't', args)).not.toBeNull();
+    }
+  });
+
+  it('a BigInt value equals nothing', () => {
+    expect(firstMatchingRule(r({ v: { eq: 1 } }), 's', 't', { v: 1n })).toBeNull();
+  });
+
+  it('shallow nested values still compare', () => {
+    expect(firstMatchingRule(r({ v: { eq: [['p-x']] } }), 's', 't', { v: [['p-x']] })).not.toBeNull();
+  });
+});

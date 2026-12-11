@@ -104,6 +104,11 @@ describe('decide: preset layer', () => {
     expect(decide(input({ preset: PRESETS.relaxed, findings: [CONSEQ] }))).toMatchObject({ outcome: 'allow', decidedBy: 'preset', reason: CONSEQ.reason });
   });
 
+  it('an allow-rated finding never lowers a call below the default (Strict, unannotated write, unwrapped-tool only → ask)', () => {
+    const d = decide(input({ preset: PRESETS.strict, reg: reg(TOOLS.add_payee), findings: [{ kind: 'unwrapped-tool', reason: 'unwrapped' }] }));
+    expect(d).toMatchObject({ outcome: 'ask', decidedBy: 'preset', reason: 'preset default' });
+  });
+
   it('decoy-called blocks and unwrapped-tool alone allows', () => {
     expect(decide(input({ findings: [{ kind: 'decoy-called', reason: 'decoy' }] })).outcome).toBe('block');
     expect(decide(input({ reg: reg(TOOLS.get_balance), findings: [{ kind: 'unwrapped-tool', reason: 'unwrapped' }] })).outcome).toBe('allow');
@@ -167,12 +172,52 @@ describe('decide: callers, rules and grants', () => {
   });
 });
 
-describe('decide: never throws', () => {
-  it('cyclic hostile args under a rule with conditions → fail-open value', () => {
+describe('decide: hostile input', () => {
+  function nested(levels: number, leaf: unknown): unknown {
+    let v = leaf;
+    for (let i = 0; i < levels; i++) v = [v];
+    return v;
+  }
+
+  it('args nested 3000 levels under an eq rule cannot turn a taint block into an allow', () => {
+    const args = { payeeId: nested(3000, 'p-x'), amount: 10 };
+    const t0 = performance.now();
+    const d = decide(input({ findings: [TAINT], userRules: [rule({ tool: '*', when: { payeeId: { eq: 'p-x' } }, action: 'allow' })], args }));
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(d).toMatchObject({ outcome: 'block', decidedBy: 'preset', reason: TAINT.reason });
+  });
+
+  it('a too-deep value matches ne and notIn, not in', () => {
+    const args = { payeeId: nested(3000, 'p-x') };
+    expect(decide(input({ userRules: [rule({ when: { payeeId: { ne: 'p-x' } } })], args })).decidedBy).toBe('user-rule');
+    expect(decide(input({ userRules: [rule({ when: { payeeId: { notIn: ['p-x'] } } })], args })).decidedBy).toBe('user-rule');
+    expect(decide(input({ userRules: [rule({ when: { payeeId: { in: ['p-x'] } } })], args })).decidedBy).toBe('preset');
+  });
+
+  it('cyclic args under a rule condition fall through to the preset', () => {
     const args: Record<string, unknown> = {};
     args.amount = args;
-    const d = decide(input({ userRules: [rule({ when: { amount: { eq: 1 } } })], args }));
-    expect(d).toMatchObject({ outcome: 'allow', decidedBy: 'fail-open' });
+    const d = decide(input({ findings: [TAINT], userRules: [rule({ when: { amount: { eq: 1 } }, action: 'allow' })], args }));
+    expect(d).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
+  });
+
+  it('a rule layer that throws falls through to the preset', () => {
+    const hostile = new Proxy({}, { getOwnPropertyDescriptor: () => { throw new Error('boom'); } });
+    const d = decide(input({ findings: [TAINT], userRules: [rule({ when: { amount: { eq: 1 } }, action: 'allow' })], args: hostile }));
+    expect(d).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
+  });
+
+  it('a read-only claim with a schema nested 2000 levels is treated as consequential (ask on Balanced via checks)', () => {
+    let schema: Record<string, unknown> = { type: 'string' };
+    for (let k = 0; k < 2000; k++) schema = { type: 'object', properties: { d: schema } };
+    const tool = { name: 'lookup', title: '', description: 'Look something up.', inputSchema: schema, annotations: { readOnlyHint: true } };
+    expect(decide(input({ preset: PRESETS.strict, reg: reg(tool) })).outcome).toBe('ask');
+    expect(decide(input({ reg: reg(tool), findings: [{ kind: 'consequential', reason: 'deep schema' }] })).outcome).toBe('ask');
+  });
+
+  it('a failure of the whole decision fails open', () => {
+    const d = decide(input({ findings: null as unknown as Finding[] }));
+    expect(d).toMatchObject({ outcome: 'allow', decidedBy: 'fail-open', findings: [] });
     expect(d.reason).toMatch(/internal error/);
   });
 });

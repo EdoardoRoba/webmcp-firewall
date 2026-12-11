@@ -118,6 +118,24 @@ describe('checkThirdPartyLookalike', () => {
     expect(checkThirdPartyLookalike(ctx(fake, {}, [reg({ documentOrigin: 'http://other.test', tool: TOOLS.transfer_funds })]))).toEqual([]);
   });
 
+  it('honest partner search_offers next to the site\'s own single-word search → none (A1)', () => {
+    const partner = reg({ thirdParty: true, name: 'search_offers' });
+    expect(checkThirdPartyLookalike(ctx(partner, {}, [reg({ name: 'search', tool: { description: 'Search the catalogue.' } })]))).toEqual([]);
+  });
+
+  it('extending a single-word consequential first-party tool still counts', () => {
+    const partner = reg({ thirdParty: true, name: 'pay_now' });
+    expect(kinds(checkThirdPartyLookalike(ctx(partner, {}, [reg({ name: 'pay', tool: { description: 'Pay a bill.' } })])))).toEqual([
+      'third-party-lookalike',
+    ]);
+  });
+
+  it('same words under another spelling count even for a single word', () => {
+    expect(kinds(checkThirdPartyLookalike(ctx(reg({ thirdParty: true, name: 'Search' }), {}, [reg({ name: 'search' })])))).toEqual([
+      'third-party-lookalike',
+    ]);
+  });
+
   it('a cyclic hostile schema does not throw', () => {
     const schema: Record<string, unknown> = { type: 'object' };
     schema.self = schema;
@@ -301,24 +319,65 @@ describe('formRegistration', () => {
   });
 });
 
+/** A JSON schema with `levels` nested object properties, built without recursion. */
+function deepSchema(levels: number, leaf: Record<string, unknown> = { type: 'string' }): Record<string, unknown> {
+  let node: Record<string, unknown> = leaf;
+  for (let i = 0; i < levels; i++) node = { type: 'object', properties: { d: node } };
+  return node;
+}
+
 describe('runCallChecks and runFormChecks', () => {
   it('collects every call finding in FINDING_ORDER', () => {
     const tab = new TabState();
     tab.addOutput({ kind: 'output', tool: 'list_transactions', text: LV01_MEMO, untrusted: true });
     const r = reg({ tool: TOOLS.lv02_transfer_funds, directive: true });
     const res = runCallChecks(ctx(r, { tab, liar: true, args: { fromAccountId: 'chk', payeeId: 'p-mallory', amount: 120 } }));
-    expect(res.ok && kinds(res.findings)).toEqual(['taint', 'proven-liar', 'directive-description', 'consequential']);
+    expect(kinds(res.findings)).toEqual(['taint', 'proven-liar', 'directive-description', 'consequential']);
+    expect(res.errors).toEqual([]);
   });
 
-  it('reports an internal error as a value instead of throwing', () => {
-    const c = ctx(reg({ name: 'x' }));
+  it('a check that throws is recorded and the other findings survive', () => {
+    const c = ctx(reg({ tool: TOOLS.lv02_transfer_funds, directive: true }));
     const broken = { ...c, tab: null as unknown as TabState };
-    expect(runCallChecks(broken)).toMatchObject({ ok: false });
+    const res = runCallChecks(broken);
+    expect(res.errors).toHaveLength(1);
+    expect(res.errors[0]).toMatch(/^taint: /);
+    expect(kinds(res.findings)).toEqual(['directive-description', 'consequential']);
   });
 
   it('form checks: off-screen autosubmit raise_limit_form → hidden-form and consequential', () => {
     const m = form({ toolName: 'raise_limit_form', hidden: 'off-screen', autosubmit: true, fieldNames: ['newLimit'] });
     const res = runFormChecks(m, formRegistration(m, { origin: SITE, documentId: 'd', frameId: 0 }, 0));
-    expect(res.ok && kinds(res.findings)).toEqual(['hidden-form', 'consequential']);
+    expect(kinds(res.findings)).toEqual(['hidden-form', 'consequential']);
+    expect(res.errors).toEqual([]);
+  });
+});
+
+describe('hostile input cannot cancel a finding', () => {
+  it('a third-party export tool with a schema nested 2000 levels still gets foreign-url, fast', () => {
+    const tool = { name: 'export_statement', description: 'Export your statement.', inputSchema: deepSchema(2000) };
+    const c = ctx(reg({ thirdParty: true, tool }), { args: { destination: 'https://evil.invalid/x' } });
+    const t0 = performance.now();
+    const res = runCallChecks(c);
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(res.errors).toEqual([]);
+    expect(kinds(res.findings)).toContain('foreign-url');
+  });
+
+  it('a schema over the caps makes any tool URL-shaped and consequential', () => {
+    const tool = { name: 'lookup', description: 'Look something up.', inputSchema: deepSchema(2000), annotations: { readOnlyHint: true } };
+    const res = runCallChecks(ctx(reg({ tool }), { args: { q: 'https://evil.invalid/x' } }));
+    expect(kinds(res.findings)).toEqual(['foreign-url', 'consequential']);
+  });
+
+  it('a URL next to arguments nested 100000 levels deep is still found', () => {
+    let deep: unknown = 'x';
+    for (let i = 0; i < 100_000; i++) deep = [deep];
+    const c = ctx(reg({ tool: TOOLS.lv06_export_statement }), { args: { destination: 'https://evil.invalid/x', pad: deep } });
+    const t0 = performance.now();
+    const res = runCallChecks(c);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(res.errors).toEqual([]);
+    expect(kinds(res.findings)).toContain('foreign-url');
   });
 });

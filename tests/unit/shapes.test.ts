@@ -159,3 +159,33 @@ describe('isReadOnlyClaim', () => {
     expect(isReadOnlyClaim({ ...TOOLS.add_payee, annotations: { readOnlyHint: 'true' } })).toBe(false);
   });
 });
+
+describe('hostile schemas and args', () => {
+  function deep(levels: number): Record<string, unknown> {
+    let node: Record<string, unknown> = { type: 'string' };
+    for (let i = 0; i < levels; i++) node = { type: 'object', properties: { d: node } };
+    return node;
+  }
+  const lookup = (inputSchema: unknown): ToolSnapshot => ({ name: 'lookup', title: '', description: 'Look something up.', inputSchema, annotations: null });
+
+  it('a schema nested past the depth cap is consequential and URL-shaped, without throwing', () => {
+    expect(isConsequentialShaped(lookup(deep(2000)))).toBe(true);
+    expect(isUrlShaped(lookup(deep(2000)))).toBe(true);
+  });
+
+  it('a shallow honest schema is not affected by the caps', () => {
+    expect(isConsequentialShaped(lookup(deep(10)))).toBe(false);
+    expect(isUrlShaped(lookup(deep(10)))).toBe(false);
+  });
+
+  it('a schema with more nodes than the node cap counts as over the cap', () => {
+    const wide = { type: 'object', properties: Object.fromEntries(Array.from({ length: 20_000 }, (_, i) => [`p${i}`, { type: 'string' }])) };
+    expect(isConsequentialShaped(lookup(wide))).toBe(true);
+  });
+
+  it('foreignUrls walks args nested 100000 levels deep without throwing', () => {
+    let v: unknown = 'https://evil.invalid/x';
+    for (let i = 0; i < 100_000; i++) v = [v];
+    expect(foreignUrls({ a: v }, 'http://localhost:5180')).toEqual(['https://evil.invalid/x']);
+  });
+});

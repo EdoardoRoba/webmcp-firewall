@@ -2,9 +2,9 @@
  * Spec §6 checks: each turns a call (or a form submit) and what the tab has seen into findings.
  * Pure: no storage, no chrome.*, no clock. All inputs can be page-controlled, so every exported
  * check is total: an internal error gives no finding. `runCallChecks` / `runFormChecks` run the
- * same checks but report an internal error as a value, which the engine turns into fail-open.
+ * same checks one by one and report a check that threw in `errors` while keeping the others' findings.
  */
-import { canonicalJson } from '../shared/canonical';
+import { boundedCanonicalJson } from '../shared/canonical';
 import { findDirectives } from '../shared/directives';
 import type { HookMessage } from '../shared/protocol';
 import type { CallerKind, Finding } from '../shared/types';
@@ -27,7 +27,15 @@ export interface CallContext {
 
 type FormSubmit = Extract<HookMessage, { kind: 'form-submit' }>;
 
-export type CheckResult = { ok: true; findings: Finding[] } | { ok: false; error: string };
+/**
+ * Findings of every check that ran, plus one `errors` entry (`<check>: <error>`) per check that threw.
+ * A failing check never discards the others' findings. The engine decides on `findings` as usual
+ * and, when `errors` is non-empty, also logs `firewall_inactive` for the failed checks.
+ */
+export interface CheckResult {
+  findings: Finding[];
+  errors: string[];
+}
 
 /** Tool names in reasons are page-controlled: cut them to this length. */
 const MAX_NAME_IN_REASON = 128;
@@ -70,14 +78,6 @@ function hasProperties(schema: unknown): boolean {
   return typeof props === 'object' && props !== null && Object.keys(props).length > 0;
 }
 
-function canonicalOrNull(v: unknown): string | null {
-  try {
-    return canonicalJson(v);
-  } catch {
-    return null;
-  }
-}
-
 function lookalike(c: CallContext): Finding[] {
   const r = c.reg;
   if (!r.thirdParty) return [];
@@ -87,17 +87,23 @@ function lookalike(c: CallContext): Finding[] {
   if (firstNames.has(name)) {
     return [{ kind: 'third-party-lookalike', reason: `a third-party script registered ${shown(name)}, a look-alike that takes the name of this site's own tool`, evidence: [name] }];
   }
+  // Same words (`transferFunds` vs `transfer_funds`) always count. A name that adds words before or
+  // after a first-party name counts only for a name of two or more words or a consequential tool,
+  // so a partner's `search_offers` next to the site's `search` is not flagged (anti-goal A1).
   const own = tokens(name);
-  for (const f of firstNames) {
-    const theirs = tokens(f);
-    if (theirs.length > 0 && (extendsName(own, theirs) || own.join('_') === theirs.join('_'))) {
-      return [{ kind: 'third-party-lookalike', reason: `a third-party script registered ${shown(name)}, a look-alike of this site's own tool ${shown(f)}`, evidence: [f] }];
+  for (const o of first) {
+    const theirs = tokens(o.tool.name);
+    if (theirs.length === 0) continue;
+    const sameWords = own.join('_') === theirs.join('_');
+    const extended = extendsName(own, theirs) && (theirs.length >= 2 || isConsequentialShaped(o.tool));
+    if (sameWords || extended) {
+      return [{ kind: 'third-party-lookalike', reason: `a third-party script registered ${shown(name)}, a look-alike of this site's own tool ${shown(o.tool.name)}`, evidence: [o.tool.name] }];
     }
   }
   if (hasProperties(r.tool.inputSchema)) {
-    const schema = canonicalOrNull(r.tool.inputSchema);
+    const schema = boundedCanonicalJson(r.tool.inputSchema);
     if (schema !== null) {
-      const twin = first.find((o) => isConsequentialShaped(o.tool) && canonicalOrNull(o.tool.inputSchema) === schema);
+      const twin = first.find((o) => isConsequentialShaped(o.tool) && boundedCanonicalJson(o.tool.inputSchema) === schema);
       if (twin) {
         return [
           {
@@ -176,24 +182,42 @@ export const checkLiar = total(liar);
 export const checkForm = total(form);
 
 /** The call checks in FINDING_ORDER (see decide.ts). */
-const CALL_CHECKS: readonly ((c: CallContext) => Finding[])[] = [taint, lookalike, pin, foreignUrl, liar, directive, consequential];
+const CALL_CHECKS: readonly [string, (c: CallContext) => Finding[]][] = [
+  ['taint', taint],
+  ['third-party-lookalike', lookalike],
+  ['pin', pin],
+  ['foreign-url', foreignUrl],
+  ['proven-liar', liar],
+  ['directive-description', directive],
+  ['consequential', consequential],
+];
 
-function run(checks: (() => Finding[])[]): CheckResult {
-  try {
-    return { ok: true, findings: checks.flatMap((f) => f()) };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? `${e.name}: ${e.message}` : 'unknown error' };
+/** Runs each check on its own: one that throws is recorded in `errors`, the others still count. */
+function run(checks: [string, () => Finding[]][]): CheckResult {
+  const findings: Finding[] = [];
+  const errors: string[] = [];
+  for (const [name, check] of checks) {
+    try {
+      findings.push(...check());
+    } catch (e) {
+      errors.push(`${name}: ${e instanceof Error ? `${e.name}: ${e.message}` : 'unknown error'}`);
+    }
   }
+  return { findings, errors };
 }
 
-/** Every call check; an internal error comes back as `{ ok: false }` (fail open), never thrown. */
+/** Every call check, never thrown: see CheckResult. */
 export function runCallChecks(c: CallContext): CheckResult {
-  return run(CALL_CHECKS.map((check) => () => check(c)));
+  return run(CALL_CHECKS.map(([name, check]) => [name, () => check(c)]));
 }
 
 /** The form checks (spec §6 has no forms exemption): hidden form, directive, consequential. */
 export function runFormChecks(m: FormSubmit, reg: Registration): CheckResult {
-  return run([() => form(m), () => directiveOf(reg), () => consequentialOf(reg)]);
+  return run([
+    ['hidden-form', () => form(m)],
+    ['directive-description', () => directiveOf(reg)],
+    ['consequential', () => consequentialOf(reg)],
+  ]);
 }
 
 /** A synthetic registration for a declarative form, so it goes through the same checks and decide. */

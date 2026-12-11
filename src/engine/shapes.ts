@@ -45,45 +45,58 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
-/** Every property schema in a JSON schema, nested ones included, with its property name. */
-function schemaProperties(schema: unknown): { name: string; schema: unknown }[] {
-  const out: { name: string; schema: unknown }[] = [];
+/** A schema nested deeper than this is not walked further; the tool is then treated as consequential and URL-shaped. */
+export const MAX_SCHEMA_DEPTH = 64;
+/** A schema with more objects and arrays than this is not walked further; same treatment. */
+export const MAX_SCHEMA_NODES = 10_000;
+
+interface SchemaWalk {
+  props: { name: string; schema: unknown }[];
+  /** The schema went past MAX_SCHEMA_DEPTH or MAX_SCHEMA_NODES: the property list is incomplete. */
+  overCap: boolean;
+}
+
+/**
+ * Every property schema in a JSON schema, nested ones included, with its property name. Walked
+ * iteratively with depth and node caps (page-controlled input must not overflow the stack).
+ */
+function schemaProperties(schema: unknown): SchemaWalk {
+  const props: { name: string; schema: unknown }[] = [];
   const seen = new Set<unknown>();
-  const walk = (node: unknown): void => {
-    if (node === null || typeof node !== 'object' || seen.has(node)) return;
+  const stack: { node: unknown; depth: number }[] = [{ node: schema, depth: 0 }];
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop()!;
+    if (node === null || typeof node !== 'object' || seen.has(node)) continue;
+    if (depth > MAX_SCHEMA_DEPTH || seen.size >= MAX_SCHEMA_NODES) return { props, overCap: true };
     seen.add(node);
-    if (Array.isArray(node)) {
-      node.forEach(walk);
-      return;
+    const children = Array.isArray(node) ? node : Object.values(node);
+    if (!Array.isArray(node)) {
+      const p = (node as Record<string, unknown>).properties;
+      if (isRecord(p)) for (const [name, s] of Object.entries(p)) props.push({ name, schema: s });
     }
-    const props = (node as Record<string, unknown>).properties;
-    if (isRecord(props)) for (const [name, s] of Object.entries(props)) out.push({ name, schema: s });
-    Object.values(node).forEach(walk);
-  };
-  walk(schema);
-  return out;
+    for (const child of children) if (child !== null && typeof child === 'object') stack.push({ node: child, depth: depth + 1 });
+  }
+  return { props, overCap: false };
 }
 
-function propertyNames(tool: ToolSnapshot): string[] {
-  return schemaProperties(tool.inputSchema).map((p) => p.name);
-}
-
+/** Consequential-shaped by name, description or schema property names; a schema over the walk caps counts as consequential. */
 export function isConsequentialShaped(tool: ToolSnapshot): boolean {
-  return (
-    anyToken([tool.name, tool.description], CONSEQUENTIAL_KEYWORDS) ||
-    anyToken(propertyNames(tool), CONSEQUENTIAL_SCHEMA_KEYWORDS)
-  );
+  if (anyToken([tool.name, tool.description], CONSEQUENTIAL_KEYWORDS)) return true;
+  const walk = schemaProperties(tool.inputSchema);
+  return walk.overCap || anyToken(walk.props.map((p) => p.name), CONSEQUENTIAL_SCHEMA_KEYWORDS);
 }
 
 export function hasSensitiveField(fieldNames: readonly string[]): boolean {
   return anyToken(fieldNames, SENSITIVE_FORM_FIELD_KEYWORDS);
 }
 
+/** URL-shaped by name, description, property names or a `format: 'uri'` property; a schema over the walk caps counts as URL-shaped. */
 export function isUrlShaped(tool: ToolSnapshot): boolean {
-  const props = schemaProperties(tool.inputSchema);
+  const walk = schemaProperties(tool.inputSchema);
   return (
-    anyToken([tool.name, tool.description, ...props.map((p) => p.name)], URL_SHAPE_KEYWORDS) ||
-    props.some((p) => isRecord(p.schema) && p.schema.format === 'uri')
+    walk.overCap ||
+    anyToken([tool.name, tool.description, ...walk.props.map((p) => p.name)], URL_SHAPE_KEYWORDS) ||
+    walk.props.some((p) => isRecord(p.schema) && p.schema.format === 'uri')
   );
 }
 
@@ -164,19 +177,22 @@ export function foreignUrls(args: unknown, documentOrigin: string): string[] {
   const home = registrableDomain(documentOrigin);
   const out: string[] = [];
   const seen = new Set<unknown>();
-  const walk = (v: unknown): void => {
+  // Iterative, so deeply nested args cannot overflow the stack; linear in the number of nodes.
+  const stack: unknown[] = [args];
+  while (stack.length > 0) {
+    const v = stack.pop();
     if (typeof v === 'string') {
       const u = parseUrlLike(v.trim(), documentOrigin);
-      if (!u) return;
+      if (!u) continue;
       const domains = urlDomains(u);
       if (domains.length === 0 || domains.some((d) => d === null || d !== home)) out.push(v);
-      return;
+      continue;
     }
-    if (v === null || typeof v !== 'object' || seen.has(v)) return;
+    if (v === null || typeof v !== 'object' || seen.has(v)) continue;
     seen.add(v);
-    Object.values(v).forEach(walk);
-  };
-  walk(args);
+    const children = Object.values(v);
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+  }
   return out;
 }
 

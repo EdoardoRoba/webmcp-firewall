@@ -1,8 +1,8 @@
 /**
  * The layered decision (spec §6): first-party page callers are only logged, then managed rules,
  * user rules and the preset, highest first; a session grant turns an `ask` into `allow` but never
- * lifts a block. Pure, and total: an internal error gives an `allow` decided by `fail-open`, which
- * the engine reports as `firewall_inactive`.
+ * lifts a block. Pure, and total: a failing rule layer is skipped; only a failure of the whole
+ * decision gives an `allow` decided by `fail-open`, which the engine reports as `firewall_inactive`.
  */
 import type { CallerKind, DecidedBy, Finding, FindingKind, Outcome } from '../shared/types';
 import type { Preset } from './presets';
@@ -59,20 +59,35 @@ function outcomeOf(preset: Preset, kind: FindingKind): Outcome {
   return kind === 'decoy-called' || kind === 'unwrapped-tool' ? UNRATED[kind] : preset.findings[kind];
 }
 
+const higher = (a: Outcome, b: Outcome): Outcome => (RANK[b] > RANK[a] ? b : a);
+
+/**
+ * The preset's rating: the highest of the findings' outcomes and the "anything else" default (a
+ * finding never lowers a call below the default). Reason: the reasons of the findings at that
+ * outcome in FINDING_ORDER; 'no findings' with none; 'preset default' when only the default reaches it.
+ */
 function presetLayer(i: DecisionInput): { outcome: Outcome; reason: string } {
-  if (i.findings.length === 0) {
-    const readOnly = isReadOnlyClaim(i.reg.tool) && !isConsequentialShaped(i.reg.tool);
-    return { outcome: readOnly ? i.preset.otherwise.readOnly : i.preset.otherwise.write, reason: 'no findings' };
-  }
+  const readOnly = isReadOnlyClaim(i.reg.tool) && !isConsequentialShaped(i.reg.tool);
+  const fallback = readOnly ? i.preset.otherwise.readOnly : i.preset.otherwise.write;
+  if (i.findings.length === 0) return { outcome: fallback, reason: 'no findings' };
   const rated = i.findings.map((f) => ({ f, outcome: outcomeOf(i.preset, f.kind) }));
-  const outcome = rated.reduce<Outcome>((best, r) => (RANK[r.outcome] > RANK[best] ? r.outcome : best), 'allow');
+  const outcome = rated.reduce<Outcome>((best, r) => higher(best, r.outcome), fallback);
   const reason = rated
     .filter((r) => r.outcome === outcome)
     .map((r) => r.f)
     .sort((a, b) => FINDING_ORDER.indexOf(a.kind) - FINDING_ORDER.indexOf(b.kind))
     .map((f) => f.reason)
     .join('; ');
-  return { outcome, reason };
+  return { outcome, reason: reason === '' ? 'preset default' : reason };
+}
+
+/** The first matching rule; a layer whose evaluation throws counts as matching nothing. */
+function ruleLayer(rules: Rule[], i: DecisionInput): Rule | null {
+  try {
+    return firstMatchingRule(rules, i.site, i.reg.tool.name, i.args);
+  } catch {
+    return null;
+  }
 }
 
 function decideUnsafe(i: DecisionInput): Decision {
@@ -80,8 +95,8 @@ function decideUnsafe(i: DecisionInput): Decision {
   if (i.caller === 'page-first-party') return { outcome: 'allow', decidedBy: 'first-party', reason: 'called by the site itself', findings };
   const tool = i.reg.tool.name;
   let result: Decision;
-  const managed = firstMatchingRule(i.managedRules, i.site, tool, i.args);
-  const user = managed === null ? firstMatchingRule(i.userRules, i.site, tool, i.args) : null;
+  const managed = ruleLayer(i.managedRules, i);
+  const user = managed === null ? ruleLayer(i.userRules, i) : null;
   if (managed !== null) result = { outcome: managed.action, decidedBy: 'managed-rule', reason: managed.note ?? 'rule', findings };
   else if (user !== null) result = { outcome: user.action, decidedBy: 'user-rule', reason: user.note ?? 'rule', findings };
   else result = { ...presetLayer(i), decidedBy: 'preset', findings };
@@ -89,7 +104,10 @@ function decideUnsafe(i: DecisionInput): Decision {
   return result;
 }
 
-/** Never throws: an internal error (e.g. hostile cyclic args under a rule condition) fails open. */
+/**
+ * Never throws. A rule layer that fails to evaluate counts as no match (the preset still decides);
+ * only a failure of the whole decision gives `allow` decided by `fail-open`.
+ */
 export function decide(i: DecisionInput): Decision {
   try {
     return decideUnsafe(i);
