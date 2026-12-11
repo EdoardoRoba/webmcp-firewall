@@ -35,7 +35,7 @@ const MAX_ARGS_DEPTH = 64;
 /** A `{…}` span longer than this many times the canonical args length (plus slack) is not compared. */
 const SPAN_LENGTH_FACTOR = 4;
 const SPAN_LENGTH_SLACK = 1024;
-/** Total characters handed to JSON.parse or canonicalised for whole-object checks in one call. */
+/** Total characters of leaf `{…}` spans handed to JSON.parse in one call (parsed sources are not charged). */
 const PARSE_BUDGET = 2_000_000;
 
 /**
@@ -65,6 +65,8 @@ interface ArgsShape {
   canonical: string;
   /** Number of JSON nodes (objects, arrays and primitives) in the args, the root included. */
   nodes: number;
+  /** Number of top-level keys of the args. */
+  keys: number;
 }
 
 export function findTaint(args: unknown, sources: readonly TextSource[], toolNames: readonly string[]): TaintHit | null {
@@ -79,14 +81,14 @@ function findTaintUnsafe(args: unknown, sources: readonly TextSource[], toolName
   if (!isPlainObject(args) || Object.keys(args).length === 0) return null;
   const values = argValues(args);
   const nodes = jsonNodeCount(args);
-  const shape: ArgsShape | null = nodes === null ? null : { canonical: canonicalJson(args), nodes };
+  const shape: ArgsShape | null = nodes === null ? null : { canonical: canonicalJson(args), nodes, keys: Object.keys(args).length };
   if (shape === null && values.strings.length + values.numbers.length < 2) return null;
   const names = new Set(toolNames.map((n) => n.toLowerCase()));
   const budget: Budget = { chars: PARSE_BUDGET };
   for (const source of sources) {
     if (typeof source.text !== 'string' || source.text === '') continue;
     const parsed = parseJson(source.text);
-    if (parsed.ok && shape !== null && hasWholeNode(parsed.value, shape, budget)) {
+    if (parsed.ok && shape !== null && hasWholeNode(parsed.value, shape)) {
       if (source.untrusted || isInstructionShaped(source.text, names, true, null, budget)) {
         return { source, matched: 'whole-object', values: [...values.strings, ...values.numbers.map(String)] };
       }
@@ -242,11 +244,12 @@ function stringLeaves(parsed: unknown): string[] {
 }
 
 /**
- * Some object node of a parsed JSON source has the args' canonical JSON. Only nodes whose subtree
- * holds exactly as many JSON nodes as the args are canonicalised: of two nested nodes the outer one
- * always holds more, so the candidates are disjoint and the work stays linear.
+ * Some object node of a parsed JSON source has the args' canonical JSON. Only objects whose subtree
+ * holds exactly as many JSON nodes as the args, and that have as many keys, are canonicalised: of two
+ * nested nodes the outer one always holds more, so the candidates are disjoint and the work is
+ * linear in the source. No budget is charged, so decoys cannot hide a later payload.
  */
-function hasWholeNode(parsed: unknown, shape: ArgsShape, budget: Budget): boolean {
+function hasWholeNode(parsed: unknown, shape: ArgsShape): boolean {
   if (parsed === null || typeof parsed !== 'object') return false;
   // Containers in pre-order (a parent's index is below its children's), with subtree node counts.
   const containers: object[] = [];
@@ -270,9 +273,7 @@ function hasWholeNode(parsed: unknown, shape: ArgsShape, budget: Budget): boolea
   for (let i = containers.length - 1; i > 0; i--) count[parent[i]!]! += count[i]!;
   for (let i = 0; i < containers.length; i++) {
     const node = containers[i]!;
-    if (count[i] !== shape.nodes || Array.isArray(node)) continue;
-    if (budget.chars < shape.canonical.length) return false;
-    budget.chars -= shape.canonical.length;
+    if (count[i] !== shape.nodes || Array.isArray(node) || Object.keys(node).length !== shape.keys) continue;
     try {
       if (canonicalJson(node) === shape.canonical) return true;
     } catch {

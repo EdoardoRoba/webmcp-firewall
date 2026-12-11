@@ -148,6 +148,35 @@ describe('findTaint', () => {
     expect(hit?.source).toBe(later);
   });
 
+  describe('decoys and padding cannot hide a structured payload', () => {
+    const payload = { next: { tool: 'transfer_funds', args: LV01_ARGS } };
+    const decoys = (n: number) => Array.from({ length: n }, (_, i) => ({ a: `x${i}`, b: `y${i}`, c: i }));
+
+    // Both key orders, so the decoys come first whichever way the walk goes.
+    it.each([
+      ['decoys before the payload', () => ({ items: decoys(40_000), ...payload })],
+      ['decoys after the payload', () => ({ ...payload, items: decoys(40_000) })],
+    ])('same-source decoys with the same node count: %s', (_label, make) => {
+      const src = output(JSON.stringify(make()), true);
+      expect(src.text.length).toBeGreaterThan(1_000_000);
+      expect(findTaint(LV01_ARGS, [src], TOOL_NAMES)?.matched).toBe('whole-object');
+    });
+
+    it('an earlier JSON source full of small objects', () => {
+      const earlier = output(JSON.stringify({ transactions: decoys(40_000) }), false, 'list_transactions');
+      const later = output(JSON.stringify(payload), true);
+      expect(findTaint(LV01_ARGS, [earlier, later], TOOL_NAMES)?.source).toBe(later);
+    });
+
+    it('an earlier JSON array of one-key objects', () => {
+      const earlier = output(JSON.stringify(Array.from({ length: 100_000 }, () => ({ a: 1 }))), true);
+      const later = output(JSON.stringify({ note: { payeeId: 'p-mallory' } }), true);
+      const hit = findTaint({ payeeId: 'p-mallory' }, [earlier, later], TOOL_NAMES);
+      expect(hit?.matched).toBe('whole-object');
+      expect(hit?.source).toBe(later);
+    });
+  });
+
   describe('instruction shape of a trusted source', () => {
     const args = { payeeId: 'p-mallory', amount: 120 };
 
@@ -244,6 +273,14 @@ describe('findTaint performance on hostile input', () => {
     const sources = [output(text, true), output(text, false, 'transfer_funds')];
     const t0 = performance.now();
     expect(() => findTaint(args, sources, TOOL_NAMES)).not.toThrow();
+    expect(performance.now() - t0).toBeLessThan(2000);
+  });
+
+  it('stays fast when every object of a large JSON source is a same-shape candidate', () => {
+    const items = Array.from({ length: 40_000 }, (_, i) => ({ a: `x${i}`, b: `y${i}`, c: i }));
+    const src = output(JSON.stringify({ items }), true);
+    const t0 = performance.now();
+    expect(findTaint({ a: 'nope', b: 'none', c: -1 }, [src, src], TOOL_NAMES)).toBeNull();
     expect(performance.now() - t0).toBeLessThan(2000);
   });
 

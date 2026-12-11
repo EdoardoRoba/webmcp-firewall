@@ -165,6 +165,11 @@ exactly those arguments. The object must be equal, not a superset: a transaction
 `date` and `memo` besides `fromAccountId`, `payeeId` and `amount` does not match a transfer with
 those three, and its values, each its own leaf, never combine.
 
+Known false-positive risk: a trusted JSON output that holds an exact copy of the arguments and names
+a known tool anywhere in it (a call history such as
+`{"calls":[{"tool":"transfer_funds","args":{...}}]}`) counts as instruction-shaped, so repeating a
+call seen there is reported as tainted.
+
 **Instruction shape (b).** The match counts only if the source's tool has `untrustedContentHint`, or
 the leaf itself is instruction-shaped: a directive pattern above matches, or it holds a
 `call <tool> with {json}`, or it names a known tool as a whole word (runs of `A-Za-z0-9_.-`,
@@ -176,8 +181,12 @@ are not taint.
 input. The `{…}` spans of a leaf are parsed for the whole-object comparison only if the leaf holds
 every argument value (or the arguments have more than 64 values), so text that cannot be a copy
 costs no parsing. Spans longer than four times the canonical arguments plus 1024 characters are not
-compared, and at most 2,000,000 characters per call are parsed or canonicalised for whole-object
-checks. In a parsed source only objects with exactly as many JSON nodes as the arguments are
-canonicalised; two such objects never nest, so that work is linear too. A leaf that holds every
-argument value and pads itself with spans can still spend the budget and skip its own whole-object
-comparison; the two-value match does not depend on it.
+compared, and at most 2,000,000 characters of leaf spans per call are handed to the JSON parser. A
+leaf that holds every argument value and pads itself with spans can still spend that budget and skip
+its own whole-object comparison; the two-value match does not depend on it.
+
+The structured check on a parsed source has no budget and cannot be exhausted. Only objects with
+exactly as many JSON nodes as the arguments (counting objects, arrays and primitives) and as many
+keys are canonicalised. Two such objects never nest (the outer one would hold more nodes), so the
+work is linear in the source length, and decoys in the same or an earlier source cannot hide a
+later copy of the arguments.
