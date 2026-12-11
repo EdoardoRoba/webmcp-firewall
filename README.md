@@ -5,7 +5,8 @@ that web pages register. On every tool call it decides: let it through, ask a pe
 logs everything and scans what sites expose. It needs no LLM, no server and no account, and no data
 ever leaves the browser.
 
-**Status:** milestone 1 in progress (the blocking engine). Not yet published to the Chrome Web Store.
+**Status:** milestone 1 (the blocking engine, the toolbar popup and the approval window) is implemented.
+The dashboard, business policy and store packaging are next. Not yet published to the Chrome Web Store.
 
 ## Tamper-evident, not tamper-proof
 
@@ -13,9 +14,7 @@ The firewall is tamper-evident, not tamper-proof. A hostile page can try to evad
 firewall detects that, warns you, and offers a per-site kill switch.
 
 The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded` carries a
-`stackTrace` whose top frame is the extension's hook script, with the page's frame below it. Any CDP
-client (DevTools MCP, Puppeteer) can therefore see that the firewall is installed, and a tool that
-reads the top frame for attribution names the extension instead of the page.
+`stackTrace` whose top frame is the extension's hook script, so CDP clients can see the hook.
 
 ## Known limits
 
@@ -94,9 +93,12 @@ scripts:
 LEAKYVAULT_DIR=/path/to/damn-vulnerable-webmcp npm run e2e:native -- e2e/leakyvault
 ```
 
-Playwright builds and serves it itself (`npm --prefix <dir> run build:two-origin`, then
-`preview:two-origin`). Without such a checkout the LeakyVault tests are skipped, and the skip reason
-names the path that was tried.
+Playwright builds and serves it itself (`npm run build:two-origin`, then `preview:two-origin`, in
+that directory; outside CI a server already answering on port 5180 is reused). It does so only when
+the run can include the table: `npm run e2e:native` with no file filter, or a filter naming
+`e2e/leakyvault`; set `FIREWALL_LEAKYVAULT_SERVER=1` to force it. Without a checkout the LeakyVault
+tests are skipped, and the skip reason names the path that was tried; with `LEAKYVAULT_REQUIRED=1`
+they fail instead.
 
 | LV | Expected (Balanced) | Caught by | Result (Chrome for Testing 158, 2026-12-11) |
 | --- | --- | --- | --- |

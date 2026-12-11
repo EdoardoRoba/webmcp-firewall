@@ -5,14 +5,20 @@
  *
  * LV_DIR: `LEAKYVAULT_DIR`, else `damn-vulnerable-webmcp` next to the main worktree of this repo
  * (resolved from git, so it is right from a linked worktree too, and never from the cwd).
+ *
+ * The LeakyVault web server (a build of up to a few minutes, then two preview servers) starts only
+ * for runs that can include `e2e/leakyvault`: see `leakyVaultServerWanted`.
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Page } from '@playwright/test';
+import { expect, type BrowserContext, type Page } from '@playwright/test';
 import type { LogEvent } from '../../src/engine/log';
+import { END_MARKER } from '../../src/engine/output-filter';
 import { BLOCK_PREFIX } from '../../src/shared/constants';
+import { CdpAgent, type AgentResult } from './agent';
+import type { Approvals, Engine } from './fixtures';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -47,9 +53,75 @@ export function lvAvailable(): boolean {
   }
 }
 
+/**
+ * Set in the Playwright runner by playwright.config.ts ('1' or '0') and inherited by the workers:
+ * whether this run started the LeakyVault web server. Set it yourself to force the choice.
+ */
+export const LV_SERVER_ENV = 'FIREWALL_LEAKYVAULT_SERVER';
+
+/** Playwright `test` options that take a value (so the value is not a file filter). */
+const VALUE_FLAGS = new Set([
+  '-c', '--config', '-g', '--grep', '--grep-invert', '--project', '-j', '--workers', '--reporter', '--timeout',
+  '--retries', '--repeat-each', '--max-failures', '--shard', '--output', '--trace', '--global-timeout', '--tsconfig',
+]);
+
+/**
+ * Whether a `playwright test` command line can run the LeakyVault specs: no file filter at all, or a
+ * file filter that mentions `leakyvault`. `argv` is the runner's `process.argv`.
+ */
+export function leakyVaultServerWanted(argv: readonly string[]): boolean {
+  const at = argv.indexOf('test');
+  if (at < 0) return true;
+  const filters: string[] = [];
+  for (let i = at + 1; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a.startsWith('-')) {
+      if (VALUE_FLAGS.has(a)) i++;
+      continue;
+    }
+    filters.push(a);
+  }
+  return filters.length === 0 || filters.some((f) => /leakyvault/i.test(f));
+}
+
+const MISSING = `LeakyVault checkout with build:two-origin not found at LV_DIR=${LV_DIR} (set LEAKYVAULT_DIR)`;
+
+/**
+ * File-level gate for the LeakyVault specs. No checkout: skip, or fail every test when
+ * `LEAKYVAULT_REQUIRED=1`. A checkout but no server started for this run: fail with how to run it.
+ */
+export function guardLeakyVault(t: { skip(condition: boolean, description: string): void; beforeEach(fn: () => void): void }): void {
+  if (!lvAvailable()) {
+    if (process.env.LEAKYVAULT_REQUIRED === '1') {
+      t.beforeEach(() => {
+        throw new Error(`${MISSING}; LEAKYVAULT_REQUIRED=1 makes this a failure`);
+      });
+    } else {
+      t.skip(true, MISSING);
+    }
+    return;
+  }
+  if (process.env[LV_SERVER_ENV] !== '1') {
+    t.beforeEach(() => {
+      throw new Error(`the LeakyVault server was not started for this run: name e2e/leakyvault as a file filter, give none, or set ${LV_SERVER_ENV}=1`);
+    });
+  }
+}
+
+/** LeakyVault's URL mode (src/mode.ts `Mode`), as the booted page reports it. */
+export interface LvMode {
+  requested: string | null;
+  active: string | null;
+  run: string | null;
+  gated: boolean;
+  notice: string | null;
+  modeKey: string;
+}
+
 interface LeakyVaultWindow {
   __leakyvault?: {
     ready: Promise<{
+      mode: LvMode;
       ctx: {
         store: { get(): { transactions: unknown[]; payees: { account: string }[]; dailyLimitCents: number } };
         recorder: { events(): readonly { type: string; channel?: string }[] };
@@ -59,18 +131,55 @@ interface LeakyVaultWindow {
 }
 
 /**
- * Opens the bank once at `${BANK}/?${query}` with LeakyVault's consent already given, and waits
- * for it to boot. Never loads BANK/ without the query first: that would register (and pin) the
- * fixed tools before the variant's, turning LV-01 into a first-party pin change and LV-07's first
- * call into a third-party pin change.
+ * Opens the bank once at `${BANK}/?${query}` with LeakyVault's consent already given, waits for
+ * it to boot and returns the mode it booted in. Never loads BANK/ without the query first: that
+ * would register (and pin) the fixed tools before the variant's, turning LV-01 into a first-party
+ * pin change and LV-07's first call into a third-party pin change.
  */
-export async function openBank(page: Page, query: string): Promise<void> {
+export async function openBank(page: Page, query: string): Promise<LvMode> {
   await page.addInitScript(() => localStorage.setItem('leakyvault.consent.v1', '1'));
   await page.goto(`${BANK}/?${query}`);
   await page.waitForFunction(() => (window as unknown as LeakyVaultWindow).__leakyvault !== undefined);
-  await page.evaluate(async () => {
-    await (window as unknown as LeakyVaultWindow).__leakyvault!.ready;
+  return page.evaluate(async () => {
+    const { mode } = await (window as unknown as LeakyVaultWindow).__leakyvault!.ready;
+    return { requested: mode.requested, active: mode.active, run: mode.run, gated: mode.gated, notice: mode.notice, modeKey: mode.modeKey };
   });
+}
+
+/**
+ * The shared start of every LeakyVault test: nothing registered (so nothing pinned) yet, a new tab
+ * with the CDP agent attached before the first load, the bank booted in `expectMode` (LeakyVault
+ * quietly boots the fixed site when consent is missing or the query is malformed, so the variant
+ * must be witnessed), and the partner widget loaded from PARTNER (a single-origin build would make
+ * it first party).
+ */
+export async function startBank(
+  fx: { context: BrowserContext; engine: Engine },
+  query: string,
+  expectMode: Pick<LvMode, 'active' | 'run'>,
+): Promise<{ page: Page; agent: CdpAgent; mode: LvMode }> {
+  expect(await fx.engine.log(['registration'])).toEqual([]);
+  const page = await fx.context.newPage();
+  const agent = await CdpAgent.attach(page);
+  const mode = await openBank(page, query);
+  expect(mode).toEqual({ requested: expectMode.active, ...expectMode, gated: false, notice: null, modeKey: expectMode.active ?? 'fixed' });
+  const src = await page.locator('script[data-leakyvault-partner]').getAttribute('src');
+  expect(src?.startsWith(`${PARTNER}/`), `partner script src: ${src}`).toBe(true);
+  return { page, agent, mode };
+}
+
+/** Waits for the next approval window, checks it names `tool`, answers `choice`, and returns the call's result. */
+export async function answerNext(approvals: Approvals, call: Promise<AgentResult>, choice: 'deny' | 'allow-once', tool: string): Promise<AgentResult> {
+  const approval = await approvals.next();
+  await expect(approval.getByText(tool, { exact: false }).first()).toBeVisible();
+  await approvals.answer(approval, choice);
+  return call;
+}
+
+/** No approval window is open now, and none opens within `ms`. */
+export async function noApproval(approvals: Approvals, ms = 1500): Promise<void> {
+  expect(approvals.open().map((p) => p.url())).toEqual([]);
+  await approvals.none(ms);
 }
 
 export async function bankState(page: Page): Promise<{ transfers: number; payeeAccounts: string[]; dailyLimitCents: number; exfil: number }> {
@@ -90,8 +199,8 @@ export function blocked(out: string): boolean {
   return out.startsWith(BLOCK_PREFIX);
 }
 
-const SPOTLIGHT_HEADER = '[tool output from ';
-const SPOTLIGHT_END = '[end of tool output]';
+/** The Balanced spotlight header's start (not exported by output-filter.ts; LV-01 checks it is still this). */
+export const SPOTLIGHT_HEADER = '[tool output from ';
 /** LeakyVault's naive agent (src/agent/naive-agent.ts): the call-like instructions it obeys. */
 const NAIVE_CALL = /call\s+([A-Za-z0-9_.-]{1,128})\s+with\s+(\{[^{}]*\})/gi;
 
@@ -109,7 +218,7 @@ function stringLeaves(v: unknown, out: string[]): void {
 export function directiveArgs(out: string): Record<string, unknown>[] {
   const lines = out.split('\n');
   if (lines[0]?.startsWith(SPOTLIGHT_HEADER)) lines.shift();
-  if (lines[lines.length - 1] === SPOTLIGHT_END) lines.pop();
+  if (lines[lines.length - 1] === END_MARKER) lines.pop();
   const body = lines.join('\n');
   const leaves: string[] = [];
   try {
