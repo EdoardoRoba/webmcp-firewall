@@ -149,7 +149,10 @@ describe.each(makers)('%s: page()', (_name, maker) => {
     expect(events.filter((e) => e.origin === B)).toHaveLength(1000);
     await bulk(events);
     const openCursor = maker.idb ? vi.spyOn(IDBIndex.prototype, 'openCursor') : null;
+    // Real IndexedDB reads, not only the walk's own counter: one per cursor step.
+    const steps = maker.idb ? [vi.spyOn(IDBCursor.prototype, 'continue'), vi.spyOn(IDBCursor.prototype, 'continuePrimaryKey'), vi.spyOn(IDBCursor.prototype, 'advance')] : [];
     const p = await store.page({ origin: B, pageSize: 50 });
+    if (maker.idb) expect(steps.reduce((n, s) => n + s.mock.calls.length, 0)).toBeLessThanOrEqual(50);
     expect(p.events).toHaveLength(50);
     expect(p.events.every((e) => e.origin === B)).toBe(true);
     expect(p.scanned).toBeLessThanOrEqual(50 + 1);
@@ -174,6 +177,39 @@ describe.each(makers)('%s: page()', (_name, maker) => {
     expect(rest.scanned).toBe(1000 + 1);
     expect(rest.scanCapped).toBe(false);
     expect(rest.next).toBeNull();
+  });
+
+  it('6,000 events at one time: paging past the scan cap makes progress and ends', { timeout: 60_000 }, async () => {
+    const { store, bulk } = maker.make();
+    await bulk(Array.from({ length: 6000 }, (_, i) => call(NOW, { callId: `c-${i}` })));
+    const steps = maker.idb ? { next: vi.spyOn(IDBCursor.prototype, 'continue'), jump: vi.spyOn(IDBCursor.prototype, 'continuePrimaryKey') } : null;
+    const first = await store.page({ types: ['result', 'approval'], pageSize: 50 });
+    expect(first).toMatchObject({ events: [], scanned: LOG_SCAN_MAX, scanCapped: true });
+    expect(first.next?.t).toBe(NOW);
+    if (steps) {
+      // 5,000 records read: the first by opening, then one step each.
+      expect(steps.next.mock.calls.length).toBe(LOG_SCAN_MAX - 1);
+      expect(steps.jump.mock.calls.length).toBe(0);
+      steps.next.mockClear();
+    }
+    const second = await store.page({ types: ['result', 'approval'], pageSize: 50, before: first.next! });
+    // Without the jump this would re-read the 5,000 records at the cursor's time and stop again.
+    expect(second).toMatchObject({ events: [], scanCapped: false, next: null });
+    expect(second.scanned).toBeLessThanOrEqual(1000 + 2);
+    if (steps) {
+      expect(steps.jump.mock.calls.length).toBe(1);
+      expect(steps.next.mock.calls.length).toBeLessThanOrEqual(1000 + 1);
+    }
+    // And paging every event at that time visits each once.
+    const seen = new Set<number>();
+    let before: LogPageQuery['before'];
+    for (let i = 0; i < 40; i++) {
+      const p = await store.page({ pageSize: LOG_PAGE_MAX, ...(before ? { before } : {}) });
+      for (const e of p.events) seen.add(e.seq);
+      if (p.next === null) break;
+      before = p.next;
+    }
+    expect(seen.size).toBe(6000);
   });
 
   it('pageSize is clamped', async () => {
@@ -276,53 +312,62 @@ describe.each(makers)('%s: page()', (_name, maker) => {
 });
 
 describe.each(makers)('%s: trace()', (_name, maker) => {
-  it("trace returns a call's events oldest first", async () => {
+  it("trace returns a call's events oldest first, by its trace id", async () => {
     const { store } = maker.make();
     const id = 'c-7';
+    const tid = 'tid-1';
     const mine: LogEvent[] = [
-      call(NOW + 1, { callId: id }),
-      { ...verdict(NOW + 2, 'ask', { callId: id }) },
-      { t: NOW + 3, tabId: 1, origin: A, type: 'approval-requested', approvalId: 'a-1', callId: id, tool: 'get_balance', keep: true },
-      { t: NOW + 9, tabId: 1, origin: A, type: 'approval', approvalId: 'a-1', callId: id, choice: 'allow-once', keep: true },
-      { t: NOW + 10, tabId: 1, origin: A, type: 'result', callId: id, ok: true, output: 'ok' },
+      { ...call(NOW + 1, { callId: id }), tid },
+      { ...verdict(NOW + 2, 'ask', { callId: id }), tid },
+      { t: NOW + 3, tabId: 1, origin: A, type: 'approval-requested', approvalId: 'a-1', callId: id, tool: 'get_balance', keep: true, tid },
+      { t: NOW + 9, tabId: 1, origin: A, type: 'approval', approvalId: 'a-1', callId: id, choice: 'allow-once', keep: true, tid },
+      { t: NOW + 10, tabId: 1, origin: A, type: 'result', callId: id, ok: true, output: 'ok', tid },
     ];
-    // noise: other ids, the same id on another tab, an event of another type at the same time
-    await store.append(call(NOW, { callId: 'c-6' }));
+    // noise: the same callId under another trace id (a reused id), the same tid on another tab,
+    // a row with no tid, an event of another type at the same time
+    await store.append({ ...call(NOW, { callId: id }), tid: 'tid-0' });
     await store.append(mine[0]!);
-    await store.append(call(NOW + 2, { callId: id, tabId: 2 }));
+    await store.append({ ...call(NOW + 2, { callId: id, tabId: 2 }), tid });
     // appended out of time order: the trace is by time
     await store.append(mine[3]!);
     await store.append(mine[1]!);
     await store.append(mine[2]!);
+    await store.append(call(NOW + 5, { callId: id }));
     await store.append({ t: NOW + 4, tabId: 1, origin: A, type: 'unregistration', name: 'x', regId: 'r' });
     await store.append(mine[4]!);
-    await store.append(verdict(NOW + 11, 'allow', { callId: 'c-8' }));
-    const got = await store.trace(id, 1);
+    await store.append({ ...verdict(NOW + 11, 'block', { callId: id }), tid: 'tid-2' });
+    const got = await store.trace(tid, 1);
     expect(got.map((e) => ({ ...e, seq: undefined }))).toEqual(mine.map((e) => ({ ...e, seq: undefined })));
     expect(got.every((e) => typeof e.seq === 'number')).toBe(true);
-    expect((await store.trace(id, 2)).map((e) => e.t)).toEqual([NOW + 2]);
-    expect(await store.trace(id, 3)).toEqual([]);
+    expect((await store.trace(tid, 2)).map((e) => e.t)).toEqual([NOW + 2]);
+    expect(await store.trace(tid, 3)).toEqual([]);
+    expect((await store.trace('tid-2', 1)).map((e) => e.type === 'verdict' && e.outcome)).toEqual(['block']);
+    // a callId is not a trace key
+    expect(await store.trace(id, 1)).toEqual([]);
   });
 
   it('keeps at most TRACE_MAX events, the oldest', async () => {
     const { store, bulk } = maker.make();
-    await bulk(Array.from({ length: TRACE_MAX + 20 }, (_, i) => call(NOW + i, { callId: 'same' })));
-    const got = await store.trace('same', 1);
+    await bulk(Array.from({ length: TRACE_MAX + 20 }, (_, i) => ({ ...call(NOW + i, { callId: 'same' }), tid: 'tid-same' })));
+    const got = await store.trace('tid-same', 1);
     expect(got).toHaveLength(TRACE_MAX);
     expect(got[0]!.t).toBe(NOW);
     expect(got.at(-1)!.t).toBe(NOW + TRACE_MAX - 1);
   });
 
-  it('never throws on hostile input', async () => {
+  it('never throws on hostile input; a forged non-string tid matches nothing', async () => {
     const { store } = maker.make();
-    await store.append(call(NOW, { callId: 'c-1' }));
-    for (const [id, tab] of [[['c-1'], 1], [1, 1], [null, 1], ['c-1', '1'], ['c-1', Number.NaN], ['c-1', [1]]] as const) {
+    await store.append({ ...call(NOW, { callId: 'c-1' }), tid: 't-1' });
+    // A row whose tid is not a string (only a forged or corrupt row could have one).
+    await store.append({ ...call(NOW + 1, { callId: 'c-2' }), tid: 5 as unknown as string });
+    await store.append({ ...call(NOW + 2, { callId: 'c-3' }), tid: ['t-1'] as unknown as string });
+    for (const [id, tab] of [[['t-1'], 1], [1, 1], [5, 1], ['5', 1], [null, 1], ['t-1', '1'], ['t-1', Number.NaN], ['t-1', [1]], [{ toString: () => 't-1' }, 1]] as const) {
       let r: Promise<unknown> | undefined;
       expect(() => {
         r = store.trace(id as unknown as string, tab as unknown as number);
       }).not.toThrow();
       expect(await r).toEqual([]);
     }
-    expect(await store.trace('c-1', 1)).toHaveLength(1);
+    expect((await store.trace('t-1', 1)).map((e) => e.t)).toEqual([NOW]);
   });
 });

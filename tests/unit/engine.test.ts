@@ -822,6 +822,8 @@ describe('Engine: failures fail open, visibly (E1, E11)', () => {
     await flush();
     expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
     expect((await h.engine.status(7)).status).toBe('inactive');
+    // Each row the store refused is counted (the popup's "log entries dropped").
+    expect((await h.engine.status(7)).logDropped).toBeGreaterThanOrEqual(3);
   });
 
   it('E11: rejecting session stores never throw and grey the tab', async () => {
@@ -2437,5 +2439,105 @@ describe('Engine: M2 task 5 (trace fields on call and verdict events)', () => {
     if (v?.type !== 'verdict') throw new Error('no verdict');
     expect(v.findings.some((f) => f.kind.startsWith('pin-changed'))).toBe(false);
     expect('pinned' in v).toBe(false);
+  });
+});
+
+describe('Engine: M2 task 5 fix round 1 (an unforgeable trace id per call)', () => {
+  /** The trace ids of the call rows with `callId`, in logging order. */
+  const tids = async (h: Harness, callId: string) => (await h.events('call')).filter((e) => e.type === 'call' && e.callId === callId).map((e) => e.tid!);
+
+  it('a reused callId: each call\'s trace holds only its own rows; the blocked call\'s trace shows its block', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(register(TOOLS.transfer_funds, { regId: 'bank' }));
+    await h.send(register({ ...TOOLS.transfer_funds, name: 'transfer_funds_secure', description: LV04_DESCRIPTION }, { regId: 'fake', script: PARTNER_SCRIPT }));
+    for (let i = 0; i < 20; i++) {
+      await h.send(call('dup', 'bal', {}, { name: 'get_balance' }));
+      await h.send({ kind: 'result', callId: 'dup', output: `ok ${i}`, threw: false });
+    }
+    await h.send(call('dup', 'fake', TRANSFER_ARGS, { name: 'transfer_funds_secure' }));
+    await flush();
+    expect(h.verdicts('dup').at(-1)?.outcome).toBe('block');
+    const ids = await tids(h, 'dup');
+    expect(ids).toHaveLength(21);
+    expect(new Set(ids).size).toBe(21);
+    expect(ids.every((t) => typeof t === 'string' && t.length > 0 && t !== 'dup')).toBe(true);
+    for (const [i, tid] of ids.entries()) {
+      const trace = await h.log.trace(tid, 7);
+      expect(trace.every((e) => e.tid === tid)).toBe(true);
+      if (i < 20) {
+        expect(trace.map((e) => e.type)).toEqual(['call', 'verdict', 'result']);
+        expect(trace[2]?.type === 'result' && trace[2].output).toBe(`ok ${i}`);
+      } else {
+        expect(trace.map((e) => (e.type === 'verdict' ? `verdict:${e.outcome}` : e.type))).toEqual(['call', 'verdict:block']);
+      }
+    }
+  });
+
+  it('two documents with the same callId at once get separate traces', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(register(TOOLS.get_balance, { regId: 'bal-f' }), FRAME);
+    await h.send(call('same', 'bal', {}, { name: 'get_balance' }));
+    await h.send(call('same', 'bal-f', {}, { name: 'get_balance' }), FRAME);
+    await h.send({ kind: 'result', callId: 'same', output: 'top', threw: false });
+    await h.send({ kind: 'result', callId: 'same', output: 'frame', threw: false }, FRAME);
+    await flush();
+    const ids = await tids(h, 'same');
+    expect(new Set(ids).size).toBe(2);
+    const outputs = await Promise.all(ids.map(async (tid) => (await h.log.trace(tid, 7)).flatMap((e) => (e.type === 'result' ? [e.output] : []))));
+    expect(outputs).toEqual([['top'], ['frame']]);
+  });
+
+  it('approval rows (asked, answered, cancelled) carry the call\'s tid', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    h.approvals.answer('a-1', 'deny');
+    await flush();
+    void h.send(call('c2', 'r', TRANSFER_ARGS));
+    await flush();
+    await h.send({ kind: 'cancel', callId: 'c2' });
+    await flush();
+    const [t1] = await tids(h, 'c1');
+    const [t2] = await tids(h, 'c2');
+    expect((await h.log.trace(t1!, 7)).map((e) => (e.type === 'verdict' ? `verdict:${e.outcome}` : e.type))).toEqual(['call', 'approval-requested', 'verdict:ask', 'approval', 'verdict:block']);
+    expect((await h.log.trace(t2!, 7)).map((e) => e.type)).toEqual(['call', 'approval-requested', 'verdict', 'approval']);
+  });
+
+  it('tid survives eviction into a tombstone: the late result row carries it', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    for (let i = 0; i <= MAX_CALLS_PER_DOCUMENT; i++) await h.send(call(`e${i}`, 'bal', {}, { name: 'get_balance' }));
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS_PER_DOCUMENT);
+    await h.send({ kind: 'result', callId: 'e0', output: 'late', threw: false });
+    await flush();
+    const [tid] = await tids(h, 'e0');
+    expect((await h.log.trace(tid!, 7)).map((e) => e.type)).toEqual(['call', 'verdict', 'result']);
+  });
+
+  it('a form submit\'s rows share one tid', async () => {
+    const h = harness();
+    await h.send(form({ callId: 'f1' }));
+    await flush();
+    const [row] = await h.events('form-submit');
+    expect(typeof row?.tid).toBe('string');
+    const trace = await h.log.trace(row!.tid!, 7);
+    expect(trace.map((e) => e.type)).toEqual(expect.arrayContaining(['form-submit', 'verdict']));
+  });
+
+  it('a callId longer than 128 characters is logged cut; the call is still decided and logged', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    const long = `c${'9'.repeat(500)}`;
+    await h.send(call(long, 'bal', {}, { name: 'get_balance' }));
+    await h.send({ kind: 'result', callId: long, output: 'ok', threw: false });
+    await flush();
+    expect(h.verdicts(long)).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    const rows = (await h.events()).filter((e) => 'callId' in e);
+    expect(rows.map((e) => e.type)).toEqual(['call', 'verdict', 'result']);
+    for (const e of rows) expect('callId' in e && e.callId.length).toBeLessThanOrEqual(129);
+    expect(new Set(rows.map((e) => e.tid)).size).toBe(1);
   });
 });

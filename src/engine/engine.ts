@@ -92,6 +92,7 @@ export interface EngineDeps {
   tabMemory?: TabMemory;
   setBadge(tabId: number | null, b: ReturnType<typeof badgeFor>): void;
   now(): number;
+  /** Unique ids (production: `crypto.randomUUID()`); trace ids (`LogEvent.tid`) are minted from it. */
   ids(): string;
 }
 
@@ -292,6 +293,8 @@ interface TabRecord {
 }
 
 interface CallEntry {
+  /** The call's trace id (`LogEvent.tid`): worker-minted, stamped on every row logged for it. */
+  tid: string;
   tabId: number;
   /** The document the call came from (the first part of its key), and its origin. */
   documentId: string;
@@ -311,6 +314,8 @@ interface CallEntry {
  * `side-effect` messages need (no arguments, no output, no tool definition).
  */
 interface Tombstone {
+  /** The call's trace id (`LogEvent.tid`): worker-minted, stamped on every row logged for it. */
+  tid: string;
   tabId: number;
   documentId: string;
   origin: string;
@@ -330,6 +335,7 @@ interface Tombstone {
 
 interface Waiting {
   approvalId: string;
+  tid: string;
   final: Promise<FinalVerdict>;
   /** The hook stopped waiting (`cancel`): the approval was dropped, nothing more is logged. */
   cancelled: boolean;
@@ -354,10 +360,13 @@ interface Pending {
   /** No session grant may be read or created for this decision (stand-in tool, opaque site). */
   noGrant: boolean;
   standIn: boolean;
+  tid: string;
 }
 
 /** Filled while a call is decided, so the catch-all keeps an outcome already worked out. */
 interface Progress {
+  /** The trace id minted for the call or form submit, once it is (for the catch-all's verdict row). */
+  tid?: string;
   outcome?: Outcome;
   reason?: string;
   decidedBy?: DecidedBy;
@@ -591,6 +600,8 @@ export class Engine {
   private readonly tabs = new Map<number, TabRecord>();
   /** `${documentId}\0${callId}` → the call, from `call` until its `result` (or its block). */
   private readonly calls = new Map<string, CallEntry>();
+  /** For `mintTid` when `deps.ids` fails. */
+  private tidCounter = 0;
   /** Same key → an evicted call's tombstone, from its eviction until its `result`. */
   private readonly tombstones = new Map<string, Tombstone>();
   private readonly tombstonesPerTab = new Map<number, number>();
@@ -737,7 +748,7 @@ export class Engine {
           let verdict: FinalVerdict;
           if (progress.outcome === undefined) {
             verdict = { outcome: 'allow', decidedBy: 'fail-open' };
-            if (rec) this.logFailOpen(m, from, rec);
+            if (rec) this.logFailOpen(m, from, rec, progress.tid ?? this.mintTid());
           }
           else if (progress.outcome === 'allow') verdict = { outcome: 'allow', decidedBy: progress.decidedBy ?? 'fail-open' };
           else if (progress.outcome === 'block') verdict = { outcome: 'block', reason: progress.reason ?? APPROVAL_FAILED_REASON, decidedBy: progress.decidedBy ?? 'preset' };
@@ -765,7 +776,7 @@ export class Engine {
   }
 
   /** The verdict row of a call or form submit the catch-all let through (fail-open). Never throws. */
-  private logFailOpen(m: CallMsg | FormMsg, from: Sender, rec: TabRecord): void {
+  private logFailOpen(m: CallMsg | FormMsg, from: Sender, rec: TabRecord, tid: string): void {
     try {
       rec.state.counts.allowed++;
       let caller: CallerKind;
@@ -778,7 +789,7 @@ export class Engine {
         }
       }
       const tool = m.kind === 'call' ? m.name : m.toolName;
-      this.logDecision(from.tabId, rec, from.origin, { type: 'verdict', callId: m.callId, outcome: 'allow', findings: [], decidedBy: 'fail-open', reason: FAIL_OPEN_REASON }, tool, caller);
+      this.logDecision(from.tabId, rec, from.origin, { type: 'verdict', callId: m.callId, outcome: 'allow', findings: [], decidedBy: 'fail-open', reason: FAIL_OPEN_REASON, tid }, tool, caller);
       this.badge(from.tabId);
     } catch {
       // nothing more to do
@@ -1086,6 +1097,7 @@ export class Engine {
    */
   private bury(key: string, c: CallEntry): void {
     const t: Tombstone = {
+      tid: c.tid,
       tabId: c.tabId,
       documentId: c.documentId,
       origin: c.origin,
@@ -1282,11 +1294,13 @@ export class Engine {
     const key = callKey(from.documentId, m.callId);
     if (this.reattach(key, m.callId, send, raw)) return;
     this.startDeciding(key, raw);
+    const tid = this.mintTid();
+    progress.tid = tid;
     const { reg, standIn } = this.registrationFor(m, from, rec);
     const caller = this.callerOf(m, from, rec);
     const site = siteOf(reg.documentOrigin);
     const noGrant = standIn || isOpaque(reg.documentOrigin);
-    this.track(key, { tabId: from.tabId, documentId: from.documentId, origin: from.origin, startedAt: this.deps.now(), reg, caller, site, running: false });
+    this.track(key, { tid, tabId: from.tabId, documentId: from.documentId, origin: from.origin, startedAt: this.deps.now(), reg, caller, site, running: false });
     this.log(
       from.tabId,
       rec,
@@ -1301,6 +1315,7 @@ export class Engine {
         regId: cleanText(reg.regId, NAME_CHARS),
         script: loggedScript(reg.script),
         thirdParty: reg.thirdParty,
+        tid,
       },
       budgetOf(caller),
     );
@@ -1308,7 +1323,7 @@ export class Engine {
 
     await this.restoredOrLate();
     const settings = await this.loadSettings();
-    if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller);
+    if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
     const preset = PRESETS[settings.settings.preset];
     const grantKey = `${site}|${reg.tool.name}`;
     const fail = (what: string) => (e: unknown) => this.markInactive(from.tabId, rec, from.origin, 'engine-error', `${what}: ${describe(e)}`);
@@ -1329,23 +1344,25 @@ export class Engine {
     const decision = this.decideOn(findings, errors, preset, reg, site, m.args, caller, managed, settings.settings.userRules.rules, siteAction, granted, grantKey, from, rec);
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
     const callerOrigin = caller === 'page-third-party' ? scriptOrigin(m.callerScript) : null;
-    await this.conclude({ kind: 'call', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args: m.args, pin, decision, caller, callerOrigin, noGrant, standIn }, send);
+    await this.conclude({ kind: 'call', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args: m.args, pin, decision, caller, callerOrigin, noGrant, standIn, tid }, send);
   }
 
   private async onFormSubmit(m: FormMsg, from: Sender, rec: TabRecord, send: Reply, progress: Progress, raw: Reply): Promise<void> {
     const key = callKey(from.documentId, m.callId);
     if (this.reattach(key, m.callId, send, raw)) return;
     this.startDeciding(key, raw);
+    const tid = this.mintTid();
+    progress.tid = tid;
     const reg = formRegistration(m, from, this.deps.now());
     if (isOpaque(from.origin)) reg.thirdParty = true;
     const caller: CallerKind = m.agentInvoked ? 'external' : isOpaque(from.origin) ? 'page-third-party' : 'page-first-party';
     const site = siteOf(from.origin);
     const noGrant = isOpaque(from.origin);
-    this.log(from.tabId, rec, from.origin, { type: 'form-submit', toolName: cleanText(m.toolName, NAME_CHARS), agentInvoked: m.agentInvoked }, budgetOf(caller));
+    this.log(from.tabId, rec, from.origin, { type: 'form-submit', toolName: cleanText(m.toolName, NAME_CHARS), agentInvoked: m.agentInvoked, tid }, budgetOf(caller));
 
     await this.restoredOrLate();
     const settings = await this.loadSettings();
-    if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller);
+    if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
     const preset = PRESETS[settings.settings.preset];
     const grantKey = `${site}|${reg.tool.name}`;
     const [granted, managed] = await Promise.all([
@@ -1360,7 +1377,7 @@ export class Engine {
     const siteAction = isOpaque(from.origin) ? null : siteActionFor(settings.settings, site);
     const decision = this.decideOn(findings, errors, preset, reg, site, args, caller, managed, settings.settings.userRules.rules, siteAction, granted, grantKey, from, rec);
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
-    await this.conclude({ kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args, pin: null, decision, caller, callerOrigin: null, noGrant, standIn: false }, send);
+    await this.conclude({ kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args, pin: null, decision, caller, callerOrigin: null, noGrant, standIn: false, tid }, send);
   }
 
   private async loadSettings(): Promise<LoadedSettings> {
@@ -1382,14 +1399,14 @@ export class Engine {
   }
 
   /** Unreadable settings: the call proceeds as if the extension were absent, visibly. */
-  private failOpenOnSettings(key: string, callId: string, from: Sender, rec: TabRecord, error: string, send: Reply, tool: string, caller: CallerKind): void {
+  private failOpenOnSettings(key: string, callId: string, from: Sender, rec: TabRecord, error: string, send: Reply, tool: string, caller: CallerKind, tid: string): void {
     this.markInactive(from.tabId, rec, from.origin, 'rules', error);
     this.deciding.delete(key);
     this.cancelledEarly.delete(key);
     const entry = this.calls.get(key);
     if (entry) entry.running = true;
     rec.state.counts.allowed++;
-    this.logDecision(from.tabId, rec, from.origin, { type: 'verdict', callId, outcome: 'allow', findings: [], decidedBy: 'fail-open', reason: 'settings could not be read' }, tool, caller);
+    this.logDecision(from.tabId, rec, from.origin, { type: 'verdict', callId, outcome: 'allow', findings: [], decidedBy: 'fail-open', reason: 'settings could not be read', tid }, tool, caller);
     const verdict: FinalVerdict = { outcome: 'allow', decidedBy: 'fail-open' };
     send({ kind: 'verdict', callId, verdict });
     for (const j of this.detach(key)) j({ kind: 'verdict', callId, verdict });
@@ -1490,9 +1507,9 @@ export class Engine {
     this.approvalTimes.set(p.tabId, times);
     if (this.restoreSettled) void this.memory.setTimes(p.tabId, [...times]);
     else this.timesUnsaved.add(p.tabId);
-    this.log(p.tabId, rec, p.origin, { type: 'approval-requested', approvalId, callId: p.callId, tool: cleanText(p.reg.tool.name, NAME_CHARS) }, 'always');
-    this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason, ...pinnedFor(decision.findings, p.pin) }, p.reg.tool.name, p.caller);
-    const w: Waiting = { approvalId, final: Promise.resolve(null as unknown as FinalVerdict), cancelled: false };
+    this.log(p.tabId, rec, p.origin, { type: 'approval-requested', approvalId, callId: p.callId, tool: cleanText(p.reg.tool.name, NAME_CHARS), tid: p.tid }, 'always');
+    this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason, ...pinnedFor(decision.findings, p.pin), tid: p.tid }, p.reg.tool.name, p.caller);
+    const w: Waiting = { approvalId, tid: p.tid, final: Promise.resolve(null as unknown as FinalVerdict), cancelled: false };
     w.final = choice.then((c) => this.personDecided(p, w, c));
     this.waiting.set(p.key, w);
     this.badge(p.tabId);
@@ -1563,7 +1580,7 @@ export class Engine {
       }
       // A stand-in or an opaque site never gets a session grant: "this site" would mean nothing.
       const choice: Choice | 'timeout' = c === 'allow-site' && p.noGrant ? 'allow-once' : c;
-      this.log(p.tabId, p.rec, p.origin, { type: 'approval', approvalId: w.approvalId, callId: p.callId, choice }, 'always');
+      this.log(p.tabId, p.rec, p.origin, { type: 'approval', approvalId: w.approvalId, callId: p.callId, choice, tid: p.tid }, 'always');
       let verdict: FinalVerdict;
       if (choice === 'allow-once' || choice === 'allow-site') {
         verdict = { outcome: 'allow', decidedBy: 'person' };
@@ -1603,6 +1620,7 @@ export class Engine {
         decidedBy: verdict.decidedBy,
         reason: verdict.outcome === 'block' ? verdict.reason : p.decision.reason,
         ...pinnedFor(p.decision.findings, p.pin),
+        tid: p.tid,
       },
       p.reg.tool.name,
       p.caller,
@@ -1668,7 +1686,7 @@ export class Engine {
       rec.cancelled++;
       rec.approvalsCancelled++;
       this.deps.approvals.cancel(w.approvalId);
-      this.log(from.tabId, rec, from.origin, { type: 'approval', approvalId: w.approvalId, callId, choice: 'cancelled' }, 'always');
+      this.log(from.tabId, rec, from.origin, { type: 'approval', approvalId: w.approvalId, callId, choice: 'cancelled', tid: w.tid }, 'always');
       this.markInactive(from.tabId, rec, from.origin, 'timeout', `the page stopped waiting for call ${callId}; its approval was dropped`);
       return;
     }
@@ -1690,12 +1708,15 @@ export class Engine {
     this.forgetCall(key);
     const caller = entry?.caller ?? tomb?.caller;
     const budget = budgetOf(caller);
+    // A result for no known call (unknown, or its tombstone dropped) has no trace id.
+    const tid = entry?.tid ?? tomb?.tid;
+    const traced = tid === undefined ? {} : { tid };
     if (m.threw) {
-      this.log(from.tabId, rec, from.origin, { type: 'result', callId: m.callId, ok: false, output: '' }, budget);
+      this.log(from.tabId, rec, from.origin, { type: 'result', callId: m.callId, ok: false, output: '', ...traced }, budget);
       return;
     }
     const json = typeof m.output === 'string' ? null : jsonText(m.output);
-    this.log(from.tabId, rec, from.origin, { type: 'result', callId: m.callId, ok: true, output: capForLog(typeof m.output === 'string' ? m.output : (json ?? '')) }, budget);
+    this.log(from.tabId, rec, from.origin, { type: 'result', callId: m.callId, ok: true, output: capForLog(typeof m.output === 'string' ? m.output : (json ?? '')), ...traced }, budget);
     // An evicted call's tombstone still names its tool: the output is filtered and recorded under it.
     const tool = entry ? entry.reg.tool : tomb ? tombstoneTool(tomb) : unknownTool(UNKNOWN_TOOL);
     const firstParty = caller === 'page-first-party';
@@ -1744,7 +1765,7 @@ export class Engine {
     const seenKey = `${m.ambiguous ? 'a' : 'p'}|${effect}`;
     if (!lied.has(seenKey) && lied.size < TOOL_LIED_PER_CALL) {
       lied.add(seenKey);
-      this.log(from.tabId, rec, from.origin, { type: 'tool-lied', name: cleanText(name, NAME_CHARS), effect, ambiguous: m.ambiguous }, 'tool-lied');
+      this.log(from.tabId, rec, from.origin, { type: 'tool-lied', name: cleanText(name, NAME_CHARS), effect, ambiguous: m.ambiguous, tid: c.holder.tid }, 'tool-lied');
     }
     if (m.ambiguous) return;
     // M3: an opaque document is its own site; its liars are kept in memory for that document only.
@@ -1882,7 +1903,7 @@ export class Engine {
       const used = ++rec.logBudget.compact;
       if (used <= LOG_COMPACT_PER_TAB) {
         const reason = body.reason === undefined ? {} : { reason: cleanText(body.reason, COMPACT_REASON_CHARS) };
-        this.append(tabId, rec, origin, { type: 'verdict-compact', callId: body.callId, tool: cleanText(tool, NAME_CHARS), caller, outcome: body.outcome, decidedBy: body.decidedBy, ...reason });
+        this.append(tabId, rec, origin, { type: 'verdict-compact', callId: body.callId, tool: cleanText(tool, NAME_CHARS), caller, outcome: body.outcome, decidedBy: body.decidedBy, ...reason, ...(body.tid === undefined ? {} : { tid: body.tid }) });
         return;
       }
       rec.logDropped++;
@@ -1892,9 +1913,22 @@ export class Engine {
     rec.logDropped++;
   }
 
+  /** A new trace id (`LogEvent.tid`): never derived from page data. Never throws. */
+  private mintTid(): string {
+    try {
+      const id = this.deps.ids();
+      if (typeof id === 'string' && id.length > 0) return id;
+    } catch {
+      // fall through
+    }
+    return `tid-${++this.tidCounter}-${this.deps.now()}`;
+  }
+
   /** `keep`: a never-throttled event, which a full log store drops last (log.ts). */
   private append(tabId: number, rec: TabRecord, origin: string | null, entry: LogBody, keep = false): void {
-    const event = { t: this.deps.now(), tabId, origin, ...entry, ...(keep ? { keep: true } : {}) } as LogEvent;
+    // callIds are page strings (the hook's are ~40 characters): logged cleaned and cut, like names.
+    const callId = 'callId' in entry && typeof entry.callId === 'string' ? { callId: cleanText(entry.callId, NAME_CHARS) } : {};
+    const event = { t: this.deps.now(), tabId, origin, ...entry, ...callId, ...(keep ? { keep: true } : {}) } as LogEvent;
     let appended: Promise<number>;
     try {
       appended = this.deps.log.append(event);
@@ -1902,6 +1936,8 @@ export class Engine {
       appended = Promise.reject(e);
     }
     appended.catch((e: unknown) => {
+      // Not stored: counted with the other dropped log entries (the popup shows them).
+      rec.logDropped++;
       try {
         this.markInactive(tabId, rec, origin, 'engine-error', `log store: ${describe(e)}`, entry.type !== 'firewall_inactive');
       } catch {

@@ -21,16 +21,17 @@
  * left. Retention by age (`prune`) applies to both.
  *
  * Schema v3 (milestone 2): compound indexes `tab_t` [tabId, t], `origin_t` [origin, t], `type_t`
- * [type, t], a `callId` index for per-call traces, `pt` (filled by the person-decided class), and
+ * [type, t], a `tid` index for per-call traces (see `LogEvent.tid`), `pt` (filled by the person-decided class), and
  * a `scans` store for scan reports (`ScanStore`). IndexedDB builds the new indexes over existing
  * records inside the upgrade; no record is rewritten. Records lacking a key path (a null `tabId`
- * or `origin`, no `callId`) are simply not in that index. `page()` and `trace()` read one index
+ * or `origin`, no `tid`) are simply not in that index. `page()` and `trace()` read one index
  * range each, at most LOG_SCAN_MAX records per call, and treat a filter value of the wrong type as
  * matching nothing (no array, date or number reaches a key range where a string belongs).
  *
  * A failed or blocked open (an upgrade another context blocks, quota) rejects every call; the next
  * open is tried no sooner than OPEN_RETRY_MS later, so a failing upgrade over a large store is not
- * retried on every append. The engine treats each rejection as fail-open (calls go on).
+ * retried on every append. A blocked open that completes later is adopted at once. The engine
+ * treats each rejection as fail-open (calls go on) and counts the row as dropped.
  */
 import { LOG_MAX_EVENTS, LOG_MAX_KEPT_EVENTS } from '../shared/constants';
 import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot } from '../shared/types';
@@ -64,8 +65,15 @@ export function capForLog<T>(v: T): T | TruncatedField {
   return bytes <= LOG_FIELD_MAX_BYTES ? v : { truncated: true, bytes, head: text.slice(0, LOG_FIELD_HEAD_CHARS) };
 }
 
-/** `keep`: trimmed last (see the file header); set by the engine on its never-throttled events. */
-export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: string | null; keep?: true } & (
+/**
+ * `keep`: trimmed last (see the file header); set by the engine on its never-throttled events.
+ * `tid`: the trace id of the call or form submit the row belongs to (schema v3). The engine mints it
+ * when it starts tracking a call (worker-generated, never derived from page data: a page picks its
+ * callIds, so a callId is no trace key) and stamps it on every row logged for that call. Rows from
+ * before v3 have none and are not traceable. A call replayed after a worker restart gets a new tid
+ * (its earlier rows keep the old one).
+ */
+export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: string | null; keep?: true; tid?: string } & (
   | { type: 'registration'; tool: LoggedTool; regId: string; script: string | null; thirdParty: boolean; stripped: string[] }
   | { type: 'unregistration'; name: string; regId: string }
   // script/thirdParty: superset of recorder v1
@@ -344,10 +352,10 @@ class PageWalk {
 }
 
 /** A trace's arguments checked, or null when they can match nothing. */
-function cleanTraceArgs(callId: unknown, tabId: unknown): { callId: string; tabId: number | null } | null {
-  if (typeof callId !== 'string') return null;
+function cleanTraceArgs(tid: unknown, tabId: unknown): { tid: string; tabId: number | null } | null {
+  if (typeof tid !== 'string') return null;
   if (tabId !== null && !isTabId(tabId)) return null;
-  return { callId, tabId };
+  return { tid, tabId };
 }
 
 /** Oldest first: by time, then by seq. */
@@ -365,10 +373,11 @@ export interface LogStore {
    */
   page(q: LogPageQuery): Promise<LogPage>;
   /**
-   * The events logged under `callId` on tab `tabId` (exactly; null matches null), oldest first, at
-   * most TRACE_MAX (the oldest), from at most LOG_SCAN_MAX records of the `callId` index.
+   * The events stamped with trace id `tid` (see `LogEvent.tid`) on tab `tabId` (exactly; null
+   * matches null), oldest first, at most TRACE_MAX (the oldest), from at most LOG_SCAN_MAX records
+   * of the `tid` index.
    */
-  trace(callId: string, tabId: number | null): Promise<LogEvent[]>;
+  trace(tid: string, tabId: number | null): Promise<LogEvent[]>;
 }
 
 const DAY_MS = 86_400_000;
@@ -382,7 +391,7 @@ const KEPT_INDEX = 'kt';
 const TAB_INDEX = 'tab_t';
 const ORIGIN_INDEX = 'origin_t';
 const TYPE_INDEX = 'type_t';
-const CALL_INDEX = 'callId';
+const TRACE_INDEX = 'tid';
 /** The person-decided class (Task 6 fills it; records carry `pt`, like `kt`). Created in v3 so v3 is the last schema change. */
 const PERSON_INDEX = 'pt';
 const SCANS = 'scans';
@@ -429,7 +438,11 @@ function done(tx: IDBTransaction): Promise<void> {
   });
 }
 
-function open(dbName: string): Promise<IDBDatabase> {
+/**
+ * `late`: called with a connection that opened after the open had already rejected as blocked; it
+ * returns whether it adopted the connection (else it is closed).
+ */
+function open(dbName: string, late: (db: IDBDatabase) => boolean = () => false): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(dbName, DB_VERSION);
     req.onupgradeneeded = (ev) => {
@@ -443,7 +456,7 @@ function open(dbName: string): Promise<IDBDatabase> {
         store.createIndex(TAB_INDEX, ['tabId', 't']);
         store.createIndex(ORIGIN_INDEX, ['origin', 't']);
         store.createIndex(TYPE_INDEX, ['type', 't']);
-        store.createIndex(CALL_INDEX, 'callId');
+        store.createIndex(TRACE_INDEX, 'tid');
         store.createIndex(PERSON_INDEX, 'pt');
         d.createObjectStore(SCANS, { keyPath: 'id', autoIncrement: true }).createIndex(SITE_INDEX, ['site', 't']);
       }
@@ -451,13 +464,13 @@ function open(dbName: string): Promise<IDBDatabase> {
     let gaveUp = false;
     req.onsuccess = () => {
       const db = req.result;
-      // Opened after we already rejected as blocked: nobody holds this connection, close it.
-      if (gaveUp) {
-        db.close();
-        return;
-      }
       // Let a newer version (or a delete) proceed; the next call reopens.
       db.onversionchange = () => db.close();
+      // Opened after we already rejected as blocked: adopted by the connection, or closed.
+      if (gaveUp) {
+        if (!late(db)) db.close();
+        return;
+      }
       resolve(db);
     };
     req.onerror = () => reject(req.error);
@@ -480,7 +493,14 @@ function connection(dbName: string): (store: string, mode: IDBTransactionMode) =
   const db = (): Promise<IDBDatabase> => {
     if (!dbPromise) {
       if (Date.now() - failedAt < OPEN_RETRY_MS) return Promise.reject(lastError);
-      const opening = open(dbName);
+      const opening = open(dbName, (d) => {
+        // A blocked open completed: use it now (and forget the failure) unless a newer open is under way.
+        if (dbPromise !== null) return false;
+        dbPromise = Promise.resolve(d);
+        failedAt = -Infinity;
+        lastError = null;
+        return true;
+      });
       dbPromise = opening;
       // A failed open is retried later (unless a newer open already replaced it).
       opening.catch((e: unknown) => {
@@ -627,15 +647,15 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
       await Promise.all([walked, done(t)]);
       return walk.result();
     },
-    async trace(callId, tabId) {
-      const args = cleanTraceArgs(callId, tabId);
+    async trace(tid, tabId) {
+      const args = cleanTraceArgs(tid, tabId);
       if (args === null) return [];
       const out: LogEvent[] = [];
       let read = 0;
       const t = await tx('readonly');
       const walked = walkNewestFirst(
-        t.objectStore(STORE).index(CALL_INDEX),
-        IDBKeyRange.only(args.callId),
+        t.objectStore(STORE).index(TRACE_INDEX),
+        IDBKeyRange.only(args.tid),
         (cursor) => {
           read++;
           const e = cursor.value as Stored;
@@ -759,11 +779,11 @@ export function memoryLogStore(maxEvents = LOG_MAX_EVENTS, maxKept = LOG_MAX_KEP
       const page = walk.result();
       return { ...page, events: structuredClone(page.events) };
     },
-    async trace(callId, tabId) {
-      const args = cleanTraceArgs(callId, tabId);
+    async trace(tid, tabId) {
+      const args = cleanTraceArgs(tid, tabId);
       if (args === null) return [];
-      // The callId index's order: by seq.
-      const indexed = [...unmarked, ...kept].filter((e) => 'callId' in e && e.callId === args.callId).sort((a, b) => a.seq! - b.seq!);
+      // The tid index's order: by seq.
+      const indexed = [...unmarked, ...kept].filter((e) => e.tid === args.tid).sort((a, b) => a.seq! - b.seq!);
       const out = indexed.slice(0, LOG_SCAN_MAX).filter((e) => e.tabId === args.tabId).slice(0, TRACE_MAX);
       return structuredClone(out).sort(oldestFirst);
     },

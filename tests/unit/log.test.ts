@@ -386,7 +386,8 @@ describe.each([1, 2] as const)('idbLogStore upgrade from v%i to v3', (version) =
     expect((await store.page({ tabId: 4, pageSize: 10 })).events).toHaveLength(old.length);
     expect((await store.page({ types: ['verdict'], pageSize: 10 })).events.map((e) => e.t)).toEqual([NOW - 20]);
     expect((await store.page({ outcome: 'block', pageSize: 10 })).events.map((e) => e.t)).toEqual([NOW - 20]);
-    expect((await store.trace('c-1', 4)).map((e) => e.type)).toEqual(['call', 'verdict', ...(version === 2 ? ['approval'] : [])]);
+    // Rows logged before v3 have no trace id: they are not traceable (and nothing is found by callId).
+    expect(await store.trace('c-1', 4)).toEqual([]);
     // old rows lack the new optional fields and come back as they were
     const v = (await store.page({ types: ['verdict'], pageSize: 1 })).events[0]!;
     expect('tool' in v || 'pinned' in v).toBe(false);
@@ -403,6 +404,7 @@ describe.each([1, 2] as const)('idbLogStore upgrade from v%i to v3', (version) =
 describe('idbLogStore upgrade failures', () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it('a failed upgrade rejects (never throws), keeps the old data, and is retried only after OPEN_RETRY_MS', async () => {
@@ -440,18 +442,25 @@ describe('idbLogStore upgrade failures', () => {
     expect(n).toBe(1);
   });
 
-  it('a blocked upgrade rejects, then works once the old connection is gone', async () => {
+  it('a blocked upgrade rejects; when it completes late, its connection is adopted at once', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(NOW);
     const name = `webmcp-firewall-log-test-${++dbCounter}`;
     // Another context holds the v2 database open and does not close on versionchange.
     const holder = await rawOldDatabase(name, 2, [m1Call(NOW - 30, 'http://bank.test', 'c-1')]);
+    const opens = vi.spyOn(indexedDB, 'open');
     const store = idbLogStore(name);
     await expect(store.append(call(NOW))).rejects.toThrow('log database blocked');
     await expect(store.page({ pageSize: 5 })).rejects.toBeDefined();
     holder.close();
-    vi.setSystemTime(NOW + OPEN_RETRY_MS);
-    const p = await store.page({ origin: 'http://bank.test', pageSize: 5 });
+    // The blocked upgrade now runs and succeeds; no time passes (still inside OPEN_RETRY_MS).
+    let p: Awaited<ReturnType<LogStore['page']>> | null = null;
+    for (let i = 0; i < 200 && p === null; i++) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      p = await store.page({ origin: 'http://bank.test', pageSize: 5 }).catch(() => null);
+    }
+    if (p === null) throw new Error('the late connection was not adopted');
+    expect(opens).toHaveBeenCalledTimes(1);
     expect(p.events.map((e) => e.t)).toEqual([NOW - 30]);
     await store.append(call(NOW));
     expect((await store.query({})).map((e) => e.t)).toEqual([NOW, NOW - 30]);
