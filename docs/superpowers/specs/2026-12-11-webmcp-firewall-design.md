@@ -289,7 +289,19 @@ store package passes Chrome's checks.
   e2e table must be driven by an external agent (isolated-world script or CDP), not by LeakyVault's own
   in-page naive agent or `?run=` attacks.
 
-## 13. Left to the builder
+## 13. Spike results (milestone 0, done 2026-12-11)
+
+Evidence: `docs/research/spike-results.md`. Every item in its "Changes the design needs" section is
+adopted and overrides §5, §9 and §12 where they differ. In short: Chrome for Testing 158 /
+Playwright Chromium with `--enable-features=WebMCP` and `launchPersistentContext` + `--load-extension`
+(never the headless shell); the hook wraps `execute` keeping `this` and `(args, client)`; prototype patch
+only (`navigator.modelContext` does not exist in 158); the MAIN↔ISOLATED channel is the detached-node
+`MouseEvent.relatedTarget` handshake with ISOLATED listed first in the manifest, not a MessageChannel;
+reconciliation keys tools by target document and is the control for sandboxed/`srcdoc` frames reached
+through `window[n]`, which cannot be hooked; held approvals re-send after a worker restart; the e2e agent
+uses CDP `WebMCP.invokeTool`. No built-in agent consumes WebMCP yet (G2 for it stays unverified).
+
+## 14. Left to the builder
 
 - Exact keyword lists for "consequential shape" and "URL shape", and normalization for taint matching
   (must be documented in the repo).
