@@ -39,12 +39,6 @@ export const RELAY_FINAL_RETRY_MS = 30_000;
 export const MAX_QUEUED_WHILE_DOWN = 200;
 /** Detail of the `inactive: channel` report the final retry sends when it reconnects. */
 export const RELAY_STOPPED_DETAIL = 'relay-stopped';
-/**
- * At most one fresh-port reconnect for a bfcache restore or a prerender activation per this many ms;
- * a second one inside it only replays on the current port. Defensive: only trusted (browser) events
- * trigger one.
- */
-export const RESTORE_RECONNECT_MS = 1000;
 /** Detail of the `inactive: channel` report kept (and replayed) once the down-queue first dropped a message. */
 export const QUEUE_TRUNCATED_DETAIL = 'queue-truncated';
 
@@ -74,7 +68,6 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   let firstFailureAt = 0;
   let stopped = false;
   let finalRetryUsed = false;
-  let lastRestoreAt = -Infinity;
   /**
    * `unregister`, `cancel` and `side-effect` messages the hook sent while there was no port, in
    * arrival order, sent once after the next replay. Nothing else needs it: registrations, the
@@ -235,16 +228,11 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
    * an onDisconnect here (seen in Chrome for Testing 158, e2e/bfcache.spec.ts), so a post on it
    * would be lost and the hook would fail open unseen; an activated prerender must reach the
    * engine as an active top document. So: a fresh port, then the replay on it. A stopped relay
-   * gets one connect attempt (protection comes back when the person returns). At most one per
-   * RESTORE_RECONNECT_MS; a second one inside it only replays on the current port.
+   * gets one connect attempt (protection comes back when the person returns). Every restore does
+   * this, however soon after the last one: the port it had may be dead (back, forward, back in
+   * quick succession), and only trusted events reach here, so a page cannot trigger it.
    */
   function restore(): void {
-    const now = Date.now();
-    if (now - lastRestoreAt < RESTORE_RECONNECT_MS) {
-      if (port !== null) replay();
-      return;
-    }
-    lastRestoreAt = now;
     const old = port;
     port = null; // a late onDisconnect of the old port is then ignored (`from !== port`)
     try {

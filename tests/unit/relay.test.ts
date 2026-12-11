@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MAX_OUTSTANDING, MAX_QUEUED_WHILE_DOWN, MAX_REPLAY_FAILED, MAX_REPLAY_INACTIVE_PER_REASON, MAX_REPLAY_REGISTRATIONS, QUEUE_TRUNCATED_DETAIL, RELAY_FINAL_RETRY_MS, RELAY_STOPPED_DETAIL, REPLAY_TRUNCATED_DETAIL, RESTORE_RECONNECT_MS, startRelay } from '../../src/relay/isolated';
+import { MAX_OUTSTANDING, MAX_QUEUED_WHILE_DOWN, MAX_REPLAY_FAILED, MAX_REPLAY_INACTIVE_PER_REASON, MAX_REPLAY_REGISTRATIONS, QUEUE_TRUNCATED_DETAIL, RELAY_FINAL_RETRY_MS, RELAY_STOPPED_DETAIL, REPLAY_TRUNCATED_DETAIL, startRelay } from '../../src/relay/isolated';
 import { openHookSide, type Channel } from '../../src/shared/channel';
 import { PORT_NAME } from '../../src/shared/constants';
 import type { HookMessage } from '../../src/shared/protocol';
@@ -271,21 +271,30 @@ describe('relay', () => {
     expect(port().posted).toEqual([{ ...(reg('r-1') as object), replayed: true }]);
   });
 
-  it('at most one restore reconnect per RESTORE_RECONNECT_MS; a second one inside it only replays', () => {
+  it('every trusted restore abandons the port: two restores 500 ms apart, the next call goes out on the newest port only', () => {
+    // Chrome closes a cached page's port without an onDisconnect: a restore must never keep using
+    // the port it had (a quick back, forward, back gives two restores within a second).
     vi.useFakeTimers();
     const { hook, port, rt, trusted } = setup();
     hook.send(reg('r-1'));
+    const first = port();
     trusted('win', 'pageshow', { persisted: true });
-    expect(rt.ports).toHaveLength(2);
-    vi.advanceTimersByTime(RESTORE_RECONNECT_MS - 1);
-    trusted('doc', 'prerenderingchange');
+    const second = port();
+    vi.advanceTimersByTime(500);
     trusted('win', 'pageshow', { persisted: true });
-    expect(rt.ports).toHaveLength(2);
-    const replayed = { ...(reg('r-1') as object), replayed: true };
-    expect(port().posted).toEqual([replayed, replayed, replayed]);
-    vi.advanceTimersByTime(1);
-    trusted('win', 'pageshow', { persisted: true });
+    const third = port();
     expect(rt.ports).toHaveLength(3);
+    expect(new Set([first, second, third]).size).toBe(3);
+    const firstPosted = first.posted.length;
+    const secondPosted = second.posted.length;
+    hook.send(CALL);
+    expect(third.posted).toEqual([{ ...(reg('r-1') as object), replayed: true }, CALL]);
+    expect(first.posted).toHaveLength(firstPosted);
+    expect(second.posted).toHaveLength(secondPosted);
+    // A prerender activation right after abandons the port too.
+    trusted('doc', 'prerenderingchange');
+    expect(rt.ports).toHaveLength(4);
+    expect(third.posted.at(-1)).toEqual(CALL);
   });
 
   it('a restore while the relay is stopped tries one fresh connect: relay-stopped, then the replay', () => {
@@ -306,7 +315,6 @@ describe('relay', () => {
     expect(() => trusted('win', 'pageshow', { persisted: true })).not.toThrow();
     expect(rt.ports).toHaveLength(10);
     rt.failConnect = false;
-    vi.advanceTimersByTime(RESTORE_RECONNECT_MS);
     trusted('win', 'pageshow', { persisted: true });
     expect(rt.ports).toHaveLength(11);
     // The fresh report, then the replay (which holds the report the final retry kept).

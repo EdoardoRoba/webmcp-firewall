@@ -270,10 +270,11 @@ describe('pinHash on a very wide definition', () => {
     for (let i = 0; i < 4 * MAX_CANONICAL_NODES; i++) properties[`p${i}`] = { type: 'string' };
     const def: ToolSnapshot = { name: 'wide', title: '', description: 'Wide tool.', inputSchema: { type: 'object', properties }, annotations: null };
     // More keys than the node budget: the capped for…in stops after MAX_CANONICAL_NODES / 2 keys
-    // (two descriptor reads each: measured 100,004) and no value is read. Listing every key of
-    // the object once is not avoidable for a plain object (V8's for…in materialises the key list:
-    // keysListed is the full 400,000); `Object.keys` over it would also read 400,000 descriptors.
-    const counted = countReads(def, MAX_CANONICAL_NODES + 1000);
+    // (two descriptor reads each, so about MAX_CANONICAL_NODES: measured 100,004) and no value is
+    // read. Bound: twice that. `Object.keys` over the object would read all 4 × MAX_CANONICAL_NODES
+    // descriptors. Listing every key once is not avoidable for a plain object (V8's for…in
+    // materialises the key list): keysListed is the full width.
+    const counted = countReads(def, 2 * MAX_CANONICAL_NODES);
     const a = await pinHash(counted.value, null);
     expect(counted.keysListed()).toBe(4 * MAX_CANONICAL_NODES + 2);
     expect(counted.exceeded()).toBe(false);

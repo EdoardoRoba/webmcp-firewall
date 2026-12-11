@@ -104,6 +104,33 @@ test.describe('back/forward cache', () => {
     test.info().annotations.push({ type: 'bfcache-lifecycle', description: describePorts(await seen(), '/bfcache.html') });
   });
 
+  test('back, forward, back in quick succession: the twice-restored page is still gated', async ({ context, engine, approvals }) => {
+    const page = await context.newPage();
+    await page.goto(fixtureUrl('bfcache.html'));
+    await expect.poll(async () => (await registrationsOf(engine, 'transfer_test')).length).toBe(1);
+    await backFromCache(page, 'bfcache.html');
+    // No waiting between the steps beyond each navigation committing: two restores well within 1 s.
+    await page.goForward({ waitUntil: 'commit' });
+    await page.goBack({ waitUntil: 'commit' });
+    const shows = await until(
+      () => page.evaluate(() => {
+        const w = window as unknown as { pageshows?: boolean[] };
+        return location.pathname === '/bfcache.html' && (w.pageshows?.length ?? 0) >= 3 ? w.pageshows : undefined;
+      }).catch(() => undefined),
+      'a third pageshow on bfcache.html',
+      10_000,
+    );
+    expect(shows).toEqual([false, true, true]);
+    const tabId = await engine.tabId(fixtureUrl('bfcache.html'));
+    const agent = await CdpAgent.attach(page);
+    const result = agent.invoke('transfer_test', { amount: 5, payee: 'p-alice' });
+    await approvals.answer(await approvals.next(), 'deny');
+    blockedOutput(await result);
+    expect(await ran(page)).toEqual([]);
+    const call = await lastCall(engine, 'transfer_test');
+    expect((await engine.log(['verdict'])).find((e) => e.type === 'verdict' && e.callId === call?.callId)).toMatchObject({ tabId, outcome: 'block', decidedBy: 'person' });
+  });
+
   test('a call waiting for its approval when the page was frozen is never a silent allow after the restore', async ({ context, engine, approvals }) => {
     const page = await context.newPage();
     await page.goto(fixtureUrl('bfcache.html?third=1'));
@@ -118,12 +145,19 @@ test.describe('back/forward cache', () => {
       );
     });
     await approvals.next();
+    const askedRows = async (): Promise<number> =>
+      (await engine.log(['approval-requested'])).filter((e) => e.type === 'approval-requested' && e.tool === 'transfer_test').length;
+    const askedBefore = await askedRows();
     await backFromCache(page, 'bfcache.html?third=1');
     const tabId = await engine.tabId(fixtureUrl('bfcache.html'));
     // After the restore: answer (deny) any approval window that opens, until the call settles.
+    let answeredAfter = 0;
     const outcome = await until(
       async () => {
-        for (const w of approvals.open()) await approvals.answer(w, 'deny').catch(() => undefined);
+        for (const w of approvals.open()) {
+          await approvals.answer(w, 'deny').catch(() => undefined);
+          answeredAfter++;
+        }
         return page.evaluate(() => (window as unknown as { pendingResult?: string }).pendingResult);
       },
       'the frozen call to settle',
@@ -132,13 +166,16 @@ test.describe('back/forward cache', () => {
     const status = await engine.status(tabId);
     const inactive = await engine.log(['firewall_inactive']);
     const ranIt = (await ran(page)).includes('transfer_test');
-    test.info().annotations.push({ type: 'bfcache-frozen-call', description: JSON.stringify({ outcome, ranIt, status: status.status, failOpen: status.failOpen, inactive: inactive.map((e) => e.type === 'firewall_inactive' && [e.tabId, e.reason, e.detail]) }) });
+    test.info().annotations.push({ type: 'bfcache-frozen-call', description: JSON.stringify({ outcome, ranIt, askedBefore, askedAfter: await askedRows(), answeredAfter, status: status.status, failOpen: status.failOpen, inactive: inactive.map((e) => e.type === 'firewall_inactive' && [e.tabId, e.reason, e.detail]) }) });
     if (ranIt) {
       // It ran: only acceptable as a visible fail open (grey tab and a log row).
       expect(status.status).toBe('inactive');
       expect(inactive.some((e) => e.tabId === tabId)).toBe(true);
     } else {
-      expect(outcome).toContain('Blocked by WebMCP Firewall');
+      // Otherwise the replayed call was asked again after the restore (seen every run) and denied.
+      expect(outcome).toBe('Blocked by WebMCP Firewall: denied by the person using this browser');
+      expect(await askedRows()).toBeGreaterThan(askedBefore);
+      expect(answeredAfter).toBeGreaterThanOrEqual(1);
     }
   });
 

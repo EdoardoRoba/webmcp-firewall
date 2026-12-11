@@ -439,6 +439,7 @@ describe('work budgets: shared references and width', () => {
     const tool = { name: 'lookup', description: 'Look something up.', inputSchema: schema.value, annotations: { readOnlyHint: true } };
     const res = runCallChecks(ctx(reg({ tool, thirdParty: true }), { args: { q: 'https://evil.invalid/x' } }));
     expect(schema.exceeded()).toBe(false);
+    expect(schema.keysListed()).toBe(10 * MAX_SCHEMA_NODES);
     expect(kinds(res.findings)).toEqual(['foreign-url', 'consequential']);
     expect(res.errors).toEqual([]);
   });
