@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Child form realm patched through the parent</title>
+  </head>
+  <body>
+    <h1>Child form realm patched through the parent</h1>
+    <script>
+      // As child-host.html: the parent reaches the same-origin child's realm through contentWindow
+      // right after append (the getter wrap patches it, form guard included), then the child's own
+      // document loads and runs its own hook, whose form guard also covers its autosubmit form.
+      const f = document.createElement('iframe');
+      f.src = 'child-form-frame.html' + location.search; // ?run=<token> reaches the child's referer
+      document.body.append(f);
+      window.touched = typeof f.contentWindow.ModelContext;
+    </script>
+    <script src="tools.js" data-tools="echo_tool"></script>
+  </body>
+</html>

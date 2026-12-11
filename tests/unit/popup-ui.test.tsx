@@ -1,0 +1,192 @@
+import { render } from 'preact';
+import { act } from 'preact/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { StatusView } from '../../src/engine/engine';
+import { findTabId, Popup } from '../../src/ui/popup/Popup';
+import type { FirewallApi } from '../../src/ui/shared/api';
+
+function view(over: Partial<StatusView> = {}): StatusView {
+  return { status: 'active', tools: 3, allowed: 2, asked: 1, blocked: 4, cancelled: 0, unwrapped: [], killSwitch: false, logDropped: 0, failOpen: null, ...over };
+}
+
+function fakeApi(...given: [StatusView | undefined | Error] | []) {
+  const v = given.length > 0 ? given[0] : view();
+  return {
+    status: vi.fn(() => (v instanceof Error ? Promise.reject(v) : Promise.resolve(v as StatusView))),
+    approvalGet: vi.fn(),
+    approvalAnswer: vi.fn(),
+    killSwitch: vi.fn(() => Promise.resolve()),
+  } satisfies FirewallApi;
+}
+
+let root: HTMLElement;
+const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+const text = () => root.textContent ?? '';
+
+async function flush() {
+  await act(async () => {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  });
+}
+
+async function mount(api: FirewallApi, reload = vi.fn(), tabId: number | null = 42) {
+  await act(async () => {
+    render(<Popup api={api} tabId={tabId} reload={reload} />, root);
+  });
+  await flush();
+  return reload;
+}
+
+beforeEach(() => {
+  root = document.createElement('div');
+  document.body.append(root);
+});
+
+afterEach(() => {
+  render(null, root);
+  root.remove();
+});
+
+describe('Popup', () => {
+  it('shows Active and the counts', async () => {
+    await mount(fakeApi());
+    expect(byId('status')!.textContent).toBe('Active');
+    expect(byId('counts')!.textContent).toBe('3 tools / 2 allowed / 1 asked / 4 blocked');
+  });
+
+  it('shows Inactive: timeout with !', async () => {
+    await mount(fakeApi(view({ status: 'inactive', reason: 'timeout' })));
+    expect(byId('status')!.textContent).toContain('Inactive: timeout');
+    expect(byId('status')!.textContent).toContain('!');
+  });
+
+  it('words approval caps as still blocking', async () => {
+    await mount(fakeApi(view({ status: 'inactive', reason: 'engine-error', detail: 'approvals-capped' })));
+    expect(byId('status')!.textContent).toContain('Too many approval requests on this page; further requests are blocked.');
+    expect(byId('status')!.textContent).not.toContain('Inactive');
+  });
+
+  it('I1: cap first, then a hook-error: the fail-open cause wins', async () => {
+    await mount(fakeApi(view({ status: 'inactive', reason: 'engine-error', detail: 'approvals-capped', failOpen: { reason: 'hook-error', detail: 'register' } })));
+    expect(byId('status')!.textContent).toContain('Inactive: hook-error');
+    expect(byId('status')!.textContent).toContain('!');
+    expect(text()).not.toContain('further requests are blocked');
+    expect(text()).not.toContain('still on');
+  });
+
+  it('I1: hook-error first, then a cap: still the fail-open cause', async () => {
+    await mount(fakeApi(view({ status: 'inactive', reason: 'hook-error', failOpen: { reason: 'hook-error' } })));
+    expect(byId('status')!.textContent).toContain('Inactive: hook-error');
+    expect(text()).not.toContain('further requests are blocked');
+  });
+
+  it('I1: stale-frame first, then stack-tampered: no "reconnects on its own"', async () => {
+    await mount(fakeApi(view({ status: 'inactive', reason: 'engine-error', detail: 'stale-frame', failOpen: { reason: 'stack-tampered', detail: 'register' } })));
+    expect(byId('status')!.textContent).toContain('Inactive: stack-tampered');
+    expect(text()).not.toContain('reconnects on its own');
+  });
+
+  it('round 2: kill switch on and a fail-open cause show both lines', async () => {
+    await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true, failOpen: { reason: 'hook-error' } })));
+    expect(byId('status')!.textContent).toContain('Inactive: hook-error');
+    expect(byId('kill-switch-status')!.textContent).toBe('Kill switch on for this site');
+    expect(byId('kill-switch')!.textContent).toBe('Turn kill switch off');
+  });
+
+  it('I1: stale-frame alone keeps its self-healing wording', async () => {
+    await mount(fakeApi(view({ status: 'inactive', reason: 'engine-error', detail: 'stale-frame' })));
+    expect(text()).toContain('reconnects on its own');
+  });
+
+  it('shows No WebMCP tools on this page when idle', async () => {
+    await mount(fakeApi(view({ status: 'idle', tools: 0 })));
+    expect(byId('status')!.textContent).toBe('No WebMCP tools on this page');
+  });
+
+  it('shows the unwrapped alert with the names, and none for []', async () => {
+    await mount(fakeApi(view({ unwrapped: ['x'] })));
+    expect(byId('unwrapped')!.textContent).toContain('A tool on this page bypassed the firewall. Use the kill switch to stop this site\'s tools.');
+    expect(byId('unwrapped')!.textContent).toContain('x');
+    render(null, root);
+    await mount(fakeApi(view({ unwrapped: [] })));
+    expect(byId('unwrapped')).toBeNull();
+    expect(text()).not.toContain('bypassed the firewall');
+  });
+
+  it('I2: unwrapped names and inactive details show bidi characters as tokens', async () => {
+    const rlo = String.fromCodePoint(0x202e);
+    await mount(fakeApi(view({ unwrapped: [`x${rlo}y`], status: 'inactive', reason: 'hook-error', detail: `form-raced:a${rlo}`, failOpen: { reason: 'hook-error', detail: `form-raced:a${rlo}` } })));
+    expect(text()).not.toContain(rlo);
+    expect(byId('unwrapped')!.textContent).toContain('x⟨U+202E⟩y');
+    expect(text()).toContain('"a⟨U+202E⟩"');
+  });
+
+  it('renders page-provided names as text', async () => {
+    await mount(fakeApi(view({ unwrapped: ['<img src=x onerror=alert(1)>'] })));
+    expect(root.querySelector('img')).toBeNull();
+    expect(text()).toContain('<img src=x onerror=alert(1)>');
+  });
+
+  it('with the kill switch on shows that and the button Turn kill switch off', async () => {
+    await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true })));
+    expect(byId('status')!.textContent).toBe('Kill switch on for this site');
+    expect(byId('kill-switch')!.textContent).toBe('Turn kill switch off');
+  });
+
+  it('kill-switch click with killSwitch false calls killSwitch(tabId, true) then reloads the tab', async () => {
+    const api = fakeApi();
+    const reload = await mount(api);
+    expect(byId('kill-switch')!.textContent).toBe('Kill switch for this site');
+    await act(async () => byId('kill-switch')!.click());
+    await flush();
+    expect(api.killSwitch).toHaveBeenCalledWith(42, true);
+    expect(reload).toHaveBeenCalledWith(42);
+  });
+
+  it('shows cancelled and dropped log entries when there are any', async () => {
+    await mount(fakeApi(view({ cancelled: 2, logDropped: 5 })));
+    expect(byId('counts')!.textContent).toContain('2 cancelled');
+    expect(text()).toContain('Some log entries were dropped (5)');
+    render(null, root);
+    await mount(fakeApi());
+    expect(byId('counts')!.textContent).not.toContain('cancelled');
+    expect(text()).not.toContain('dropped');
+  });
+
+  it('says tamper-evident in the footer and has no dashboard button', async () => {
+    await mount(fakeApi());
+    expect(byId('footer')!.textContent).toContain('tamper-evident');
+    expect(text().toLowerCase()).not.toContain('dashboard');
+  });
+
+  it.each([['undefined', undefined], ['a rejection', new Error('gone')]] as const)('shows not-responding when status gives %s', async (_l, v) => {
+    await mount(fakeApi(v));
+    expect(text()).toContain('The firewall is not responding.');
+  });
+
+  it('does not mutate the status it was given', async () => {
+    const v = view({ unwrapped: ['b', 'a'] });
+    await mount(fakeApi(v));
+    expect(v.unwrapped).toEqual(['b', 'a']);
+  });
+});
+
+describe('findTabId', () => {
+  it('uses ?tab=<id> when present', async () => {
+    const query = vi.fn();
+    expect(await findTabId('?tab=12', query)).toBe(12);
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('else the active tab of the current window', async () => {
+    const query = vi.fn(() => Promise.resolve([{ id: 9 }] as chrome.tabs.Tab[]));
+    expect(await findTabId('', query)).toBe(9);
+    expect(query).toHaveBeenCalledWith({ active: true, currentWindow: true });
+  });
+
+  it('null for a bad id or no tab', async () => {
+    expect(await findTabId('?tab=-1', () => Promise.resolve([]))).toBeNull();
+    expect(await findTabId('?tab=abc', () => Promise.resolve([]))).toBeNull();
+    expect(await findTabId('', () => Promise.reject(new Error('x')))).toBeNull();
+  });
+});

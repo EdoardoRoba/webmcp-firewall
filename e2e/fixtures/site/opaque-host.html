@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Opaque frame</title>
+  </head>
+  <body>
+    <h1>Opaque frame</h1>
+    <!-- sandbox without allow-same-origin: the frame's origin is opaque. The tools feature is delegated (allow), since a
+         cross-origin frame has no WebMCP by default. -->
+    <iframe sandbox="allow-scripts" allow="tools *" src="opaque-frame.html"></iframe>
+  </body>
+</html>

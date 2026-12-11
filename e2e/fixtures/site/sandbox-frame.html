@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>sandbox allow-same-origin frame realm</title>
+  </head>
+  <body>
+    <h1>sandbox allow-same-origin frame realm</h1>
+    <script>
+      // ?via=index reaches the frame's realm through window[n] (no getter the hook can wrap);
+      // ?via=contentWindow through the iframe's contentWindow getter (which the hook wraps).
+      const via = new URLSearchParams(location.search).get('via');
+      const f = document.createElement('iframe');
+      f.setAttribute('sandbox', 'allow-same-origin');
+      document.body.append(f);
+      const w = via === 'contentWindow' ? f.contentWindow : window[window.length - 1];
+      const ac = new AbortController();
+      /** Unregisters the frame realm's tool (native removes it; the page's toolchange follows). */
+      window.removeFrameTool = () => ac.abort();
+      w.ModelContext.prototype.registerTool.call(
+        document.modelContext,
+        {
+          name: 'sandbox_tool',
+          description: 'Registered from a sandbox allow-same-origin frame realm.',
+          inputSchema: { type: 'object', properties: { x: { type: 'string' } } },
+          execute: () => 'sandbox-ran',
+        },
+        { signal: ac.signal },
+      );
+    </script>
+  </body>
+</html>

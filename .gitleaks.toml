@@ -1,0 +1,3 @@
+# Secret scanning for commits (pre-commit hook) and CI. Default rules, no allowlist.
+[extend]
+useDefault = true

@@ -1,0 +1,258 @@
+/**
+ * The approval window: one grey-case call, answered Deny / Allow once / Allow this tool on this site.
+ *
+ * Everything shown (site, tool, script URL, arguments, reasons) may come from the page: rendered as
+ * Preact text nodes only, never as markup, links or attributes. The page cannot answer: Deny has
+ * the initial focus, no allow button is a default, and clicks in the first CLICK_GUARD_MS after the
+ * request is shown, or after the window is focused or becomes visible again, are ignored (a window
+ * that pops up under the cursor). Invisible and bidi characters are shown as ⟨U+XXXX⟩ tokens. If the worker restarts or
+ * stops answering, the page says so; the engine then denies at its timeout.
+ */
+import { useEffect, useRef, useState } from 'preact/hooks';
+import type { ApprovalRequest, Choice } from '../../engine/approvals';
+import type { FirewallApi } from '../shared/api';
+import { lineDiff, type DiffLine } from '../shared/diff';
+import { ARGS_INCOMPLETE, argsText, countdown, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline } from '../shared/text';
+
+/** Clicks this soon after the request is shown are ignored. */
+export const CLICK_GUARD_MS = 500;
+const TICK_MS = 250;
+
+export interface ApprovalProps {
+  id: string;
+  api: FirewallApi;
+  now(): number;
+  /** Closes the window after an answer; defaults to window.close(). */
+  close?: () => void;
+}
+
+/** What the page shows, as plain strings, computed once from the worker's (untrusted-text) request. */
+interface Shown {
+  site: string;
+  tool: string;
+  description: string;
+  ownerScript: string | null;
+  badge: string;
+  /** Who started the call. */
+  caller: string;
+  /** A third-party caller's script origin, or null. */
+  callerOrigin: string | null;
+  args: string;
+  argsIncomplete: boolean;
+  why: string[];
+  diff: DiffLine[] | null;
+  standIn: boolean;
+  /** No session grant possible (stand-in or sandboxed frame): no "Allow this tool on this site". */
+  noGrant: boolean;
+  expiresAt: number;
+}
+
+const str = (x: unknown): string => (typeof x === 'string' ? x : '');
+
+/** Who started the call, in words (final review 3): not the tool's owner, which has its own row. */
+export const CALLER_TEXT: Record<string, string> = {
+  external: 'an outside agent, or page code that hid where it came from',
+  'page-third-party': 'a third-party script on this page',
+  'page-first-party': "a script of this site",
+};
+const callerText = (c: unknown): string => (typeof c === 'string' && Object.hasOwn(CALLER_TEXT, c) ? CALLER_TEXT[c]! : 'unknown');
+
+/** Null if the reply is not a usable request (another worker version, a corrupt reply). Never throws. */
+function shownOf(req: ApprovalRequest): Shown | null {
+  try {
+    if (typeof req !== 'object' || req === null || typeof req.expiresAt !== 'number') return null;
+    const tool = (typeof req.tool === 'object' && req.tool !== null ? req.tool : {}) as Partial<ApprovalRequest['tool']>;
+    const findings = Array.isArray(req.findings) ? req.findings.filter((f) => typeof f === 'object' && f !== null) : [];
+    const ownerScript = typeof req.ownerScript === 'string' ? safeInline(req.ownerScript) : null;
+    const pinFinding = findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party');
+    const pinned = req.pinned;
+    const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? lineDiff(safe(str(pinned.description), DESCRIPTION_CHARS), safe(str(tool.description), DESCRIPTION_CHARS)) : null;
+    const args = argsText(req.args);
+    return {
+      site: safeInline(str(req.site)),
+      tool: safeInline(str(tool.name)),
+      description: safe(str(tool.description), DESCRIPTION_CHARS),
+      ownerScript,
+      badge: ownerScript === null ? 'inline or bundled code' : req.thirdParty === true ? 'third party' : 'first party',
+      caller: callerText(req.caller),
+      callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? safeInline(req.callerOrigin) : null,
+      args: args.text,
+      argsIncomplete: args.incomplete,
+      why: findings.map(findingText),
+      diff,
+      standIn: req.standIn === true,
+      noGrant: req.standIn === true || req.noGrant === true,
+      expiresAt: req.expiresAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+type Phase = { kind: 'loading' } | { kind: 'shown'; shown: Shown } | { kind: 'expired' } | { kind: 'not-responding' } | { kind: 'answered' };
+
+export function Approval({ id, api, now, close = () => window.close() }: ApprovalProps) {
+  const [phase, setPhase] = useState<Phase>({ kind: 'loading' });
+  const [, setTick] = useState(0);
+  const [sent, setSent] = useState(false);
+  const sentRef = useRef(false);
+  const denyRef = useRef<HTMLButtonElement>(null);
+  /** When the click guard was last armed; Infinity (never clickable) until the buttons are shown. */
+  const guardFrom = useRef(Number.POSITIVE_INFINITY);
+
+  useEffect(() => {
+    let live = true;
+    let reply: Promise<ApprovalRequest | null | undefined>;
+    try {
+      reply = Promise.resolve(api.approvalGet(id));
+    } catch (e) {
+      reply = Promise.reject(e);
+    }
+    reply.then(
+      (req) => {
+        if (!live) return;
+        if (req === null) return setPhase({ kind: 'expired' });
+        const shown = req === undefined ? null : shownOf(req);
+        // Armed with the state that renders the buttons, not in an effect after paint.
+        if (shown !== null) guardFrom.current = now();
+        setPhase(shown === null ? { kind: 'not-responding' } : { kind: 'shown', shown });
+      },
+      () => live && setPhase({ kind: 'not-responding' }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [id]);
+
+  const shown = phase.kind === 'shown' ? phase.shown : null;
+  const left = shown === null ? 0 : shown.expiresAt - now();
+  const expired = shown !== null && left <= 0;
+
+  useEffect(() => {
+    if (shown === null || expired) return;
+    const t = setInterval(() => setTick((n) => n + 1), TICK_MS);
+    return () => clearInterval(t);
+  }, [shown, expired]);
+
+  useEffect(() => {
+    if (shown !== null) denyRef.current?.focus();
+  }, [shown]);
+
+  // The guard also restarts whenever the window gains focus or becomes visible again.
+  useEffect(() => {
+    if (shown === null) return;
+    const restart = (): void => {
+      if (document.visibilityState === 'visible') guardFrom.current = now();
+    };
+    window.addEventListener('focus', restart);
+    document.addEventListener('visibilitychange', restart);
+    return () => {
+      window.removeEventListener('focus', restart);
+      document.removeEventListener('visibilitychange', restart);
+    };
+  }, [shown]);
+
+  const answer = (choice: Choice) => (): void => {
+    if (phase.kind !== 'shown' || sentRef.current || now() - guardFrom.current < CLICK_GUARD_MS || phase.shown.expiresAt - now() <= 0) return;
+    sentRef.current = true;
+    setSent(true);
+    let reply: Promise<boolean | undefined>;
+    try {
+      reply = Promise.resolve(api.approvalAnswer(id, choice));
+    } catch (e) {
+      reply = Promise.reject(e);
+    }
+    reply.then(
+      (ok) => {
+        if (ok === true) {
+          setPhase({ kind: 'answered' });
+          try {
+            close();
+          } catch {
+            // the window stays open; the engine closes it too
+          }
+        } else setPhase(ok === false ? { kind: 'expired' } : { kind: 'not-responding' });
+      },
+      () => setPhase({ kind: 'not-responding' }),
+    );
+  };
+
+  if (phase.kind === 'loading') return <main class="approval"><p>Loading…</p></main>;
+  if (phase.kind === 'expired') return <main class="approval"><p class="notice" data-testid="notice">{EXPIRED}</p></main>;
+  if (phase.kind === 'not-responding') return <main class="approval"><p class="notice" data-testid="notice">{NOT_RESPONDING}</p></main>;
+  if (phase.kind === 'answered') return <main class="approval"><p class="notice">Answer sent.</p></main>;
+
+  const s = phase.shown;
+  return (
+    <main class="approval">
+      <h1>A tool call needs your approval</h1>
+      <dl class="facts">
+        <dt>Site</dt>
+        <dd class="value">{s.site}</dd>
+        <dt>Tool</dt>
+        <dd class="value">
+          {s.tool}
+          {s.standIn && <p class="warn">The firewall could not identify this tool.</p>}
+          {!s.standIn && s.noGrant && <p class="warn">This page or frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
+        </dd>
+        <dt>Requested by</dt>
+        <dd class="value" data-testid="caller">
+          {s.caller}
+          {s.callerOrigin !== null && (
+            <>
+              {' '}
+              <code data-testid="caller-origin">{s.callerOrigin}</code>
+            </>
+          )}
+        </dd>
+        <dt>Tool registered by</dt>
+        <dd class="value">
+          {s.ownerScript !== null && <code data-testid="owner-script">{s.ownerScript}</code>}{' '}
+          <span class={s.badge === 'third party' ? 'badge third-party' : 'badge'} data-testid="owner-badge">{s.badge}</span>
+        </dd>
+      </dl>
+      {s.description !== '' && (
+        <>
+          <h2>Description (written by the page)</h2>
+          <div class="value boxed description" data-testid="description">{s.description}</div>
+        </>
+      )}
+      <h2>Arguments (sent by the caller)</h2>
+      {s.argsIncomplete && <p class="warn" data-testid="args-incomplete">{ARGS_INCOMPLETE}</p>}
+      <pre class="value" data-testid="args">{s.args}</pre>
+      <h2>Why</h2>
+      <ul class="value" data-testid="why">
+        {s.why.map((w, i) => (
+          <li key={i}>{w}</li>
+        ))}
+      </ul>
+      {s.diff !== null && (
+        <>
+          <h2>What changed in the description</h2>
+          <pre class="value diff" data-testid="pin-diff">
+            {s.diff.map((l, i) => (
+              <span key={i} class={l.op === '-' ? 'del' : l.op === '+' ? 'add' : 'same'}>{`${l.op} ${l.text}\n`}</span>
+            ))}
+          </pre>
+        </>
+      )}
+      <p class="countdown">
+        Denied automatically in <span data-testid="countdown">{countdown(left)}</span>
+      </p>
+      {expired ? (
+        <p class="notice" data-testid="notice">{EXPIRED}</p>
+      ) : (
+        <div class="buttons">
+          <button type="button" ref={denyRef} data-testid="deny" disabled={sent} onClick={answer('deny')}>Deny</button>
+          <button type="button" data-testid="allow-once" disabled={sent} onClick={answer('allow-once')}>Allow once</button>
+          {!s.noGrant && (
+            <button type="button" data-testid="allow-site" disabled={sent} onClick={answer('allow-site')}>
+              Allow this tool on this site
+              <span class="sub">until you close the browser</span>
+            </button>
+          )}
+        </div>
+      )}
+    </main>
+  );
+}

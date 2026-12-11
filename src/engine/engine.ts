@@ -1,0 +1,1698 @@
+/**
+ * The engine: turns hook messages into verdicts, approvals, log events and the toolbar badge.
+ * Every chrome.* access is injected through EngineDeps, so this file is unit-testable; sw.ts wires it.
+ *
+ * Fail open, visibly (global constraints, Task 13 rulings E1, E9, E11): a store, settings, check or
+ * decision failure never throws out of `onHookMessage`. The decision goes on without the failed
+ * input, the tab turns grey ("!") and `firewall_inactive` is logged (when the log itself works).
+ * Only a failure of the whole decision (or of unreadable settings) allows a call because of the
+ * failure; a failing step never discards the findings of the others, and nothing a page sends can
+ * turn a block the engine worked out into an allow (an exception after an outcome was computed
+ * keeps that outcome; see `onHookMessage`). Every such fail-open greys the tab and logs
+ * `firewall_inactive` and the allow verdict, even when it happens before the message reached its
+ * tab record. Hook data is size-checked before the engine copies it (`ownCopy`): arguments,
+ * schemas or annotations nested deeper than MAX_INPUT_DEPTH or larger than MAX_INPUT_NODES are
+ * replaced by null and flagged unserialisable, so such a call asks and such a tool is
+ * consequential; they are never a way to make the engine fail open.
+ *
+ * Worker lifecycle (E13): all state here is in memory and dies with the service worker. On every
+ * reconnect (and on a bfcache restore) the relay replays, in order, the frame's inactive reports,
+ * a `replay-truncated` report if it lost registrations, its registrations live and failed in
+ * arrival order (`replayed: true`), its last reconcile, then its outstanding calls, form submits
+ * and results. A replayed registration this worker already holds changes nothing; one it does not
+ * is handled as new (logged, pinned if absent). A re-sent call whose decision is still running or
+ * whose approval is still pending re-attaches to it (same document, same callId); one with neither
+ * runs the decision again, which may open a new approval window. A call naming a registration
+ * still unknown is decided on the tab's only registration of that name when the tab's
+ * registrations are complete, else on a stand-in (schema unknown, third party: E6) that can never
+ * create a session grant.
+ * Proven liars and session grants live in `chrome.storage.session`, so they survive restarts. The
+ * hook's own cap (2 min + 5 s) denies a call whose approval was lost. Heartbeats run only while the
+ * port that asked is connected.
+ *
+ * Opaque documents (sandboxed or data: frames) get the origin `opaque:<documentId>`: their own site,
+ * always third party, never matching a real site; nothing is pinned, granted or stored as a liar
+ * for them (their liars are kept in memory, per document).
+ *
+ * All state is bounded (E11): in-flight calls, pending approvals per tab, registrations and
+ * documents per tab, kept outputs (TabState), unwrapped alerts and each tab's log budget are capped,
+ * and everything of a tab is dropped on tab removal or top navigation.
+ *
+ * Audit log (N4): per tab and top navigation, the page, third-party and external budgets, then
+ * compact decisions, then counts (`StatusView.logDropped`); person-involved events, markers and
+ * the first `firewall_inactive` per reason are never throttled, and are marked `keep` so a full
+ * log store drops them last (final review 2). What a page can still make the log lose is listed
+ * with LogCategory in log.ts.
+ *
+ * Stale frames (M9): after an active top document's connect resets the tab, earlier subframe
+ * ports and other top documents' ports are stale. Their messages are not applied: the tab is
+ * greyed and `firewall_inactive` (engine-error, stale-frame) logged once, and the port is closed
+ * (`RECONNECT`), so a live frame's relay reconnects with a fresh epoch and replays.
+ */
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON } from '../shared/constants';
+import { findDirectives } from '../shared/directives';
+import { invisiblePattern } from '../shared/invisible';
+import type { EngineMessage, HookMessage } from '../shared/protocol';
+import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot, Verdict } from '../shared/types';
+import type { ApprovalManager, Choice } from './approvals';
+import { badgeFor, type TabStatus } from './badge';
+import { formRegistration, runCallChecks, runFormChecks } from './checks';
+import { decide, type Decision } from './decide';
+import type { KillSwitch } from './killswitch';
+import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogStore } from './log';
+import { filterOutput } from './output-filter';
+import { pinHash, type PinnedDef, type PinStore } from './pins';
+import { PRESETS, type Preset } from './presets';
+import { siteKey, type Rule } from './rules';
+import type { KeySet, LoadedSettings, PolicySource } from './settings';
+import { isReadOnlyClaim, UNKNOWN_SCHEMA } from './shapes';
+import { isThirdParty } from './site';
+import { memoryTabMemory, type TabMemory } from './tab-memory';
+import { TabState, type Registration } from './tab-state';
+
+export interface EngineDeps {
+  /** Cached by the caller; invalidated by chrome.storage.onChanged. */
+  settings(): Promise<LoadedSettings>;
+  policy: PolicySource;
+  pins: PinStore;
+  log: LogStore;
+  approvals: ApprovalManager;
+  /** Session grants (`Allow this tool on this site`), keyed `${site}|${tool}`. */
+  grants: KeySet;
+  /**
+   * The ONLY liar store: chrome.storage.session under STORAGE_KEYS.lying, keyed `${site}|${tool}`;
+   * survives reloads and tab navigation for the browser session.
+   */
+  liars: KeySet;
+  killSwitch: KillSwitch;
+  /**
+   * What must survive a worker restart per tab (registrations and first inactive reasons already
+   * logged, approval-window times): chrome.storage.session in sw.ts; in memory when not given.
+   */
+  tabMemory?: TabMemory;
+  setBadge(tabId: number | null, b: ReturnType<typeof badgeFor>): void;
+  now(): number;
+  ids(): string;
+}
+
+/** The frame a hook message came from (from the runtime port's sender). */
+export interface Sender {
+  tabId: number;
+  frameId: number;
+  documentId: string;
+  /** The document's origin, or `opaque:<documentId>` for an opaque one. */
+  origin: string;
+  /** The tab record's epoch when this frame's port connected (`Engine.onConnect`); unset in direct use. */
+  epoch?: number;
+  /**
+   * Only for an opaque document whose URL has a host (a page served with CSP `sandbox`): that host.
+   * The kill switch works on hosts, so it still applies to such a page (final review 4).
+   */
+  urlHost?: string;
+}
+
+export interface StatusView {
+  status: TabStatus;
+  reason?: string;
+  /** The first inactive report's detail (cleaned, cut; may come from the page): text only. */
+  detail?: string;
+  /**
+   * The most recent cause that made the tab fail open (calls run unchecked), or null. Not set by
+   * the approval caps (calls still blocked) or the self-healing stale-frame grey; any hook report
+   * counts, whatever its detail. The popup shows this first when set.
+   */
+  failOpen: { reason: InactiveReason; detail?: string } | null;
+  tools: number;
+  allowed: number;
+  asked: number;
+  blocked: number;
+  /** Approvals dropped because the hook stopped waiting (it failed open: the call ran ungated). */
+  cancelled: number;
+  unwrapped: string[];
+  killSwitch: boolean;
+  /** Decisions on this tab not logged in any form (past every log budget). */
+  logDropped: number;
+}
+
+/** Sends to the hook; returns false once its port is gone (heartbeats then stop). */
+export type Reply = (m: EngineMessage) => boolean | void;
+
+/** In-flight calls kept (call → result); the oldest is dropped beyond this. */
+export const MAX_CALLS = 500;
+/** Pending approvals per tab; past it a call that would ask is blocked. */
+export const MAX_PENDING_PER_TAB = 10;
+/** Unwrapped-tool alerts kept per tab; past it one `(more)` entry. */
+export const MAX_UNWRAPPED = 50;
+/** Registrations kept per tab; later ones are not kept (their calls are decided as unknown tools). */
+export const MAX_REGISTRATIONS_PER_TAB = 2000;
+/** Documents whose native list is kept per tab; the oldest is dropped beyond this. */
+export const MAX_DOCS_PER_TAB = 256;
+/** `firewall_inactive` events logged per tab and top document. */
+export const MAX_INACTIVE_LOGS_PER_TAB = 50;
+/** Log events per tab and top document for each of the page, third-party and external budgets. */
+export const LOG_BUDGET_PER_TAB = 2000;
+/** `tool-lied` events per tab and top document; per call at most one per effect and TOOL_LIED_PER_CALL. */
+export const LOG_TOOL_LIED_PER_TAB = 500;
+export const TOOL_LIED_PER_CALL = 20;
+/** `verdict-compact` records per tab and top document (decisions past the external/third-party budget). */
+export const LOG_COMPACT_PER_TAB = 5000;
+/** Compact decision reasons are cut to this length. */
+const COMPACT_REASON_CHARS = 200;
+/** Tabs remembered as removed (a late connect or message must not bring a record back). */
+const MAX_REMOVED_TABS = 256;
+/** `stripped` entries logged per registration (each cleaned and cut). */
+const MAX_STRIPPED_LOGGED = 50;
+/** `firewall_inactive` detail (engine-error) logged once per tab when a stale frame first sends. */
+export const STALE_FRAME_DETAIL = 'stale-frame';
+/** What `onHookMessage` resolves to when the port should be closed (its relay reconnects and replays). */
+export const RECONNECT = 'reconnect';
+/** Names a reconcile list keeps (the hook caps at the same number). */
+const MAX_LIST_NAMES = 500;
+/** Names are compared cut to this length, as the hook cuts them (src/hook/reconcile.ts). */
+const NAME_CHARS = 128;
+/** Page-provided details in the log are cut to this length. */
+const DETAIL_CHARS = 256;
+/** Calls cancelled while their decision was still being computed, remembered at most. */
+const MAX_CANCELLED = 1000;
+/** Inactive reports kept for top documents that are not (yet) the tab's current one. */
+const MAX_STASHED_DOCS = 8;
+
+export const UNKNOWN_TOOL = '(unknown tool)';
+export const LIST_TRUNCATED = '(list truncated)';
+export const MORE_UNWRAPPED = '(more)';
+export const TOO_MANY_PENDING = 'too many approvals are waiting on this tab';
+export const APPROVALS_CANCELLED_REASON = 'approvals on this page were cancelled repeatedly';
+export const APPROVALS_CAPPED_REASON = 'this page asked for approval too many times';
+/** `firewall_inactive` details (engine-error) when a tab's approval caps are reached. */
+export const APPROVALS_CANCELLED_DETAIL = 'approvals-cancelled';
+export const APPROVALS_CAPPED_DETAIL = 'approvals-capped';
+export const APPROVALS_RATE_REASON = 'too many approval requests from this tab; try again in a minute';
+export const APPROVALS_RATE_DETAIL = 'approvals-rate';
+export const DENIED_REASON = 'denied by the person using this browser';
+export const APPROVAL_FAILED_REASON = 'the firewall could not ask for approval';
+export const OPAQUE_PREFIX = 'opaque:';
+/** engine-error details that grey the tab without failing open: calls are still blocked, or the grey heals itself. */
+const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, STALE_FRAME_DETAIL]);
+
+const ARGS_UNREADABLE: Finding = { kind: 'incomplete-input', reason: 'the arguments could not be read, so they were not checked' };
+const FORM_TRUNCATED: Finding = { kind: 'incomplete-input', reason: 'the form was too large to read whole, so part of it was not checked' };
+
+type CallMsg = Extract<HookMessage, { kind: 'call' }>;
+type FormMsg = Extract<HookMessage, { kind: 'form-submit' }>;
+type FinalVerdict = Exclude<Verdict, { outcome: 'ask' }>;
+type LogBody = LogEvent extends infer E ? (E extends LogEvent ? Omit<E, 't' | 'tabId' | 'origin' | 'seq'> : never) : never;
+
+type Budget = 'page' | 'third-party' | 'external' | 'tool-lied';
+const LIMITS: Record<Budget, number> = { page: LOG_BUDGET_PER_TAB, 'third-party': LOG_BUDGET_PER_TAB, external: LOG_BUDGET_PER_TAB, 'tool-lied': LOG_TOOL_LIED_PER_TAB };
+const budgetOf = (caller: CallerKind | undefined): Budget => (caller === 'external' ? 'external' : caller === 'page-third-party' ? 'third-party' : 'page');
+type VerdictBody = Extract<LogBody, { type: 'verdict' }>;
+
+interface TabRecord {
+  state: TabState;
+  topDocumentId: string | null;
+  topOrigin: string | null;
+  /** For an opaque top document: its URL host (Sender.urlHost), for the kill switch; else null. */
+  topHost: string | null;
+  /** The latest evaluation's alert names, cleaned for display; capped at MAX_UNWRAPPED (+ MORE_UNWRAPPED). */
+  unwrapped: string[];
+  /** documentId → guardedFormToolNames of its last reconcile (cut names). */
+  guardedByDoc: Map<string, string[]>;
+  /** Documents whose last reconcile was incomplete or inconsistent. */
+  truncatedDocs: Set<string>;
+  /** Documents that reported `inactive: stack-tampered` (their null scripts are not first party). */
+  tamperedDocs: Set<string>;
+  killSwitch: boolean;
+  inactiveLogs: number;
+  /** Reasons already logged as `firewall_inactive` (the first of each is never throttled). */
+  inactiveLogged: Set<InactiveReason>;
+  registrationsCapped: boolean;
+  /**
+   * Some registrations of this tab are not known (the engine's cap, or the relay's replay lost some):
+   * a call to an unknown regId is never matched to a live registration by name.
+   */
+  registrationsIncomplete: boolean;
+  /** Proven liars of opaque documents, `${documentId}|${tool}`: in memory only (never stored). */
+  opaqueLiars: Set<string>;
+  cancelled: number;
+  logBudget: Record<LogCategory, number>;
+  /** Decisions not logged in any form (counted; StatusView.logDropped). */
+  logDropped: number;
+  /** A stale frame's message was seen (logged and greyed once). */
+  staleSeen: boolean;
+  /** `${frameId}|${documentId}` of frames whose stale port was closed; healed on their next live message. */
+  staleFrames: Set<string>;
+  /** Some inactive report other than stale-frame was made (then the grey is never cleared on heal). */
+  otherInactive: boolean;
+  /** Approval windows opened, and approvals cancelled by the hook, on this tab (fix round 4). */
+  approvalsOpened: number;
+  approvalsCancelled: number;
+  /** The approval-cap inactive report was made. */
+  approvalsCapped: boolean;
+  /** Changes whenever the record is replaced; a subframe port from an older epoch is stale (M9). */
+  epoch: number;
+  /**
+   * Replaced because a new active top document connected (`onConnect`). Only then are older
+   * subframe ports stale: after a reset driven by the top document's first message, a subframe of
+   * the new page may have connected before it.
+   */
+  resetOnConnect: boolean;
+}
+
+interface CallEntry {
+  tabId: number;
+  reg: Registration;
+  caller: CallerKind;
+  site: string;
+  /** Allowed and not yet answered by a result: side effects may be pinned on it. */
+  running: boolean;
+  /** Effects already logged as `tool-lied` for this call (at most TOOL_LIED_PER_CALL). */
+  lied?: Set<string>;
+}
+
+interface Waiting {
+  approvalId: string;
+  final: Promise<FinalVerdict>;
+  /** The hook stopped waiting (`cancel`): the approval was dropped, nothing more is logged. */
+  cancelled: boolean;
+}
+
+/** What `conclude` needs about one call or form submit. */
+interface Pending {
+  kind: 'call' | 'form';
+  key: string;
+  callId: string;
+  tabId: number;
+  rec: TabRecord;
+  origin: string;
+  reg: Registration;
+  site: string;
+  args: unknown;
+  pin: PinnedDef | null;
+  decision: Decision;
+  caller: CallerKind;
+  /** For a third-party page caller: its script's origin, if known (shown in the approval window). */
+  callerOrigin: string | null;
+  /** No session grant may be read or created for this decision (stand-in tool, opaque site). */
+  noGrant: boolean;
+  standIn: boolean;
+}
+
+/** Filled while a call is decided, so the catch-all keeps an outcome already worked out. */
+interface Progress {
+  outcome?: Outcome;
+  reason?: string;
+  decidedBy?: DecidedBy;
+}
+
+const describe = (e: unknown): string => (e instanceof Error ? `${e.name}: ${e.message}` : 'unknown error');
+
+/** Control, zero-width, line-separator, bidi and tag characters (src/shared/invisible.ts). */
+const INVISIBLE = invisiblePattern();
+
+/** Page-provided text for the log: no control or bidi characters, cut to `max` (then `…`). */
+export function cleanText(s: string, max = DETAIL_CHARS): string {
+  const t = s.replace(INVISIBLE, '');
+  return t.length > max ? `${t.slice(0, max)}…` : t;
+}
+
+const cut = (name: string): string => name.slice(0, NAME_CHARS);
+/** Stands for a tool whose definition this worker does not have: schema unknown (consequential, URL-shaped). */
+const unknownTool = (name: string): ToolSnapshot => ({ name, title: '', description: '', inputSchema: UNKNOWN_SCHEMA, annotations: null });
+const KEY_SEP = String.fromCharCode(0);
+const callKey = (documentId: string, callId: string): string => `${documentId}${KEY_SEP}${callId}`;
+
+export const isOpaque = (origin: string): boolean => origin.startsWith(OPAQUE_PREFIX);
+/** The site key rules, pins, grants and liars use; an opaque document is its own site. */
+const siteOf = (origin: string): string => (isOpaque(origin) ? origin : siteKey(origin));
+
+/** A tool definition for the log: names cleaned, large description and schema cut. */
+function loggedTool(t: ToolSnapshot): LoggedTool {
+  return { ...t, name: cleanText(t.name, NAME_CHARS), title: cleanText(t.title, NAME_CHARS), description: capForLog(t.description), inputSchema: capForLog(t.inputSchema) };
+}
+
+/**
+ * The `Sender` for a runtime port, or null if it is not one of this extension's content scripts in
+ * a tab, or lacks a frame or document id. `sender.origin`, when present, wins over the URL's origin
+ * (a sandboxed https frame is opaque though its URL has a host); an opaque origin becomes
+ * `opaque:<documentId>`. Never throws.
+ */
+export function senderFrom(s: chrome.runtime.MessageSender | undefined, extensionId: string): Sender | null {
+  try {
+    if (!s || s.id !== extensionId) return null;
+    const tabId = s.tab?.id;
+    const { frameId, documentId } = s;
+    if (typeof tabId !== 'number' || tabId < 0 || typeof frameId !== 'number' || typeof documentId !== 'string' || documentId === '') return null;
+    const opaque = `${OPAQUE_PREFIX}${documentId}`;
+    let origin: string;
+    if (typeof s.origin === 'string') origin = s.origin === 'null' || s.origin === '' ? opaque : s.origin;
+    else {
+      try {
+        const o = new URL(s.url ?? '').origin;
+        origin = o === 'null' ? opaque : o;
+      } catch {
+        origin = opaque;
+      }
+    }
+    if (origin !== opaque) return { tabId, frameId, documentId, origin };
+    const urlHost = urlHostOf(s.url);
+    return urlHost === null ? { tabId, frameId, documentId, origin } : { tabId, frameId, documentId, origin, urlHost };
+  } catch {
+    return null;
+  }
+}
+
+/** firewall_inactive detail for a message the engine could not copy (too deep, too large or unclonable). */
+export const UNREADABLE_INPUT_DETAIL = 'input too deep, too large or unreadable; dropped';
+/** Verdict reason logged when the engine itself failed before deciding. */
+const FAIL_OPEN_REASON = 'the firewall failed before deciding';
+
+/**
+ * True if `v` is nested at most MAX_INPUT_DEPTH levels (the outermost object is level 1) and has at
+ * most MAX_INPUT_NODES values. Iterative: it cannot overflow the stack, whatever `v` is.
+ */
+export function withinInputLimits(v: unknown): boolean {
+  const stack: [unknown, number][] = [[v, 0]];
+  let nodes = 0;
+  while (stack.length > 0) {
+    const [x, depth] = stack.pop()!;
+    if (++nodes > MAX_INPUT_NODES) return false;
+    if (typeof x !== 'object' || x === null) continue;
+    if (depth >= MAX_INPUT_DEPTH) return false;
+    const values: unknown[] = Array.isArray(x) ? x : Object.values(x);
+    if (nodes + stack.length + values.length > MAX_INPUT_NODES) return false;
+    for (const c of values) stack.push([c, depth + 1]);
+  }
+  return true;
+}
+
+/**
+ * The engine's own copy of a hook message (E2), or null when it must be dropped. Arguments,
+ * schemas or annotations past the input limits, or that cannot be cloned, are replaced by null
+ * with their unserialisable flag, as the hook does (a call then asks, a tool is consequential); a
+ * form submit that cannot be cloned is kept as truncated. Any other message whose payload is past
+ * the limits or cannot be cloned gives null.
+ */
+function ownCopy(m: HookMessage): HookMessage | null {
+  let msg: HookMessage = m;
+  if (m.kind === 'call' && !withinInputLimits(m.args)) msg = { ...m, args: null, argsUnserializable: true };
+  else if (m.kind === 'register') {
+    const schemaOk = withinInputLimits(m.tool.inputSchema);
+    const annotationsOk = withinInputLimits(m.tool.annotations);
+    if (!schemaOk || !annotationsOk) {
+      msg = {
+        ...m,
+        tool: { ...m.tool, inputSchema: schemaOk ? m.tool.inputSchema : null, annotations: annotationsOk ? m.tool.annotations : null },
+        ...(schemaOk ? {} : { schemaUnserializable: true }),
+      };
+    }
+  } else if (m.kind === 'result' && !withinInputLimits(m.output)) return null;
+  try {
+    return structuredClone(msg);
+  } catch {
+    // Degraded copies below carry strings, booleans and string arrays only.
+  }
+  switch (m.kind) {
+    case 'call':
+      return structuredClone({ ...m, args: null, argsUnserializable: true });
+    case 'register':
+      return structuredClone({ ...m, tool: { ...m.tool, inputSchema: null, annotations: null }, schemaUnserializable: true });
+    case 'form-submit':
+      return structuredClone({ ...m, fieldNames: [], truncated: true });
+    default:
+      return null;
+  }
+}
+
+/** JSON text of `v`, or null if it has none or cannot be serialised. Never throws. */
+function jsonText(v: unknown): string | null {
+  try {
+    const s = JSON.stringify(v) as string | undefined;
+    return typeof s === 'string' ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The origin of a caller's script URL, or null (none, unparseable or opaque). */
+function scriptOrigin(script: string | null): string | null {
+  if (script === null) return null;
+  try {
+    const o = new URL(script).origin;
+    return o === 'null' ? null : o;
+  } catch {
+    return null;
+  }
+}
+
+/** The host of an http(s) URL, or null. */
+function urlHostOf(url: string | undefined): string | null {
+  try {
+    const u = new URL(url ?? '');
+    return (u.protocol === 'http:' || u.protocol === 'https:') && u.hostname !== '' ? u.hostname : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The host the tab's kill switch applies to: the top origin's, else (opaque top) its URL host, else `fallback`'s. */
+function killSwitchHost(rec: TabRecord | undefined, fallback: string | null = null): string | null {
+  return hostOf(rec?.topOrigin ?? null) ?? rec?.topHost ?? hostOf(fallback);
+}
+
+function hostOf(origin: string | null): string | null {
+  if (origin === null || isOpaque(origin)) return null;
+  try {
+    const h = new URL(origin).hostname;
+    return h === '' ? null : h;
+  } catch {
+    return null;
+  }
+}
+
+function hasDirective(description: string): boolean {
+  try {
+    return findDirectives(description).length > 0;
+  } catch {
+    return true; // could not check: treat as directive-shaped (ask), never as clean
+  }
+}
+
+let epochs = 0;
+
+function newRecord(topDocumentId: string | null = null): TabRecord {
+  return {
+    state: new TabState(),
+    topDocumentId,
+    topOrigin: null,
+    topHost: null,
+    unwrapped: [],
+    guardedByDoc: new Map(),
+    truncatedDocs: new Set(),
+    tamperedDocs: new Set(),
+    killSwitch: false,
+    inactiveLogs: 0,
+    inactiveLogged: new Set(),
+    registrationsCapped: false,
+    registrationsIncomplete: false,
+    opaqueLiars: new Set(),
+    cancelled: 0,
+    logBudget: { page: 0, 'third-party': 0, external: 0, 'tool-lied': 0, compact: 0 },
+    logDropped: 0,
+    staleSeen: false,
+    staleFrames: new Set(),
+    otherInactive: false,
+    approvalsOpened: 0,
+    approvalsCancelled: 0,
+    approvalsCapped: false,
+    epoch: ++epochs,
+    resetOnConnect: false,
+  };
+}
+
+export class Engine {
+  private readonly deps: EngineDeps;
+  private readonly tabs = new Map<number, TabRecord>();
+  /** `${documentId}\0${callId}` → the call, from `call` until its `result` (or its block). */
+  private readonly calls = new Map<string, CallEntry>();
+  /** Same key → the pending approval of a call or form submit. */
+  private readonly waiting = new Map<string, Waiting>();
+  /** Same key: calls and form submits whose decision is being computed. */
+  private readonly deciding = new Set<string>();
+  /** Same key: cancelled by the hook while the decision was still being computed. */
+  private readonly cancelledEarly = new Set<string>();
+  /** tabId → top documents not (yet) current: their `inactive` reports, applied if they become current. */
+  private readonly stashed = new Map<number, Map<string, { reason: InactiveReason; detail?: string; replayed?: boolean }[]>>();
+  /**
+   * Calls being decided or awaiting a person, by callKey: the ports (raw replies) already attached,
+   * and the sends of re-sent copies that arrived on another port while the decision was running.
+   */
+  private readonly attached = new Map<string, { replies: Set<Reply>; joiners: Reply[] }>();
+  /**
+   * Fix round 5: when each tab's recent approval windows opened (at most
+   * APPROVAL_WINDOWS_PER_TAB_PER_MINUTE kept), and when its rate report was last logged. Kept
+   * outside the TabRecord, so a top navigation does not reset them; cleared on tab removal.
+   */
+  private readonly approvalTimes = new Map<number, number[]>();
+  private readonly approvalRateLogged = new Map<number, number>();
+  /** Recently removed tabs (bounded): a late connect or message must not bring a record back. */
+  private readonly removedTabs = new Set<number>();
+  /** Trust-on-first-use pin writes, one at a time, so the first registration wins. */
+  private pinQueue: Promise<unknown> = Promise.resolve();
+
+  private readonly memory: TabMemory;
+  /** The approval-window times of an earlier worker, merged in before any call is decided. */
+  private readonly restored: Promise<void>;
+
+  constructor(deps: EngineDeps) {
+    this.deps = deps;
+    this.memory = deps.tabMemory ?? memoryTabMemory();
+    this.restored = this.memory
+      .allTimes()
+      .then((all) => {
+        for (const [tabId, times] of all) {
+          if (this.removedTabs.has(tabId)) continue;
+          this.approvalTimes.set(tabId, [...times, ...(this.approvalTimes.get(tabId) ?? [])]);
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  // ---- entry points -------------------------------------------------------------------------
+
+  /**
+   * Never rejects; a reply that throws counts as a closed port. If handling throws before a call's
+   * outcome was computed, the call fails open (allow) and the tab goes inactive; if it throws after,
+   * the outcome is kept (block stays block; an ask that could not be asked is blocked).
+   */
+  async onHookMessage(m: HookMessage, from: Sender, reply: Reply): Promise<void | typeof RECONNECT> {
+    let answered = false;
+    const send: Reply = (msg) => {
+      if (msg.kind === 'verdict') answered = true;
+      try {
+        return reply(msg);
+      } catch {
+        return false;
+      }
+    };
+    const progress: Progress = {};
+    let rec: TabRecord | null = null;
+    try {
+      // Engine-owned snapshot (E2): nothing stored or analysed below is shared with anyone else.
+      // Values past MAX_INPUT_DEPTH / MAX_INPUT_NODES are never cloned or inspected (final review 1).
+      const msg = ownCopy(m);
+      const entered = this.enter(msg ?? m, from);
+      if (entered === 'stale') return RECONNECT;
+      rec = entered;
+      if (rec === null) return;
+      if (msg === null) return this.markInactive(from.tabId, rec, from.origin, 'engine-error', `${m.kind}: ${UNREADABLE_INPUT_DETAIL}`);
+      switch (msg.kind) {
+        case 'register':
+          return await this.onRegister(msg, from, rec);
+        case 'unregister':
+          return this.onUnregister(msg.regId, from, rec);
+        case 'call':
+          return await this.onCall(msg, from, rec, send, progress, reply);
+        case 'result':
+          return await this.onResult(msg, from, rec, send);
+        case 'cancel':
+          return this.onCancel(msg.callId, from, rec);
+        case 'side-effect':
+          return await this.onSideEffect(msg, from, rec);
+        case 'form-submit':
+          return await this.onFormSubmit(msg, from, rec, send, progress, reply);
+        case 'reconcile':
+          return this.onReconcile(msg, from, rec);
+        case 'inactive':
+          return this.onInactive(from, rec, msg.reason, msg.detail, msg.replayed === true);
+      }
+    } catch (e) {
+      try {
+        // Final review 1: every fail-open is visible, even one before the tab record was entered.
+        rec ??= this.recordOf(from.tabId);
+        if (rec) this.markInactive(from.tabId, rec, from.origin, 'engine-error', `${m.kind}: ${describe(e)}`);
+        if ((m.kind === 'call' || m.kind === 'form-submit') && !answered) {
+          let verdict: FinalVerdict;
+          if (progress.outcome === undefined) {
+            verdict = { outcome: 'allow', decidedBy: 'fail-open' };
+            if (rec) this.logFailOpen(m, from, rec);
+          }
+          else if (progress.outcome === 'allow') verdict = { outcome: 'allow', decidedBy: progress.decidedBy ?? 'fail-open' };
+          else if (progress.outcome === 'block') verdict = { outcome: 'block', reason: progress.reason ?? APPROVAL_FAILED_REASON, decidedBy: progress.decidedBy ?? 'preset' };
+          else verdict = { outcome: 'block', reason: APPROVAL_FAILED_REASON, decidedBy: progress.decidedBy ?? 'preset' };
+          send({ kind: 'verdict', callId: m.callId, verdict });
+          const key = callKey(from.documentId, m.callId);
+          for (const j of this.detach(key)) j({ kind: 'verdict', callId: m.callId, verdict });
+          this.deciding.delete(key);
+        }
+      } catch {
+        // nothing more to do
+      }
+    }
+  }
+
+  /** The tab's record, created if absent; null for a removed tab. */
+  private recordOf(tabId: number): TabRecord | null {
+    if (this.removedTabs.has(tabId)) return null;
+    let rec = this.tabs.get(tabId);
+    if (!rec) {
+      rec = newRecord();
+      this.tabs.set(tabId, rec);
+    }
+    return rec;
+  }
+
+  /** The verdict row of a call or form submit the catch-all let through (fail-open). Never throws. */
+  private logFailOpen(m: CallMsg | FormMsg, from: Sender, rec: TabRecord): void {
+    try {
+      rec.state.counts.allowed++;
+      let caller: CallerKind;
+      if (m.kind === 'form-submit') caller = m.agentInvoked ? 'external' : 'page-first-party';
+      else {
+        try {
+          caller = this.callerOf(m, from, rec);
+        } catch {
+          caller = m.caller === 'external' ? 'external' : 'page-third-party';
+        }
+      }
+      const tool = m.kind === 'call' ? m.name : m.toolName;
+      this.logDecision(from.tabId, rec, from.origin, { type: 'verdict', callId: m.callId, outcome: 'allow', findings: [], decidedBy: 'fail-open', reason: FAIL_OPEN_REASON }, tool, caller);
+      this.badge(from.tabId);
+    } catch {
+      // nothing more to do
+    }
+  }
+
+  async status(tabId: number): Promise<StatusView> {
+    const before = this.tabs.get(tabId);
+    const host = killSwitchHost(before);
+    if (before && host !== null) {
+      try {
+        const on = await this.deps.killSwitch.isOn(host);
+        if (this.tabs.get(tabId) === before && before.killSwitch !== on) {
+          before.killSwitch = on;
+          this.badge(tabId);
+        }
+      } catch {
+        // keep the last known state
+      }
+    }
+    const rec = this.tabs.get(tabId);
+    const pending = this.pendingFor(tabId);
+    const status = this.statusOf(rec, pending);
+    const view: StatusView = {
+      status,
+      tools: rec ? [...rec.state.registrations.values()].filter((r) => r.ok).length : 0,
+      allowed: rec?.state.counts.allowed ?? 0,
+      asked: rec?.state.counts.asked ?? 0,
+      blocked: rec?.state.counts.blocked ?? 0,
+      cancelled: rec?.cancelled ?? 0,
+      unwrapped: rec ? [...rec.unwrapped] : [],
+      killSwitch: rec?.killSwitch ?? false,
+      logDropped: rec?.logDropped ?? 0,
+      failOpen: rec?.state.failOpen ? { ...rec.state.failOpen } : null,
+    };
+    if (status === 'inactive' && rec?.state.inactive) {
+      view.reason = rec.state.inactive.reason;
+      if (rec.state.inactive.detail !== undefined) view.detail = rec.state.inactive.detail;
+    }
+    return view;
+  }
+
+  /** Turns the kill switch for the tab's top host on or off (`origin` when the tab sent nothing yet). Never rejects. */
+  async setKillSwitch(tabId: number, on: boolean, origin?: string): Promise<void> {
+    const rec = this.tabs.get(tabId);
+    const host = killSwitchHost(rec, origin ?? null);
+    if (host === null) return;
+    try {
+      await this.deps.killSwitch.set(host, on);
+    } catch {
+      return;
+    }
+    const now = this.tabs.get(tabId);
+    if (now) {
+      now.killSwitch = on;
+      this.log(tabId, now, now.topOrigin, { type: 'kill-switch', site: host, on }, 'always');
+    }
+    this.badge(tabId);
+  }
+
+  /**
+   * A frame's port connected; returns the epoch to keep in its `Sender`. An active top-frame
+   * document that is not the tab's current one is a top navigation (its relay connects at
+   * document_start, before any of its subframes exist), so subframe ports opened before it are
+   * stale from then on (M9). Never throws.
+   */
+  onConnect(from: Sender, lifecycle?: string): number | undefined {
+    try {
+      if (this.removedTabs.has(from.tabId)) return undefined;
+      let rec = this.tabs.get(from.tabId);
+      if (from.frameId === 0 && lifecycle === 'active' && rec && rec.topDocumentId !== null && rec.topDocumentId !== from.documentId) {
+        this.onTopNavigation(from.tabId, from.documentId);
+        rec = this.tabs.get(from.tabId);
+        if (rec) rec.resetOnConnect = true;
+      }
+      if (!rec) {
+        rec = newRecord();
+        this.tabs.set(from.tabId, rec);
+      }
+      // An active top document's connect makes it the tab's top (before it sends anything).
+      if (from.frameId === 0 && lifecycle === 'active' && rec.topDocumentId === null) rec.topDocumentId = from.documentId;
+      return rec.epoch;
+    } catch {
+      // Never make a frame stale because of an engine fault: the current epoch, or no check at all.
+      try {
+        return this.tabs.get(from.tabId)?.epoch;
+      } catch {
+        return undefined;
+      }
+    }
+  }
+
+  /** ApprovalDeps.onPendingCount: the tab's badge follows its pending count. */
+  onPendingCount(tabId: number, n: number): void {
+    if (!this.tabs.has(tabId)) return;
+    this.setBadge(tabId, badgeFor(this.statusOf(this.tabs.get(tabId), n), n));
+  }
+
+  onTabRemoved(tabId: number): void {
+    this.removedTabs.delete(tabId);
+    this.removedTabs.add(tabId);
+    if (this.removedTabs.size > MAX_REMOVED_TABS) {
+      const oldest = this.removedTabs.values().next();
+      if (!oldest.done) this.removedTabs.delete(oldest.value);
+    }
+    this.tabs.delete(tabId);
+    this.approvalTimes.delete(tabId);
+    void this.memory.dropTab(tabId);
+    this.approvalRateLogged.delete(tabId);
+    this.stashed.delete(tabId);
+    this.forgetCalls(tabId);
+    this.cancelApprovals(tabId);
+  }
+
+  /** The tab's top document changed: its state and inactive flag reset; proven liars stay (session store). */
+  onTopNavigation(tabId: number, documentId: string): void {
+    this.cancelApprovals(tabId);
+    this.forgetCalls(tabId);
+    this.tabs.set(tabId, newRecord(documentId));
+    this.badge(tabId);
+  }
+
+  /** For tests and diagnostics: the tab's model. */
+  tabState(tabId: number): TabState | undefined {
+    return this.tabs.get(tabId)?.state;
+  }
+
+  /** For tests and diagnostics: calls between `call` and `result`. */
+  inFlightCalls(): number {
+    return this.calls.size;
+  }
+
+  // ---- tabs and navigation ------------------------------------------------------------------
+
+  /**
+   * The sender's tab record, or null when the message is ignored. From a top-frame document that
+   * is not the tab's current one, only `register` and `reconcile` (replayed or not) count as a top
+   * navigation, and so does the relay's own `inactive: channel` (a document without a hook sends
+   * nothing else). Its other `inactive` reports are kept and applied if that document becomes
+   * current (a stack-tampered report precedes the registration it concerns); anything else from it
+   * (a late result, cancel, side effect, call) is ignored.
+   */
+  private enter(m: HookMessage, from: Sender): TabRecord | 'stale' | null {
+    if (this.removedTabs.has(from.tabId)) return null;
+    let rec = this.tabs.get(from.tabId);
+    if (!rec) {
+      rec = newRecord();
+      this.tabs.set(from.tabId, rec);
+    }
+    if (this.isStale(from, rec)) {
+      // M9: never silent. The subframe's port is closed so its relay reconnects (a new epoch) and
+      // replays: a live frame of the current page heals; a frame of a page that is gone stays gone.
+      if (!rec.staleSeen) {
+        rec.staleSeen = true;
+        this.markInactive(from.tabId, rec, from.origin, 'engine-error', STALE_FRAME_DETAIL);
+      }
+      if (rec.staleFrames.size < MAX_DOCS_PER_TAB) rec.staleFrames.add(`${from.frameId}|${from.documentId}`);
+      return 'stale';
+    }
+    if (rec.staleFrames.delete(`${from.frameId}|${from.documentId}`)) this.healStale(from.tabId, rec);
+    if (from.frameId !== 0) return rec;
+    if (rec.topDocumentId !== null && rec.topDocumentId !== from.documentId) {
+      const navigates = m.kind === 'register' || m.kind === 'reconcile' || (m.kind === 'inactive' && m.reason === 'channel');
+      if (!navigates) {
+        if (m.kind === 'inactive') this.stash(from, m.reason, m.detail, m.replayed === true);
+        return null;
+      }
+      this.onTopNavigation(from.tabId, from.documentId);
+      rec = this.tabs.get(from.tabId)!;
+    }
+    const first = rec.topDocumentId === null || rec.topOrigin !== from.origin;
+    rec.topDocumentId = from.documentId;
+    if (first) {
+      rec.topOrigin = from.origin;
+      rec.topHost = from.urlHost ?? null;
+      this.applyStashed(from, rec);
+      void this.refreshKillSwitch(from.tabId, rec);
+    }
+    return rec;
+  }
+
+  /** The tab's approval-window times within the last APPROVAL_RATE_WINDOW_MS (older ones dropped). */
+  private recentApprovals(tabId: number): number[] {
+    const now = this.deps.now();
+    const times = (this.approvalTimes.get(tabId) ?? []).filter((t) => now - t < APPROVAL_RATE_WINDOW_MS);
+    if (times.length > 0) this.approvalTimes.set(tabId, times);
+    else this.approvalTimes.delete(tabId);
+    return times;
+  }
+
+  /**
+   * Fix round 4: once every frame whose stale port was closed has come back live, the stale-frame
+   * grey is cleared, unless anything else made the tab inactive.
+   */
+  private healStale(tabId: number, rec: TabRecord): void {
+    if (rec.staleFrames.size > 0 || rec.otherInactive) return;
+    if (rec.state.inactive?.reason === 'engine-error' && rec.state.inactive.detail === STALE_FRAME_DETAIL) {
+      rec.state.inactive = null;
+      rec.staleSeen = false; // a further stale frame greys and logs again
+      this.badge(tabId);
+    }
+  }
+
+  /**
+   * After a reset by an active top document's connect (so this browser reports lifecycles): a
+   * subframe port opened before it, or any top-frame port of another document (the old top must
+   * not navigate the tab back; a real new top resets on connect first).
+   */
+  private isStale(from: Sender, rec: TabRecord): boolean {
+    if (!rec.resetOnConnect) return false;
+    if (from.frameId !== 0) return from.epoch !== undefined && from.epoch < rec.epoch;
+    return rec.topDocumentId !== null && from.documentId !== rec.topDocumentId;
+  }
+
+  private stash(from: Sender, reason: InactiveReason, detail: string | undefined, replayed: boolean): void {
+    let docs = this.stashed.get(from.tabId);
+    if (!docs) {
+      docs = new Map();
+      this.stashed.set(from.tabId, docs);
+    }
+    let list = docs.get(from.documentId);
+    if (!list) {
+      if (docs.size >= MAX_STASHED_DOCS) {
+        const oldest = docs.keys().next();
+        if (!oldest.done) docs.delete(oldest.value);
+      }
+      list = [];
+      docs.set(from.documentId, list);
+    }
+    if (list.length < 4) list.push({ reason, ...(detail === undefined ? {} : { detail }), ...(replayed ? { replayed } : {}) });
+  }
+
+  private applyStashed(from: Sender, rec: TabRecord): void {
+    const docs = this.stashed.get(from.tabId);
+    const list = docs?.get(from.documentId);
+    if (!docs || !list) return;
+    docs.delete(from.documentId);
+    for (const r of list) this.onInactive(from, rec, r.reason, r.detail, r.replayed === true);
+  }
+
+  /**
+   * N2: the relay replays a frame's inactive reports first, so a restarted worker greys the tab and
+   * knows a stack-tampered document before its registrations. A replayed report is logged only if
+   * its reason was not logged yet on this tab.
+   */
+  private onInactive(from: Sender, rec: TabRecord, reason: InactiveReason, detail: string | undefined, replayed: boolean): void {
+    if (reason === 'stack-tampered' && rec.tamperedDocs.size < MAX_DOCS_PER_TAB) rec.tamperedDocs.add(from.documentId);
+    if (detail === REPLAY_TRUNCATED_DETAIL) rec.registrationsIncomplete = true;
+    rec.otherInactive = true; // a hook report is never the healable stale-frame grey, whatever its detail
+    if (!replayed) return this.markInactive(from.tabId, rec, from.origin, reason, detail, true, true);
+    // A replayed report greys at once; it is logged only if no worker logged this reason yet.
+    this.markInactive(from.tabId, rec, from.origin, reason, detail, false, true);
+    if (rec.inactiveLogged.has(reason)) return;
+    rec.inactiveLogged.add(reason);
+    void this.memory.claim(from.tabId, rec.topDocumentId, `inactive|${reason}`).then((c) => {
+      if (c !== 'new' || this.tabs.get(from.tabId) !== rec) return;
+      const d = detail === undefined ? undefined : cleanText(detail);
+      this.log(from.tabId, rec, from.origin, d === undefined ? { type: 'firewall_inactive', reason } : { type: 'firewall_inactive', reason, detail: d }, 'always');
+    });
+  }
+
+  private async refreshKillSwitch(tabId: number, rec: TabRecord): Promise<void> {
+    const host = killSwitchHost(rec);
+    if (host === null) return;
+    try {
+      const on = await this.deps.killSwitch.isOn(host);
+      if (this.tabs.get(tabId) !== rec || rec.killSwitch === on) return;
+      rec.killSwitch = on;
+      this.badge(tabId);
+    } catch {
+      // unknown: leave it off
+    }
+  }
+
+  private forgetCalls(tabId: number): void {
+    for (const [key, c] of this.calls) if (c.tabId === tabId) this.calls.delete(key);
+  }
+
+  /** Its approvals resolve 'timeout' (deny); their `waiting` entries go when they settle. */
+  private cancelApprovals(tabId: number): void {
+    try {
+      this.deps.approvals.cancelTab(tabId);
+    } catch {
+      // nothing pending
+    }
+  }
+
+  // ---- registrations ------------------------------------------------------------------------
+
+  /** E4: another extension's script, a null script from a stack-tampered document, or any script of an opaque document is third party. */
+  private thirdPartyOf(script: string | null, foreignExtension: boolean | undefined, from: Sender, rec: TabRecord): boolean {
+    if (foreignExtension === true || isOpaque(from.origin)) return true;
+    if (script === null) return rec.tamperedDocs.has(from.documentId);
+    return isThirdParty(script, from.origin);
+  }
+
+  private async onRegister(m: Extract<HookMessage, { kind: 'register' }>, from: Sender, rec: TabRecord): Promise<void> {
+    const regs = rec.state.registrations;
+    // A replay of a registration this worker already holds changes nothing.
+    if (m.replayed === true && regs.has(m.regId)) return;
+    const thirdParty = this.thirdPartyOf(m.script, m.scriptForeignExtension, from, rec);
+    // E5: a schema that could not be copied is analysed as unknown (consequential, URL-shaped).
+    const tool: ToolSnapshot = m.schemaUnserializable === true ? { ...m.tool, inputSchema: UNKNOWN_SCHEMA } : m.tool;
+    const reg: Registration = {
+      regId: m.regId,
+      tool,
+      documentOrigin: from.origin,
+      documentId: from.documentId,
+      frameId: from.frameId,
+      script: m.script,
+      thirdParty,
+      ok: m.ok,
+      at: this.deps.now(),
+      // E3: from the original description; the hook's `stripped` list is not trusted for this.
+      directive: hasDirective(m.tool.description),
+    };
+    if (regs.has(reg.regId) || regs.size < MAX_REGISTRATIONS_PER_TAB) rec.state.addRegistration(reg);
+    else {
+      rec.registrationsIncomplete = true;
+      if (!rec.registrationsCapped) {
+        rec.registrationsCapped = true;
+        this.markInactive(from.tabId, rec, from.origin, 'engine-error', `more than ${MAX_REGISTRATIONS_PER_TAB} registrations on this tab`);
+      }
+    }
+    this.evaluateUnwrapped(from.tabId, rec);
+    this.badge(from.tabId);
+    // One log row and one pin attempt per (document, regId) across worker restarts. A replay is
+    // logged only if no earlier worker logged it (M2: its live delivery was lost); when the store
+    // cannot tell, it is not logged again (the registration above is in place and checked anyway).
+    const key = `reg|${from.documentId}|${m.regId}`;
+    if (m.replayed === true) {
+      if ((await this.memory.claim(from.tabId, rec.topDocumentId, key)) !== 'new') return;
+      if (this.tabs.get(from.tabId) !== rec) return;
+    } else void this.memory.claim(from.tabId, rec.topDocumentId, key);
+    if (!m.ok) {
+      this.log(from.tabId, rec, from.origin, {
+        type: 'registration-error',
+        name: cleanText(m.tool.name, NAME_CHARS),
+        error: cleanText(m.error ?? 'unknown error'),
+        handling: 'thrown',
+        script: m.script,
+        thirdParty,
+      });
+      return;
+    }
+    const stripped = m.stripped.slice(0, MAX_STRIPPED_LOGGED).map((x) => cleanText(x));
+    this.log(from.tabId, rec, from.origin, { type: 'registration', tool: loggedTool(tool), regId: m.regId, script: m.script, thirdParty, stripped });
+    // Only a definition the engine could see whole is a trustworthy first sighting.
+    if (m.schemaUnserializable !== true && !isOpaque(from.origin)) await this.pinFirst(reg, from, rec);
+  }
+
+  /** Trust on first use per (site, name). A failed pin read never counts as "first use". */
+  private pinFirst(reg: Registration, from: Sender, rec: TabRecord): Promise<void> {
+    const site = siteOf(from.origin);
+    const run = async (): Promise<void> => {
+      let existing: PinnedDef | null;
+      try {
+        existing = await this.deps.pins.get(site, reg.tool.name);
+      } catch (e) {
+        this.markInactive(from.tabId, rec, from.origin, 'engine-error', `pin store: ${describe(e)}`);
+        return;
+      }
+      if (existing !== null) return;
+      try {
+        const hash = await pinHash(reg.tool, reg.script);
+        await this.deps.pins.put(site, reg.tool.name, { hash, tool: reg.tool, ownerOrigin: reg.script, pinnedAt: this.deps.now() });
+      } catch (e) {
+        this.markInactive(from.tabId, rec, from.origin, 'engine-error', `pin store: ${describe(e)}`);
+      }
+    };
+    const next = this.pinQueue.then(run);
+    this.pinQueue = next.catch(() => undefined);
+    return next;
+  }
+
+  private onUnregister(regId: string, from: Sender, rec: TabRecord): void {
+    const r = rec.state.registrations.get(regId);
+    rec.state.removeRegistration(regId);
+    if (r) this.log(from.tabId, rec, from.origin, { type: 'unregistration', name: cleanText(r.tool.name, NAME_CHARS), regId });
+    this.evaluateUnwrapped(from.tabId, rec);
+    this.badge(from.tabId);
+  }
+
+  // ---- calls --------------------------------------------------------------------------------
+
+  /**
+   * E6: the called registration; else, when the tab's registrations are complete (no cap hit, no
+   * replay lost, no truncated list) and exactly one registration of the tab has the call's name, that
+   * one if it is live and of the same document (N3: a dropped squatter's regId must not borrow the
+   * site's own tool); else a stand-in (the call's name, schema unknown, third party). A stand-in is
+   * known by the `standIn` flag carried with the decision, never by its name, so a page tool of any
+   * name cannot pass as one.
+   */
+  private registrationFor(m: CallMsg, from: Sender, rec: TabRecord): { reg: Registration; standIn: boolean } {
+    const r = rec.state.registrations.get(m.regId);
+    if (r) return { reg: r, standIn: false };
+    const name = cut(m.name);
+    if (!rec.registrationsIncomplete && rec.truncatedDocs.size === 0) {
+      let only: Registration | null = null;
+      let n = 0;
+      for (const o of rec.state.registrations.values()) {
+        if (cut(o.tool.name) !== name) continue;
+        n++;
+        only = o;
+      }
+      if (n === 1 && only !== null && only.ok && only.documentId === from.documentId) return { reg: only, standIn: false };
+    }
+    const reg: Registration = {
+      regId: m.regId,
+      tool: unknownTool(name),
+      documentOrigin: from.origin,
+      documentId: from.documentId,
+      frameId: from.frameId,
+      script: null,
+      thirdParty: true,
+      ok: true,
+      at: this.deps.now(),
+      directive: false,
+    };
+    return { reg, standIn: true };
+  }
+
+  private callerOf(m: CallMsg, from: Sender, rec: TabRecord): CallerKind {
+    if (m.caller === 'external') return 'external';
+    if (isOpaque(from.origin)) return 'page-third-party';
+    const s = m.callerScript;
+    if (s === null) return rec.tamperedDocs.has(from.documentId) ? 'page-third-party' : 'page-first-party';
+    if (s.startsWith('chrome-extension:')) return 'page-third-party';
+    return isThirdParty(s, from.origin) ? 'page-third-party' : 'page-first-party';
+  }
+
+  private async onCall(m: CallMsg, from: Sender, rec: TabRecord, send: Reply, progress: Progress, raw: Reply): Promise<void> {
+    const key = callKey(from.documentId, m.callId);
+    if (this.reattach(key, m.callId, send, raw)) return;
+    this.startDeciding(key, raw);
+    const { reg, standIn } = this.registrationFor(m, from, rec);
+    const caller = this.callerOf(m, from, rec);
+    const site = siteOf(reg.documentOrigin);
+    const noGrant = standIn || isOpaque(reg.documentOrigin);
+    this.track(key, { tabId: from.tabId, reg, caller, site, running: false });
+    this.log(
+      from.tabId,
+      rec,
+      from.origin,
+      { type: 'call', callId: m.callId, tool: cleanText(reg.tool.name, NAME_CHARS), args: capForLog(m.args), caller, definition: standIn ? null : loggedTool(reg.tool) },
+      budgetOf(caller),
+    );
+    if (standIn) this.markInactive(from.tabId, rec, from.origin, 'engine-error', 'unknown-registration');
+
+    await this.restored;
+    const settings = await this.loadSettings();
+    if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller);
+    const preset = PRESETS[settings.settings.preset];
+    const grantKey = `${site}|${reg.tool.name}`;
+    const fail = (what: string) => (e: unknown) => this.markInactive(from.tabId, rec, from.origin, 'engine-error', `${what}: ${describe(e)}`);
+    const [pin, liar, granted, managed] = await Promise.all([
+      standIn || isOpaque(reg.documentOrigin) ? Promise.resolve(null) : this.deps.pins.get(site, reg.tool.name).catch((e) => (fail('pin store')(e), null)),
+      isOpaque(reg.documentOrigin)
+        ? Promise.resolve(rec.opaqueLiars.has(`${reg.documentId}|${reg.tool.name}`))
+        : this.deps.liars.has(grantKey).catch((e) => (fail('liar store')(e), false)),
+      noGrant ? Promise.resolve(false) : this.deps.grants.has(grantKey).catch((e) => (fail('grant store')(e), false)),
+      this.managedRules(from, rec),
+    ]);
+    // A hash that cannot be computed means no pin finding (fail open), never a false change.
+    const currentHash = pin === null ? '' : await pinHash(reg.tool, reg.script).catch((e) => (fail('pin hash')(e), pin.hash));
+
+    const { findings, errors } = runCallChecks({ reg, args: m.args, caller, tab: rec.state, pin, currentHash, site, liar });
+    if (m.argsUnserializable === true) findings.push(ARGS_UNREADABLE);
+    const decision = this.decideOn(findings, errors, preset, reg, site, m.args, caller, managed, settings.settings.userRules.rules, granted, grantKey, from, rec);
+    Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
+    const callerOrigin = caller === 'page-third-party' ? scriptOrigin(m.callerScript) : null;
+    await this.conclude({ kind: 'call', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args: m.args, pin, decision, caller, callerOrigin, noGrant, standIn }, send);
+  }
+
+  private async onFormSubmit(m: FormMsg, from: Sender, rec: TabRecord, send: Reply, progress: Progress, raw: Reply): Promise<void> {
+    const key = callKey(from.documentId, m.callId);
+    if (this.reattach(key, m.callId, send, raw)) return;
+    this.startDeciding(key, raw);
+    const reg = formRegistration(m, from, this.deps.now());
+    if (isOpaque(from.origin)) reg.thirdParty = true;
+    const caller: CallerKind = m.agentInvoked ? 'external' : isOpaque(from.origin) ? 'page-third-party' : 'page-first-party';
+    const site = siteOf(from.origin);
+    const noGrant = isOpaque(from.origin);
+    this.log(from.tabId, rec, from.origin, { type: 'form-submit', toolName: cleanText(m.toolName, NAME_CHARS), agentInvoked: m.agentInvoked }, budgetOf(caller));
+
+    await this.restored;
+    const settings = await this.loadSettings();
+    if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller);
+    const preset = PRESETS[settings.settings.preset];
+    const grantKey = `${site}|${reg.tool.name}`;
+    const [granted, managed] = await Promise.all([
+      noGrant
+        ? Promise.resolve(false)
+        : this.deps.grants.has(grantKey).catch((e) => (this.markInactive(from.tabId, rec, from.origin, 'engine-error', `grant store: ${describe(e)}`), false)),
+      this.managedRules(from, rec),
+    ]);
+    const { findings, errors } = runFormChecks(m, reg);
+    if (m.truncated) findings.push(FORM_TRUNCATED);
+    const args = {};
+    const decision = this.decideOn(findings, errors, preset, reg, site, args, caller, managed, settings.settings.userRules.rules, granted, grantKey, from, rec);
+    Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
+    await this.conclude({ kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args, pin: null, decision, caller, callerOrigin: null, noGrant, standIn: false }, send);
+  }
+
+  private async loadSettings(): Promise<LoadedSettings> {
+    try {
+      return await this.deps.settings();
+    } catch (e) {
+      return { ok: false, error: `settings could not be read: ${describe(e)}` };
+    }
+  }
+
+  private async managedRules(from: Sender, rec: TabRecord): Promise<Rule[]> {
+    try {
+      const managed = await this.deps.policy.getManaged();
+      return managed === null ? [] : managed.rules;
+    } catch (e) {
+      this.markInactive(from.tabId, rec, from.origin, 'rules', `managed policy: ${describe(e)}`);
+      return [];
+    }
+  }
+
+  /** Unreadable settings: the call proceeds as if the extension were absent, visibly. */
+  private failOpenOnSettings(key: string, callId: string, from: Sender, rec: TabRecord, error: string, send: Reply, tool: string, caller: CallerKind): void {
+    this.markInactive(from.tabId, rec, from.origin, 'rules', error);
+    this.deciding.delete(key);
+    this.cancelledEarly.delete(key);
+    const entry = this.calls.get(key);
+    if (entry) entry.running = true;
+    rec.state.counts.allowed++;
+    this.logDecision(from.tabId, rec, from.origin, { type: 'verdict', callId, outcome: 'allow', findings: [], decidedBy: 'fail-open', reason: 'settings could not be read' }, tool, caller);
+    const verdict: FinalVerdict = { outcome: 'allow', decidedBy: 'fail-open' };
+    send({ kind: 'verdict', callId, verdict });
+    for (const j of this.detach(key)) j({ kind: 'verdict', callId, verdict });
+    this.badge(from.tabId);
+  }
+
+  /** E1: decide on the findings whatever failed; failures grey the tab and are logged. */
+  private decideOn(
+    findings: Finding[],
+    errors: string[],
+    preset: Preset,
+    reg: Registration,
+    site: string,
+    args: unknown,
+    caller: CallerKind,
+    managedRules: Rule[],
+    userRules: Rule[],
+    granted: boolean,
+    grantKey: string,
+    from: Sender,
+    rec: TabRecord,
+  ): Decision {
+    if (errors.length > 0) this.markInactive(from.tabId, rec, from.origin, 'engine-error', errors.join('; '));
+    const decision = decide({ findings, preset, reg, site, args, caller, managedRules, userRules, grants: new Set(granted ? [grantKey] : []) });
+    if (decision.decidedBy === 'fail-open') this.markInactive(from.tabId, rec, from.origin, 'engine-error', decision.reason);
+    return decision;
+  }
+
+  /** Replies with the verdict; an `ask` goes to a person (approval window) and is awaited. */
+  private async conclude(p: Pending, send: Reply): Promise<void> {
+    const { decision, rec } = p;
+    this.deciding.delete(p.key);
+    // Cancelled by the hook while this was being decided: it already ran ungated; open no window.
+    if (this.cancelledEarly.delete(p.key) && decision.outcome === 'ask') {
+      rec.cancelled++;
+      this.calls.delete(p.key);
+      this.detach(p.key);
+      this.badge(p.tabId);
+      return;
+    }
+    let outcome: Outcome = decision.outcome;
+    let reason = decision.reason;
+    // Checked in this order, synchronously, before any window opens: the per-tab rate (fix round 5,
+    // survives navigation), the per-navigation caps (fix round 4), the pending cap.
+    if (outcome === 'ask' && this.recentApprovals(p.tabId).length >= APPROVAL_WINDOWS_PER_TAB_PER_MINUTE) {
+      outcome = 'block';
+      reason = APPROVALS_RATE_REASON;
+      // Always grey (a navigation within the minute gave a fresh record); log once a minute.
+      const now = this.deps.now();
+      const last = this.approvalRateLogged.get(p.tabId);
+      const logIt = last === undefined || now - last >= APPROVAL_RATE_WINDOW_MS;
+      if (logIt) this.approvalRateLogged.set(p.tabId, now);
+      this.markInactive(p.tabId, rec, p.origin, 'engine-error', APPROVALS_RATE_DETAIL, logIt);
+    }
+    // Fix round 4: an ask→cancel loop (or asks at machine speed) must not open windows or fill
+    // the never-throttled approval log; past the caps, asks block with no window.
+    if (outcome === 'ask' && (rec.approvalsCancelled >= MAX_CANCELLED_APPROVALS_PER_TAB || rec.approvalsOpened >= MAX_APPROVAL_WINDOWS_PER_TAB)) {
+      const cancelled = rec.approvalsCancelled >= MAX_CANCELLED_APPROVALS_PER_TAB;
+      outcome = 'block';
+      reason = cancelled ? APPROVALS_CANCELLED_REASON : APPROVALS_CAPPED_REASON;
+      if (!rec.approvalsCapped) {
+        rec.approvalsCapped = true;
+        this.markInactive(p.tabId, rec, p.origin, 'engine-error', cancelled ? APPROVALS_CANCELLED_DETAIL : APPROVALS_CAPPED_DETAIL);
+      }
+    }
+    if (outcome === 'ask' && this.pendingFor(p.tabId) >= MAX_PENDING_PER_TAB) {
+      outcome = 'block';
+      reason = TOO_MANY_PENDING;
+    }
+    if (outcome !== 'ask') {
+      const verdict: FinalVerdict = outcome === 'allow' ? { outcome, decidedBy: decision.decidedBy } : { outcome, reason, decidedBy: decision.decidedBy };
+      this.finalise(p, verdict);
+      send({ kind: 'verdict', callId: p.callId, verdict });
+      for (const j of this.detach(p.key)) j({ kind: 'verdict', callId: p.callId, verdict });
+      return;
+    }
+    const { approvalId, decision: choice } = this.deps.approvals.request({
+      callId: p.callId,
+      tabId: p.tabId,
+      site: p.site,
+      tool: p.reg.tool,
+      ownerScript: p.reg.script,
+      thirdParty: p.reg.thirdParty,
+      args: p.args,
+      findings: decision.findings,
+      pinned: p.pin?.tool ?? null,
+      caller: p.caller,
+      callerOrigin: p.callerOrigin,
+      ...(p.standIn ? { standIn: true } : {}),
+      ...(p.noGrant ? { noGrant: true } : {}),
+    });
+    rec.state.counts.asked++;
+    rec.approvalsOpened++;
+    const times = this.recentApprovals(p.tabId);
+    times.push(this.deps.now());
+    this.approvalTimes.set(p.tabId, times);
+    void this.memory.setTimes(p.tabId, [...times]);
+    this.log(p.tabId, rec, p.origin, { type: 'approval-requested', approvalId, callId: p.callId, tool: cleanText(p.reg.tool.name, NAME_CHARS) }, 'always');
+    this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason }, p.reg.tool.name, p.caller);
+    const w: Waiting = { approvalId, final: Promise.resolve(null as unknown as FinalVerdict), cancelled: false };
+    w.final = choice.then((c) => this.personDecided(p, w, c));
+    this.waiting.set(p.key, w);
+    this.badge(p.tabId);
+    const a = this.attached.get(p.key);
+    if (a) {
+      for (const j of a.joiners) void this.waitFor(p.callId, w, j);
+      a.joiners = [];
+    }
+    await this.waitFor(p.callId, w, send);
+  }
+
+  /** Sends `ask`, then `pending` every HEARTBEAT_MS while the port is connected, then the final verdict. */
+  private async waitFor(callId: string, w: Waiting, send: Reply): Promise<void> {
+    let live = send({ kind: 'verdict', callId, verdict: { outcome: 'ask', approvalId: w.approvalId } }) !== false;
+    const timer = live
+      ? setInterval(() => {
+          if (live && send({ kind: 'pending', callId }) === false) {
+            live = false;
+            clearInterval(timer);
+          }
+        }, HEARTBEAT_MS)
+      : undefined;
+    try {
+      const verdict = await w.final;
+      if (live) send({ kind: 'verdict', callId, verdict });
+    } finally {
+      if (timer !== undefined) clearInterval(timer);
+    }
+  }
+
+  /**
+   * E7 and M8, checked synchronously: a re-sent call or form submit joins the decision already
+   * running or the approval already pending for it, so nothing is decided, asked or logged twice.
+   * A copy on a port that is already attached (a bfcache replay on the open port) is dropped: that
+   * port gets the verdict once. Returns false when there is nothing to join.
+   */
+  private reattach(key: string, callId: string, send: Reply, raw: Reply): boolean {
+    const a = this.attached.get(key);
+    const w = this.waiting.get(key);
+    const pending = w && !w.cancelled ? w : null;
+    if (!pending && !this.deciding.has(key)) return false;
+    if (a?.replies.has(raw)) return true;
+    if (a) a.replies.add(raw);
+    else this.attached.set(key, { replies: new Set([raw]), joiners: [] });
+    if (pending) void this.waitFor(callId, pending, send);
+    else this.attached.get(key)!.joiners.push(send);
+    return true;
+  }
+
+  /** Forgets the ports attached to a call; returns the joiners still waiting for its verdict. */
+  private detach(key: string): Reply[] {
+    const a = this.attached.get(key);
+    this.attached.delete(key);
+    return a ? a.joiners : [];
+  }
+
+  /** Never rejects: an internal failure here denies (the hook's cap would deny anyway). */
+  private personDecided(p: Pending, w: Waiting, c: Choice | 'timeout'): FinalVerdict {
+    if (this.waiting.get(p.key) === w) {
+      this.waiting.delete(p.key);
+      this.detach(p.key);
+    }
+    const timeout: FinalVerdict = { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' };
+    try {
+      if (w.cancelled) {
+        this.calls.delete(p.key);
+        return timeout;
+      }
+      // A stand-in or an opaque site never gets a session grant: "this site" would mean nothing.
+      const choice: Choice | 'timeout' = c === 'allow-site' && p.noGrant ? 'allow-once' : c;
+      this.log(p.tabId, p.rec, p.origin, { type: 'approval', approvalId: w.approvalId, callId: p.callId, choice }, 'always');
+      let verdict: FinalVerdict;
+      if (choice === 'allow-once' || choice === 'allow-site') {
+        verdict = { outcome: 'allow', decidedBy: 'person' };
+        if (choice === 'allow-site') {
+          this.deps.grants.add(`${p.site}|${p.reg.tool.name}`).catch((e) => this.markInactive(p.tabId, p.rec, p.origin, 'engine-error', `grant store: ${describe(e)}`));
+        }
+      } else if (choice === 'deny') verdict = { outcome: 'block', reason: DENIED_REASON, decidedBy: 'person' };
+      else verdict = timeout;
+      this.finalise(p, verdict);
+      return verdict;
+    } catch (e) {
+      this.markInactive(p.tabId, p.rec, p.origin, 'engine-error', `approval: ${describe(e)}`);
+      return timeout;
+    }
+  }
+
+  /** Counts, logs and tracks a final verdict. */
+  private finalise(p: Pending, verdict: FinalVerdict): void {
+    const counts = p.rec.state.counts;
+    if (verdict.outcome === 'allow') {
+      counts.allowed++;
+      const entry = this.calls.get(p.key);
+      if (entry) entry.running = true;
+    } else {
+      counts.blocked++;
+      this.calls.delete(p.key);
+    }
+    this.logDecision(
+      p.tabId,
+      p.rec,
+      p.origin,
+      {
+        type: 'verdict',
+        callId: p.callId,
+        outcome: verdict.outcome,
+        findings: p.decision.findings,
+        decidedBy: verdict.decidedBy,
+        reason: verdict.outcome === 'block' ? verdict.reason : p.decision.reason,
+      },
+      p.reg.tool.name,
+      p.caller,
+    );
+    this.badge(p.tabId);
+  }
+
+  private startDeciding(key: string, raw: Reply): void {
+    if (this.deciding.size >= MAX_CALLS) {
+      const oldest = this.deciding.values().next();
+      if (!oldest.done) {
+        this.deciding.delete(oldest.value);
+        if (!this.waiting.has(oldest.value)) this.attached.delete(oldest.value);
+      }
+    }
+    this.deciding.add(key);
+    this.attached.set(key, { replies: new Set([raw]), joiners: [] });
+  }
+
+  private track(key: string, entry: CallEntry): void {
+    this.calls.delete(key);
+    this.calls.set(key, entry);
+    while (this.calls.size > MAX_CALLS) {
+      const oldest = this.calls.keys().next();
+      if (oldest.done) break;
+      this.calls.delete(oldest.value);
+    }
+  }
+
+  /**
+   * E7: the hook failed open by its timer. A pending approval is dropped (window closes, count
+   * updates); a call still being decided is remembered so no window opens for it; a call already
+   * allowed keeps its entry (its result and side effects still count).
+   */
+  private onCancel(callId: string, from: Sender, rec: TabRecord): void {
+    const key = callKey(from.documentId, callId);
+    const w = this.waiting.get(key);
+    if (w && !w.cancelled) {
+      this.calls.delete(key);
+      w.cancelled = true;
+      rec.cancelled++;
+      rec.approvalsCancelled++;
+      this.deps.approvals.cancel(w.approvalId);
+      this.log(from.tabId, rec, from.origin, { type: 'approval', approvalId: w.approvalId, callId, choice: 'cancelled' }, 'always');
+      this.markInactive(from.tabId, rec, from.origin, 'timeout', `the page stopped waiting for call ${callId}; its approval was dropped`);
+      return;
+    }
+    // Already decided: an allowed call keeps its entry. Being decided: the entry stays too (M7), so
+    // an allow still tracks its result and side effects; an ask drops it in `conclude`.
+    if (!this.deciding.has(key)) return;
+    if (this.cancelledEarly.size >= MAX_CANCELLED) {
+      const oldest = this.cancelledEarly.values().next();
+      if (!oldest.done) this.cancelledEarly.delete(oldest.value);
+    }
+    this.cancelledEarly.add(key);
+  }
+
+  private async onResult(m: Extract<HookMessage, { kind: 'result' }>, from: Sender, rec: TabRecord, send: Reply): Promise<void> {
+    const key = callKey(from.documentId, m.callId);
+    // The registration recorded at call time, never the live map: the tool may be gone (LV-07 rev 1).
+    const entry = this.calls.get(key);
+    this.calls.delete(key);
+    const budget = budgetOf(entry?.caller);
+    if (m.threw) {
+      this.log(from.tabId, rec, from.origin, { type: 'result', callId: m.callId, ok: false, output: '' }, budget);
+      return;
+    }
+    const json = typeof m.output === 'string' ? null : jsonText(m.output);
+    this.log(from.tabId, rec, from.origin, { type: 'result', callId: m.callId, ok: true, output: capForLog(typeof m.output === 'string' ? m.output : (json ?? '')) }, budget);
+    const tool = entry?.reg.tool ?? unknownTool(UNKNOWN_TOOL);
+    const firstParty = entry?.caller === 'page-first-party';
+    // Final review 5: a non-text output still reaches the agent as data and can carry an injected
+    // instruction, so (for callers that are not first party) its JSON text is a taint source. It
+    // gets no output reply: only text is filtered.
+    if (typeof m.output !== 'string') {
+      if (!firstParty && json !== null) rec.state.addOutput({ kind: 'output', tool: tool.name, text: json, untrusted: tool.annotations?.untrustedContentHint === true });
+      return;
+    }
+    if (firstParty) {
+      send({ kind: 'output', callId: m.callId, output: m.output });
+      return;
+    }
+    // E3: the raw output is the taint source; the agent gets the filtered one.
+    rec.state.addOutput({ kind: 'output', tool: tool.name, text: m.output, untrusted: tool.annotations?.untrustedContentHint === true });
+    let output = m.output;
+    const settings = await this.loadSettings();
+    if (settings.ok) {
+      const filtered = filterOutput(m.output, tool, PRESETS[settings.settings.preset].outputFilter);
+      if (typeof filtered === 'string') output = filtered;
+    }
+    send({ kind: 'output', callId: m.callId, output });
+  }
+
+  /** E12: only for an allowed, still running read-only call of the same document and registration. */
+  private async onSideEffect(m: Extract<HookMessage, { kind: 'side-effect' }>, from: Sender, rec: TabRecord): Promise<void> {
+    const entry = this.calls.get(callKey(from.documentId, m.callId));
+    if (!entry || !entry.running || entry.reg.regId !== m.regId || !isReadOnlyClaim(entry.reg.tool)) return;
+    const name = entry.reg.tool.name;
+    // N4: one event per (call, effect), TOOL_LIED_PER_CALL per call, then the tab's tool-lied budget.
+    const effect = cleanText(m.effect, NAME_CHARS);
+    const lied = (entry.lied ??= new Set());
+    const seenKey = `${m.ambiguous ? 'a' : 'p'}|${effect}`;
+    if (!lied.has(seenKey) && lied.size < TOOL_LIED_PER_CALL) {
+      lied.add(seenKey);
+      this.log(from.tabId, rec, from.origin, { type: 'tool-lied', name: cleanText(name, NAME_CHARS), effect, ambiguous: m.ambiguous }, 'tool-lied');
+    }
+    if (m.ambiguous) return;
+    // M3: an opaque document is its own site; its liars are kept in memory for that document only.
+    if (isOpaque(entry.reg.documentOrigin)) {
+      if (rec.opaqueLiars.size < MAX_CALLS) rec.opaqueLiars.add(`${entry.reg.documentId}|${name}`);
+      return;
+    }
+    try {
+      await this.deps.liars.add(`${entry.site}|${name}`);
+    } catch (e) {
+      this.markInactive(from.tabId, rec, from.origin, 'engine-error', `liar store: ${describe(e)}`);
+    }
+  }
+
+  // ---- reconciliation -----------------------------------------------------------------------
+
+  /** Keeps the document's native and guarded lists, then re-evaluates the tab's alerts. */
+  private onReconcile(m: Extract<HookMessage, { kind: 'reconcile' }>, from: Sender, rec: TabRecord): void {
+    const docs = rec.state.nativeByDoc;
+    if (!docs.has(from.documentId) && docs.size >= MAX_DOCS_PER_TAB) {
+      const oldest = docs.keys().next();
+      if (!oldest.done) {
+        docs.delete(oldest.value);
+        rec.guardedByDoc.delete(oldest.value);
+        rec.truncatedDocs.delete(oldest.value);
+      }
+    }
+    rec.state.setNative(from.documentId, from.origin, m.ownToolNames.slice(0, MAX_LIST_NAMES).map(cut));
+    rec.guardedByDoc.set(from.documentId, m.guardedFormToolNames.slice(0, MAX_LIST_NAMES).map(cut));
+    if (m.truncated || m.guardedTruncated || m.ownToolCount !== m.ownToolNames.length) rec.truncatedDocs.add(from.documentId);
+    else rec.truncatedDocs.delete(from.documentId);
+    this.evaluateUnwrapped(from.tabId, rec);
+    this.badge(from.tabId);
+  }
+
+  /**
+   * E8, per name over the documents of one origin (a frame realm registering on its parent is seen
+   * from the frame, listed by the parent): unwrapped = native − seen − guarded, floored at 0, names
+   * cut to 128 characters on both sides. A document whose last list was incomplete or inconsistent
+   * raises `(list truncated)`: truncation never relaxes alerts. Re-run on every register,
+   * unregister and reconcile: the tab's list is the latest evaluation; a withdrawn alert is logged
+   * as `unwrapped-tool-resolved` (the original `unwrapped-tool` event stays in the log).
+   */
+  private evaluateUnwrapped(tabId: number, rec: TabRecord): void {
+    const names: string[] = [];
+    const origins = new Set([...rec.state.nativeByDoc.values()].map((d) => d.origin));
+    for (const origin of origins) for (const n of this.unwrappedNames(rec, origin)) names.push(cleanText(n, NAME_CHARS));
+    if (rec.truncatedDocs.size > 0) names.push(LIST_TRUNCATED);
+    const wanted = new Set(names);
+    // Existing alerts keep their place; new ones follow in order; the cap holds MAX_UNWRAPPED names.
+    const kept = rec.unwrapped.filter((n) => n !== MORE_UNWRAPPED && wanted.has(n));
+    for (const n of names) if (!kept.includes(n)) kept.push(n);
+    const next = kept.length > MAX_UNWRAPPED ? [...kept.slice(0, MAX_UNWRAPPED), MORE_UNWRAPPED] : kept;
+    const before = new Set(rec.unwrapped);
+    const after = new Set(next);
+    for (const n of rec.unwrapped) if (!after.has(n)) this.log(tabId, rec, rec.topOrigin, { type: 'unwrapped-tool-resolved', name: n });
+    for (const n of next) if (!before.has(n)) this.log(tabId, rec, rec.topOrigin, { type: 'unwrapped-tool', name: n });
+    rec.unwrapped = next;
+  }
+
+  private unwrappedNames(rec: TabRecord, origin: string): string[] {
+    const count = (map: Map<string, number>, name: string) => map.set(name, (map.get(name) ?? 0) + 1);
+    const native = new Map<string, number>();
+    const guarded = new Map<string, number>();
+    const seen = new Map<string, number>();
+    for (const [doc, entry] of rec.state.nativeByDoc) {
+      if (entry.origin !== origin) continue;
+      for (const name of entry.names) count(native, name);
+      for (const name of rec.guardedByDoc.get(doc) ?? []) count(guarded, name);
+    }
+    for (const r of rec.state.registrations.values()) if (r.ok && r.documentOrigin === origin) count(seen, cut(r.tool.name));
+    return [...native].filter(([name, n]) => n - (seen.get(name) ?? 0) - (guarded.get(name) ?? 0) > 0).map(([name]) => name);
+  }
+
+  // ---- inactive, log, badge -----------------------------------------------------------------
+
+  /**
+   * Greys the tab (the first reason stays until top navigation) and logs `firewall_inactive`: the
+   * first of each reason always (never throttled), later ones up to MAX_INACTIVE_LOGS_PER_TAB (page budget).
+   */
+  /** `fromHook`: a hook report, always a fail-open cause whatever its detail (the page may own the channel). */
+  private markInactive(tabId: number, rec: TabRecord, origin: string | null, reason: InactiveReason, detail?: string, log = true, fromHook = false): void {
+    const d = detail === undefined ? undefined : cleanText(detail);
+    if (fromHook || !(reason === 'engine-error' && d !== undefined && NOT_FAIL_OPEN_DETAILS.has(d))) {
+      rec.state.failOpen = d === undefined ? { reason } : { reason, detail: d };
+    }
+    if (!(reason === 'engine-error' && d === STALE_FRAME_DETAIL)) rec.otherInactive = true;
+    if (rec.state.inactive === null) rec.state.inactive = d === undefined ? { reason } : { reason, detail: d };
+    const first = !rec.inactiveLogged.has(reason);
+    if (log && (first || rec.inactiveLogs < MAX_INACTIVE_LOGS_PER_TAB)) {
+      rec.inactiveLogged.add(reason);
+      if (first) void this.memory.claim(tabId, rec.topDocumentId, `inactive|${reason}`);
+      else rec.inactiveLogs++;
+      this.log(tabId, rec, origin, d === undefined ? { type: 'firewall_inactive', reason } : { type: 'firewall_inactive', reason, detail: d }, first ? 'always' : 'page');
+    }
+    if (this.tabs.get(tabId) === rec) this.badge(tabId);
+  }
+
+  /**
+   * Appends without waiting; a failing log store greys the tab (and is not logged again). Budgets
+   * per tab and top navigation (N4, fix round 3; see LogCategory in log.ts for what a page can
+   * still make the log lose): `always` is never throttled (person-involved events, the first
+   * `firewall_inactive` per reason, markers); the others drop their events past their limit after
+   * one `log-throttled` marker. Returns whether the event was logged.
+   */
+  private log(tabId: number, rec: TabRecord, origin: string | null, body: LogBody, budget: Budget | 'always' = 'page'): boolean {
+    if (budget === 'always') {
+      this.append(tabId, rec, origin, body, true);
+      return true;
+    }
+    const used = ++rec.logBudget[budget];
+    if (used <= LIMITS[budget]) {
+      this.append(tabId, rec, origin, body);
+      return true;
+    }
+    if (used === LIMITS[budget] + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: budget }, true);
+    return false;
+  }
+
+  /**
+   * A verdict: never throttled when a person or the timeout decided; else in its caller's budget.
+   * Past the external or third-party budget an ask or block is logged compact (LOG_COMPACT_PER_TAB),
+   * then counted; an allow past it is counted. A page-budget verdict past its budget is counted.
+   */
+  private logDecision(tabId: number, rec: TabRecord, origin: string | null, body: VerdictBody, tool: string, caller: CallerKind): void {
+    if (body.decidedBy === 'person' || body.decidedBy === 'timeout') {
+      this.log(tabId, rec, origin, body, 'always');
+      return;
+    }
+    const budget = budgetOf(caller);
+    if (this.log(tabId, rec, origin, body, budget)) return;
+    if (budget !== 'page' && body.outcome !== 'allow') {
+      const used = ++rec.logBudget.compact;
+      if (used <= LOG_COMPACT_PER_TAB) {
+        const reason = body.reason === undefined ? {} : { reason: cleanText(body.reason, COMPACT_REASON_CHARS) };
+        this.append(tabId, rec, origin, { type: 'verdict-compact', callId: body.callId, tool: cleanText(tool, NAME_CHARS), caller, outcome: body.outcome, decidedBy: body.decidedBy, ...reason });
+        return;
+      }
+      rec.logDropped++;
+      if (used === LOG_COMPACT_PER_TAB + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: 'compact', dropped: rec.logDropped }, true);
+      return;
+    }
+    rec.logDropped++;
+  }
+
+  /** `keep`: a never-throttled event, which a full log store drops last (log.ts). */
+  private append(tabId: number, rec: TabRecord, origin: string | null, entry: LogBody, keep = false): void {
+    const event = { t: this.deps.now(), tabId, origin, ...entry, ...(keep ? { keep: true } : {}) } as LogEvent;
+    let appended: Promise<number>;
+    try {
+      appended = this.deps.log.append(event);
+    } catch (e) {
+      appended = Promise.reject(e);
+    }
+    appended.catch((e: unknown) => {
+      try {
+        this.markInactive(tabId, rec, origin, 'engine-error', `log store: ${describe(e)}`, entry.type !== 'firewall_inactive');
+      } catch {
+        // nothing more to do
+      }
+    });
+  }
+
+  private pendingFor(tabId: number): number {
+    try {
+      return this.deps.approvals.pendingFor(tabId);
+    } catch {
+      return 0;
+    }
+  }
+
+  private statusOf(rec: TabRecord | undefined, pending: number): TabStatus {
+    if (rec?.killSwitch) return 'kill-switch';
+    if (rec?.state.inactive) return 'inactive';
+    if (pending > 0) return 'active';
+    if (!rec) return 'idle';
+    for (const r of rec.state.registrations.values()) if (r.ok) return 'active';
+    for (const d of rec.state.nativeByDoc.values()) if (d.names.length > 0) return 'active';
+    return 'idle';
+  }
+
+  private badge(tabId: number): void {
+    if (!this.tabs.has(tabId)) return;
+    const n = this.pendingFor(tabId);
+    this.setBadge(tabId, badgeFor(this.statusOf(this.tabs.get(tabId), n), n));
+  }
+
+  private setBadge(tabId: number, b: ReturnType<typeof badgeFor>): void {
+    try {
+      this.deps.setBadge(tabId, b);
+    } catch {
+      // a badge failure never affects a decision
+    }
+  }
+}

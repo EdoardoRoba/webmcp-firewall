@@ -1,0 +1,132 @@
+/* Shared styles for the popup and approval pages (MV3 CSP: no inline styles or scripts). */
+:root {
+  color-scheme: light dark;
+  font: 14px/1.4 system-ui, sans-serif;
+}
+body {
+  margin: 0;
+}
+main {
+  padding: 12px 16px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+main.popup {
+  width: 340px;
+}
+h1 {
+  font-size: 16px;
+  margin: 0 0 8px;
+}
+h2 {
+  font-size: 13px;
+  margin: 12px 0 4px;
+}
+/* Page-provided text: never breaks the layout. */
+.value,
+code,
+pre {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+pre {
+  max-height: 200px;
+  overflow: auto;
+  margin: 0;
+  padding: 6px;
+  background: rgba(127, 127, 127, 0.12);
+  border-radius: 4px;
+  font-size: 12px;
+}
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 8px;
+  margin: 0;
+}
+.facts dt {
+  font-weight: 600;
+}
+.facts dd {
+  margin: 0;
+  min-width: 0;
+}
+.description {
+  max-height: 120px;
+  overflow: auto;
+  margin: 0;
+}
+.badge {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: rgba(127, 127, 127, 0.2);
+  font-size: 12px;
+}
+.warn,
+.alert {
+  color: #b3261e;
+}
+.alert {
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  padding: 6px 8px;
+  margin: 8px 0;
+}
+.diff .del {
+  color: #b3261e;
+}
+.diff .add {
+  color: #1e7b34;
+}
+.buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+button {
+  font: inherit;
+  padding: 6px 10px;
+  text-align: left;
+}
+button .sub {
+  display: block;
+  font-size: 12px;
+  opacity: 0.8;
+}
+.status.grey {
+  color: #777777;
+}
+.bang {
+  display: inline-block;
+  min-width: 1em;
+  text-align: center;
+  font-weight: 700;
+  background: #777777;
+  color: #ffffff;
+  border-radius: 3px;
+}
+.explain,
+.notice {
+  font-size: 12px;
+}
+footer {
+  margin-top: 12px;
+  font-size: 11px;
+  opacity: 0.8;
+}
+.badge.third-party {
+  background: #b3261e;
+  color: #ffffff;
+  font-weight: 700;
+}
+/* Page-written text in a box of its own, so it cannot pass for the page's own sections. */
+.boxed {
+  border: 1px solid rgba(127, 127, 127, 0.5);
+  background: rgba(127, 127, 127, 0.08);
+  border-radius: 4px;
+  padding: 6px;
+  white-space: pre-wrap;
+}

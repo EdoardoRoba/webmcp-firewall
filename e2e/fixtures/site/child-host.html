@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Child realm patched through the parent</title>
+  </head>
+  <body>
+    <h1>Child realm patched through the parent</h1>
+    <script>
+      // The parent reaches the same-origin child's realm through contentWindow right after append
+      // (the hook's getter wrap patches it), then the child's own document loads, runs its own
+      // hook and registers its own tool. ?mode=srcdoc: the child is a srcdoc document; else child-frame.html.
+      const mode = new URLSearchParams(location.search).get('mode');
+      const f = document.createElement('iframe');
+      if (mode === 'srcdoc') f.srcdoc = '<p>srcdoc child</p><script src="tools.js" data-tools="deny_tool"></' + 'script>';
+      else f.src = 'child-frame.html';
+      document.body.append(f);
+      window.touched = typeof f.contentWindow.ModelContext;
+    </script>
+  </body>
+</html>

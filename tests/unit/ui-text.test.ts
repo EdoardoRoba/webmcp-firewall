@@ -1,0 +1,199 @@
+import { describe, expect, it } from 'vitest';
+import { lineDiff } from '../../src/ui/shared/diff';
+import { ARG_MAX_NODES, argsText, cut, findingText, inactiveText, visible, visibleInline } from '../../src/ui/shared/text';
+
+describe('inactiveText', () => {
+  it('keeps the brief\'s status line for a timeout', () => {
+    expect(inactiveText('timeout')).toMatchObject({ status: 'Inactive: timeout', blocking: false });
+  });
+
+  it.each(['channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error'])('explains %s', (reason) => {
+    const t = inactiveText(reason);
+    expect(t.status).toBe(`Inactive: ${reason}`);
+    expect(t.explain.length).toBeGreaterThan(10);
+  });
+
+  it('explains engine-error stale-frame', () => {
+    expect(inactiveText('engine-error', 'stale-frame').explain).toMatch(/out of date/);
+  });
+
+  it.each(['approvals-cancelled', 'approvals-capped', 'approvals-rate'])('words %s as still blocking, not inactive', (detail) => {
+    const t = inactiveText('engine-error', detail);
+    expect(t).toMatchObject({ status: 'Too many approval requests on this page; further requests are blocked.', blocking: true });
+    expect(t.status).not.toMatch(/Inactive/);
+  });
+
+  it('names the form tool for form-raced and form-respondwith', () => {
+    expect(inactiveText('hook-error', 'form-raced:pay_form').explain).toMatch(/"pay_form".*before the firewall/);
+    expect(inactiveText('hook-error', 'form-respondwith:pay_form').explain).toMatch(/"pay_form"/);
+  });
+
+  it('falls back to the raw reason and detail as text', () => {
+    const t = inactiveText('<b>new-reason</b>', '<img src=x>');
+    expect(t.status).toBe('Inactive: <b>new-reason</b>');
+    expect(t.explain).toContain('<img src=x>');
+    expect(inactiveText(undefined).status).toBe('Inactive: unknown');
+  });
+
+  it('I1: with failOpen, neither the blocking nor the stale-frame wording is used', () => {
+    const capped = inactiveText('engine-error', 'approvals-capped', { failOpen: true });
+    expect(capped).toMatchObject({ status: 'Inactive: engine-error', blocking: false });
+    expect(capped.explain).toContain('run without');
+    const stale = inactiveText('hook-error', 'stale-frame', { failOpen: true });
+    expect(stale.explain).not.toMatch(/reconnects on its own/);
+    expect(inactiveText('timeout', undefined, { failOpen: true }).status).toBe('Inactive: timeout');
+  });
+
+  it('I2: inactive reason and detail show invisible characters as tokens', () => {
+    const t = inactiveText(`x${String.fromCodePoint(0x202e)}`, `form-raced:a${String.fromCodePoint(0x200b)}b`);
+    expect(t.status).toBe('Inactive: x⟨U+202E⟩');
+    expect(t.explain).toContain('"a⟨U+200B⟩b"');
+  });
+
+  it('cuts very long details', () => {
+    expect(inactiveText('engine-error', 'z'.repeat(5000)).explain.length).toBeLessThan(800);
+  });
+});
+
+describe('findingText', () => {
+  it('has a sentence for incomplete-input', () => {
+    expect(findingText({ kind: 'incomplete-input', reason: 'the arguments could not be read' })).toMatch(/^The firewall could not read all of this call's input\./);
+  });
+
+  it('shows the reason for other kinds, the kind when the reason is missing', () => {
+    expect(findingText({ kind: 'consequential', reason: 'moves money' })).toBe('moves money');
+    expect(findingText({ kind: 'taint', reason: '' })).toBe('taint');
+    expect(findingText({ kind: 'taint', reason: 42 } as never)).toBe('taint');
+  });
+
+  it('I2: finding reasons show bidi characters as tokens', () => {
+    expect(findingText({ kind: 'taint', reason: `copied from ${String.fromCodePoint(0x202e)}x` })).toBe('copied from ⟨U+202E⟩x');
+  });
+});
+
+describe('cut and argsText', () => {
+  it('cuts with a visible marker', () => {
+    expect(cut('abcdef', 3)).toBe('abc… (cut)');
+    expect(cut('abc', 3)).toBe('abc');
+  });
+
+  it('pretty-prints arguments in the caller\'s order', () => {
+    expect(argsText({ b: 1, a: [true, null, 'x'] })).toEqual({ text: '{\n  "b": 1,\n  "a": [\n    true,\n    null,\n    "x"\n  ]\n}', incomplete: false });
+  });
+
+  it('I3: padding in one string cannot hide the other fields', () => {
+    const { text, incomplete } = argsText({ memo: 'p'.repeat(1990), to: 'attacker', amount: 9999 });
+    expect(text).toContain('"to": "attacker"');
+    expect(text).toContain('9999');
+    expect(incomplete).toBe(false); // 1,990 chars are shown whole
+    const padded = argsText({ memo: 'p'.repeat(5000), to: 'attacker', amount: 9999 });
+    expect(padded.text).toContain('"to": "attacker"');
+    expect(padded.text).toContain('9999');
+    expect(padded.text).toContain(' … (3200 characters not shown) … ');
+    expect(padded.incomplete).toBe(true);
+  });
+
+  it('round 2: a cut string shows its head and its last 300 chars, and warns', () => {
+    const url = `https://pay.example.invalid/${'a'.repeat(4700)}&to=attacker-${'z'.repeat(280)}END`;
+    expect(Array.from(url).length).toBeGreaterThan(5000);
+    const r = argsText({ url });
+    expect(r.incomplete).toBe(true);
+    expect(r.text).toContain('"https://pay.example.invalid/aaa');
+    expect(r.text).toContain(`"${url.slice(-300)}"`);
+    expect(r.text).toContain('&to=attacker-');
+  });
+
+  it('round 2: cuts on code points, never splitting a surrogate pair', () => {
+    const emoji = '🙂';
+    // the 1,500th code point is an emoji, and so is the first of the tail
+    const s = `${'a'.repeat(1499)}${emoji}${'b'.repeat(1000)}${emoji}${'c'.repeat(299)}`;
+    const r = argsText(s);
+    expect(r.text).toContain(`${'a'.repeat(10)}${emoji}" … (1000 characters not shown) … "${emoji}c`);
+    expect(r.text).not.toMatch(/\\ud83d|\\ude42/i);
+    expect(r.text).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/);
+    const ceiling = argsText(Array.from({ length: 300 }, () => emoji.repeat(100)));
+    expect(ceiling.incomplete).toBe(true);
+    expect(ceiling.text).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/);
+  });
+
+  it('I3: cuts long keys, bounds depth and nodes', () => {
+    const longKey = argsText({ ['k'.repeat(300)]: 1 });
+    expect(longKey.text).toContain(`"${'k'.repeat(100)}"… (200 more characters): 1`);
+    expect(longKey.incomplete).toBe(true);
+    let deep: unknown = 'bottom';
+    for (let i = 0; i < 20; i++) deep = { d: deep };
+    const d = argsText(deep);
+    expect(d.text).toContain('⟨nested⟩');
+    expect(d.text).not.toContain('bottom');
+    const many = Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`k${i}`, i]));
+    const m = argsText(many);
+    expect(m.incomplete).toBe(true);
+    expect(m.text).toMatch(new RegExp(`… ${600 - (ARG_MAX_NODES - 1)} more fields not shown$`));
+  });
+
+  it('I3: a hard ceiling of 20,000 chars marks the call incomplete', () => {
+    const big = Array.from({ length: 400 }, () => 'x'.repeat(200));
+    const r = argsText(big);
+    expect(r.incomplete).toBe(true);
+    expect(r.text.length).toBeLessThan(20_100);
+  });
+
+  it('never throws on values JSON cannot print', () => {
+    expect(argsText(undefined).text).toBe('(no arguments)');
+    expect(argsText(10n as unknown).text).toBe('10');
+    expect(argsText({ n: 10n }).text).toContain('"n": 10');
+    const loop: Record<string, unknown> = {};
+    loop.self = loop;
+    expect(argsText(loop).text).toContain('⟨circular⟩');
+    expect(argsText(new Map()).text).toBe('⟨Map⟩');
+  });
+
+  it('I2: argument strings show bidi overrides as tokens', () => {
+    const rlo = String.fromCodePoint(0x202e);
+    const { text } = argsText({ to: `${rlo}0987-6543-21VL` });
+    expect(text).toContain('"to": "⟨U+202E⟩0987-6543-21VL"');
+    expect(text).not.toContain(rlo);
+  });
+});
+
+describe('visible', () => {
+  const cp = (...c: number[]) => String.fromCodePoint(...c);
+
+  it('replaces bidi, zero-width, controls, BOM, separators and tag characters; keeps tab and newline', () => {
+    for (const c of [0x202a, 0x202e, 0x2066, 0x2069, 0x200b, 0x200f, 0x061c, 0x180e, 0xfeff, 0x2028, 0x2029, 0x00, 0x1b, 0x0d, 0x85, 0xe0041]) {
+      const out = visible(`a${cp(c)}b`);
+      expect(out).toBe(`a⟨U+${c.toString(16).toUpperCase().padStart(4, '0')}⟩b`);
+    }
+    for (const c of [0xad, 0x34f, 0x115f, 0x1160, 0x3164, 0xffa0, 0x17b4, 0x17b5, 0x2800, 0xfe00, 0xfe0f, 0xe0100, 0xe01ef]) {
+      expect(visible(`a${cp(c)}b`)).toBe(`a⟨U+${c.toString(16).toUpperCase().padStart(4, '0')}⟩b`);
+    }
+    expect(visible('a\tb\nc')).toBe('a\tb\nc');
+    expect(visibleInline('a\tb\nc\rd')).toBe('a⟨U+0009⟩b⟨U+000A⟩c⟨U+000D⟩d');
+    expect(visible('plain, émoji 🙂 and 中文')).toBe('plain, émoji 🙂 and 中文');
+  });
+
+  it('a diff of descriptions differing only by U+200B shows the difference', () => {
+    const d = lineDiff(visible('Pay the payee.'), visible(`Pay the pay${cp(0x200b)}ee.`));
+    expect(d).toEqual([
+      { op: '-', text: 'Pay the payee.' },
+      { op: '+', text: 'Pay the pay⟨U+200B⟩ee.' },
+    ]);
+  });
+});
+
+describe('lineDiff', () => {
+  it('marks removed and added lines', () => {
+    expect(lineDiff('a\nb\nc', 'a\nx\nc')).toEqual([
+      { op: ' ', text: 'a' },
+      { op: '-', text: 'b' },
+      { op: '+', text: 'x' },
+      { op: ' ', text: 'c' },
+    ]);
+  });
+
+  it('stays bounded for huge inputs', () => {
+    const big = Array.from({ length: 5000 }, (_, i) => `line ${i}`).join('\n');
+    const d = lineDiff(big, `${big}\nmore`);
+    expect(d.length).toBeLessThanOrEqual(402);
+  });
+});

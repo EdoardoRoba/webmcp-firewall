@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Third-party deep call</title>
+  </head>
+  <body>
+    <h1>Third-party deep call</h1>
+    <!-- The site's own consequential tool (first party). -->
+    <script src="tools.js" data-tools="transfer_test"></script>
+    <!-- A third-party script (another registrable domain) calls it with very deep arguments. -->
+    <script src="http://127.0.0.1:5191/deep-call.js"></script>
+  </body>
+</html>

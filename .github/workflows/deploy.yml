@@ -1,0 +1,11 @@
+name: Deploy (placeholder)
+
+on: workflow_dispatch
+
+permissions: {}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "No deploy configured for now."

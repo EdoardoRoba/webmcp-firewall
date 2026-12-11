@@ -1,0 +1,41 @@
+/** The hook lets a call through if the engine has not answered within this time (reset by each heartbeat). */
+export const FAIL_OPEN_MS = 3000;
+/** The engine sends a `pending` heartbeat this often while a call is undecided. */
+export const HEARTBEAT_MS = 1000;
+/** A grey-case approval nobody answers is denied after this time. */
+export const APPROVAL_TIMEOUT_MS = 120_000;
+/** Blocked calls return this prefix followed by the reason. */
+export const BLOCK_PREFIX = 'Blocked by WebMCP Firewall: ';
+/** The single reason text for an unanswered approval (engine timeout and hook cap). */
+export const TIMEOUT_REASON = 'no answer in 2 minutes';
+export const LOG_RETENTION_DAYS_DEFAULT = 30;
+/** The audit log keeps at most this many events; the oldest go first. */
+export const LOG_MAX_EVENTS = 50_000;
+/** Name of the runtime port between the relay and the engine. */
+export const PORT_NAME = 'webmcp-firewall';
+export const STORAGE_KEYS = {
+  settings: 'settings.v1',
+  pins: 'pins.v1',
+  killSwitch: 'killswitch.v1',
+  /** chrome.storage.session */
+  lying: 'lying.v1',
+  /** chrome.storage.session */
+  grants: 'grants.v1',
+  /** chrome.storage.session, one entry per tab (`${tabMemory}:${tabId}`): see engine/tab-memory.ts */
+  tabMemory: 'tabmem.v1',
+} as const;
+/** `inactive.detail` the relay sends when its replay lost registrations past its caps. */
+export const REPLAY_TRUNCATED_DETAIL = 'replay-truncated';
+/** Approvals a tab may cancel (the page stopped waiting) per top navigation; then its asks block with no window. */
+export const MAX_CANCELLED_APPROVALS_PER_TAB = 10;
+/** Approval windows a tab may open per top navigation, answered ones included; then its asks block with no window. */
+export const MAX_APPROVAL_WINDOWS_PER_TAB = 30;
+/** Approval windows a tab may open in any 60 s, across top navigations (a self-reloading page). */
+export const APPROVAL_WINDOWS_PER_TAB_PER_MINUTE = 20;
+export const APPROVAL_RATE_WINDOW_MS = 60_000;
+/** Arguments, schemas and outputs nested deeper than this are not copied or inspected (treated as unserialisable). */
+export const MAX_INPUT_DEPTH = 256;
+/** Arguments, schemas and outputs with more values than this are not copied or inspected (treated as unserialisable). */
+export const MAX_INPUT_NODES = 100_000;
+/** Of LOG_MAX_EVENTS, events marked `keep` (approvals, person-decided verdicts, ...) kept at most; the oldest kept go first past it. */
+export const LOG_MAX_KEPT_EVENTS = 10_000;
