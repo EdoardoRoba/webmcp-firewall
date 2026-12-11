@@ -10,8 +10,8 @@ describe('storedTabMemory: batched claims', () => {
     const mem = storedTabMemory(session.area);
     const claims = Array.from({ length: 100 }, (_, i) => mem.claim(7, 'doc-a', `reg|d|r${i}`));
     expect(await Promise.all(claims)).toEqual(Array.from({ length: 100 }, () => 'new'));
-    expect(get.mock.calls.length).toBeLessThanOrEqual(2);
-    expect(set.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(set).toHaveBeenCalledTimes(1);
     expect(await mem.claim(7, 'doc-a', 'reg|d|r42')).toBe('seen');
   });
 

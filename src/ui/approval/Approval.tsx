@@ -12,8 +12,10 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ApprovalRequest, Choice } from '../../engine/approvals';
 import type { FirewallApi } from '../shared/api';
 import { lineDiff, type DiffLine } from '../shared/diff';
-import { ARGS_INCOMPLETE, argsText, countdown, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline } from '../shared/text';
+import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible } from '../shared/text';
 
+/** A defensive bound on the worker's rendering, which is already bounded (APPROVAL_ARGS_MAX_BYTES). */
+const ARGS_VIEW_CHARS = 262_144;
 /** Clicks this soon after the request is shown are ignored. */
 export const CLICK_GUARD_MS = 500;
 const TICK_MS = 250;
@@ -67,7 +69,11 @@ function shownOf(req: ApprovalRequest): Shown | null {
     const pinFinding = findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party');
     const pinned = req.pinned;
     const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? lineDiff(safe(str(pinned.description), DESCRIPTION_CHARS), safe(str(tool.description), DESCRIPTION_CHARS)) : null;
-    const args = argsText(req.args);
+    // Rendered by the worker (shared argsText); shown again through `visible`, and anything else
+    // in its place is shown as the sentence, never as data.
+    const view = req.argsShown as Partial<ApprovalRequest['argsShown']> | undefined;
+    const usable = typeof view === 'object' && view !== null && typeof view.text === 'string';
+    const args = usable ? { text: visible(cut(view.text!, ARGS_VIEW_CHARS)), incomplete: view.incomplete === true || view.text!.length > ARGS_VIEW_CHARS } : { text: ARGS_NOT_SHOWN, incomplete: true };
     return {
       site: safeInline(str(req.site)),
       tool: safeInline(str(tool.name)),
@@ -77,7 +83,6 @@ function shownOf(req: ApprovalRequest): Shown | null {
       caller: callerText(req.caller),
       callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? safeInline(req.callerOrigin) : null,
       args: args.text,
-      // The worker cut arguments over APPROVAL_ARGS_MAX_BYTES: only their head is here.
       argsIncomplete: args.incomplete || req.argsTruncated === true,
       why: findings.map(findingText),
       diff,

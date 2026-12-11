@@ -54,7 +54,7 @@ import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
 import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot, Verdict } from '../shared/types';
-import { APPROVAL_ARGS_MAX_BYTES, type ApprovalManager, type Choice } from './approvals';
+import { approvalArgs, type ApprovalManager, type Choice } from './approvals';
 import { badgeFor, type TabStatus } from './badge';
 import { formRegistration, runCallChecks, runFormChecks } from './checks';
 import { decide, type Decision } from './decide';
@@ -138,10 +138,13 @@ export interface StatusView {
 export type Reply = (m: EngineMessage) => boolean | void;
 
 /**
- * In-flight calls kept (call → result); beyond this the oldest first-party page call is dropped,
- * and the oldest call of any caller only when none is first party.
+ * In-flight calls kept (call → result). Beyond it, or beyond MAX_CALLS_PER_DOCUMENT for one
+ * document, one entry is dropped: the oldest first-party page call, else the oldest third-party
+ * page call, else the oldest external call (within the document when that is what is over).
  */
 export const MAX_CALLS = 500;
+/** In-flight calls kept per document: one frame's flood cannot push out another document's calls. */
+export const MAX_CALLS_PER_DOCUMENT = 100;
 /**
  * The longest a call or form submit waits for an earlier worker's approval-window times. Past it
  * the decision goes ahead with what is known (the times are still merged in when they arrive).
@@ -268,6 +271,8 @@ interface TabRecord {
 
 interface CallEntry {
   tabId: number;
+  /** The document the call came from (the first part of its key). */
+  documentId: string;
   reg: Registration;
   caller: CallerKind;
   site: string;
@@ -554,6 +559,11 @@ export class Engine {
    */
   private readonly restored: Promise<void>;
   private restoreSettled = false;
+  /** The restore missed RESTORE_WAIT_MS once: decisions stop waiting for it. */
+  private restoreLate = false;
+  private restoreLateDecisions = 0;
+  /** Tabs whose approval times changed before the restore settled: written when it does. */
+  private readonly timesUnsaved = new Set<number>();
 
   constructor(deps: EngineDeps) {
     this.deps = deps;
@@ -569,18 +579,38 @@ export class Engine {
       .catch(() => undefined)
       .finally(() => {
         this.restoreSettled = true;
+        // Times recorded while the restore was late are written only now, merged with the stored
+        // ones, so a slow store never loses an earlier worker's windows.
+        for (const tabId of this.timesUnsaved) {
+          if (!this.removedTabs.has(tabId)) void this.memory.setTimes(tabId, [...(this.approvalTimes.get(tabId) ?? [])]);
+        }
+        this.timesUnsaved.clear();
       });
   }
 
-  /** `restored`, or RESTORE_WAIT_MS, whichever comes first; at once (no timer) once it settled. */
+  /**
+   * `restored`, or RESTORE_WAIT_MS, whichever comes first, waited for once: after a timeout later
+   * decisions go ahead at once (the times are merged in when the restore lands). No timer once it
+   * settled. Each decision made without the restored times is counted (`restoreLateCount`).
+   */
   private async restoredOrLate(): Promise<void> {
     if (this.restoreSettled) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([this.restored, new Promise<void>((resolve) => (timer = setTimeout(resolve, RESTORE_WAIT_MS)))]);
-    } finally {
-      clearTimeout(timer);
+    if (!this.restoreLate) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([this.restored, new Promise<void>((resolve) => (timer = setTimeout(resolve, RESTORE_WAIT_MS)))]);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (this.restoreSettled) return;
+      this.restoreLate = true;
     }
+    this.restoreLateDecisions++;
+  }
+
+  /** Decisions made before an earlier worker's approval times were restored (test hook only). */
+  restoreLateCount(): number {
+    return this.restoreLateDecisions;
   }
 
   // ---- entry points -------------------------------------------------------------------------
@@ -789,6 +819,7 @@ export class Engine {
     }
     this.tabs.delete(tabId);
     this.approvalTimes.delete(tabId);
+    this.timesUnsaved.delete(tabId);
     void this.memory.dropTab(tabId);
     this.approvalRateLogged.delete(tabId);
     this.stashed.delete(tabId);
@@ -1121,7 +1152,7 @@ export class Engine {
     const caller = this.callerOf(m, from, rec);
     const site = siteOf(reg.documentOrigin);
     const noGrant = standIn || isOpaque(reg.documentOrigin);
-    this.track(key, { tabId: from.tabId, reg, caller, site, running: false });
+    this.track(key, { tabId: from.tabId, documentId: from.documentId, reg, caller, site, running: false });
     this.log(
       from.tabId,
       rec,
@@ -1289,8 +1320,6 @@ export class Engine {
       for (const j of this.detach(p.key)) j({ kind: 'verdict', callId: p.callId, verdict });
       return;
     }
-    // The window gets a bounded copy of the arguments; the decision above used them whole.
-    const shownArgs = capForLog(p.args, APPROVAL_ARGS_MAX_BYTES);
     const { approvalId, decision: choice } = this.deps.approvals.request({
       callId: p.callId,
       tabId: p.tabId,
@@ -1298,8 +1327,8 @@ export class Engine {
       tool: p.reg.tool,
       ownerScript: p.reg.script,
       thirdParty: p.reg.thirdParty,
-      args: shownArgs,
-      ...(shownArgs !== p.args ? { argsTruncated: true } : {}),
+      // The window gets the arguments rendered and bounded; the decision above used them whole.
+      ...approvalArgs(p.args),
       findings: decision.findings,
       pinned: p.pin?.tool ?? null,
       caller: p.caller,
@@ -1312,7 +1341,8 @@ export class Engine {
     const times = this.recentApprovals(p.tabId);
     times.push(this.deps.now());
     this.approvalTimes.set(p.tabId, times);
-    void this.memory.setTimes(p.tabId, [...times]);
+    if (this.restoreSettled) void this.memory.setTimes(p.tabId, [...times]);
+    else this.timesUnsaved.add(p.tabId);
     this.log(p.tabId, rec, p.origin, { type: 'approval-requested', approvalId, callId: p.callId, tool: cleanText(p.reg.tool.name, NAME_CHARS) }, 'always');
     this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason }, p.reg.tool.name, p.caller);
     const w: Waiting = { approvalId, final: Promise.resolve(null as unknown as FinalVerdict), cancelled: false };
@@ -1447,22 +1477,29 @@ export class Engine {
   private track(key: string, entry: CallEntry): void {
     this.calls.delete(key);
     this.calls.set(key, entry);
-    while (this.calls.size > MAX_CALLS) {
-      // A page flooding its own (logged-only) calls must not push out an agent's call, whose
-      // result is filtered and recorded as a taint source under its tool's name. The call just
-      // tracked is never its own victim: a first-party call among only other callers' calls
-      // drops the oldest of them, as before.
-      let victim: string | undefined;
-      for (const [k, c] of this.calls) {
-        if (k !== key && c.caller === 'page-first-party') {
-          victim = k;
-          break;
-        }
-      }
-      victim ??= this.calls.keys().next().value;
-      if (victim === undefined) break;
-      this.calls.delete(victim);
+    let inDocument = 0;
+    for (const c of this.calls.values()) if (c.documentId === entry.documentId) inDocument++;
+    if (inDocument > MAX_CALLS_PER_DOCUMENT) this.evictCall(key, entry.documentId);
+    while (this.calls.size > MAX_CALLS) if (!this.evictCall(key, null)) break;
+  }
+
+  /**
+   * Drops one in-flight call (of `documentId` only, unless null): the oldest first-party page
+   * call, else the oldest third-party page call, else the oldest external call. A page's own
+   * (logged-only) calls and calls from page scripts go before an agent's, whose result is filtered
+   * and recorded as a taint source under its tool's name, and whose side effects still count.
+   * `keep`, the call just tracked, is never dropped. False if there was nothing to drop.
+   */
+  private evictCall(keep: string, documentId: string | null): boolean {
+    const oldest: Partial<Record<CallerKind, string>> = {};
+    for (const [k, c] of this.calls) {
+      if (k === keep || (documentId !== null && c.documentId !== documentId)) continue;
+      oldest[c.caller] ??= k;
     }
+    const victim = oldest['page-first-party'] ?? oldest['page-third-party'] ?? oldest.external;
+    if (victim === undefined) return false;
+    this.calls.delete(victim);
+    return true;
   }
 
   /**

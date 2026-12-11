@@ -135,6 +135,8 @@ if (__TEST_HOOKS__ && testHooks) {
     log: (types?: LogEvent['type'][]) => log.query(types === undefined ? {} : { types }),
     /** The popup's StatusView for a tab, without an extension page. */
     status: (tabId: number) => engine.status(tabId),
+    /** Decisions made before an earlier worker's approval times were restored (no log row, no grey). */
+    restoreLate: () => engine.restoreLateCount(),
     /** Differs for every worker start: e2e proves a restart by a change. */
     bootId: crypto.randomUUID(),
   });

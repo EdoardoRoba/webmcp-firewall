@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { APPROVAL_ARGS_MAX_BYTES, ApprovalManager } from '../../src/engine/approvals';
+import { APPROVAL_ARGS_MAX_BYTES, ApprovalManager, type ApprovalRequest } from '../../src/engine/approvals';
 import { badgeFor } from '../../src/engine/badge';
 import {
   APPROVAL_FAILED_REASON,
@@ -14,6 +14,7 @@ import {
   RECONNECT,
   RESTORE_WAIT_MS,
   MAX_CALLS,
+  MAX_CALLS_PER_DOCUMENT,
   MAX_PENDING_PER_TAB,
   MAX_REGISTRATIONS_PER_TAB,
   MAX_UNWRAPPED,
@@ -837,8 +838,10 @@ describe('Engine: failures fail open, visibly (E1, E11)', () => {
 
   it('E11: in-flight calls are capped (oldest dropped) and cleared with the tab', async () => {
     const h = harness();
-    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
-    for (let i = 0; i < MAX_CALLS + 5; i++) await h.send(call(`c${i}`, 'r'));
+    // Spread over documents, so the per-document cap is not what bounds the map.
+    const docs = Array.from({ length: 6 }, (_, d): Sender => ({ ...FRAME, frameId: 20 + d, documentId: `doc-f${d}` }));
+    for (const [d, from] of docs.entries()) await h.send(register(TOOLS.get_balance, { regId: `r${d}` }), from);
+    for (let i = 0; i < MAX_CALLS + 5; i++) await h.send(call(`c${i}`, `r${i % 6}`), docs[i % 6]);
     expect(h.engine.inFlightCalls()).toBe(MAX_CALLS);
     h.engine.onTabRemoved(7);
     expect(h.engine.inFlightCalls()).toBe(0);
@@ -1994,8 +1997,18 @@ describe('Engine: final review R1 (a grant never answers unreadable arguments)',
 });
 
 describe('Engine: M2 task 1 (hardening from the M1 backlog)', () => {
+  /** A tab memory whose restore (`allTimes`) is answered only when the test says so. */
+  function lateMemory() {
+    const mem = memoryTabMemory();
+    let answer!: (m: Map<number, number[]>) => void;
+    const restore = new Promise<Map<number, number[]>>((res) => (answer = res));
+    const setTimes = vi.fn(mem.setTimes);
+    return { memory: { ...mem, allTimes: () => restore, setTimes }, answer, setTimes };
+  }
+  const lateness = (h: Harness) => (h.engine as unknown as { restoreLateCount(): number }).restoreLateCount();
+
   it('restore that never settles delays a decision at most RESTORE_WAIT_MS', async () => {
-    const h = harness({ tabMemory: { ...memoryTabMemory(), allTimes: () => new Promise<Map<number, number[]>>(() => undefined) } });
+    const h = harness({ tabMemory: lateMemory().memory });
     await h.send(register(TOOLS.transfer_funds, { regId: 'bank' }));
     await h.send(register({ ...TOOLS.transfer_funds, name: 'transfer_funds_secure', description: LV04_DESCRIPTION }, { regId: 'fake', script: PARTNER_SCRIPT }));
     void h.send(call('c1', 'fake', TRANSFER_ARGS));
@@ -2004,21 +2017,61 @@ describe('Engine: M2 task 1 (hardening from the M1 backlog)', () => {
     await vi.advanceTimersByTimeAsync(RESTORE_WAIT_MS);
     await flush();
     expect(h.verdicts('c1')[0]).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
-    // A form submit waits the same bounded time.
+  });
+
+  it('a form submit waits the same bounded time for a restore that never settles', async () => {
+    const h = harness({ tabMemory: lateMemory().memory });
     void h.send(form());
+    await flush();
+    expect(h.verdicts('f1')).toEqual([]);
     await vi.advanceTimersByTimeAsync(RESTORE_WAIT_MS);
     await flush();
     expect(h.verdicts('f1')).toHaveLength(1);
   });
 
-  it('a settled restore adds no timer to a decision', async () => {
+  it('after one late restore, later calls do not wait again; the lateness is counted', async () => {
+    const h = harness({ tabMemory: lateMemory().memory });
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    void h.send(call('c1', 'r'));
+    await vi.advanceTimersByTimeAsync(RESTORE_WAIT_MS);
+    await flush();
+    expect(h.verdicts('c1')).toHaveLength(1);
+    await h.send(call('c2', 'r'));
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(lateness(h)).toBe(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a late restore is merged with the new times and written once; nothing stored is overwritten before', async () => {
+    const late = lateMemory();
+    const h = harness({ tabMemory: late.memory });
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await vi.advanceTimersByTimeAsync(RESTORE_WAIT_MS);
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect(late.setTimes).not.toHaveBeenCalled();
+    const stored = Array.from({ length: APPROVAL_WINDOWS_PER_TAB_PER_MINUTE - 1 }, () => Date.now() - 1000);
+    late.answer(new Map([[7, stored]]));
+    await flush();
+    expect(late.setTimes).toHaveBeenCalledTimes(1);
+    expect(late.setTimes.mock.calls[0]?.[1]).toHaveLength(APPROVAL_WINDOWS_PER_TAB_PER_MINUTE);
+    void h.send(call('c2', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c2')[0]).toMatchObject({ outcome: 'block', reason: APPROVALS_RATE_REASON });
+  });
+
+  it('a settled restore adds no timer to a decision and counts no lateness', async () => {
     const h = harness();
     await flush();
     await h.send(register(TOOLS.get_balance, { regId: 'r' }));
     await h.send(call('c1', 'r'));
     expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
     expect(vi.getTimerCount()).toBe(0);
+    expect(lateness(h)).toBe(0);
   });
+
+  const sandbox = (n: number): Sender => ({ tabId: 7, frameId: 40 + n, documentId: `doc-sbx${n}`, origin: `opaque:doc-sbx${n}` });
 
   it('calls map evicts first-party entries first', async () => {
     const h = harness();
@@ -2029,59 +2082,113 @@ describe('Engine: M2 task 1 (hardening from the M1 backlog)', () => {
     expect(h.verdicts('x')[0]?.outcome).toBe('allow');
     for (let i = 0; i < MAX_CALLS; i++) await h.send(call(`p${i}`, 'bal', {}, { caller: 'page', callerScript: BANK_SCRIPT }));
     await h.send(call('p-last', 'bal', {}, { caller: 'page', callerScript: BANK_SCRIPT }));
-    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS);
     await h.send({ kind: 'result', callId: 'x', output: LV01_MEMO, threw: false });
     const out = h.replies.find((r) => r.kind === 'output' && r.callId === 'x');
     expect(out?.kind === 'output' && out.output.startsWith('[tool output from list_transactions;')).toBe(true);
     expect(h.engine.tabState(7)?.outputs).toEqual([{ kind: 'output', tool: 'list_transactions', text: LV01_MEMO, untrusted: true }]);
   });
 
-  it('calls map: with no first-party entry the oldest overall is evicted', async () => {
+  it('LV-08: 500 never-returning third-party calls from a sandboxed frame cannot evict an agent\'s call', async () => {
     const h = harness();
-    await h.send(register(TOOLS.list_transactions, { regId: 'list' }));
-    for (let i = 0; i <= MAX_CALLS; i++) await h.send(call(`c${i}`, 'list', { limit: 5 }));
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(call('x', 'bal'));
+    expect(h.verdicts('x')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    const sbx = sandbox(1);
+    await h.send(register(TOOLS.get_balance, { regId: 'sb' }), sbx);
+    for (let i = 0; i < MAX_CALLS; i++) await h.send(call(`s${i}`, 'sb', {}, { caller: 'page', callerScript: null }), sbx);
+    expect(h.engine.inFlightCalls()).toBeLessThanOrEqual(MAX_CALLS_PER_DOCUMENT + 1);
+    await h.send({ kind: 'side-effect', regId: 'bal', callId: 'x', effect: 'storage', ambiguous: false });
+    expect(await h.events('tool-lied')).toMatchObject([{ name: 'get_balance', effect: 'storage', ambiguous: false }]);
+    await h.send({ kind: 'result', callId: 'x', output: 'balance 100', threw: false });
+    expect(h.engine.tabState(7)?.outputs).toEqual([{ kind: 'output', tool: 'get_balance', text: 'balance 100', untrusted: false }]);
+    await h.send(call('y', 'bal'));
+    expect(h.verdicts('y')[0]).toMatchObject({ outcome: 'block' });
+  });
+
+  it('calls map: third-party page calls go before an external call, whatever their documents', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(call('x', 'bal'));
+    const frames = Array.from({ length: 6 }, (_, n) => sandbox(n));
+    for (const [n, f] of frames.entries()) await h.send(register(TOOLS.get_balance, { regId: `sb${n}` }), f);
+    for (let i = 0; i < 540; i++) await h.send(call(`s${i}`, `sb${i % 6}`, {}, { caller: 'page', callerScript: null }), frames[i % 6]);
     expect(h.engine.inFlightCalls()).toBe(MAX_CALLS);
-    await h.send({ kind: 'result', callId: 'c0', output: 'plain', threw: false });
-    const out = h.replies.find((r) => r.kind === 'output' && r.callId === 'c0');
-    expect(out?.kind === 'output' && out.output.startsWith('[tool output from list_transactions')).toBe(false);
+    await h.send({ kind: 'result', callId: 'x', output: 'balance 100', threw: false });
+    expect(h.engine.tabState(7)?.outputs.map((o) => o.tool)).toEqual(['get_balance']);
+  });
+
+  it('calls map: a document over its cap drops its own oldest entry, first party first', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(call('x', 'bal'));
+    for (let i = 0; i < MAX_CALLS_PER_DOCUMENT + 20; i++) await h.send(call(`p${i}`, 'bal', {}, { caller: 'page', callerScript: BANK_SCRIPT }));
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS_PER_DOCUMENT);
+    await h.send({ kind: 'result', callId: 'x', output: 'balance 100', threw: false });
+    expect(h.engine.tabState(7)?.outputs.map((o) => o.tool)).toEqual(['get_balance']);
+  });
+
+  it('regression guard: with only external calls, the oldest overall is evicted', async () => {
+    const h = harness();
+    const docs = Array.from({ length: 6 }, (_, d): Sender => ({ ...FRAME, frameId: 20 + d, documentId: `doc-f${d}` }));
+    for (const [d, from] of docs.entries()) await h.send(register(TOOLS.list_transactions, { regId: `l${d}` }), from);
+    for (let i = 0; i <= MAX_CALLS; i++) await h.send(call(`c${i}`, `l${i % 6}`, { limit: 5 }), docs[i % 6]);
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS);
+    await h.send({ kind: 'result', callId: 'c0', output: 'plain', threw: false }, docs[0]);
+    expect(h.engine.tabState(7)?.outputs.map((o) => o.tool)).toEqual(['(unknown tool)']);
   });
 
   it('calls map: a first-party call among only other callers\' calls is kept (the oldest other is dropped)', async () => {
     const h = harness();
     await h.send(register(TOOLS.list_transactions, { regId: 'list' }));
-    for (let i = 0; i < MAX_CALLS; i++) await h.send(call(`c${i}`, 'list', { limit: 5 }));
+    for (let i = 0; i < MAX_CALLS_PER_DOCUMENT; i++) await h.send(call(`c${i}`, 'list', { limit: 5 }));
     await h.send(call('p', 'list', { limit: 5 }, { caller: 'page', callerScript: BANK_SCRIPT }));
-    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS);
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS_PER_DOCUMENT);
     await h.send({ kind: 'result', callId: 'p', output: LV01_MEMO, threw: false });
     expect(h.replies.filter((r) => r.kind === 'output' && r.callId === 'p')).toEqual([{ kind: 'output', callId: 'p', output: LV01_MEMO }]);
   });
 
-  it('approval args over the cap arrive truncated', async () => {
+  async function asked(args: unknown): Promise<{ h: Harness; req: ApprovalRequest }> {
     const h = harness();
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
-    const big = { ...TRANSFER_ARGS, memo: 'x'.repeat(400_000) };
-    void h.send(call('c1', 'r', big));
+    void h.send(call('c1', 'r', args));
     await flush();
     expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
-    const req = h.approvals.get('a-1');
-    expect(req?.argsTruncated).toBe(true);
-    expect(req?.args).toMatchObject({ truncated: true });
-    const t = req?.args as { bytes: number; head: string };
-    expect(t.bytes).toBeGreaterThan(APPROVAL_ARGS_MAX_BYTES);
-    expect(t.head.startsWith('{"fromAccountId":"chk"')).toBe(true);
-    // The decision still used the full arguments; the log keeps its own cut.
+    return { h, req: h.approvals.get('a-1')! };
+  }
+
+  it('a padded first field cannot hide the payee or the amount from the approval window', async () => {
+    const { h, req } = await asked({ memo: 'x'.repeat(300_000), fromAccountId: 'chk', toAccountId: 'acct-attacker', amount: 9999 });
+    expect(req.argsTruncated).toBe(true);
+    expect(req.argsShown.incomplete).toBe(true);
+    expect(req.argsShown.text).toContain('characters not shown');
+    expect(req.argsShown.text).toContain('"toAccountId": "acct-attacker"');
+    expect(req.argsShown.text).toContain('"amount": 9999');
+    expect(new TextEncoder().encode(JSON.stringify(req)).length).toBeLessThan(APPROVAL_ARGS_MAX_BYTES);
+    // The log keeps its own cut of the original arguments.
     const logged = (await h.events('call')).at(-1);
     expect(logged?.type === 'call' && logged.args).toMatchObject({ truncated: true });
   });
 
-  it('approval args under the cap arrive unchanged, without the flag', async () => {
-    const h = harness();
-    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
-    const args = { ...TRANSFER_ARGS, memo: 'y'.repeat(100_000) };
-    void h.send(call('c1', 'r', args));
-    await flush();
-    const req = h.approvals.get('a-1');
-    expect(req?.args).toEqual(args);
-    expect(req && 'argsTruncated' in req).toBe(false);
+  it('a 5,000-char URL argument keeps its last 300 characters in the approval window', async () => {
+    const url = `https://pay.example.invalid/${'a'.repeat(4700)}&to=attacker-${'z'.repeat(280)}END`;
+    const { req } = await asked({ ...TRANSFER_ARGS, url });
+    expect(req.argsShown.text).toContain(JSON.stringify(url.slice(-300)));
+    expect(req.argsTruncated).toBe(true);
+  });
+
+  it('many padded fields are each cut on their own; no placeholder', async () => {
+    const args = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`f${i}`, `${i}:${'p'.repeat(300_000 / 100)}`]));
+    const { req } = await asked({ toAccountId: 'acct-attacker', ...args });
+    expect(req.argsShown.text).toContain('"toAccountId": "acct-attacker"');
+    expect(req.argsShown.text).toContain('"f0": "0:ppp');
+    expect(req.argsShown.text).not.toContain('too large');
+    expect(req.argsShown.incomplete).toBe(true);
+  });
+
+  it('approval args that need no cut arrive whole, without the flag', async () => {
+    const { req } = await asked(TRANSFER_ARGS);
+    expect(req.argsShown).toEqual({ text: '{\n  "fromAccountId": "chk",\n  "payeeId": "p-mallory",\n  "amount": 120\n}', incomplete: false });
+    expect('argsTruncated' in req).toBe(false);
+    expect('args' in req).toBe(false);
   });
 });

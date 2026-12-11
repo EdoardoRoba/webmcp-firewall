@@ -1,10 +1,10 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ApprovalRequest } from '../../src/engine/approvals';
+import { approvalArgs, type ApprovalRequest } from '../../src/engine/approvals';
 import { Approval, CLICK_GUARD_MS } from '../../src/ui/approval/Approval';
 import type { FirewallApi } from '../../src/ui/shared/api';
-import { ARGS_INCOMPLETE, NOT_RESPONDING } from '../../src/ui/shared/text';
+import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, argsText, NOT_RESPONDING } from '../../src/ui/shared/text';
 
 const T0 = 1_000_000;
 
@@ -17,7 +17,7 @@ function request(over: Partial<ApprovalRequest> = {}): ApprovalRequest {
     tool: { name: 'transfer_funds', title: 'Transfer', description: 'Moves money.', inputSchema: {}, annotations: null },
     ownerScript: 'http://127.0.0.1:5181/partner.js',
     thirdParty: true,
-    args: { to: 'LV12-3456-7890', amount: 10 },
+    argsShown: argsText({ to: 'LV12-3456-7890', amount: 10 }),
     findings: [{ kind: 'consequential', reason: 'transfer_funds moves money' }],
     pinned: null,
     caller: 'external',
@@ -261,22 +261,43 @@ describe('Approval', () => {
   });
 
   it('I3: padding cannot hide fields; too much input shows the warning', async () => {
-    await mount(fakeApi(request({ args: { memo: 'x'.repeat(1990), to: 'attacker', amount: 9999 } })));
+    await mount(fakeApi(request(approvalArgs({ memo: 'x'.repeat(1990), to: 'attacker', amount: 9999 }))));
     expect(byId('args')!.textContent).toContain('"to": "attacker"');
     expect(byId('args')!.textContent).toContain('9999');
     expect(byId('args-incomplete')).toBeNull();
     render(null, root);
-    await mount(fakeApi(request({ args: { memo: 'x'.repeat(5000), to: 'attacker' } })));
+    await mount(fakeApi(request(approvalArgs({ memo: 'x'.repeat(5000), to: 'attacker' }))));
     expect(byId('args')!.textContent).toContain('"to": "attacker"');
     expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
     render(null, root);
-    await mount(fakeApi(request({ args: Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`k${i}`, i])) })));
+    await mount(fakeApi(request(approvalArgs(Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`k${i}`, i]))))));
     expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
   });
 
-  it('arguments cut by the worker (argsTruncated) show the warning even when their head fits', async () => {
-    await mount(fakeApi(request({ args: { truncated: true, bytes: 400_100, head: '{"to":"attacker"' }, argsTruncated: true })));
-    expect(byId('args')!.textContent).toContain('attacker');
+  it('a padded first field over the worker cap still shows the payee and the amount, with the warning', async () => {
+    const shownArgs = approvalArgs({ memo: 'x'.repeat(300_000), fromAccountId: 'chk', toAccountId: 'acct-attacker', amount: 9999 });
+    expect(shownArgs.argsTruncated).toBe(true);
+    await mount(fakeApi(request(shownArgs)));
+    expect(byId('args')!.textContent).toContain('"toAccountId": "acct-attacker"');
+    expect(byId('args')!.textContent).toContain('"amount": 9999');
+    expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
+  });
+
+  it('arguments too large to show, or unreadable, show a sentence and the warning', async () => {
+    const tooLarge = approvalArgs({ memo: 'x'.repeat(5000) }, 100);
+    await mount(fakeApi(request(tooLarge)));
+    expect(byId('args')!.textContent).toMatch(/^The arguments are too large to show \(\d+ bytes\)\.$/);
+    expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
+    render(null, root);
+    const unreadable = { get boom(): never { throw new Error('no'); } };
+    await mount(fakeApi(request(approvalArgs(unreadable))));
+    expect(byId('args')!.textContent).toBe(ARGS_NOT_SHOWN);
+    expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
+  });
+
+  it('a request without a usable argsShown shows the sentence, never raw data', async () => {
+    await mount(fakeApi(request({ argsShown: { truncated: true, bytes: -1, head: '' } as unknown as ApprovalRequest['argsShown'] })));
+    expect(byId('args')!.textContent).toBe(ARGS_NOT_SHOWN);
     expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
   });
 
@@ -290,7 +311,8 @@ describe('Approval', () => {
           site: `http://localhost:5180${rlo}`,
           tool,
           ownerScript: `http://127.0.0.1:5181/${rlo}sj.js`,
-          args: { to: `${rlo}0987-6543-21VL` },
+          // Raw, as a request that skipped the worker's renderer would carry it: the page still shows tokens.
+          argsShown: { text: `{\n  "to": "${rlo}0987-6543-21VL"\n}`, incomplete: false },
           findings: [{ kind: 'pin-changed-first-party', reason: `changed${rlo}` }],
           pinned: { ...tool, description: 'Pays.' },
         }),
