@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MAX_OUTSTANDING, MAX_REPLAY_FAILED, MAX_REPLAY_INACTIVE, MAX_REPLAY_REGISTRATIONS, REPLAY_TRUNCATED_DETAIL, startRelay } from '../../src/relay/isolated';
+import { MAX_OUTSTANDING, MAX_REPLAY_FAILED, MAX_REPLAY_INACTIVE_PER_REASON, MAX_REPLAY_REGISTRATIONS, REPLAY_TRUNCATED_DETAIL, startRelay } from '../../src/relay/isolated';
 import { openHookSide, type Channel } from '../../src/shared/channel';
 import { PORT_NAME } from '../../src/shared/constants';
 import type { HookMessage } from '../../src/shared/protocol';
@@ -153,18 +153,28 @@ describe('relay', () => {
     expect(posted[0]).toEqual({ kind: 'inactive', reason: 'hook-error', detail: REPLAY_TRUNCATED_DETAIL, replayed: true });
   });
 
-  it('inactive reports replay first, deduplicated by reason and detail, and capped', () => {
+  it('inactive reports replay first, deduplicated, capped per reason; a later reason is never crowded out', () => {
     const { hook, port } = setup();
     hook.send(reg('r-1'));
+    hook.send({ kind: 'inactive', reason: 'hook-error', detail: 'd-0' });
+    hook.send({ kind: 'inactive', reason: 'hook-error', detail: 'd-0' });
+    for (let i = 1; i < 25; i++) hook.send({ kind: 'inactive', reason: 'hook-error', detail: `d-${i}` });
     hook.send({ kind: 'inactive', reason: 'stack-tampered' });
     hook.send({ kind: 'inactive', reason: 'stack-tampered' });
-    for (let i = 0; i < MAX_REPLAY_INACTIVE + 5; i++) hook.send({ kind: 'inactive', reason: 'hook-error', detail: `d-${i}` });
     port().disconnect();
-    const posted = port().posted as { kind: string; reason?: string; replayed?: boolean }[];
+    const posted = port().posted as { kind: string; reason?: string; detail?: string; replayed?: boolean }[];
     const inactive = posted.filter((m) => m.kind === 'inactive');
-    expect(inactive).toHaveLength(MAX_REPLAY_INACTIVE);
-    expect(inactive[0]).toEqual({ kind: 'inactive', reason: 'stack-tampered', replayed: true });
-    expect(posted.findIndex((m) => m.kind === 'register')).toBe(MAX_REPLAY_INACTIVE);
+    expect(inactive.filter((m) => m.reason === 'hook-error').map((m) => m.detail)).toEqual(['d-0', 'd-1', 'd-2', 'd-3', 'd-4']);
+    expect(inactive.filter((m) => m.reason === 'stack-tampered')).toEqual([{ kind: 'inactive', reason: 'stack-tampered', replayed: true }]);
+    expect(posted.findIndex((m) => m.kind === 'register')).toBe(MAX_REPLAY_INACTIVE_PER_REASON + 1);
+  });
+
+  it('unregister also clears a failed registration with that regId', () => {
+    const { hook, port } = setup();
+    hook.send(reg('f', false));
+    hook.send({ kind: 'unregister', regId: 'f' });
+    port().disconnect();
+    expect(port().posted).toEqual([]);
   });
 
   it('a "replayed" field from the hook is dropped on forward', () => {

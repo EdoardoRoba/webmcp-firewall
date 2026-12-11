@@ -32,6 +32,16 @@
  * All state is bounded (E11): in-flight calls, pending approvals per tab, registrations and
  * documents per tab, kept outputs (TabState), unwrapped alerts and each tab's log budget are capped,
  * and everything of a tab is dropped on tab removal or top navigation.
+ *
+ * Audit log (N4): per tab and top navigation, the page, third-party and external budgets, then
+ * compact decisions, then counts (`StatusView.logDropped`); person-involved events, markers and
+ * the first `firewall_inactive` per reason are never throttled. What a page can still make the log
+ * lose is listed with LogCategory in log.ts.
+ *
+ * Stale frames (M9): after an active top document's connect resets the tab, earlier subframe
+ * ports and other top documents' ports are stale. Their messages are not applied: the tab is
+ * greyed and `firewall_inactive` (engine-error, stale-frame) logged once, and the port is closed
+ * (`RECONNECT`), so a live frame's relay reconnects with a fresh epoch and replays.
  */
 import { HEARTBEAT_MS, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON } from '../shared/constants';
 import { findDirectives } from '../shared/directives';
@@ -94,6 +104,8 @@ export interface StatusView {
   cancelled: number;
   unwrapped: string[];
   killSwitch: boolean;
+  /** Decisions on this tab not logged in any form (past every log budget). */
+  logDropped: number;
 }
 
 /** Sends to the hook; returns false once its port is gone (heartbeats then stop). */
@@ -113,12 +125,21 @@ export const MAX_DOCS_PER_TAB = 256;
 export const MAX_INACTIVE_LOGS_PER_TAB = 50;
 /** Log events per tab and top document for each of the page, third-party and external budgets. */
 export const LOG_BUDGET_PER_TAB = 2000;
-/** Log events per tab and top document that are never dropped for the other budgets' sake. */
-export const LOG_KEPT_BUDGET_PER_TAB = 1000;
+/** `tool-lied` events per tab and top document; per call at most one per effect and TOOL_LIED_PER_CALL. */
+export const LOG_TOOL_LIED_PER_TAB = 500;
+export const TOOL_LIED_PER_CALL = 20;
+/** `verdict-compact` records per tab and top document (decisions past the external/third-party budget). */
+export const LOG_COMPACT_PER_TAB = 5000;
+/** Compact decision reasons are cut to this length. */
+const COMPACT_REASON_CHARS = 200;
+/** Tabs remembered as removed (a late connect or message must not bring a record back). */
+const MAX_REMOVED_TABS = 256;
 /** `stripped` entries logged per registration (each cleaned and cut). */
 const MAX_STRIPPED_LOGGED = 50;
-/** Verdict sent to a frame of a page the tab has navigated away from. */
-export const STALE_FRAME_REASON = 'this frame belongs to a page the tab has left';
+/** `firewall_inactive` detail (engine-error) logged once per tab when a stale frame first sends. */
+export const STALE_FRAME_DETAIL = 'stale-frame';
+/** What `onHookMessage` resolves to when the port should be closed (its relay reconnects and replays). */
+export const RECONNECT = 'reconnect';
 /** Names a reconcile list keeps (the hook caps at the same number). */
 const MAX_LIST_NAMES = 500;
 /** Names are compared cut to this length, as the hook cuts them (src/hook/reconcile.ts). */
@@ -146,9 +167,10 @@ type FormMsg = Extract<HookMessage, { kind: 'form-submit' }>;
 type FinalVerdict = Exclude<Verdict, { outcome: 'ask' }>;
 type LogBody = LogEvent extends infer E ? (E extends LogEvent ? Omit<E, 't' | 'tabId' | 'origin' | 'seq'> : never) : never;
 
-/** Events that always go to the `kept` budget (a verdict by a person or timeout too, see finalise). */
-const KEPT_EVENTS: readonly LogEvent['type'][] = ['approval', 'tool-lied', 'kill-switch', 'log-throttled'];
-const budgetOf = (caller: CallerKind | undefined): LogCategory => (caller === 'external' ? 'external' : caller === 'page-third-party' ? 'third-party' : 'page');
+type Budget = 'page' | 'third-party' | 'external' | 'tool-lied';
+const LIMITS: Record<Budget, number> = { page: LOG_BUDGET_PER_TAB, 'third-party': LOG_BUDGET_PER_TAB, external: LOG_BUDGET_PER_TAB, 'tool-lied': LOG_TOOL_LIED_PER_TAB };
+const budgetOf = (caller: CallerKind | undefined): Budget => (caller === 'external' ? 'external' : caller === 'page-third-party' ? 'third-party' : 'page');
+type VerdictBody = Extract<LogBody, { type: 'verdict' }>;
 
 interface TabRecord {
   state: TabState;
@@ -164,7 +186,7 @@ interface TabRecord {
   tamperedDocs: Set<string>;
   killSwitch: boolean;
   inactiveLogs: number;
-  /** Reasons already logged as `firewall_inactive` (the first of each goes to the kept budget). */
+  /** Reasons already logged as `firewall_inactive` (the first of each is never throttled). */
   inactiveLogged: Set<InactiveReason>;
   registrationsCapped: boolean;
   /**
@@ -176,6 +198,10 @@ interface TabRecord {
   opaqueLiars: Set<string>;
   cancelled: number;
   logBudget: Record<LogCategory, number>;
+  /** Decisions not logged in any form (counted; StatusView.logDropped). */
+  logDropped: number;
+  /** A stale frame's message was seen (logged and greyed once). */
+  staleSeen: boolean;
   /** Changes whenever the record is replaced; a subframe port from an older epoch is stale (M9). */
   epoch: number;
   /**
@@ -193,6 +219,8 @@ interface CallEntry {
   site: string;
   /** Allowed and not yet answered by a result: side effects may be pinned on it. */
   running: boolean;
+  /** Effects already logged as `tool-lied` for this call (at most TOOL_LIED_PER_CALL). */
+  lied?: Set<string>;
 }
 
 interface Waiting {
@@ -324,7 +352,9 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
     registrationsIncomplete: false,
     opaqueLiars: new Set(),
     cancelled: 0,
-    logBudget: { page: 0, 'third-party': 0, external: 0, kept: 0 },
+    logBudget: { page: 0, 'third-party': 0, external: 0, 'tool-lied': 0, compact: 0 },
+    logDropped: 0,
+    staleSeen: false,
     epoch: ++epochs,
     resetOnConnect: false,
   };
@@ -348,6 +378,8 @@ export class Engine {
    * and the sends of re-sent copies that arrived on another port while the decision was running.
    */
   private readonly attached = new Map<string, { replies: Set<Reply>; joiners: Reply[] }>();
+  /** Recently removed tabs (bounded): a late connect or message must not bring a record back. */
+  private readonly removedTabs = new Set<number>();
   /** Trust-on-first-use pin writes, one at a time, so the first registration wins. */
   private pinQueue: Promise<unknown> = Promise.resolve();
 
@@ -362,7 +394,7 @@ export class Engine {
    * outcome was computed, the call fails open (allow) and the tab goes inactive; if it throws after,
    * the outcome is kept (block stays block; an ask that could not be asked is blocked).
    */
-  async onHookMessage(m: HookMessage, from: Sender, reply: Reply): Promise<void> {
+  async onHookMessage(m: HookMessage, from: Sender, reply: Reply): Promise<void | typeof RECONNECT> {
     let answered = false;
     const send: Reply = (msg) => {
       if (msg.kind === 'verdict') answered = true;
@@ -378,14 +410,7 @@ export class Engine {
       // Engine-owned snapshot (E2): nothing stored or analysed below is shared with anyone else.
       const msg = structuredClone(m);
       const entered = this.enter(msg, from);
-      if (entered === 'stale') {
-        // M9: the page this frame belonged to is gone; answer (so its hook does not fail open), log nothing.
-        if (msg.kind === 'call' || msg.kind === 'form-submit') {
-          answered = true;
-          send({ kind: 'verdict', callId: msg.callId, verdict: { outcome: 'block', reason: STALE_FRAME_REASON, decidedBy: 'preset' } });
-        }
-        return;
-      }
+      if (entered === 'stale') return RECONNECT;
       rec = entered;
       if (rec === null) return;
       switch (msg.kind) {
@@ -454,6 +479,7 @@ export class Engine {
       cancelled: rec?.cancelled ?? 0,
       unwrapped: rec ? [...rec.unwrapped] : [],
       killSwitch: rec?.killSwitch ?? false,
+      logDropped: rec?.logDropped ?? 0,
     };
     if (status === 'inactive' && rec?.state.inactive) view.reason = rec.state.inactive.reason;
     return view;
@@ -472,7 +498,7 @@ export class Engine {
     const now = this.tabs.get(tabId);
     if (now) {
       now.killSwitch = on;
-      this.log(tabId, now, now.topOrigin, { type: 'kill-switch', site: host, on });
+      this.log(tabId, now, now.topOrigin, { type: 'kill-switch', site: host, on }, 'always');
     }
     this.badge(tabId);
   }
@@ -483,8 +509,9 @@ export class Engine {
    * document_start, before any of its subframes exist), so subframe ports opened before it are
    * stale from then on (M9). Never throws.
    */
-  onConnect(from: Sender, lifecycle?: string): number {
+  onConnect(from: Sender, lifecycle?: string): number | undefined {
     try {
+      if (this.removedTabs.has(from.tabId)) return undefined;
       let rec = this.tabs.get(from.tabId);
       if (from.frameId === 0 && lifecycle === 'active' && rec && rec.topDocumentId !== null && rec.topDocumentId !== from.documentId) {
         this.onTopNavigation(from.tabId, from.documentId);
@@ -497,7 +524,12 @@ export class Engine {
       }
       return rec.epoch;
     } catch {
-      return 0;
+      // Never make a frame stale because of an engine fault: the current epoch, or no check at all.
+      try {
+        return this.tabs.get(from.tabId)?.epoch;
+      } catch {
+        return undefined;
+      }
     }
   }
 
@@ -508,6 +540,12 @@ export class Engine {
   }
 
   onTabRemoved(tabId: number): void {
+    this.removedTabs.delete(tabId);
+    this.removedTabs.add(tabId);
+    if (this.removedTabs.size > MAX_REMOVED_TABS) {
+      const oldest = this.removedTabs.values().next();
+      if (!oldest.done) this.removedTabs.delete(oldest.value);
+    }
     this.tabs.delete(tabId);
     this.stashed.delete(tabId);
     this.forgetCalls(tabId);
@@ -543,12 +581,22 @@ export class Engine {
    * (a late result, cancel, side effect, call) is ignored.
    */
   private enter(m: HookMessage, from: Sender): TabRecord | 'stale' | null {
+    if (this.removedTabs.has(from.tabId)) return null;
     let rec = this.tabs.get(from.tabId);
     if (!rec) {
       rec = newRecord();
       this.tabs.set(from.tabId, rec);
     }
-    if (from.frameId !== 0) return rec.resetOnConnect && from.epoch !== undefined && from.epoch < rec.epoch ? 'stale' : rec;
+    if (this.isStale(from, rec)) {
+      // M9: never silent. The subframe's port is closed so its relay reconnects (a new epoch) and
+      // replays: a live frame of the current page heals; a frame of a page that is gone stays gone.
+      if (!rec.staleSeen) {
+        rec.staleSeen = true;
+        this.markInactive(from.tabId, rec, from.origin, 'engine-error', STALE_FRAME_DETAIL);
+      }
+      return 'stale';
+    }
+    if (from.frameId !== 0) return rec;
     if (rec.topDocumentId !== null && rec.topDocumentId !== from.documentId) {
       const navigates = m.kind === 'register' || m.kind === 'reconcile' || (m.kind === 'inactive' && m.reason === 'channel');
       if (!navigates) {
@@ -566,6 +614,17 @@ export class Engine {
       void this.refreshKillSwitch(from.tabId, rec);
     }
     return rec;
+  }
+
+  /**
+   * After a reset by an active top document's connect (so this browser reports lifecycles): a
+   * subframe port opened before it, or any top-frame port of another document (the old top must
+   * not navigate the tab back; a real new top resets on connect first).
+   */
+  private isStale(from: Sender, rec: TabRecord): boolean {
+    if (!rec.resetOnConnect) return false;
+    if (from.frameId !== 0) return from.epoch !== undefined && from.epoch < rec.epoch;
+    return rec.topDocumentId !== null && from.documentId !== rec.topDocumentId;
   }
 
   private stash(from: Sender, reason: InactiveReason, detail: string | undefined, replayed: boolean): void {
@@ -787,7 +846,7 @@ export class Engine {
     if (standIn) this.markInactive(from.tabId, rec, from.origin, 'engine-error', 'unknown-registration');
 
     const settings = await this.loadSettings();
-    if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send);
+    if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller);
     const preset = PRESETS[settings.settings.preset];
     const grantKey = `${site}|${reg.tool.name}`;
     const fail = (what: string) => (e: unknown) => this.markInactive(from.tabId, rec, from.origin, 'engine-error', `${what}: ${describe(e)}`);
@@ -821,7 +880,7 @@ export class Engine {
     this.log(from.tabId, rec, from.origin, { type: 'form-submit', toolName: cleanText(m.toolName, NAME_CHARS), agentInvoked: m.agentInvoked }, budgetOf(caller));
 
     const settings = await this.loadSettings();
-    if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send);
+    if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller);
     const preset = PRESETS[settings.settings.preset];
     const grantKey = `${site}|${reg.tool.name}`;
     const [granted, managed] = await Promise.all([
@@ -857,15 +916,17 @@ export class Engine {
   }
 
   /** Unreadable settings: the call proceeds as if the extension were absent, visibly. */
-  private failOpenOnSettings(key: string, callId: string, from: Sender, rec: TabRecord, error: string, send: Reply): void {
+  private failOpenOnSettings(key: string, callId: string, from: Sender, rec: TabRecord, error: string, send: Reply, tool: string, caller: CallerKind): void {
     this.markInactive(from.tabId, rec, from.origin, 'rules', error);
     this.deciding.delete(key);
     this.cancelledEarly.delete(key);
     const entry = this.calls.get(key);
     if (entry) entry.running = true;
     rec.state.counts.allowed++;
-    this.log(from.tabId, rec, from.origin, { type: 'verdict', callId, outcome: 'allow', findings: [], decidedBy: 'fail-open', reason: 'settings could not be read' });
-    send({ kind: 'verdict', callId, verdict: { outcome: 'allow', decidedBy: 'fail-open' } });
+    this.logDecision(from.tabId, rec, from.origin, { type: 'verdict', callId, outcome: 'allow', findings: [], decidedBy: 'fail-open', reason: 'settings could not be read' }, tool, caller);
+    const verdict: FinalVerdict = { outcome: 'allow', decidedBy: 'fail-open' };
+    send({ kind: 'verdict', callId, verdict });
+    for (const j of this.detach(key)) j({ kind: 'verdict', callId, verdict });
     this.badge(from.tabId);
   }
 
@@ -929,7 +990,8 @@ export class Engine {
       ...(p.noGrant ? { standIn: true } : {}),
     });
     rec.state.counts.asked++;
-    this.log(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason }, budgetOf(p.caller));
+    this.log(p.tabId, rec, p.origin, { type: 'approval-requested', approvalId, callId: p.callId, tool: cleanText(p.reg.tool.name, NAME_CHARS) }, 'always');
+    this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason }, p.reg.tool.name, p.caller);
     const w: Waiting = { approvalId, final: Promise.resolve(null as unknown as FinalVerdict), cancelled: false };
     w.final = choice.then((c) => this.personDecided(p, w, c));
     this.waiting.set(p.key, w);
@@ -1001,7 +1063,7 @@ export class Engine {
       }
       // A stand-in or an opaque site never gets a session grant: "this site" would mean nothing.
       const choice: Choice | 'timeout' = c === 'allow-site' && p.noGrant ? 'allow-once' : c;
-      this.log(p.tabId, p.rec, p.origin, { type: 'approval', approvalId: w.approvalId, callId: p.callId, choice });
+      this.log(p.tabId, p.rec, p.origin, { type: 'approval', approvalId: w.approvalId, callId: p.callId, choice }, 'always');
       let verdict: FinalVerdict;
       if (choice === 'allow-once' || choice === 'allow-site') {
         verdict = { outcome: 'allow', decidedBy: 'person' };
@@ -1029,8 +1091,7 @@ export class Engine {
       counts.blocked++;
       this.calls.delete(p.key);
     }
-    const byPerson = verdict.decidedBy === 'person' || verdict.decidedBy === 'timeout';
-    this.log(
+    this.logDecision(
       p.tabId,
       p.rec,
       p.origin,
@@ -1042,7 +1103,8 @@ export class Engine {
         decidedBy: verdict.decidedBy,
         reason: verdict.outcome === 'block' ? verdict.reason : p.decision.reason,
       },
-      byPerson ? 'kept' : budgetOf(p.caller),
+      p.reg.tool.name,
+      p.caller,
     );
     this.badge(p.tabId);
   }
@@ -1082,6 +1144,7 @@ export class Engine {
       w.cancelled = true;
       rec.cancelled++;
       this.deps.approvals.cancel(w.approvalId);
+      this.log(from.tabId, rec, from.origin, { type: 'approval', approvalId: w.approvalId, callId, choice: 'cancelled' }, 'always');
       this.markInactive(from.tabId, rec, from.origin, 'timeout', `the page stopped waiting for call ${callId}; its approval was dropped`);
       return;
     }
@@ -1130,7 +1193,14 @@ export class Engine {
     const entry = this.calls.get(callKey(from.documentId, m.callId));
     if (!entry || !entry.running || entry.reg.regId !== m.regId || !isReadOnlyClaim(entry.reg.tool)) return;
     const name = entry.reg.tool.name;
-    this.log(from.tabId, rec, from.origin, { type: 'tool-lied', name: cleanText(name, NAME_CHARS), effect: cleanText(m.effect, NAME_CHARS), ambiguous: m.ambiguous });
+    // N4: one event per (call, effect), TOOL_LIED_PER_CALL per call, then the tab's tool-lied budget.
+    const effect = cleanText(m.effect, NAME_CHARS);
+    const lied = (entry.lied ??= new Set());
+    const seenKey = `${m.ambiguous ? 'a' : 'p'}|${effect}`;
+    if (!lied.has(seenKey) && lied.size < TOOL_LIED_PER_CALL) {
+      lied.add(seenKey);
+      this.log(from.tabId, rec, from.origin, { type: 'tool-lied', name: cleanText(name, NAME_CHARS), effect, ambiguous: m.ambiguous }, 'tool-lied');
+    }
     if (m.ambiguous) return;
     // M3: an opaque document is its own site; its liars are kept in memory for that document only.
     if (isOpaque(entry.reg.documentOrigin)) {
@@ -1208,7 +1278,7 @@ export class Engine {
 
   /**
    * Greys the tab (the first reason stays until top navigation) and logs `firewall_inactive`: the
-   * first of each reason always (kept budget), later ones up to MAX_INACTIVE_LOGS_PER_TAB (page budget).
+   * first of each reason always (never throttled), later ones up to MAX_INACTIVE_LOGS_PER_TAB (page budget).
    */
   private markInactive(tabId: number, rec: TabRecord, origin: string | null, reason: InactiveReason, detail?: string, log = true): void {
     const d = detail === undefined ? undefined : cleanText(detail);
@@ -1217,27 +1287,56 @@ export class Engine {
     if (log && (first || rec.inactiveLogs < MAX_INACTIVE_LOGS_PER_TAB)) {
       rec.inactiveLogged.add(reason);
       if (!first) rec.inactiveLogs++;
-      this.log(tabId, rec, origin, d === undefined ? { type: 'firewall_inactive', reason } : { type: 'firewall_inactive', reason, detail: d }, first ? 'kept' : 'page');
+      this.log(tabId, rec, origin, d === undefined ? { type: 'firewall_inactive', reason } : { type: 'firewall_inactive', reason, detail: d }, first ? 'always' : 'page');
     }
     if (this.tabs.get(tabId) === rec) this.badge(tabId);
   }
 
   /**
-   * Appends without waiting; a failing log store greys the tab (and is not logged again). N4: each
-   * tab has, per top navigation, a budget for what its own scripts drive (registrations,
-   * unregistrations, first-party calls, verdicts and results, unwrapped flips, repeated inactive
-   * reports), one for third-party callers, one for an agent (external calls, agent form submits),
-   * and a smaller `kept` one (see KEPT_EVENTS, person verdicts, the first `firewall_inactive` per
-   * reason) that the others cannot spend. Past a budget, one `log-throttled` marker (in `kept`),
-   * then that budget's events are dropped until the next top navigation.
+   * Appends without waiting; a failing log store greys the tab (and is not logged again). Budgets
+   * per tab and top navigation (N4, fix round 3; see LogCategory in log.ts for what a page can
+   * still make the log lose): `always` is never throttled (person-involved events, the first
+   * `firewall_inactive` per reason, markers); the others drop their events past their limit after
+   * one `log-throttled` marker. Returns whether the event was logged.
    */
-  private log(tabId: number, rec: TabRecord, origin: string | null, body: LogBody, category: LogCategory = KEPT_EVENTS.includes(body.type) ? 'kept' : 'page'): void {
-    const limit = category === 'kept' ? LOG_KEPT_BUDGET_PER_TAB : LOG_BUDGET_PER_TAB;
-    const used = ++rec.logBudget[category];
-    if (used <= limit) return this.append(tabId, rec, origin, body);
-    if (used !== limit + 1) return;
-    if (category === 'kept') this.append(tabId, rec, origin, { type: 'log-throttled', category });
-    else this.log(tabId, rec, origin, { type: 'log-throttled', category }, 'kept');
+  private log(tabId: number, rec: TabRecord, origin: string | null, body: LogBody, budget: Budget | 'always' = 'page'): boolean {
+    if (budget === 'always') {
+      this.append(tabId, rec, origin, body);
+      return true;
+    }
+    const used = ++rec.logBudget[budget];
+    if (used <= LIMITS[budget]) {
+      this.append(tabId, rec, origin, body);
+      return true;
+    }
+    if (used === LIMITS[budget] + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: budget });
+    return false;
+  }
+
+  /**
+   * A verdict: never throttled when a person or the timeout decided; else in its caller's budget.
+   * Past the external or third-party budget an ask or block is logged compact (LOG_COMPACT_PER_TAB),
+   * then counted; an allow past it is counted. A page-budget verdict past its budget is counted.
+   */
+  private logDecision(tabId: number, rec: TabRecord, origin: string | null, body: VerdictBody, tool: string, caller: CallerKind): void {
+    if (body.decidedBy === 'person' || body.decidedBy === 'timeout') {
+      this.log(tabId, rec, origin, body, 'always');
+      return;
+    }
+    const budget = budgetOf(caller);
+    if (this.log(tabId, rec, origin, body, budget)) return;
+    if (budget !== 'page' && body.outcome !== 'allow') {
+      const used = ++rec.logBudget.compact;
+      if (used <= LOG_COMPACT_PER_TAB) {
+        const reason = body.reason === undefined ? {} : { reason: cleanText(body.reason, COMPACT_REASON_CHARS) };
+        this.append(tabId, rec, origin, { type: 'verdict-compact', callId: body.callId, tool: cleanText(tool, NAME_CHARS), caller, outcome: body.outcome, decidedBy: body.decidedBy, ...reason });
+        return;
+      }
+      rec.logDropped++;
+      if (used === LOG_COMPACT_PER_TAB + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: 'compact', dropped: rec.logDropped });
+      return;
+    }
+    rec.logDropped++;
   }
 
   private append(tabId: number, rec: TabRecord, origin: string | null, entry: LogBody): void {

@@ -25,8 +25,8 @@ export const MAX_OUTSTANDING = 500;
 export const MAX_REPLAY_REGISTRATIONS = 1000;
 /** Most failed registrations kept for replay (separately, so failures cannot evict live ones). */
 export const MAX_REPLAY_FAILED = 200;
-/** Most distinct `inactive` reports (reason + detail) kept for replay. */
-export const MAX_REPLAY_INACTIVE = 20;
+/** Most distinct `inactive` details kept for replay per reason (each reason has its own slots). */
+export const MAX_REPLAY_INACTIVE_PER_REASON = 5;
 export { REPLAY_TRUNCATED_DETAIL };
 /** Delay before reconnect attempt n (1-based) within one failure run; the first is immediate. */
 const RECONNECT_DELAYS_MS = [0, 250, 1000];
@@ -50,8 +50,8 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   let registerSeq = 0;
   let registrationsDropped = false;
   let lastReconcile: Extract<HookMessage, { kind: 'reconcile' }> | null = null;
-  /** `${reason}|${detail}` → the frame's inactive reports (a restarted worker must grey the tab again). */
-  const inactiveReports = new Map<string, Inactive>();
+  /** reason → the frame's distinct inactive reports of that reason (a restarted worker must grey the tab again). */
+  const inactiveReports = new Map<Inactive['reason'], Inactive[]>();
   let port: Port | null = null;
   let hookReady = false;
   let reported = false;
@@ -140,7 +140,7 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
    * and failed, in arrival order), the last reconcile, then the outstanding calls.
    */
   function replay(): void {
-    for (const m of inactiveReports.values()) post({ ...m, replayed: true });
+    for (const list of inactiveReports.values()) for (const m of list) post({ ...m, replayed: true });
     if (registrationsDropped) post({ kind: 'inactive', reason: 'hook-error', detail: REPLAY_TRUNCATED_DETAIL, replayed: true });
     const regs = [...registrations.values(), ...failedRegistrations.values()].sort((a, b) => a[0] - b[0]);
     for (const [, m] of regs) post({ ...m, replayed: true });
@@ -164,11 +164,15 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
       // Failed ones count too: a site's own tool that lost its name to a squatter (LV-05).
       if (m.ok) keep(registrations, m, MAX_REPLAY_REGISTRATIONS);
       else keep(failedRegistrations, m, MAX_REPLAY_FAILED);
-    } else if (m.kind === 'unregister') registrations.delete(m.regId);
+    } else if (m.kind === 'unregister') {
+      registrations.delete(m.regId);
+      failedRegistrations.delete(m.regId);
+    }
     else if (m.kind === 'reconcile') lastReconcile = m;
     else if (m.kind === 'inactive') {
-      const key = `${m.reason}|${m.detail ?? ''}`;
-      if (!inactiveReports.has(key) && inactiveReports.size < MAX_REPLAY_INACTIVE) inactiveReports.set(key, m);
+      const list = inactiveReports.get(m.reason) ?? [];
+      if (list.length < MAX_REPLAY_INACTIVE_PER_REASON && !list.some((o) => o.detail === m.detail)) list.push(m);
+      inactiveReports.set(m.reason, list);
     }
   }
 

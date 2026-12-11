@@ -5,13 +5,15 @@ import {
   APPROVAL_FAILED_REASON,
   Engine,
   LOG_BUDGET_PER_TAB,
-  LOG_KEPT_BUDGET_PER_TAB,
+  LOG_COMPACT_PER_TAB,
+  LOG_TOOL_LIED_PER_TAB,
+  RECONNECT,
   MAX_CALLS,
   MAX_PENDING_PER_TAB,
   MAX_REGISTRATIONS_PER_TAB,
   MAX_UNWRAPPED,
   senderFrom,
-  STALE_FRAME_REASON,
+  STALE_FRAME_DETAIL,
   type EngineDeps,
   type Sender,
 } from '../../src/engine/engine';
@@ -81,7 +83,7 @@ interface Harness {
   opened: string[];
   replies: EngineMessage[];
   settings: { value: Settings };
-  send(m: HookMessage, from?: Sender, reply?: (m: EngineMessage) => boolean | void): Promise<void>;
+  send(m: HookMessage, from?: Sender, reply?: (m: EngineMessage) => boolean | void): Promise<void | typeof RECONNECT>;
   events(type?: LogEvent['type']): Promise<LogEvent[]>;
   verdicts(callId: string): Verdict[];
 }
@@ -631,7 +633,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send(reconcile(['get_balance', 'x']));
     await h.deps.killSwitch.set('localhost', true);
     const s = await h.engine.status(7);
-    expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: ['x'], killSwitch: true });
+    expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: ['x'], killSwitch: true, logDropped: 0 });
   });
 
   it('a tab with no tools is idle; one with tools is active and counts verdicts', async () => {
@@ -669,7 +671,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'register' });
     await h.send(reconcile(['get_balance', 'x']));
     h.engine.onTopNavigation(7, 'doc-2');
-    expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false });
+    expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false, logDropped: 0 });
     expect(h.badges.at(-1)).toEqual([7, { text: '', color: '#b3261e', grey: false }]);
   });
 
@@ -817,7 +819,7 @@ describe('Engine: approvals lifecycle (E7, E13)', () => {
     expect(h.approvals.pendingFor(7)).toBe(0);
     expect(h.badges.at(-1)?.[1].text).not.toBe('1');
     expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'timeout', detail: 'the page stopped waiting for call c1; its approval was dropped' }]);
-    expect(await h.events('approval')).toEqual([]);
+    expect(await h.events('approval')).toMatchObject([{ approvalId: 'a-1', callId: 'c1', choice: 'cancelled' }]);
   });
 
   it('E7: cancel from another document drops nothing', async () => {
@@ -1203,16 +1205,16 @@ describe('Engine: fix round 2', () => {
     expect((await h.events('verdict')).at(-1)).toMatchObject({ callId: 'agent', outcome: 'block', decidedBy: 'person' });
   });
 
-  it('N4: third-party callers have their own budget; the kept budget has its own cap and marker', async () => {
+  it('N4: third-party callers have their own budget; kill-switch changes are never throttled', async () => {
     const h = harness();
     await h.send(register(TOOLS.get_balance, { regId: 'r' }));
     for (let i = 0; i <= LOG_BUDGET_PER_TAB; i++) await h.send(call(`t${i}`, 'r', {}, { name: 'get_balance', caller: 'page', callerScript: PARTNER_SCRIPT }));
     await h.send(call('agent', 'r', {}, { name: 'get_balance' }));
     expect((await h.events('call')).at(-1)).toMatchObject({ callId: 'agent' });
     expect(await h.events('log-throttled')).toMatchObject([{ category: 'third-party' }]);
-    for (let i = 0; i < LOG_KEPT_BUDGET_PER_TAB + 5; i++) await h.engine.setKillSwitch(7, i % 2 === 0);
-    expect((await h.events('log-throttled')).map((e) => e.type === 'log-throttled' && e.category)).toEqual(['third-party', 'kept']);
-    expect((await h.events('kill-switch')).length).toBe(LOG_KEPT_BUDGET_PER_TAB - 1);
+    for (let i = 0; i < 1005; i++) await h.engine.setKillSwitch(7, i % 2 === 0);
+    expect(await h.events('kill-switch')).toHaveLength(1005);
+    expect(await h.events('log-throttled')).toHaveLength(1);
   });
 
   it('N4: the first firewall_inactive of each reason is logged past the repeated-report cap', async () => {
@@ -1295,7 +1297,7 @@ describe('Engine: fix round 2', () => {
     expect(await h.events('call')).toHaveLength(1);
   });
 
-  it('M9: a subframe port opened before a top navigation is stale; its call is blocked unlogged', async () => {
+  it('M9: a subframe port opened before a connect-driven top navigation is stale: closed, logged once, grey', async () => {
     const h = harness();
     const top: Sender = { ...TOP };
     top.epoch = h.engine.onConnect(top, 'active');
@@ -1304,19 +1306,42 @@ describe('Engine: fix round 2', () => {
     oldFrame.epoch = h.engine.onConnect(oldFrame, 'active');
     const top2: Sender = { ...TOP, documentId: 'doc-2' };
     top2.epoch = h.engine.onConnect(top2, 'active');
-    const before = (await h.events()).length;
-    await h.send(register(TOOLS.get_balance, { regId: 'late' }), oldFrame);
-    await h.send(call('c1', 'late', {}, { name: 'get_balance' }), oldFrame);
-    expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: STALE_FRAME_REASON, decidedBy: 'preset' }]);
+    expect(await h.send(register(TOOLS.get_balance, { regId: 'late' }), oldFrame)).toBe(RECONNECT);
+    expect(await h.send(call('c1', 'late', {}, { name: 'get_balance' }), oldFrame)).toBe(RECONNECT);
+    expect(h.verdicts('c1')).toEqual([]);
     expect(h.engine.tabState(7)?.registrations.size).toBe(0);
-    expect((await h.events()).length).toBe(before);
-    const newFrame: Sender = { ...FRAME, documentId: 'doc-frame-2' };
-    newFrame.epoch = h.engine.onConnect(newFrame, 'active');
-    await h.send(register(TOOLS.get_balance, { regId: 'r2' }), newFrame);
-    expect(h.engine.tabState(7)?.registrations.has('r2')).toBe(true);
+    expect((await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === STALE_FRAME_DETAIL)).toHaveLength(1);
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive' });
+    // Its relay reconnects: a new port, a fresh epoch, and the replay is accepted.
+    const healed: Sender = { ...FRAME };
+    healed.epoch = h.engine.onConnect(healed, 'active');
+    await h.send(register(TOOLS.get_balance, { regId: 'late', replayed: true }), healed);
+    expect(h.engine.tabState(7)?.registrations.has('late')).toBe(true);
     // A prerendering top document does not reset the tab.
     h.engine.onConnect({ ...TOP, documentId: 'doc-prerender' }, 'prerender');
-    expect(h.engine.tabState(7)?.registrations.has('r2')).toBe(true);
+    expect(h.engine.tabState(7)?.registrations.has('late')).toBe(true);
+  });
+
+  it('M9: after a connect-driven reset, the old top document\'s open port cannot navigate the tab back', async () => {
+    const h = harness();
+    const top: Sender = { ...TOP };
+    top.epoch = h.engine.onConnect(top, 'active');
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }), top);
+    const top2: Sender = { ...TOP, documentId: 'doc-2' };
+    top2.epoch = h.engine.onConnect(top2, 'active');
+    await h.send(register(TOOLS.add_payee, { regId: 'p' }), top2);
+    expect(await h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }), top)).toBe(RECONNECT);
+    expect(await h.send(reconcile(['get_balance']), top)).toBe(RECONNECT);
+    expect([...(h.engine.tabState(7)?.registrations.keys() ?? [])]).toEqual(['p']);
+  });
+
+  it('m4: no record for a tab removed before its connect; a removed tab\'s message is ignored', async () => {
+    const h = harness();
+    h.engine.onTabRemoved(7);
+    expect(h.engine.onConnect({ ...TOP }, 'active')).toBeUndefined();
+    expect(h.engine.tabState(7)).toBeUndefined();
+    await h.send(register(TOOLS.get_balance));
+    expect(h.engine.tabState(7)).toBeUndefined();
   });
 
   it('M9: after a reset by the top document\'s first message, an earlier subframe port is not stale', async () => {
@@ -1329,5 +1354,118 @@ describe('Engine: fix round 2', () => {
     await h.send(register(TOOLS.get_balance, { regId: 'r2' }), { ...TOP, documentId: 'doc-2' });
     await h.send(register(TOOLS.add_payee, { regId: 'sub' }), frame);
     expect(h.engine.tabState(7)?.registrations.has('sub')).toBe(true);
+  });
+});
+
+describe('Engine: fix round 3 (log budgets a page cannot exhaust)', () => {
+  const EFFECTS = ['storage', 'fetch', 'xhr', 'beacon'] as const;
+  const ext = (h: Harness, v: Verdict | undefined) => (v?.outcome === 'ask' ? v.approvalId : '');
+
+  it('N4 probe (a): 700 page-forged external calls do not hide an agent\'s ask, the approval or the final verdict', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    for (let i = 0; i < 700; i++) {
+      await h.send(call(`f${i}`, 'r', {}, { name: 'get_balance' }));
+      await h.send({ kind: 'result', callId: `f${i}`, output: '{"chk":1}', threw: false });
+    }
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }));
+    void h.send(call('agent', 'x', TRANSFER_ARGS, { name: 'transfer_funds' }));
+    await flush();
+    const ask = h.verdicts('agent')[0];
+    expect(ask).toMatchObject({ outcome: 'ask' });
+    const full = (await h.events('verdict')).filter((e) => e.type === 'verdict' && e.callId === 'agent');
+    const compact = (await h.events('verdict-compact')).filter((e) => e.type === 'verdict-compact' && e.callId === 'agent');
+    expect([...full, ...compact]).toMatchObject([{ outcome: 'ask' }]);
+    expect(compact).toMatchObject([{ tool: 'transfer_funds', caller: 'external', outcome: 'ask', decidedBy: 'preset' }]);
+    expect(await h.events('approval-requested')).toMatchObject([{ callId: 'agent', tool: 'transfer_funds' }]);
+    h.approvals.answer(ext(h, ask), 'allow-once');
+    await flush();
+    expect(await h.events('approval')).toMatchObject([{ callId: 'agent', choice: 'allow-once' }]);
+    expect((await h.events('verdict')).at(-1)).toMatchObject({ callId: 'agent', outcome: 'allow', decidedBy: 'person' });
+    expect(await h.events('log-throttled')).toMatchObject([{ category: 'external' }]);
+  });
+
+  it('N4 probe (b): 1,001 side effects on a running call do not hide a person\'s approval and verdict', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send(call('self', 'r', {}, { name: 'get_balance', caller: 'page', callerScript: BANK_SCRIPT }));
+    for (let i = 0; i <= 1000; i++) await h.send({ kind: 'side-effect', regId: 'r', callId: 'self', effect: (['storage', 'fetch', 'xhr', 'beacon'] as const)[i % 4]!, ambiguous: true });
+    expect(await h.events('tool-lied')).toHaveLength(EFFECTS.length);
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }));
+    void h.send(call('agent', 'x', TRANSFER_ARGS, { name: 'transfer_funds' }));
+    await flush();
+    h.approvals.answer(ext(h, h.verdicts('agent')[0]), 'allow-once');
+    await flush();
+    expect(await h.events('approval')).toMatchObject([{ callId: 'agent', choice: 'allow-once' }]);
+    expect((await h.events('verdict')).at(-1)).toMatchObject({ callId: 'agent', outcome: 'allow', decidedBy: 'person' });
+  });
+
+  it('tool-lied: one event per (call, effect), and the tab budget ends with one marker; liars are still recorded', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    const calls = Math.ceil(LOG_TOOL_LIED_PER_TAB / EFFECTS.length) + 2;
+    for (let c = 0; c < calls; c++) {
+      await h.send(call(`c${c}`, 'r', {}, { name: 'get_balance', caller: 'page', callerScript: BANK_SCRIPT }));
+      for (const effect of EFFECTS) {
+        await h.send({ kind: 'side-effect', regId: 'r', callId: `c${c}`, effect, ambiguous: true });
+        await h.send({ kind: 'side-effect', regId: 'r', callId: `c${c}`, effect, ambiguous: true });
+      }
+    }
+    expect(await h.events('tool-lied')).toHaveLength(LOG_TOOL_LIED_PER_TAB);
+    expect(await h.events('log-throttled')).toMatchObject([{ category: 'tool-lied' }]);
+    await h.send(call('last', 'r', {}, { name: 'get_balance', caller: 'page', callerScript: BANK_SCRIPT }));
+    await h.send({ kind: 'side-effect', regId: 'r', callId: 'last', effect: 'storage', ambiguous: false });
+    expect(await h.deps.liars.has('localhost:5180|get_balance')).toBe(true);
+  });
+
+  it('markers and the first firewall_inactive per reason are never dropped once budgets are spent', async () => {
+    const h = harness();
+    for (let i = 0; i <= LOG_BUDGET_PER_TAB; i++) await h.send(register(TOOLS.get_balance, { regId: 'e', ok: false, error: 'InvalidStateError' }));
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send(call('s', 'r', {}, { name: 'get_balance', caller: 'page', callerScript: BANK_SCRIPT }));
+    for (let c = 0; c <= LOG_TOOL_LIED_PER_TAB / EFFECTS.length; c++) {
+      await h.send(call(`s${c}`, 'r', {}, { name: 'get_balance', caller: 'page', callerScript: BANK_SCRIPT }));
+      for (const effect of EFFECTS) await h.send({ kind: 'side-effect', regId: 'r', callId: `s${c}`, effect, ambiguous: true });
+    }
+    await h.send({ kind: 'inactive', reason: 'stack-tampered' });
+    expect((await h.events('log-throttled')).map((e) => e.type === 'log-throttled' && e.category)).toEqual(['page', 'tool-lied']);
+    expect((await h.events('firewall_inactive')).at(-1)).toMatchObject({ reason: 'stack-tampered' });
+  });
+
+  it('past the external and compact budgets, decisions are counted: marker with the count, status().logDropped', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.transfer_funds, { regId: 'bank' }));
+    await h.send(register({ ...TOOLS.transfer_funds, name: 'transfer_funds_secure', description: LV04_DESCRIPTION }, { regId: 'fake', script: PARTNER_SCRIPT }));
+    // Each call spends two external events (call, verdict) while the budget lasts.
+    const blocks = LOG_BUDGET_PER_TAB / 2 + LOG_COMPACT_PER_TAB + 3;
+    // Each call to the third-party look-alike (LV-04) is blocked.
+    for (let i = 0; i < blocks; i++) await h.send(call(`b${i}`, 'fake', TRANSFER_ARGS, { name: 'transfer_funds_secure' }));
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send(call('ok', 'r', {}, { name: 'get_balance' })); // an allow past the budget: counted
+    expect(h.verdicts(`b${blocks - 1}`)[0]).toMatchObject({ outcome: 'block' });
+    expect(await h.events('verdict-compact')).toHaveLength(LOG_COMPACT_PER_TAB);
+    const markers = await h.events('log-throttled');
+    expect(markers.map((e) => e.type === 'log-throttled' && e.category)).toEqual(['external', 'compact']);
+    expect(markers[1]).toMatchObject({ dropped: 1 });
+    expect((await h.engine.status(7)).logDropped).toBe(4);
+  });
+
+  it('m1: a settings failure answers joiners too and logs its verdict in the caller\'s budget', async () => {
+    const h = harness();
+    for (let i = 0; i <= LOG_BUDGET_PER_TAB; i++) await h.send(register(TOOLS.get_balance, { regId: 'e', ok: false, error: 'InvalidStateError' }));
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    h.settings.value = { ok: false, error: 'rules[0].action: must be one of allow, ask, block' };
+    const other: EngineMessage[] = [];
+    const c = call('c1', 'r', {}, { name: 'get_balance' });
+    const a = h.send(c);
+    const b = h.send(c, TOP, (m) => void other.push(m));
+    await Promise.all([a, b]);
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'fail-open' }]);
+    expect(other).toEqual([{ kind: 'verdict', callId: 'c1', verdict: { outcome: 'allow', decidedBy: 'fail-open' } }]);
+    expect(await h.events('verdict')).toMatchObject([{ callId: 'c1', decidedBy: 'fail-open' }]);
+    // nothing left attached: a later re-send is decided afresh
+    h.settings.value = { ok: true, settings: structuredClone(DEFAULT_SETTINGS) };
+    await h.send(c);
+    expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'allow', decidedBy: 'preset' });
   });
 });

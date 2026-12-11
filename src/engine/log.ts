@@ -54,26 +54,50 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
   | { type: 'call'; callId: string; tool: string; args: unknown; caller: CallerKind; definition: LoggedTool | null }
   | { type: 'result'; callId: string; ok: boolean; output: string | TruncatedField }
   | { type: 'verdict'; callId: string; outcome: Outcome; findings: Finding[]; decidedBy: DecidedBy; reason?: string }
-  | { type: 'approval'; approvalId: string; callId: string; choice: 'deny' | 'allow-once' | 'allow-site' | 'timeout' }
+  /** An approval window was asked for (never throttled). */
+  | { type: 'approval-requested'; approvalId: string; callId: string; tool: string }
+  /** The person's answer, the timeout, or `cancelled` (the page stopped waiting); never throttled. */
+  | { type: 'approval'; approvalId: string; callId: string; choice: 'deny' | 'allow-once' | 'allow-site' | 'timeout' | 'cancelled' }
+  /** An ask or block decision past its caller's budget, logged without arguments or findings. */
+  | { type: 'verdict-compact'; callId: string; tool: string; caller: CallerKind; outcome: Outcome; decidedBy: DecidedBy; reason?: string }
   | { type: 'form-submit'; toolName: string; agentInvoked: boolean }
   | { type: 'firewall_inactive'; reason: InactiveReason; detail?: string }
   | { type: 'kill-switch'; site: string; on: boolean }
   | { type: 'unwrapped-tool'; name: string }
   /** An earlier unwrapped-tool alert is now explained (the registration arrived, or the tool went). */
   | { type: 'unwrapped-tool-resolved'; name: string }
-  /** The tab's log budget for this category ran out; its later events are dropped until the next top navigation. */
-  | { type: 'log-throttled'; category: LogCategory }
+  /**
+   * The tab's log budget for this category ran out; its later events are dropped (decisions: see
+   * `verdict-compact`) until the next top navigation. `dropped`: decisions not logged so far.
+   */
+  | { type: 'log-throttled'; category: LogCategory; dropped?: number }
   /** ambiguous: true means logged as a candidate only, no liar marked. */
   | { type: 'tool-lied'; name: string; effect: string; ambiguous: boolean }
 );
 
 /**
- * A tab's log budgets per top navigation: what the page's own scripts drive, what third-party
- * scripts drive, what an agent (external caller) drives, and the events that are never dropped
- * for the others' sake (person decisions, tool-lied, first firewall_inactive per reason, kill
- * switch, throttle markers), which have their own, smaller cap.
+ * The engine's per-tab log budgets, per top navigation (Task 13 fix round 3, N4):
+ *
+ * - `page`, `third-party`, `external`: 2,000 events each, for what the page's own scripts, third-
+ *   party scripts and external callers drive. A call with no page frame on its stack is labelled
+ *   external, so a page CAN spend the external budget itself.
+ * - `tool-lied`: 500 events; at most one per (call, effect) and 20 per call. The liar is recorded
+ *   whatever is logged.
+ * - `compact`: past the external or third-party budget, every ask or block decision is still
+ *   logged as a `verdict-compact` (no arguments, outputs or findings), up to 5,000 per tab.
+ *
+ * Never throttled: approval events (`approval-requested`, `approval`), verdicts decided by a person
+ * or a timeout, kill-switch changes (both bounded by the pending-approval cap and human speed),
+ * the first `firewall_inactive` of each reason, and the `log-throttled` markers (one per category).
+ *
+ * What a page can still make the log lose (residual, owner's list): past its budgets, its own
+ * events (registrations, first-party calls and results, repeated inactive details) and the full
+ * form (arguments, findings, outputs) of external and third-party calls; after 2,000 full plus
+ * 5,000 compact forged external or third-party ask/block decisions on one tab, later non-person
+ * decisions (an agent's included) are only counted (`StatusView.logDropped`, the compact marker),
+ * as are allowed external calls past the budget. A person's approvals and decisions are never lost.
  */
-export type LogCategory = 'page' | 'third-party' | 'external' | 'kept';
+export type LogCategory = 'page' | 'third-party' | 'external' | 'tool-lied' | 'compact';
 
 export interface LogQuery {
   /** Only events with `t >= since`. */

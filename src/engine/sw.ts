@@ -13,7 +13,7 @@ import { LOG_RETENTION_DAYS_DEFAULT, PORT_NAME, STORAGE_KEYS } from '../shared/c
 import { isHookMessage, type EngineMessage } from '../shared/protocol';
 import { ApprovalManager, type Choice } from './approvals';
 import type { Badge } from './badge';
-import { Engine, senderFrom } from './engine';
+import { Engine, RECONNECT, senderFrom } from './engine';
 import { dnrKillSwitch } from './killswitch';
 import { idbLogStore, type LogEvent } from './log';
 import { storagePinStore } from './pins';
@@ -142,7 +142,8 @@ chrome.runtime.onConnect.addListener((port) => {
     // Opaque frames (sandboxed, data:) are accepted with an `opaque:<documentId>` origin.
     const from = senderFrom(port.sender, chrome.runtime.id);
     if (from === null) return;
-    from.epoch = engine.onConnect(from, port.sender?.documentLifecycle);
+    const epoch = engine.onConnect(from, port.sender?.documentLifecycle);
+    if (epoch !== undefined) from.epoch = epoch;
     let connected = true;
     const reply = (m: EngineMessage): boolean => {
       if (!connected) return false;
@@ -161,7 +162,17 @@ chrome.runtime.onConnect.addListener((port) => {
     port.onMessage.addListener((msg: unknown) => {
       try {
         if (!isHookMessage(msg)) return;
-        const handle = (): void => void engine.onHookMessage(msg, from, reply).catch(ignore);
+        const handle = (): void =>
+          void engine
+            .onHookMessage(msg, from, reply)
+            .then((r) => {
+              // A stale subframe port (M9): close it; its relay reconnects with a fresh epoch and replays.
+              if (r === RECONNECT && connected) {
+                connected = false;
+                port.disconnect();
+              }
+            })
+            .catch(ignore);
         if (__TEST_HOOKS__ && testHooks && msg.kind === 'call' && testHooks.stallMs > 0) setTimeout(handle, testHooks.stallMs);
         else handle();
       } catch {
