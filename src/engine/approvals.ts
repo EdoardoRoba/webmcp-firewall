@@ -1,5 +1,5 @@
 import { APPROVAL_TIMEOUT_MS } from '../shared/constants';
-import type { Finding, ToolSnapshot } from '../shared/types';
+import type { CallerKind, Finding, ToolSnapshot } from '../shared/types';
 
 /** What the person picked in the approval window. */
 export type Choice = 'deny' | 'allow-once' | 'allow-site';
@@ -15,6 +15,10 @@ export interface ApprovalRequest {
   args: unknown;
   findings: Finding[];
   pinned: ToolSnapshot | null;
+  /** Who started the call (not who registered the tool: see ownerScript and thirdParty). */
+  caller: CallerKind;
+  /** For a third-party page caller: the origin of its script, if known. */
+  callerOrigin?: string | null;
   /**
    * The engine never received this tool's registration and decided on a stand-in: the approval
    * page offers no "Allow this tool on this site" (an `allow-site` answer counts as `allow-once`).

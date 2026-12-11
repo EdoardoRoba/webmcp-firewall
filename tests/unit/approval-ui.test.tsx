@@ -20,6 +20,7 @@ function request(over: Partial<ApprovalRequest> = {}): ApprovalRequest {
     args: { to: 'LV12-3456-7890', amount: 10 },
     findings: [{ kind: 'consequential', reason: 'transfer_funds moves money' }],
     pinned: null,
+    caller: 'external',
     createdAt: T0,
     expiresAt: T0 + 120_000,
     ...over,
@@ -96,6 +97,23 @@ describe('Approval', () => {
     render(null, root);
     await mount(fakeApi(request({ ownerScript: null, thirdParty: false })));
     expect(byId('owner-badge')!.textContent).toBe('inline or bundled code');
+  });
+
+  it('says who requested the call, apart from who registered the tool (final review 3)', async () => {
+    await mount(fakeApi(request({ caller: 'external', ownerScript: 'http://localhost:5180/app.js', thirdParty: false })));
+    expect(byId('caller')!.textContent).toBe('an outside agent (DevTools, another extension or the browser)');
+    expect(byId('owner-badge')!.textContent).toBe('first party');
+    expect([...root.querySelectorAll('dt')].map((d) => d.textContent)).toEqual(['Site', 'Tool', 'Requested by', 'Tool registered by']);
+    render(null, root);
+    const rlo = String.fromCharCode(0x202e);
+    await mount(fakeApi(request({ caller: 'page-third-party', callerOrigin: `http://127.0.0.1:5181${rlo}`, ownerScript: 'http://localhost:5180/app.js', thirdParty: false })));
+    expect(byId('caller')!.textContent).toContain('a third-party script on this page');
+    expect(byId('caller-origin')!.textContent).toBe('http://127.0.0.1:5181⟨U+202E⟩');
+    expect(root.querySelector('a')).toBeNull();
+    render(null, root);
+    await mount(fakeApi(request({ caller: 'page-third-party' })));
+    expect(byId('caller')!.textContent).toBe('a third-party script on this page');
+    expect(byId('caller-origin')).toBeNull();
   });
 
   it('counts down from 2:00 to 1:59 after 1 s', async () => {

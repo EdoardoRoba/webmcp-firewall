@@ -283,6 +283,8 @@ interface Pending {
   pin: PinnedDef | null;
   decision: Decision;
   caller: CallerKind;
+  /** For a third-party page caller: its script's origin, if known (shown in the approval window). */
+  callerOrigin: string | null;
   /** No session grant may be read or created for this decision (stand-in tool, opaque site). */
   noGrant: boolean;
   standIn: boolean;
@@ -409,6 +411,17 @@ function ownCopy(m: HookMessage): HookMessage | null {
       return structuredClone({ ...m, fieldNames: [], truncated: true });
     default:
       return null;
+  }
+}
+
+/** The origin of a caller's script URL, or null (none, unparseable or opaque). */
+function scriptOrigin(script: string | null): string | null {
+  if (script === null) return null;
+  try {
+    const o = new URL(script).origin;
+    return o === 'null' ? null : o;
+  } catch {
+    return null;
   }
 }
 
@@ -1077,7 +1090,8 @@ export class Engine {
     if (m.argsUnserializable === true) findings.push(ARGS_UNREADABLE);
     const decision = this.decideOn(findings, errors, preset, reg, site, m.args, caller, managed, settings.settings.userRules.rules, granted, grantKey, from, rec);
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
-    await this.conclude({ kind: 'call', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args: m.args, pin, decision, caller, noGrant, standIn }, send);
+    const callerOrigin = caller === 'page-third-party' ? scriptOrigin(m.callerScript) : null;
+    await this.conclude({ kind: 'call', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args: m.args, pin, decision, caller, callerOrigin, noGrant, standIn }, send);
   }
 
   private async onFormSubmit(m: FormMsg, from: Sender, rec: TabRecord, send: Reply, progress: Progress, raw: Reply): Promise<void> {
@@ -1107,7 +1121,7 @@ export class Engine {
     const args = {};
     const decision = this.decideOn(findings, errors, preset, reg, site, args, caller, managed, settings.settings.userRules.rules, granted, grantKey, from, rec);
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
-    await this.conclude({ kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args, pin: null, decision, caller, noGrant, standIn: false }, send);
+    await this.conclude({ kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args, pin: null, decision, caller, callerOrigin: null, noGrant, standIn: false }, send);
   }
 
   private async loadSettings(): Promise<LoadedSettings> {
@@ -1223,6 +1237,8 @@ export class Engine {
       args: p.args,
       findings: decision.findings,
       pinned: p.pin?.tool ?? null,
+      caller: p.caller,
+      callerOrigin: p.callerOrigin,
       ...(p.noGrant ? { standIn: true } : {}),
     });
     rec.state.counts.asked++;

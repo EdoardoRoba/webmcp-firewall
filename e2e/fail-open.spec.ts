@@ -1,7 +1,7 @@
 import type { LogEvent } from '../src/engine/log';
 import { FAIL_OPEN_MS } from '../src/shared/constants';
 import { blockedOutput, CdpAgent, COMPLETED, outputText } from './support/agent';
-import { expect, fixtureUrl, test, type Engine } from './support/fixtures';
+import { expect, fixtureUrl, test, THIRD_PARTY_ORIGIN, type Engine } from './support/fixtures';
 
 const DENY_RULES = { preset: 'balanced', userRules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: 'localhost:5190', tool: 'deny_*', action: 'block' }] } };
 
@@ -105,7 +105,12 @@ test('a third-party script calling a consequential tool with 1,000- to 3,000-dee
     const result = page.evaluate((d) => (window as unknown as { deepCall: (d: number) => Promise<unknown> }).deepCall(d), depth);
     // Either an approval window (denied here) or a block; never an unchecked run.
     const asked = await approvals.next(5000).catch(() => null);
-    if (asked !== null) await approvals.answer(asked, 'deny');
+    if (asked !== null) {
+      // The window names the third-party script that asked, not only the site's own tool.
+      await expect(asked.getByTestId('caller')).toContainText('a third-party script on this page');
+      await expect(asked.getByTestId('caller-origin')).toHaveText(THIRD_PARTY_ORIGIN);
+      await approvals.answer(asked, 'deny');
+    }
     expect(String(await result)).toContain('Blocked by WebMCP Firewall');
   }
   expect(await page.evaluate(() => (window as unknown as { fixture: { ran: string[] } }).fixture.ran)).toEqual([]);

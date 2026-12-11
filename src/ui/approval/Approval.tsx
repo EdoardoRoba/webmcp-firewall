@@ -33,6 +33,10 @@ interface Shown {
   description: string;
   ownerScript: string | null;
   badge: string;
+  /** Who started the call. */
+  caller: string;
+  /** A third-party caller's script origin, or null. */
+  callerOrigin: string | null;
   args: string;
   argsIncomplete: boolean;
   why: string[];
@@ -42,6 +46,14 @@ interface Shown {
 }
 
 const str = (x: unknown): string => (typeof x === 'string' ? x : '');
+
+/** Who started the call, in words (final review 3): not the tool's owner, which has its own row. */
+export const CALLER_TEXT: Record<string, string> = {
+  external: 'an outside agent (DevTools, another extension or the browser)',
+  'page-third-party': 'a third-party script on this page',
+  'page-first-party': "a script of this site",
+};
+const callerText = (c: unknown): string => (typeof c === 'string' && Object.hasOwn(CALLER_TEXT, c) ? CALLER_TEXT[c]! : 'unknown');
 
 /** Null if the reply is not a usable request (another worker version, a corrupt reply). Never throws. */
 function shownOf(req: ApprovalRequest): Shown | null {
@@ -60,6 +72,8 @@ function shownOf(req: ApprovalRequest): Shown | null {
       description: safe(str(tool.description), DESCRIPTION_CHARS),
       ownerScript,
       badge: ownerScript === null ? 'inline or bundled code' : req.thirdParty === true ? 'third party' : 'first party',
+      caller: callerText(req.caller),
+      callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? safeInline(req.callerOrigin) : null,
       args: args.text,
       argsIncomplete: args.incomplete,
       why: findings.map(findingText),
@@ -177,7 +191,17 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
           {s.tool}
           {s.standIn && <p class="warn">The firewall could not identify this tool.</p>}
         </dd>
-        <dt>Script</dt>
+        <dt>Requested by</dt>
+        <dd class="value" data-testid="caller">
+          {s.caller}
+          {s.callerOrigin !== null && (
+            <>
+              {' '}
+              <code data-testid="caller-origin">{s.callerOrigin}</code>
+            </>
+          )}
+        </dd>
+        <dt>Tool registered by</dt>
         <dd class="value">
           {s.ownerScript !== null && <code data-testid="owner-script">{s.ownerScript}</code>}{' '}
           <span class={s.badge === 'third party' ? 'badge third-party' : 'badge'} data-testid="owner-badge">{s.badge}</span>

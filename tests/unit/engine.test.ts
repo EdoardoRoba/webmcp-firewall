@@ -1886,3 +1886,15 @@ describe('Engine: final review 2 (kept log events)', () => {
     expect(markers.every((e) => e.keep === true)).toBe(true);
   });
 });
+
+describe('Engine: final review 3 (the approval says who asked)', () => {
+  it('an external call and a third-party page call carry their caller (and the script origin)', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    void h.send(call('c2', 'r', TRANSFER_ARGS, { caller: 'page', callerScript: PARTNER_SCRIPT }));
+    await flush();
+    expect(h.approvals.get('a-1')).toMatchObject({ caller: 'external', callerOrigin: null });
+    expect(h.approvals.get('a-2')).toMatchObject({ caller: 'page-third-party', callerOrigin: 'http://127.0.0.1:5181' });
+  });
+});

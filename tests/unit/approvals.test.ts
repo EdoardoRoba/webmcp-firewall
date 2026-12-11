@@ -16,6 +16,7 @@ function input(p: Partial<ApprovalRequest> = {}): Omit<ApprovalRequest, 'approva
     args: { to: 'p-alice', amount: 1 },
     findings: [{ kind: 'consequential', reason: 'moves money' }],
     pinned: null,
+    caller: 'external',
     ...p,
   };
 }
