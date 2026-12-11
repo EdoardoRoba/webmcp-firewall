@@ -56,6 +56,7 @@ describe('FINDING_ORDER', () => {
       'proven-liar',
       'decoy-called',
       'unwrapped-tool',
+      'incomplete-input',
       'directive-description',
       'consequential',
     ]);
@@ -112,6 +113,14 @@ describe('decide: preset layer', () => {
   it('decoy-called blocks and unwrapped-tool alone allows', () => {
     expect(decide(input({ findings: [{ kind: 'decoy-called', reason: 'decoy' }] })).outcome).toBe('block');
     expect(decide(input({ reg: reg(TOOLS.get_balance), findings: [{ kind: 'unwrapped-tool', reason: 'unwrapped' }] })).outcome).toBe('allow');
+  });
+
+  it('incomplete-input asks in every preset, even on a read-only tool', () => {
+    for (const preset of [PRESETS.relaxed, PRESETS.balanced, PRESETS.strict]) {
+      const d = decide(input({ preset, reg: reg(TOOLS.get_balance), findings: [{ kind: 'incomplete-input', reason: 'unreadable' }] }));
+      expect(d.outcome).toBe('ask');
+      expect(d.reason).toBe('unreadable');
+    }
   });
 });
 

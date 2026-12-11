@@ -41,22 +41,28 @@ export const FINDING_ORDER: readonly FindingKind[] = [
   'proven-liar',
   'decoy-called',
   'unwrapped-tool',
+  'incomplete-input',
   'directive-description',
   'consequential',
 ];
 
 /** Outcomes for the kinds the presets do not rate (spec §6: same in every preset). */
-const UNRATED: Record<'decoy-called' | 'unwrapped-tool', Outcome> = {
+type UnratedKind = 'decoy-called' | 'unwrapped-tool' | 'incomplete-input';
+const UNRATED: Record<UnratedKind, Outcome> = {
   // Every call on the tab is blocked once a decoy is called (milestone 2).
   'decoy-called': 'block',
   // An unwrapped tool's calls cannot be gated; the finding is an alert, not a verdict.
   'unwrapped-tool': 'allow',
+  // What could not be read was not checked: never allowed silently, never blocked for that alone.
+  'incomplete-input': 'ask',
 };
+
+const isUnrated = (kind: FindingKind): kind is UnratedKind => Object.hasOwn(UNRATED, kind);
 
 const RANK: Record<Outcome, number> = { allow: 0, ask: 1, block: 2 };
 
 function outcomeOf(preset: Preset, kind: FindingKind): Outcome {
-  return kind === 'decoy-called' || kind === 'unwrapped-tool' ? UNRATED[kind] : preset.findings[kind];
+  return isUnrated(kind) ? UNRATED[kind] : preset.findings[kind];
 }
 
 const higher = (a: Outcome, b: Outcome): Outcome => (RANK[b] > RANK[a] ? b : a);

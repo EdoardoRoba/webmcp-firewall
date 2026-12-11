@@ -1,7 +1,7 @@
 import { PRESETS, type PresetTable } from '../../src/engine/presets';
 import type { FindingKind, PresetName } from '../../src/shared/types';
 
-const RATED_KINDS: Exclude<FindingKind, 'unwrapped-tool' | 'decoy-called'>[] = [
+const RATED_KINDS: Exclude<FindingKind, 'unwrapped-tool' | 'decoy-called' | 'incomplete-input'>[] = [
   'taint',
   'third-party-lookalike',
   'pin-changed-third-party',

@@ -169,6 +169,20 @@ describe('ApprovalManager', () => {
     expect(m.findByCallId('c-42')).toBeNull();
   });
 
+  it('cancel denies that approval only, closes its window and updates the count', async () => {
+    const h = harness();
+    const m = new ApprovalManager(h.deps);
+    const a = m.request(input({ callId: 'c-a', tabId: 7 }));
+    const b = m.request(input({ callId: 'c-b', tabId: 7 }));
+    await flush();
+    expect(m.cancel(a.approvalId)).toBe(true);
+    expect(await a.decision).toBe('timeout');
+    expect((await settled(b.decision)).done).toBe(false);
+    expect(h.counts.at(-1)).toEqual([7, 1]);
+    expect(h.closed).toEqual([101]);
+    expect(m.cancel(a.approvalId)).toBe(false);
+  });
+
   it('cancelTab denies that tab\'s approvals only', async () => {
     const h = harness();
     const m = new ApprovalManager(h.deps);

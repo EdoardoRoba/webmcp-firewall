@@ -21,6 +21,8 @@ export type FindingKind =
   | 'consequential'
   | 'proven-liar'
   | 'unwrapped-tool'
+  /** Part of the input could not be read whole (uncopyable arguments, a truncated form): at least ask. */
+  | 'incomplete-input'
   | 'decoy-called' /* milestone 2 */;
 
 export interface Finding {
@@ -51,4 +53,5 @@ export type PresetName = 'relaxed' | 'balanced' | 'strict';
 
 /** Why the firewall stopped gating a tab (it then fails open). */
 /** 'stack-tampered': the page froze Error.stackTraceLimit, so callers and side effects cannot be attributed. */
-export type InactiveReason = 'timeout' | 'channel' | 'rules' | 'hook-error' | 'stack-tampered';
+/** 'engine-error': set by the engine only (a store, check or decision failed); the hook never sends it. */
+export type InactiveReason = 'timeout' | 'channel' | 'rules' | 'hook-error' | 'stack-tampered' | 'engine-error';

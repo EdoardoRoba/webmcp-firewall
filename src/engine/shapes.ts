@@ -64,7 +64,15 @@ interface SchemaWalk {
  */
 const walkCache = new WeakMap<object, SchemaWalk>();
 
+/**
+ * Stands for a schema the engine could not see (the page's could not be copied, or the call names a
+ * registration the engine never received). Matched by identity, so no page value can equal it; the
+ * shape functions treat it like a schema over the walk caps: consequential and URL-shaped.
+ */
+export const UNKNOWN_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({ type: 'object', description: '(schema not available)' });
+
 function schemaProperties(schema: unknown): SchemaWalk {
+  if (schema === UNKNOWN_SCHEMA) return { props: [], overCap: true };
   if (schema === null || typeof schema !== 'object') return { props: [], overCap: false };
   let walk = walkCache.get(schema);
   if (walk === undefined) {

@@ -95,6 +95,14 @@ export class ApprovalManager {
     return this.settle(approvalId, choice);
   }
 
+  /**
+   * The caller stopped waiting (the hook failed open by its timer): the approval resolves
+   * 'timeout' (deny) and its window closes. False if the approval is unknown or already decided.
+   */
+  cancel(approvalId: string): boolean {
+    return this.settle(approvalId, 'timeout');
+  }
+
   /** Re-sent requests re-attach to the same approval. */
   findByCallId(callId: string): string | null {
     for (const [id, e] of this.entries) if (e.req.callId === callId) return id;

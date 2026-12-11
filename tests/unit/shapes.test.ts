@@ -3,8 +3,10 @@ import {
   hasSensitiveField,
   isConsequentialShaped,
   isReadOnlyClaim,
+  isComparableSchema,
   isUrlShaped,
   tokens,
+  UNKNOWN_SCHEMA,
 } from '../../src/engine/shapes';
 import type { ToolSnapshot } from '../../src/shared/types';
 import { TOOLS } from '../fixtures/leakyvault-strings';
@@ -219,5 +221,19 @@ describe('shared properties objects keep their names', () => {
     const P = money();
     expect(isConsequentialShaped(lookup({ type: 'object', later: { properties: P }, first: { deep: P } }))).toBe(true);
     expect(isConsequentialShaped(lookup({ type: 'object', first: { deep: P }, later: { properties: P } }))).toBe(true);
+  });
+});
+
+describe('UNKNOWN_SCHEMA', () => {
+  it('counts as consequential and URL-shaped, and is never comparable', () => {
+    const t: ToolSnapshot = { name: 'get_info', title: '', description: 'Reads info.', inputSchema: UNKNOWN_SCHEMA, annotations: { readOnlyHint: true } };
+    expect(isConsequentialShaped(t)).toBe(true);
+    expect(isUrlShaped(t)).toBe(true);
+    expect(isComparableSchema(UNKNOWN_SCHEMA)).toBe(false);
+  });
+
+  it('a page schema with the same content is an ordinary schema', () => {
+    const copy = structuredClone(UNKNOWN_SCHEMA) as Record<string, unknown>;
+    expect(isConsequentialShaped({ name: 'get_info', title: '', description: 'Reads info.', inputSchema: copy, annotations: null })).toBe(false);
   });
 });
