@@ -86,6 +86,9 @@ const abortedGetter = typeof AbortSignal === 'function' ? getterOf(AbortSignal.p
 const signalAddListenerFn = typeof AbortSignal === 'function' ? AbortSignal.prototype.addEventListener : addEventListenerFn;
 const documentUrlGetter = getterOf(Document.prototype, 'URL');
 const domExceptionNameGetter = getterOf(DOMException.prototype, 'name');
+const hasRejectionEvent = typeof PromiseRejectionEvent === 'function';
+const rejectionPromiseGetter = hasRejectionEvent ? getterOf(PromiseRejectionEvent.prototype, 'promise') : null;
+const rejectionReasonGetter = hasRejectionEvent ? getterOf(PromiseRejectionEvent.prototype, 'reason') : null;
 
 /*
  * Promise.prototype.then looks up `constructor` and then Symbol.species to
@@ -165,6 +168,9 @@ export const P = bare({
   keys: (o: object): string[] => objectKeys(o),
   isArray: (x: unknown): boolean => isArray(x),
   getPrototypeOf: (o: object): object | null => getPrototypeOf(o),
+  /** PromiseRejectionEvent.prototype.promise getter (undefined where the event type is absent). */
+  rejectionPromise: (e: Event): unknown => (rejectionPromiseGetter === null ? undefined : rejectionPromiseGetter(e)),
+  rejectionReason: (e: Event): unknown => (rejectionReasonGetter === null ? undefined : rejectionReasonGetter(e)),
   /** DOMException.prototype.name getter; throws on a non-DOMException. */
   domExceptionName: (e: unknown): unknown => domExceptionNameGetter(e),
   /** The first data property `name` on `e` or its prototypes (a few levels); getters are not run. */

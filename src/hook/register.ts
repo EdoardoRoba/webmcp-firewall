@@ -2,7 +2,7 @@ import { BLOCK_PREFIX } from '../shared/constants';
 import { stripDirectives } from '../shared/directives';
 import type { HookMessage } from '../shared/protocol';
 import type { InactiveReason, ToolSnapshot } from '../shared/types';
-import { captureStack, ownerScript } from './attribution';
+import { captureStack, ownPrefix, ownerScript, stackTampered } from './attribution';
 import { P, bare, dict, fromWire, newPromise, toWire } from './pristine';
 import { READ_ONLY_FRAME, type SideEffectWatch } from './side-effects';
 import type { ClientResult, VerdictClient } from './verdict-client';
@@ -29,12 +29,23 @@ export interface HookDeps {
   client: VerdictClient;
   send(m: HookMessage): boolean;
   ids(): string;
+  /** The document URL. Not used by this file: a call with no attributable frame is external. */
   docUrl(): string;
   watch: SideEffectWatch;
 }
 
-/** Frames whose URL starts with this are extension code, never the owner of a call or registration. */
-const SELF_PREFIX = 'chrome-extension://';
+/**
+ * Frames of this extension (`chrome-extension://<own id>/`) are never the owner of a call or a
+ * registration. Another extension's frames are: a call from one is external (full checks).
+ */
+const SELF_PREFIX = ownPrefix() !== '' ? ownPrefix() : 'chrome-extension://';
+const EXTENSION_SCHEME = 'chrome-extension://';
+/** How long a page executeTool call waits for its execute to claim it. */
+const CALLER_ENTRY_TTL_MS = 10_000;
+
+const WeakMapCtor = WeakMap;
+const weakGet = WeakMap.prototype.get;
+const weakSet = WeakMap.prototype.set;
 
 type Fn = (...a: unknown[]) => unknown;
 
@@ -75,6 +86,8 @@ interface CallerEntry {
   /** The window that owns the called tool, from the tool view; undefined when not given. */
   owner: unknown;
   script: string | null;
+  /** P.now() when the page called executeTool. */
+  at: number;
   prev: CallerEntry | null;
   next: CallerEntry | null;
   linked: boolean;
@@ -123,7 +136,6 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
 
   const client = deps.client;
   const ids = deps.ids;
-  const docUrl = deps.docUrl;
   const watch = deps.watch;
   const send = (m: HookMessage): void => {
     try {
@@ -138,6 +150,58 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
 
   const regs = dict<Reg>();
 
+  /*
+   * Observing a page's native promise with then() marks it handled, which would swallow the
+   * page's own unhandled rejection. Native registerTool rejects before it returns (validation)
+   * or settles later (success, after a browser round trip). So the hook attaches only after two
+   * macrotasks: by then the browser has run its unhandled-rejection check for a promise that
+   * was already rejected. If the page left it unhandled, the window's `unhandledrejection`
+   * event (seen by a capture listener installed before any page script, and not stopped) gives
+   * the outcome, and the hook never attaches. Residual: a promise the browser had not yet
+   * checked, or one rejecting after the hook attached, loses its unhandled rejection.
+   */
+  const observed = new WeakMapCtor<object, { done: boolean; onRejected: (err: unknown) => void }>();
+  const observeLate = (p: Promise<unknown>, onFulfilled: () => void, onRejected: (err: unknown) => void): void => {
+    const rec = { done: false, onRejected };
+    P.apply(weakSet as Fn, observed, [p, rec]);
+    P.setTimeout(() => {
+      P.setTimeout(() => {
+        if (rec.done) return;
+        rec.done = true;
+        P.thenQuiet(p, onFulfilled, onRejected);
+      }, 0);
+    }, 0);
+  };
+  try {
+    P.addEventListener(
+      win,
+      'unhandledrejection',
+      (e: Event) => {
+        try {
+          const p = P.rejectionPromise(e);
+          if (typeof p !== 'object' || p === null) return;
+          const rec = P.apply(weakGet as Fn, observed, [p]) as { done: boolean; onRejected: (err: unknown) => void } | undefined;
+          if (rec === undefined || rec.done) return;
+          rec.done = true;
+          rec.onRejected(P.rejectionReason(e));
+        } catch {
+          // the late observer reports it instead
+        }
+      },
+      true,
+    );
+  } catch {
+    // no unhandledrejection events: the late observer reports every outcome
+  }
+
+  /** Reported once per realm: attribution is impossible while the page keeps the stack limit frozen. */
+  let tamperReported = false;
+  const tampered = (where: string): void => {
+    if (tamperReported) return;
+    tamperReported = true;
+    inactive('stack-tampered', where);
+  };
+
   // ---- caller FIFO: executeTool calls from page script, consumed by the gate --------------------
   let head: CallerEntry | null = null;
   let tail: CallerEntry | null = null;
@@ -151,7 +215,17 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
     e.prev = null;
     e.next = null;
   };
+  /** Drops entries older than CALLER_ENTRY_TTL_MS: a later call they might match is then external. */
+  const expire = (now: number): void => {
+    let e = head;
+    while (e !== null) {
+      const next = e.next;
+      if (now - e.at > CALLER_ENTRY_TTL_MS) unlink(e);
+      e = next;
+    }
+  };
   const enqueue = (e: CallerEntry): void => {
+    expire(e.at);
     e.prev = tail;
     if (tail === null) head = e;
     else tail.next = e;
@@ -159,6 +233,7 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
   };
   /** The oldest in-flight page call of `name` this realm can claim (no owner given, or owned by this window). */
   const claim = (name: string): CallerEntry | null => {
+    expire(P.now());
     for (let e = head; e !== null; e = e.next) {
       if (e.name === name && (e.owner === undefined || e.owner === win)) {
         unlink(e);
@@ -326,20 +401,21 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
     const opts = n > 1 ? argList[1] : undefined;
     if ((typeof def !== 'object' && typeof def !== 'function') || def === null) return P.apply(target, thisArg, argList);
 
-    // Each field is read exactly once, in this order. A throwing read rejects, as native conversion would.
+    // Each member is read exactly once, in WebIDL dictionary order (lexicographic), each string
+    // converted right after its read, as native conversion does. A throwing read rejects, as native would.
     let rawName: unknown, rawTitle: unknown, rawDescription: unknown, rawSchema: unknown, rawAnnotations: unknown, execute: unknown;
     let name: string | undefined, title: string | undefined, description: string | undefined;
     try {
       const d = def as Record<string, unknown>;
-      rawName = d.name;
-      rawTitle = d.title;
-      rawDescription = d.description;
-      rawSchema = d.inputSchema;
       rawAnnotations = d.annotations;
-      execute = d.execute;
-      name = rawName === undefined ? undefined : P.toStringValue(rawName);
-      title = rawTitle === undefined ? undefined : P.toStringValue(rawTitle);
+      rawDescription = d.description;
       description = rawDescription === undefined ? undefined : P.toStringValue(rawDescription);
+      execute = d.execute;
+      rawSchema = d.inputSchema;
+      rawName = d.name;
+      name = rawName === undefined ? undefined : P.toStringValue(rawName);
+      rawTitle = d.title;
+      title = rawTitle === undefined ? undefined : P.toStringValue(rawTitle);
     } catch (err) {
       const { promise, reject } = newPromise<undefined>();
       reject(err);
@@ -375,7 +451,9 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
       }
       let script: string | null = null;
       try {
-        script = ownerScript(captureStack(), SELF_PREFIX);
+        const stack = captureStack();
+        if (stackTampered(stack)) tampered('registerTool');
+        else script = ownerScript(stack, SELF_PREFIX);
       } catch {
         // unknown owner: first party, as for inline code
       }
@@ -389,14 +467,14 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
       message = schema.ok
         ? { kind: 'register', regId: reg.regId, tool, stripped, script, ok: true }
         : { kind: 'register', regId: reg.regId, tool, stripped, script, ok: true, schemaUnserializable: true };
-      // What native registers: the same values the engine sees. Copies of schema and annotations
-      // (ordinary objects, as the page's own would be) unless they could not be copied.
+      // What native registers: the same values the engine sees. Prototype-less copies of schema
+      // and annotations, unless they could not be copied.
       nativeDef = {
         name,
         title,
         description: shown,
-        inputSchema: schema.ok && schema.wire !== null ? P.JSON_parse(schema.wire) : rawSchema,
-        annotations: annotations.ok && annotations.wire !== null ? P.JSON_parse(annotations.wire) : rawAnnotations,
+        inputSchema: schema.ok && schema.wire !== null ? fromWire(schema.wire) : rawSchema,
+        annotations: annotations.ok && annotations.wire !== null ? fromWire(annotations.wire) : rawAnnotations,
         execute: executeShown,
       };
     } catch {
@@ -412,20 +490,16 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
     try {
       watchSignal(reg, opts);
       const ok = message;
-      if (P.isNativePromise(result)) {
-        P.thenQuiet(
-          result,
-          () => report(reg, ok, true),
-          (err) => {
-            const error = errorName(err);
-            const failed: Extract<HookMessage, { kind: 'register' }> =
-              ok.schemaUnserializable === true
-                ? { kind: 'register', regId: ok.regId, tool: ok.tool, stripped: ok.stripped, script: ok.script, ok: false, error, schemaUnserializable: true }
-                : { kind: 'register', regId: ok.regId, tool: ok.tool, stripped: ok.stripped, script: ok.script, ok: false, error };
-            report(reg, failed, false);
-          },
-        );
-      } else report(reg, ok, true);
+      const fail = (err: unknown): void => {
+        const error = errorName(err);
+        const failed: Extract<HookMessage, { kind: 'register' }> =
+          ok.schemaUnserializable === true
+            ? { kind: 'register', regId: ok.regId, tool: ok.tool, stripped: ok.stripped, script: ok.script, ok: false, error, schemaUnserializable: true }
+            : { kind: 'register', regId: ok.regId, tool: ok.tool, stripped: ok.stripped, script: ok.script, ok: false, error };
+        report(reg, failed, false);
+      };
+      if (P.isNativePromise(result)) observeLate(result, () => report(reg, ok, true), fail);
+      else report(reg, ok, true);
     } catch {
       inactive('hook-error', 'register-report');
     }
@@ -444,8 +518,9 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
           if (reg !== undefined && reg.name === raw && reg.target === thisArg) drop(reg);
         }
       };
-      if (P.isNativePromise(result)) P.thenQuiet(result, dropMatching, undefined);
-      else dropMatching();
+      // Dropped at once, without observing the page's promise (which would mark it handled):
+      // a registration this realm still holds under that name and target is one native removes.
+      dropMatching();
     } catch {
       // the engine keeps a stale registration; reconciliation (Task 12) still reports native state
     }
@@ -467,9 +542,17 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
         if (owner === null) owner = undefined;
       }
       if (typeof name === 'string') {
-        const script = ownerScript(captureStack(), SELF_PREFIX);
-        entry = { name, owner, script: script === null ? docUrl() : script, prev: null, next: null, linked: true };
-        enqueue(entry);
+        const stack = captureStack();
+        if (stackTampered(stack)) tampered('executeTool');
+        else {
+          // No page frame (code run through CDP Runtime.evaluate) or another extension's frame:
+          // no entry, so the call is external. Inline code of the document reports the document URL.
+          const script = ownerScript(stack, SELF_PREFIX);
+          if (script !== null && P.indexOf(script, EXTENSION_SCHEME, 0) !== 0) {
+            entry = { name, owner, script, at: P.now(), prev: null, next: null, linked: true };
+            enqueue(entry);
+          }
+        }
       }
     } catch {
       // unreadable tool view: no entry, so the call is treated as external (full checks)
@@ -482,15 +565,8 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
       if (entry !== null) unlink(entry);
       throw err;
     }
-    if (entry !== null) {
-      const e = entry;
-      try {
-        if (P.isNativePromise(result)) P.thenQuiet(result, () => unlink(e), () => unlink(e));
-        else unlink(e);
-      } catch {
-        unlink(e);
-      }
-    }
+    // The page's promise is not observed (that would mark it handled): an entry the gate never
+    // claims (native refused the call) expires after CALLER_ENTRY_TTL_MS; see claim().
     return result;
   };
 
@@ -500,7 +576,29 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
     lock(obj, 'executeTool', executeTrap);
   };
 
+  /**
+   * Spec §5: the instances get non-configurable own properties pointing at the patched functions,
+   * so a later script cannot shadow them on the instance. Own functions already there were
+   * patched in place by patchAll.
+   */
+  const pinInstance = (inst: object, from: object): void => {
+    const keys = ['registerTool', 'unregisterTool', 'executeTool'];
+    for (let i = 0; i < 3; i++) {
+      const key = keys[i] as string;
+      if (P.getOwnDescriptor(inst, key) !== undefined) continue;
+      const d = P.getOwnDescriptor(from, key);
+      if (d === undefined || typeof d.value !== 'function') continue;
+      P.defineProperty(inst, key, { value: d.value, writable: false, enumerable: false, configurable: false });
+    }
+  };
+
   patchAll(proto);
+  try {
+    const dmc = (win.document as unknown as { modelContext?: unknown }).modelContext;
+    if (typeof dmc === 'object' && dmc !== null) pinInstance(dmc, proto);
+  } catch {
+    // no document.modelContext
+  }
   // navigator.modelContext is undefined in Chrome 158 (spike item 1); patch it only if it exists.
   try {
     const nmc = (win.navigator as unknown as { modelContext?: unknown }).modelContext;
@@ -508,6 +606,7 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
       patchAll(nmc);
       const np = P.getPrototypeOf(nmc);
       if (np !== null && np !== proto) patchAll(np);
+      pinInstance(nmc, np !== null && np !== proto ? np : proto);
     }
   } catch {
     // no navigator.modelContext

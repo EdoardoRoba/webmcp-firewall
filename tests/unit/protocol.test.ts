@@ -17,6 +17,7 @@ const good: HookMessage[] = [
   { kind: 'reconcile', ownToolNames: ['get_balance'] },
   { kind: 'inactive', reason: 'channel' },
   { kind: 'inactive', reason: 'hook-error', detail: 'x' },
+  { kind: 'inactive', reason: 'stack-tampered', detail: 'executeTool' },
 ];
 
 const bad: unknown[] = [

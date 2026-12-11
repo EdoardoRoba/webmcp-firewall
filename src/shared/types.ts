@@ -50,4 +50,5 @@ export type Verdict =
 export type PresetName = 'relaxed' | 'balanced' | 'strict';
 
 /** Why the firewall stopped gating a tab (it then fails open). */
-export type InactiveReason = 'timeout' | 'channel' | 'rules' | 'hook-error';
+/** 'stack-tampered': the page froze Error.stackTraceLimit, so callers and side effects cannot be attributed. */
+export type InactiveReason = 'timeout' | 'channel' | 'rules' | 'hook-error' | 'stack-tampered';

@@ -71,7 +71,7 @@ const isOptStr = (x: unknown): boolean => x === undefined || isStr(x);
 const isOptBool = (x: unknown): boolean => x === undefined || isBool(x);
 
 const EFFECTS: readonly unknown[] = ['storage', 'fetch', 'xhr', 'beacon'];
-const INACTIVE_REASONS: readonly unknown[] = ['timeout', 'channel', 'rules', 'hook-error'] satisfies InactiveReason[];
+const INACTIVE_REASONS: readonly unknown[] = ['timeout', 'channel', 'rules', 'hook-error', 'stack-tampered'] satisfies InactiveReason[];
 
 function isToolSnapshot(x: unknown): x is ToolSnapshot {
   return (

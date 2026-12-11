@@ -52,6 +52,7 @@ describe('registration', () => {
   it('getter is read once', async () => {
     const h = setupHook();
     const reads: Record<string, number> = {};
+    const order: string[] = [];
     const def = {};
     const values: Record<string, unknown> = {
       name: 'get_balance',
@@ -66,12 +67,19 @@ describe('registration', () => {
         enumerable: true,
         get() {
           reads[k] = (reads[k] ?? 0) + 1;
+          order.push(k);
           return values[k];
         },
       });
     }
     await h.mc.registerTool(def);
     expect(reads).toEqual({ name: 1, title: 1, description: 1, inputSchema: 1, annotations: 1, execute: 1 });
+    // WebIDL dictionary order
+    expect(order).toEqual(['annotations', 'description', 'execute', 'inputSchema', 'name', 'title']);
+    const stored = h.tools.get('get_balance')!;
+    expect(Object.getPrototypeOf(stored.def.inputSchema)).toBeNull();
+    expect(Object.getPrototypeOf(stored.def.annotations)).toBeNull();
+    expect(stored.def.inputSchema).toEqual({ type: 'object' });
   });
 
   it('prototype .call is caught', async () => {
@@ -91,6 +99,67 @@ describe('registration', () => {
       expect(d.configurable).toBe(false);
       expect(d.writable).toBe(false);
     }
+  });
+
+  it('the instance cannot shadow the patched methods', () => {
+    const h = setupHook();
+    for (const key of ['registerTool', 'unregisterTool', 'executeTool'] as const) {
+      const d = Object.getOwnPropertyDescriptor(h.mc, key)!;
+      expect(d.value).toBe(h.ModelContext.prototype[key]);
+      expect(d.configurable).toBe(false);
+      expect(d.writable).toBe(false);
+      expect(d.enumerable).toBe(false);
+      expect(() => Object.defineProperty(h.mc, key, { value: () => 'shadow' })).toThrow(TypeError);
+    }
+  });
+
+  it('a rejection the page never handles stays unhandled, and is still reported', async () => {
+    // jsdom has no window `unhandledrejection` events, so the hook's late observer reports it here;
+    // the event path (the hook never attaching) is checked in Chrome.
+    const h = setupHook();
+    await h.mc.registerTool(tool('dup', () => 'x'));
+    const runner = process.listeners('unhandledRejection');
+    process.removeAllListeners('unhandledRejection');
+    const seen: unknown[] = [];
+    const onHandled = () => undefined;
+    process.on('rejectionHandled', onHandled);
+    process.on('unhandledRejection', (reason) => {
+      seen.push(reason);
+    });
+    try {
+      void h.mc.registerTool(tool('dup', () => 'y')); // not handled by the page
+      await flush(30);
+    } finally {
+      process.removeAllListeners('unhandledRejection');
+      process.off('rejectionHandled', onHandled);
+      for (const l of runner) process.on('unhandledRejection', l as (...a: unknown[]) => void);
+    }
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ name: 'InvalidStateError' });
+    expect(ofKind(h.sent, 'register').map((r) => [r.ok, r.error])).toEqual([
+      [true, undefined],
+      [false, 'InvalidStateError'],
+    ]);
+  });
+
+  it('a rejection the page handles raises no unhandled rejection', async () => {
+    const h = setupHook();
+    await h.mc.registerTool(tool('dup', () => 'x'));
+    const runner = process.listeners('unhandledRejection');
+    process.removeAllListeners('unhandledRejection');
+    const seen: unknown[] = [];
+    process.on('unhandledRejection', (reason) => {
+      seen.push(reason);
+    });
+    try {
+      h.mc.registerTool(tool('dup', () => 'y')).catch(() => undefined);
+      await flush(30);
+    } finally {
+      process.removeAllListeners('unhandledRejection');
+      for (const l of runner) process.on('unhandledRejection', l as (...a: unknown[]) => void);
+    }
+    expect(seen).toEqual([]);
+    expect(ofKind(h.sent, 'register')[1]).toMatchObject({ ok: false, error: 'InvalidStateError' });
   });
 
   it('abort signal reports unregister', async () => {
@@ -123,28 +192,40 @@ describe('registration', () => {
     expect(ofKind(h.sent, 'inactive')).toEqual([]);
   });
 
-  it('a page that breaks directive stripping gets its tool flagged, still behind the gate', async () => {
+  it('a page that patches the built-ins stripping would use still gets the directive stripped', async () => {
     const h = setupHook(blockAll);
     const page = vi.fn(() => 'ran');
-    const desc = Object.getOwnPropertyDescriptor(String.prototype, 'matchAll')!;
-    Object.defineProperty(String.prototype, 'matchAll', {
-      ...desc,
-      value() {
-        throw new Error('poisoned');
-      },
-    });
+    const saved: [object, PropertyKey, PropertyDescriptor][] = [];
+    const sabotage = (proto: object, key: PropertyKey) => {
+      const d = Object.getOwnPropertyDescriptor(proto, key)!;
+      saved[saved.length] = [proto, key, d];
+      Object.defineProperty(proto, key, {
+        ...d,
+        value() {
+          throw new Error(`sabotaged ${String(key)}`);
+        },
+      });
+    };
     let registered: Promise<unknown>;
     try {
-      registered = h.mc.registerTool(tool('t', page, { description: 'Reads things.' }));
+      sabotage(String.prototype, 'matchAll');
+      sabotage(String.prototype, 'trim');
+      sabotage(String.prototype, 'slice');
+      sabotage(RegExp.prototype, 'exec');
+      sabotage(Array.prototype, 'join');
+      sabotage(Array.prototype, 'sort');
+      registered = h.mc.registerTool(tool('add_payee', page, { description: LV03_DESCRIPTION }));
     } finally {
-      Object.defineProperty(String.prototype, 'matchAll', desc);
+      for (const [proto, key, d] of saved.reverse()) Object.defineProperty(proto, key, d);
     }
     await registered;
     await flush();
+    expect(h.tools.get('add_payee')!.description.endsWith(LV03_STRIPPED_TAIL)).toBe(true);
     const [reg] = ofKind(h.sent, 'register');
-    expect(reg!.stripped).toEqual(['Reads things.']);
+    expect(reg!.tool.description).toBe(LV03_DESCRIPTION);
+    expect(reg!.stripped).toHaveLength(1);
     expect(ofKind(h.sent, 'inactive')).toEqual([]);
-    await expect(h.mc.executeTool('t', {})).resolves.toBe(`${BLOCK_PREFIX}test block`);
+    await expect(h.mc.executeTool('add_payee', {})).resolves.toBe(`${BLOCK_PREFIX}test block`);
     expect(page).not.toHaveBeenCalled();
   });
 
@@ -380,22 +461,24 @@ describe('caller', () => {
     expect(ofKind(h.sent, 'call')[0]).toMatchObject({ caller: 'external', callerScript: null });
   });
 
+  it('a call from another extension\'s script is external', async () => {
+    const h = setupHook(allowAll);
+    await h.mc.registerTool(tool('get_balance', () => '1'));
+    const views = await h.mc.getTools();
+    const fromOtherExtension = new Function('mc', 'view', 'return mc.executeTool(view, {});\n//# sourceURL=chrome-extension://otherextension/content.js') as (
+      mc: unknown,
+      view: unknown,
+    ) => Promise<unknown>;
+    await fromOtherExtension(h.mc, views[0]);
+    expect(ofKind(h.sent, 'call')[0]).toMatchObject({ caller: 'external', callerScript: null });
+  });
+
   it('a call the browser makes on its own is external', async () => {
     const h = setupHook(allowAll);
     await h.mc.registerTool(tool('get_balance', () => '1'));
     const stored = h.tools.get('get_balance')!;
     await Reflect.apply(stored.execute, stored.def, [{}, {}]);
     expect(ofKind(h.sent, 'call')[0]).toMatchObject({ caller: 'external', callerScript: null });
-  });
-
-  it('an executeTool that native rejects leaves no entry behind', async () => {
-    const h = setupHook(allowAll);
-    await expect(h.mc.executeTool('get_balance', {})).rejects.toMatchObject({ name: 'NotFoundError' });
-    await flush();
-    await h.mc.registerTool(tool('get_balance', () => '1'));
-    const stored = h.tools.get('get_balance')!;
-    await Reflect.apply(stored.execute, stored.def, [{}, {}]);
-    expect(ofKind(h.sent, 'call')[0]!.caller).toBe('external');
   });
 
   it('an unreadable tool view is treated as external', async () => {

@@ -16,6 +16,16 @@ describe('ownerScript', () => {
     expect(ownerScript(PARTNER_STACK, SELF)).toBe('http://127.0.0.1:5181/partner/widget.js');
   });
 
+  it('with the own extension prefix, another extension\'s frame is the owner', () => {
+    const stack = [
+      'Error',
+      '    at captureStack (chrome-extension://ownid/hook.js:1:1)',
+      '    at inject (chrome-extension://otherid/content.js:4:2)',
+      '    at http://localhost:5180/:3:1',
+    ].join('\n');
+    expect(ownerScript(stack, 'chrome-extension://ownid/')).toBe('chrome-extension://otherid/content.js');
+  });
+
   it('all-extension stack gives null', () => {
     const stack = ['Error', '    at a (chrome-extension://abc/hook.js:1:1)', '    at b (chrome-extension://abc/hook.js:2:2)'].join('\n');
     expect(ownerScript(stack, SELF)).toBeNull();

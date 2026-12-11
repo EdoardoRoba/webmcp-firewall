@@ -201,9 +201,30 @@ const OWN_PREFIX = ((): string => {
   }
 })();
 
+/** Directory URL of the hook's own files (`chrome-extension://<own id>/` in the bundle); '' if unknown. */
+export function ownPrefix(): string {
+  return OWN_PREFIX;
+}
+
+/**
+ * True when `stack` cannot be genuine: a capture always holds the hook's own frame (captureStack
+ * itself), so a capture without one means the page froze Error.stackTraceLimit low. Always false
+ * if the own prefix is unknown.
+ */
+export function stackTampered(stack: string): boolean {
+  if (OWN_PREFIX === '') return false;
+  let own = false;
+  eachFrame(stack, (f) => {
+    own = f.url !== null && startsWith(f.url, OWN_PREFIX);
+    return own;
+  });
+  return !own;
+}
+
 /**
  * First frame URL not starting with `selfPrefix` (nor in the hook's own files); inline frames
- * report the document URL. Null when there is no such frame.
+ * report the document URL. Null when there is no such frame (only URL-less frames, such as code
+ * run through CDP Runtime.evaluate).
  */
 export function ownerScript(stack: string, selfPrefix: string): string | null {
   let found: string | null = null;

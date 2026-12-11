@@ -78,8 +78,8 @@ export function setupHook(engine: EngineScript = allowAll, realWatch = false): H
   return { ...fake, sent, client, watch, effects };
 }
 
-/** Lets microtasks and zero-delay timers run (real timers). */
-export const flush = (ms = 0): Promise<void> => new Promise((r) => setTimeout(r, ms));
+/** Lets microtasks and short timers run (real timers); the hook reports registrations two macrotasks late. */
+export const flush = (ms = 10): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 export function ofKind<K extends HookMessage['kind']>(sent: HookMessage[], kind: K): Extract<HookMessage, { kind: K }>[] {
   return sent.filter((m): m is Extract<HookMessage, { kind: K }> => m.kind === kind);
