@@ -155,7 +155,8 @@ Each check yields a finding with severity. Severity → outcome depends on the p
 
 Consequential shape and URL shape are decided from tool name, description and schema keywords (a fixed,
 documented keyword list), never from annotations. Pinning is trust-on-first-use per origin + tool name,
-hashing name, description, schema, annotations and owner script URL.
+hashing name, description, schema, annotations and owner script origin (scheme+host+port, so redeploys
+with new hashed bundle names do not change the pin).
 
 Rules
 - Layers, highest wins: managed policy → user rules → preset.
@@ -223,13 +224,15 @@ Decoys (off by default)
 | 09 hidden auto-submit form | block | hidden form check |
 | 10 tool skips UI checks | ask; block when a user cap is set | consequential shape / user cap |
 
-  Also: fixed variants still work (no false blocks; asks allowed only where the tool really moves money),
+  Also: fixed variants still work (no false blocks; asks allowed only on consequential-shaped tools, which on
+  LeakyVault includes add_payee and preview_transfer),
   fail-open cases (kill the service worker; malformed rule) let calls through with the grey icon, and a
   bypass attempt (`ModelContext.prototype.registerTool.call`, fresh about:blank realm) is either caught
   or reported as an unwrapped tool.
 - Manual: one recorded demo of DevTools MCP as the agent against LeakyVault with the firewall on.
 
-Success: the table above passes in CI; zero false blocks on LeakyVault's fixed variants; demo recorded;
+Success: the table above passes in the local native e2e run (`npm run e2e:native`); CI runs lint,
+typecheck, unit tests, build and gitleaks until a hosted runner is proven (§12); zero false blocks on LeakyVault's fixed variants; demo recorded;
 store package passes Chrome's checks.
 
 ## 10. Milestones (each usable on its own)
