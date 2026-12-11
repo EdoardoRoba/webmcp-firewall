@@ -47,6 +47,8 @@ import type { ClientResult, VerdictClient } from './verdict-client';
  *     so it is that root's first listener;
  *   - open declarative roots (parser, setHTMLUnsafe, parseHTMLUnsafe): found by a bounded scan of
  *     the document and its open roots at DOMContentLoaded and after each `toolchange` (debounced).
+ *     A realm patched through the parent (`realm: 'child'`, frames.ts childRealmPatcher) gets the
+ *     DOMContentLoaded scan only: its document.modelContext is never read, so no `toolchange`.
  *     Such a root may already carry page listeners that run before the guard's. Timing gaps: an
  *     open declarative root has no guard until DOMContentLoaded + SHADOW_SCAN_DELAY_MS, nor for
  *     SHADOW_SCAN_DELAY_MS after the toolchange that follows its insertion. A submit the page's
