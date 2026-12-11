@@ -7,6 +7,8 @@ export type HookMessage =
   /** The engine resolves 'page' to page-first-party / page-third-party. */
   | { kind: 'call'; callId: string; regId: string; args: unknown; caller: 'external' | 'page'; callerScript: string | null }
   | { kind: 'result'; callId: string; output: unknown; threw: boolean }
+  /** The hook stopped waiting for this call (it failed open by timer); the engine can drop a pending approval. */
+  | { kind: 'cancel'; callId: string }
   | {
       kind: 'side-effect';
       regId: string;
@@ -73,6 +75,8 @@ export function isHookMessage(x: unknown): x is HookMessage {
       return isStr(x.callId) && isStr(x.regId) && (x.caller === 'external' || x.caller === 'page') && isStrOrNull(x.callerScript);
     case 'result':
       return isStr(x.callId) && isBool(x.threw);
+    case 'cancel':
+      return isStr(x.callId);
     case 'side-effect':
       return isStr(x.regId) && isStr(x.callId) && EFFECTS.includes(x.effect) && isBool(x.ambiguous);
     case 'form-submit':

@@ -56,6 +56,7 @@ const dateNow = Date.now;
 const mathRandom = Math.random;
 const setTimeoutFn = setTimeout;
 const clearTimeoutFn = clearTimeout;
+const queueMicrotaskFn = queueMicrotask;
 const ET = EventTarget.prototype;
 const addEventListenerFn = ET.addEventListener;
 const removeEventListenerFn = ET.removeEventListener;
@@ -104,6 +105,8 @@ export const P = bare({
   ErrorCtor: Error,
   setTimeout: (fn: () => void, ms: number): ReturnType<typeof setTimeout> => setTimeoutFn(fn, ms),
   clearTimeout: (t: ReturnType<typeof setTimeout> | undefined): void => clearTimeoutFn(t),
+  /** Runs `fn` once the current script stack has emptied, after any event dispatch in progress has returned. */
+  queueMicrotask: (fn: () => void): void => queueMicrotaskFn(fn),
   now: (): number => dateNow(),
   random: (): number => mathRandom(),
   /** MouseEvent.prototype.relatedTarget getter; throws on a non-MouseEvent. */

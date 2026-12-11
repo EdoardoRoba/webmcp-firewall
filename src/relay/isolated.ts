@@ -19,6 +19,14 @@ export interface RelayRuntime {
 
 type Port = chrome.runtime.Port;
 
+/** Most messages kept for re-sending; the oldest is dropped beyond this. */
+export const MAX_OUTSTANDING = 500;
+/** Delay before reconnect attempt n (1-based) within one failure run; the first is immediate. */
+const RECONNECT_DELAYS_MS = [0, 250, 1000];
+/** This many disconnects within FAILURE_WINDOW_MS, with no port message in between, stop the relay. */
+const MAX_FAILURES = 5;
+const FAILURE_WINDOW_MS = 10_000;
+
 export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): void {
   const channel = openRelaySide(win, doc);
   /** Calls and form submits awaiting a final verdict, results awaiting an output; re-sent after a reconnect. */
@@ -26,6 +34,10 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   let port: Port | null = null;
   let hookReady = false;
   let reported = false;
+  /** Disconnects since the last port message, and when the first of them happened. */
+  let failures = 0;
+  let firstFailureAt = 0;
+  let stopped = false;
 
   const post = (m: HookMessage): void => {
     if (port === null) return;
@@ -53,6 +65,7 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   function onPortMessage(msg: unknown, from: Port): void {
     try {
       if (from !== port || !isEngineMessage(msg)) return;
+      failures = 0;
       settle(msg);
       channel.send(msg);
     } catch {
@@ -69,16 +82,50 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
     try {
       if (from !== port) return;
       port = null;
-      if (!connect()) return;
-      for (const m of outstanding.values()) post(m);
+      const now = Date.now();
+      if (failures === 0 || now - firstFailureAt > FAILURE_WINDOW_MS) {
+        failures = 0;
+        firstFailureAt = now;
+      }
+      failures += 1;
+      if (failures >= MAX_FAILURES) {
+        stopped = true; // the hook fails open by its timer
+        return;
+      }
+      const delay = RECONNECT_DELAYS_MS[Math.min(failures, RECONNECT_DELAYS_MS.length) - 1]!;
+      if (delay === 0) reconnect();
+      else setTimeout(reconnect, delay);
     } catch {
       // never throw out of a port callback
     }
   }
 
+  function reconnect(): void {
+    try {
+      if (stopped || port !== null) return;
+      if (!connect()) {
+        stopped = true;
+        return;
+      }
+      for (const m of outstanding.values()) post(m);
+    } catch {
+      // never throw out of a timer or port callback
+    }
+  }
+
   /** Spike item 9: a worker restart loses in-flight calls, so they are kept until answered. */
   function track(m: HookMessage): void {
-    if (m.kind === 'call' || m.kind === 'form-submit' || (m.kind === 'result' && !m.threw)) outstanding.set(m.callId, m);
+    if (m.kind === 'cancel') {
+      outstanding.delete(m.callId);
+      return;
+    }
+    if (!(m.kind === 'call' || m.kind === 'form-submit' || (m.kind === 'result' && !m.threw))) return;
+    outstanding.delete(m.callId); // re-added as the newest
+    outstanding.set(m.callId, m);
+    if (outstanding.size > MAX_OUTSTANDING) {
+      const oldest = outstanding.keys().next();
+      if (!oldest.done) outstanding.delete(oldest.value);
+    }
   }
 
   function settle(m: EngineMessage): void {

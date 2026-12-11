@@ -37,10 +37,20 @@ import { P, bare, fromWire, toWire } from '../hook/pristine';
  *   - The hook adopts at most one node and only while its own request is
  *     being dispatched; the relay answers at most one request, ever, and
  *     stops answering at closeHandshake() (DOMContentLoaded or HOOK_READY).
+ *   - No page code runs inside a channel listener (contract for Tasks 11-13).
+ *     While an event is dispatched on the node, MAIN-world `window.event` is
+ *     that event and its target is the node, so page code run from inside a
+ *     listener could read `window.event.target` and own the channel. The hook
+ *     side therefore only reads `detail` in its listener and runs its handler
+ *     in a captured queueMicrotask, after the dispatch has returned.
+ *     The relay side runs its handler synchronously. That is safe: the current
+ *     event is per world (the ISOLATED world's window.event, never the
+ *     MAIN world's), and the relay handler runs no page code; it validates
+ *     and posts to the port.
  *
- * What is not guaranteed (these need page script to run before the hook,
- * which a normal load does not allow; requests carry no secret, so the
- * relay cannot tell the hook's request from a page's):
+ * What is not guaranteed. Requests carry no secret, so the relay cannot tell
+ * the hook's request from a page's. Anything that lets page script run
+ * before the hook in a document defeats first-handshake-wins:
  *   - If the hook never runs in this document, a page that dispatches
  *     'webmcp-fw-hs-req' before DOMContentLoaded gets the node. It can then
  *     pose as the hook: send HookMessages (the relay still validates them)
@@ -51,6 +61,17 @@ import { P, bare, fromWire, toWire } from '../hook/pristine';
  *     fail-open timer is the only bound.
  *   - If the hook runs before the relay (not the manifest order) the hook
  *     gets no channel and fails open; the relay reports 'inactive'.
+ *   - Unverified (spike Q2): realms where page script runs and no content
+ *     script ran first. Known cases: `srcdoc` frames before their document
+ *     commits, sandboxed frames without `allow-scripts` (no content script
+ *     at all; `allow-same-origin` lets the parent script them), and either
+ *     of these reached through `window[n]` from the parent, which no getter
+ *     wrap can intercept. Whether a relay or hook later runs in such a
+ *     realm, after the parent has installed listeners on its window, has not
+ *     been measured. Recommended e2e check: a parent that registers
+ *     'webmcp-fw-hs' / 'webmcp-fw-hs-req' listeners on such a frame's window
+ *     through `window[n]` before it commits, then asserts it never receives a
+ *     node and that the frame's badge shows inactive.
  */
 
 export interface Channel {
@@ -75,10 +96,28 @@ const MSG_OUT = 'webmcp-fw-msg-out';
 
 /**
  * One end of the channel on `node`. Malformed events and handler exceptions
- * are swallowed: nothing reaches the page's error handlers.
+ * are swallowed: nothing reaches the page's error handlers. The listener
+ * only reads `detail` through the captured getter; the event object goes
+ * nowhere else.
+ *
+ * With `defer` (the hook side) the handler runs in a microtask, after the
+ * dispatch on the node has returned. During a dispatch the MAIN world's
+ * `window.event` is that event and its target is the private node, so any
+ * page code run synchronously from inside the listener (the page's own
+ * execute, on allow) could read `window.event.target` and own the channel.
+ * Contract: no page code ever runs inside a channel listener. Microtasks
+ * run in FIFO order, so message order is kept.
  */
-function endpoint(node: EventTarget, inType: string, outType: string, parse: (s: string) => unknown): Channel {
+function endpoint(node: EventTarget, inType: string, outType: string, parse: (s: string) => unknown, defer: boolean): Channel {
   let handler: ((msg: unknown) => void) | null = null;
+  const deliver = (msg: unknown): void => {
+    if (handler === null) return;
+    try {
+      handler(msg);
+    } catch {
+      // contained: a page must not observe hook or relay errors
+    }
+  };
   P.addEventListener(
     node,
     inType,
@@ -92,11 +131,8 @@ function endpoint(node: EventTarget, inType: string, outType: string, parse: (s:
       } catch {
         return;
       }
-      try {
-        handler(msg);
-      } catch {
-        // contained: a page must not observe hook or relay errors
-      }
+      if (defer) P.queueMicrotask(() => deliver(msg));
+      else deliver(msg);
     },
     false,
   );
@@ -114,7 +150,7 @@ function endpoint(node: EventTarget, inType: string, outType: string, parse: (s:
 /** ISOLATED world. Never throws from its listeners. */
 export function openRelaySide(win: Window, doc: Document): RelayChannel {
   const node = P.createElement(doc, 'span');
-  const channel = endpoint(node, MSG_OUT, MSG_IN, P.JSON_parse);
+  const channel = endpoint(node, MSG_OUT, MSG_IN, P.JSON_parse, false);
   let answering = true;
   const closeHandshake = (): void => {
     if (!answering) return;
@@ -162,7 +198,7 @@ export function openHookSide(win: Window, doc: Document): Channel | null {
     P.removeEventListener(win, HS, onHandshake, true);
   }
   if (node === null) return null;
-  const channel = endpoint(node, MSG_IN, MSG_OUT, fromWire);
+  const channel = endpoint(node, MSG_IN, MSG_OUT, fromWire, true);
   try {
     channel.send(HOOK_READY);
   } catch {

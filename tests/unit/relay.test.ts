@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { startRelay } from '../../src/relay/isolated';
+import { MAX_OUTSTANDING, startRelay } from '../../src/relay/isolated';
 import { openHookSide, type Channel } from '../../src/shared/channel';
 import { PORT_NAME } from '../../src/shared/constants';
 import type { HookMessage } from '../../src/shared/protocol';
@@ -8,6 +8,8 @@ import { fakeRuntime } from '../helpers/fake-chrome';
 const CALL: HookMessage = { kind: 'call', callId: 'c-1', regId: 'r-1', args: { q: 'x' }, caller: 'external', callerScript: null };
 const CALL2: HookMessage = { ...CALL, callId: 'c-2' };
 const ALLOW = { kind: 'verdict', callId: 'c-1', verdict: { outcome: 'allow', decidedBy: 'preset' } } as const;
+/** Lets the hook side's queued deliveries run. */
+const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 const INACTIVE = { kind: 'inactive', reason: 'channel' };
 
 /** A document still parsing, so DOMContentLoaded is ahead of us. */
@@ -56,7 +58,7 @@ describe('relay', () => {
     expect(port().posted).toEqual([]);
   });
 
-  it('forwards valid engine messages to the hook and drops malformed ones', () => {
+  it('forwards valid engine messages to the hook and drops malformed ones', async () => {
     const { port, atHook } = setup();
     port().deliver({ kind: 'verdict', callId: 'c-1', verdict: { outcome: 'allow', decidedBy: 'nobody' } });
     port().deliver({ kind: 'pending' });
@@ -67,6 +69,7 @@ describe('relay', () => {
     port().deliver({ kind: 'verdict', callId: 'c-2', verdict: { outcome: 'ask', approvalId: 'a-1' } });
     port().deliver({ kind: 'verdict', callId: 'c-3', verdict: { outcome: 'block', reason: 'no', decidedBy: 'user-rule' } });
     port().deliver({ kind: 'output', callId: 'c-1', output: 'filtered' });
+    await flush();
     expect(atHook).toEqual([
       { kind: 'pending', callId: 'c-1' },
       ALLOW,
@@ -114,13 +117,83 @@ describe('relay', () => {
     expect(port().posted).toEqual([r2]);
   });
 
-  it('messages from a port that was replaced are ignored', () => {
+  it('messages from a port that was replaced are ignored', async () => {
     const { atHook, rt, port } = setup();
     const first = port();
     first.disconnect();
     first.deliver({ kind: 'pending', callId: 'c-1' });
     expect(rt.ports).toHaveLength(2);
+    await flush();
     expect(atHook).toEqual([]);
+  });
+
+  it('cancel removes an outstanding call and is forwarded to the port', () => {
+    const { hook, port } = setup();
+    hook.send(CALL);
+    hook.send(CALL2);
+    hook.send({ kind: 'cancel', callId: 'c-1' });
+    expect(port().posted).toEqual([CALL, CALL2, { kind: 'cancel', callId: 'c-1' }]);
+    port().disconnect();
+    expect(port().posted).toEqual([CALL2]);
+  });
+
+  it('outstanding is capped; the oldest entries are dropped', () => {
+    const { hook, port } = setup();
+    for (let i = 0; i < MAX_OUTSTANDING + 2; i++) hook.send({ ...CALL, callId: `c-${i}` });
+    port().disconnect();
+    const resent = port().posted as { callId: string }[];
+    expect(resent).toHaveLength(MAX_OUTSTANDING);
+    expect(resent[0]!.callId).toBe('c-2');
+    expect(resent[resent.length - 1]!.callId).toBe(`c-${MAX_OUTSTANDING + 1}`);
+  });
+
+  it('reconnects at once, then backs off (250 ms, 1 s) and stops after 5 failures within 10 s', () => {
+    vi.useFakeTimers();
+    const { hook, rt, port } = setup();
+    hook.send(CALL);
+    port().disconnect(); // failure 1: at once
+    expect(rt.ports).toHaveLength(2);
+    expect(port().posted).toEqual([CALL]);
+    port().disconnect(); // failure 2: 250 ms
+    expect(rt.ports).toHaveLength(2);
+    vi.advanceTimersByTime(249);
+    expect(rt.ports).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(rt.ports).toHaveLength(3);
+    expect(port().posted).toEqual([CALL]);
+    port().disconnect(); // failure 3: 1 s
+    vi.advanceTimersByTime(999);
+    expect(rt.ports).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    expect(rt.ports).toHaveLength(4);
+    port().disconnect(); // failure 4: 1 s
+    vi.advanceTimersByTime(1000);
+    expect(rt.ports).toHaveLength(5);
+    port().disconnect(); // failure 5: stop
+    vi.advanceTimersByTime(60_000);
+    expect(rt.ports).toHaveLength(5);
+  });
+
+  it('a message from the port resets the failure count', () => {
+    vi.useFakeTimers();
+    const { rt, port } = setup();
+    port().disconnect();
+    port().disconnect();
+    vi.advanceTimersByTime(250);
+    expect(rt.ports).toHaveLength(3);
+    port().deliver({ kind: 'pending', callId: 'c-1' });
+    port().disconnect(); // counts as failure 1 again: at once
+    expect(rt.ports).toHaveLength(4);
+  });
+
+  it('failures more than 10 s apart do not add up', () => {
+    vi.useFakeTimers();
+    const { rt, port } = setup();
+    for (let i = 0; i < 8; i++) {
+      vi.advanceTimersByTime(11_000);
+      port().disconnect();
+      expect(rt.ports).toHaveLength(i + 2); // always the immediate first reconnect
+    }
   });
 
   it('reconnect failure stops quietly', () => {

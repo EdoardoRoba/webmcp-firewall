@@ -36,10 +36,13 @@ function pageSpy(target: EventTarget, capture: boolean) {
   return { nodes, remove: () => target.removeEventListener('webmcp-fw-hs', fn, capture) };
 }
 
+/** Lets queued microtasks (hook-side delivery) run. */
+const flush = () => new Promise<void>((r) => setTimeout(r, 0));
+
 const plain = (x: unknown) => JSON.parse(JSON.stringify(x)) as unknown;
 
 describe('handshake, relay first (the manifest order)', () => {
-  it('connects and round-trips both directions', () => {
+  it('connects and round-trips both directions', async () => {
     const win = freshWin();
     const relay = openRelaySide(win, document);
     const atRelay = received(relay);
@@ -51,6 +54,7 @@ describe('handshake, relay first (the manifest order)', () => {
     relay.send({ kind: 'pending', callId: 'c-1' });
 
     expect(atRelay().map(plain)).toEqual([HOOK_READY, { kind: 'unregister', regId: 'r-1' }]);
+    await flush();
     expect(atHook().map(plain)).toEqual([{ kind: 'pending', callId: 'c-1' }]);
   });
 
@@ -63,14 +67,49 @@ describe('handshake, relay first (the manifest order)', () => {
     expect(plain(atRelay()[0])).toEqual(HOOK_READY);
   });
 
-  it('messages the hook receives have no prototype, so a poisoned Object.prototype cannot add fields', () => {
+  it('messages the hook receives have no prototype, so a poisoned Object.prototype cannot add fields', async () => {
     const win = freshWin();
     const relay = openRelaySide(win, document);
     const atHook = received(openHookSide(win, document)!);
     relay.send({ kind: 'verdict', callId: 'c-1', verdict: { outcome: 'allow', decidedBy: 'preset' } });
+    await flush();
     const m = atHook()[0] as Record<string, Record<string, unknown>>;
     expect(Object.getPrototypeOf(m)).toBeNull();
     expect(Object.getPrototypeOf(m.verdict)).toBeNull();
+  });
+});
+
+describe('hook-side delivery runs after the dispatch has returned', () => {
+  it('the handler sees no current event: window.event is not tied to the private node', async () => {
+    const { win, doc } = frameRealm();
+    const relay = openRelaySide(win, doc);
+    const hook = openHookSide(win, doc)!;
+    const seen: unknown[] = [];
+    hook.onMessage(() => {
+      // Page code run from here (the original execute, on allow) could read these.
+      seen.push((win as unknown as { event?: unknown }).event, (globalThis as unknown as { event?: unknown }).event);
+    });
+    relay.send({ kind: 'pending', callId: 'c-1' });
+    expect(seen).toEqual([]);
+    await flush();
+    expect(seen).toEqual([undefined, undefined]);
+  });
+
+  it('keeps message order, including messages sent while earlier ones are queued', async () => {
+    const win = freshWin();
+    const relay = openRelaySide(win, document);
+    const hook = openHookSide(win, document)!;
+    const order: string[] = [];
+    hook.onMessage((m) => {
+      const id = (m as { callId: string }).callId;
+      order.push(id);
+      if (id === 'c-1') relay.send({ kind: 'pending', callId: 'c-4' });
+    });
+    relay.send({ kind: 'pending', callId: 'c-1' });
+    relay.send({ kind: 'pending', callId: 'c-2' });
+    relay.send({ kind: 'pending', callId: 'c-3' });
+    await flush();
+    expect(order).toEqual(['c-1', 'c-2', 'c-3', 'c-4']);
   });
 });
 
@@ -114,7 +153,7 @@ describe('a hostile page', () => {
     expect(atRelay().map(plain)).toEqual([HOOK_READY]);
   });
 
-  it('a forged webmcp-fw-hs with a page-made node after connection is ignored', () => {
+  it('a forged webmcp-fw-hs with a page-made node after connection is ignored', async () => {
     const win = freshWin();
     const relay = openRelaySide(win, document);
     const atRelay = received(relay);
@@ -132,6 +171,7 @@ describe('a hostile page', () => {
     relay.send({ kind: 'pending', callId: 'c-1' });
     expect(onPageNode).toEqual([]);
     expect(atRelay().map(plain)).toEqual([HOOK_READY, { kind: 'unregister', regId: 'r-1' }]);
+    await flush();
     expect(atHook().map(plain)).toEqual([{ kind: 'pending', callId: 'c-1' }]);
   });
 
@@ -243,7 +283,7 @@ describe('built-ins poisoned after open do not affect the channel', () => {
     return { relay, hook, atRelay, atHook };
   }
 
-  it('JSON.stringify poisoned after open does not affect the channel', () => {
+  it('JSON.stringify poisoned after open does not affect the channel', async () => {
     const { relay, hook, atRelay, atHook } = open();
     poison(JSON, 'stringify', () => '{"kind":"forged"}');
     poison(JSON, 'parse', () => ({ kind: 'forged' }));
@@ -252,6 +292,7 @@ describe('built-ins poisoned after open do not affect the channel', () => {
     restore.pop()!();
     restore.pop()!();
     expect(atRelay().map(plain)).toEqual([HOOK_READY, { kind: 'unregister', regId: 'r-1' }]);
+    await flush();
     expect(atHook().map(plain)).toEqual([{ kind: 'pending', callId: 'c-1' }]);
   });
 
@@ -268,7 +309,7 @@ describe('built-ins poisoned after open do not affect the channel', () => {
   });
 
   // Function.prototype.call/apply are not patched here: jsdom itself invokes listeners with .call.
-  it('patched dispatchEvent, addEventListener, CustomEvent and event getters do not affect the channel', () => {
+  it('patched dispatchEvent, addEventListener, CustomEvent and event getters do not affect the channel', async () => {
     const { relay, hook, atRelay, atHook } = open();
     poison(EventTarget.prototype, 'dispatchEvent', () => true);
     poison(EventTarget.prototype, 'addEventListener', () => undefined);
@@ -278,10 +319,11 @@ describe('built-ins poisoned after open do not affect the channel', () => {
     relay.send({ kind: 'pending', callId: 'c-1' });
     while (restore.length) restore.pop()!();
     expect(atRelay().map(plain)).toEqual([HOOK_READY, { kind: 'unregister', regId: 'r-1' }]);
+    await flush();
     expect(atHook().map(plain)).toEqual([{ kind: 'pending', callId: 'c-1' }]);
   });
 
-  it('a throwing message handler is contained: no error reaches the page', () => {
+  it('a throwing message handler is contained: no error reaches the page', async () => {
     const win = freshWin();
     const relay = openRelaySide(win, document);
     const hook = openHookSide(win, document)!;
@@ -293,6 +335,7 @@ describe('built-ins poisoned after open do not affect the channel', () => {
     window.addEventListener('error', onError);
     restore.push(() => window.removeEventListener('error', onError));
     expect(() => relay.send({ kind: 'pending', callId: 'c-1' })).not.toThrow();
+    await flush();
     expect(errors).toEqual([]);
   });
 });
