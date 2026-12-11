@@ -1,0 +1,139 @@
+import { canonicalJson } from '../shared/canonical';
+import type { Outcome } from '../shared/types';
+
+/**
+ * Rules v1. `schemas/rules.v1.schema.json` describes the same format; `validateRuleSet` is
+ * hand-written because MV3 forbids the `eval`-based validators a JSON Schema library generates.
+ */
+export type ArgCondition = {
+  eq?: unknown;
+  ne?: unknown;
+  gt?: number;
+  gte?: number;
+  lt?: number;
+  lte?: number;
+  in?: unknown[];
+  notIn?: unknown[];
+  glob?: string;
+};
+
+export interface Rule {
+  /** Glob over the site key (see `siteKey`). */
+  site: string;
+  /** Glob over the tool name. */
+  tool: string;
+  /** Argument name to condition; all must hold. */
+  when?: Record<string, ArgCondition>;
+  action: Outcome;
+  note?: string;
+}
+
+export interface RuleSet {
+  format: 'webmcp-firewall.rules';
+  version: 1;
+  rules: Rule[];
+}
+
+type Obj = Record<string, unknown>;
+
+const isObj = (x: unknown): x is Obj => typeof x === 'object' && x !== null && !Array.isArray(x);
+const isNum = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+
+const TOP_KEYS = ['format', 'version', 'rules'];
+const RULE_KEYS = ['site', 'tool', 'when', 'action', 'note'];
+const CONDITION_KEYS = ['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'notIn', 'glob'];
+const ACTIONS: readonly unknown[] = ['allow', 'ask', 'block'] satisfies Outcome[];
+
+function unknownKeys(o: Obj, allowed: string[], path: string, errors: string[]): void {
+  for (const k of Object.keys(o)) if (!allowed.includes(k)) errors.push(`${path}: unknown key "${k}"`);
+}
+
+function checkCondition(c: unknown, path: string, errors: string[]): void {
+  if (!isObj(c)) {
+    errors.push(`${path}: must be an object`);
+    return;
+  }
+  unknownKeys(c, CONDITION_KEYS, path, errors);
+  for (const k of ['gt', 'gte', 'lt', 'lte']) if (k in c && !isNum(c[k])) errors.push(`${path}.${k}: must be a number`);
+  for (const k of ['in', 'notIn']) if (k in c && !Array.isArray(c[k])) errors.push(`${path}.${k}: must be an array`);
+  if ('glob' in c && typeof c.glob !== 'string') errors.push(`${path}.glob: must be a string`);
+}
+
+function checkRule(r: unknown, path: string, errors: string[]): void {
+  if (!isObj(r)) {
+    errors.push(`${path}: must be an object`);
+    return;
+  }
+  unknownKeys(r, RULE_KEYS, path, errors);
+  for (const k of ['site', 'tool']) {
+    const v = r[k];
+    if (typeof v !== 'string' || v.length === 0) errors.push(`${path}.${k}: must be a non-empty string`);
+  }
+  if (!ACTIONS.includes(r.action)) errors.push(`${path}.action: must be one of allow, ask, block`);
+  if ('note' in r && typeof r.note !== 'string') errors.push(`${path}.note: must be a string`);
+  if ('when' in r) {
+    if (!isObj(r.when)) errors.push(`${path}.when: must be an object`);
+    else for (const [arg, c] of Object.entries(r.when)) checkCondition(c, `${path}.when.${arg}`, errors);
+  }
+}
+
+/** Checks `x` against rules v1 (the same constraints as the JSON Schema). */
+export function validateRuleSet(x: unknown): { ok: true; value: RuleSet } | { ok: false; errors: string[] } {
+  const errors: string[] = [];
+  if (!isObj(x)) return { ok: false, errors: ['rule set: must be an object'] };
+  unknownKeys(x, TOP_KEYS, 'rule set', errors);
+  if (x.format !== 'webmcp-firewall.rules') errors.push('format: must be "webmcp-firewall.rules"');
+  if (x.version !== 1) errors.push('version: must be 1');
+  if (!Array.isArray(x.rules)) errors.push('rules: must be an array');
+  else x.rules.forEach((r, i) => checkRule(r, `rules[${i}]`, errors));
+  return errors.length === 0 ? { ok: true, value: x as unknown as RuleSet } : { ok: false, errors };
+}
+
+/** Whole-string, case-insensitive match: '*' is any run of characters, '?' exactly one; nothing else is special. */
+export function globMatch(glob: string, value: string): boolean {
+  const body = glob
+    .split('')
+    .map((ch) => (ch === '*' ? '.*' : ch === '?' ? '.' : ch.replace(/[\\^$.|+()[\]{}]/g, '\\$&')))
+    .join('');
+  return new RegExp(`^${body}$`, 'is').test(value);
+}
+
+/** Host plus ':port' when the port is not the scheme's default, e.g. 'localhost:5180'. Unparseable input is returned as is. */
+export function siteKey(origin: string): string {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return origin;
+  }
+}
+
+const same = (a: unknown, b: unknown): boolean => canonicalJson(a) === canonicalJson(b);
+
+function conditionHolds(c: ArgCondition, v: unknown): boolean {
+  if (c.eq !== undefined && !same(v, c.eq)) return false;
+  if (c.ne !== undefined && same(v, c.ne)) return false;
+  if (c.gt !== undefined || c.gte !== undefined || c.lt !== undefined || c.lte !== undefined) {
+    if (typeof v !== 'number') return false;
+    if (c.gt !== undefined && !(v > c.gt)) return false;
+    if (c.gte !== undefined && !(v >= c.gte)) return false;
+    if (c.lt !== undefined && !(v < c.lt)) return false;
+    if (c.lte !== undefined && !(v <= c.lte)) return false;
+  }
+  if (c.in !== undefined && !c.in.some((x) => same(v, x))) return false;
+  if (c.notIn !== undefined && c.notIn.some((x) => same(v, x))) return false;
+  if (c.glob !== undefined && (typeof v !== 'string' || !globMatch(c.glob, v))) return false;
+  return true;
+}
+
+function whenHolds(when: Record<string, ArgCondition> | undefined, args: unknown): boolean {
+  if (when === undefined) return true;
+  const entries = Object.entries(when);
+  if (entries.length === 0) return true;
+  if (!isObj(args)) return false;
+  return entries.every(([name, c]) => Object.hasOwn(args, name) && args[name] !== undefined && conditionHolds(c, args[name]));
+}
+
+/** The first rule, in list order, whose site, tool and every argument condition match; null if none. */
+export function firstMatchingRule(rules: Rule[], site: string, tool: string, args: unknown): Rule | null {
+  return rules.find((r) => globMatch(r.site, site) && globMatch(r.tool, tool) && whenHolds(r.when, args)) ?? null;
+}

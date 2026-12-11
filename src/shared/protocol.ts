@@ -1,0 +1,95 @@
+import type { InactiveReason, ToolSnapshot, Verdict } from './types';
+
+/** hook → worker, via the relay. */
+export type HookMessage =
+  | { kind: 'register'; regId: string; tool: ToolSnapshot; stripped: string[]; script: string | null; ok: boolean; error?: string }
+  | { kind: 'unregister'; regId: string }
+  /** The engine resolves 'page' to page-first-party / page-third-party. */
+  | { kind: 'call'; callId: string; regId: string; args: unknown; caller: 'external' | 'page'; callerScript: string | null }
+  | { kind: 'result'; callId: string; output: unknown; threw: boolean }
+  | {
+      kind: 'side-effect';
+      regId: string;
+      callId: string;
+      effect: 'storage' | 'fetch' | 'xhr' | 'beacon';
+      /** True: more than one read-only call was in flight, so the write cannot be pinned on this call. */
+      ambiguous: boolean;
+    }
+  | {
+      kind: 'form-submit';
+      callId: string;
+      toolName: string;
+      /** The form's tooldescription attribute, '' if absent. */
+      toolDescription: string;
+      agentInvoked: boolean;
+      /** Why the form counts as hidden, or null. */
+      hidden: string | null;
+      autosubmit: boolean;
+      fieldNames: string[];
+    }
+  /** One document's own native names; the engine keys it by the sender's documentId. */
+  | { kind: 'reconcile'; ownToolNames: string[] }
+  /** Sent by the hook, or by the relay itself when the hook never connected (reason 'channel'). */
+  | { kind: 'inactive'; reason: InactiveReason; detail?: string };
+
+/** worker → hook. */
+export type EngineMessage =
+  | { kind: 'verdict'; callId: string; verdict: Verdict }
+  | { kind: 'pending'; callId: string }
+  | { kind: 'output'; callId: string; output: string };
+
+type Obj = Record<string, unknown>;
+
+const isObj = (x: unknown): x is Obj => typeof x === 'object' && x !== null && !Array.isArray(x);
+const isStr = (x: unknown): x is string => typeof x === 'string';
+const isBool = (x: unknown): x is boolean => typeof x === 'boolean';
+const isStrOrNull = (x: unknown): boolean => x === null || isStr(x);
+const isStrArray = (x: unknown): boolean => Array.isArray(x) && x.every(isStr);
+const isOptStr = (x: unknown): boolean => x === undefined || isStr(x);
+
+const EFFECTS: readonly unknown[] = ['storage', 'fetch', 'xhr', 'beacon'];
+const INACTIVE_REASONS: readonly unknown[] = ['timeout', 'channel', 'rules', 'hook-error'] satisfies InactiveReason[];
+
+function isToolSnapshot(x: unknown): x is ToolSnapshot {
+  return (
+    isObj(x) &&
+    isStr(x.name) &&
+    isStr(x.title) &&
+    isStr(x.description) &&
+    'inputSchema' in x &&
+    (x.annotations === null || isObj(x.annotations))
+  );
+}
+
+/** Structural guard for messages arriving from the hook; used by the relay and the worker. */
+export function isHookMessage(x: unknown): x is HookMessage {
+  if (!isObj(x)) return false;
+  switch (x.kind) {
+    case 'register':
+      return isStr(x.regId) && isToolSnapshot(x.tool) && isStrArray(x.stripped) && isStrOrNull(x.script) && isBool(x.ok) && isOptStr(x.error);
+    case 'unregister':
+      return isStr(x.regId);
+    case 'call':
+      return isStr(x.callId) && isStr(x.regId) && (x.caller === 'external' || x.caller === 'page') && isStrOrNull(x.callerScript);
+    case 'result':
+      return isStr(x.callId) && isBool(x.threw);
+    case 'side-effect':
+      return isStr(x.regId) && isStr(x.callId) && EFFECTS.includes(x.effect) && isBool(x.ambiguous);
+    case 'form-submit':
+      return (
+        isStr(x.callId) &&
+        isStr(x.toolName) &&
+        isStr(x.toolDescription) &&
+        isBool(x.agentInvoked) &&
+        isStrOrNull(x.hidden) &&
+        isBool(x.autosubmit) &&
+        isStrArray(x.fieldNames)
+      );
+    case 'reconcile':
+      return isStrArray(x.ownToolNames);
+    case 'inactive':
+      return INACTIVE_REASONS.includes(x.reason) && isOptStr(x.detail);
+    default:
+      return false;
+  }
+}

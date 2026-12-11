@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://webmcp-firewall.invalid/schemas/rules.v1.json",
+  "title": "WebMCP Firewall rules, version 1",
+  "description": "Ordered rules; the first rule whose site, tool and conditions all match decides the call.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "version", "rules"],
+  "properties": {
+    "format": { "const": "webmcp-firewall.rules" },
+    "version": { "const": 1 },
+    "rules": { "type": "array", "items": { "$ref": "#/$defs/rule" } }
+  },
+  "$defs": {
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["site", "tool", "action"],
+      "properties": {
+        "site": { "type": "string", "minLength": 1, "description": "Glob over the site key: host plus ':port' when non-default." },
+        "tool": { "type": "string", "minLength": 1, "description": "Glob over the tool name." },
+        "when": {
+          "type": "object",
+          "description": "Argument name to condition; every condition must hold, and a missing argument never matches.",
+          "additionalProperties": { "$ref": "#/$defs/condition" }
+        },
+        "action": { "enum": ["allow", "ask", "block"] },
+        "note": { "type": "string" }
+      }
+    },
+    "condition": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "eq": true,
+        "ne": true,
+        "gt": { "type": "number" },
+        "gte": { "type": "number" },
+        "lt": { "type": "number" },
+        "lte": { "type": "number" },
+        "in": { "type": "array" },
+        "notIn": { "type": "array" },
+        "glob": { "type": "string" }
+      }
+    }
+  }
+}
