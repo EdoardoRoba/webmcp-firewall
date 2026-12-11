@@ -423,6 +423,16 @@ function ownCopy(m: HookMessage): HookMessage | null {
   }
 }
 
+/** JSON text of `v`, or null if it has none or cannot be serialised. Never throws. */
+function jsonText(v: unknown): string | null {
+  try {
+    const s = JSON.stringify(v) as string | undefined;
+    return typeof s === 'string' ? s : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The origin of a caller's script URL, or null (none, unparseable or opaque). */
 function scriptOrigin(script: string | null): string | null {
   if (script === null) return null;
@@ -1453,11 +1463,17 @@ export class Engine {
       this.log(from.tabId, rec, from.origin, { type: 'result', callId: m.callId, ok: false, output: '' }, budget);
       return;
     }
-    this.log(from.tabId, rec, from.origin, { type: 'result', callId: m.callId, ok: true, output: capForLog(typeof m.output === 'string' ? m.output : (JSON.stringify(m.output) ?? '')) }, budget);
-    // Only text can carry instructions to an agent: other outputs are no taint source and are not filtered.
-    if (typeof m.output !== 'string') return;
+    const json = typeof m.output === 'string' ? null : jsonText(m.output);
+    this.log(from.tabId, rec, from.origin, { type: 'result', callId: m.callId, ok: true, output: capForLog(typeof m.output === 'string' ? m.output : (json ?? '')) }, budget);
     const tool = entry?.reg.tool ?? unknownTool(UNKNOWN_TOOL);
     const firstParty = entry?.caller === 'page-first-party';
+    // Final review 5: a non-text output still reaches the agent as data and can carry an injected
+    // instruction, so (for callers that are not first party) its JSON text is a taint source. It
+    // gets no output reply: only text is filtered.
+    if (typeof m.output !== 'string') {
+      if (!firstParty && json !== null) rec.state.addOutput({ kind: 'output', tool: tool.name, text: json, untrusted: tool.annotations?.untrustedContentHint === true });
+      return;
+    }
     if (firstParty) {
       send({ kind: 'output', callId: m.callId, output: m.output });
       return;
