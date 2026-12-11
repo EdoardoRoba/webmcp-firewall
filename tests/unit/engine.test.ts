@@ -1926,6 +1926,7 @@ describe('Engine: final review 3 (the approval says who asked)', () => {
     const h = harness();
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
     void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
     void h.send(call('c2', 'r', TRANSFER_ARGS, { caller: 'page', callerScript: PARTNER_SCRIPT }));
     await flush();
     expect(h.approvals.get('a-1')).toMatchObject({ caller: 'external', callerOrigin: null });
