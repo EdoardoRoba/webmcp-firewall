@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MAX_OUTSTANDING, startRelay } from '../../src/relay/isolated';
+import { MAX_OUTSTANDING, MAX_REPLAY_REGISTRATIONS, REPLAY_TRUNCATED_DETAIL, startRelay } from '../../src/relay/isolated';
 import { openHookSide, type Channel } from '../../src/shared/channel';
 import { PORT_NAME } from '../../src/shared/constants';
 import type { HookMessage } from '../../src/shared/protocol';
 import { fakeRuntime } from '../helpers/fake-chrome';
 
-const CALL: HookMessage = { kind: 'call', callId: 'c-1', regId: 'r-1', args: { q: 'x' }, caller: 'external', callerScript: null };
+const CALL: HookMessage = { kind: 'call', callId: 'c-1', regId: 'r-1', name: 'search', args: { q: 'x' }, caller: 'external', callerScript: null };
 const CALL2: HookMessage = { ...CALL, callId: 'c-2' };
 const ALLOW = { kind: 'verdict', callId: 'c-1', verdict: { outcome: 'allow', decidedBy: 'preset' } } as const;
 /** Lets the hook side's queued deliveries run. */
@@ -90,6 +90,63 @@ describe('relay', () => {
     expect(port()).not.toBe(first);
     expect(port().name).toBe(PORT_NAME);
     expect(port().posted).toEqual([CALL, CALL2]);
+  });
+
+  const TOOL = { name: 'get_balance', title: '', description: 'Reads.', inputSchema: {}, annotations: null };
+  const reg = (regId: string, ok = true): HookMessage => ({ kind: 'register', regId, tool: TOOL, stripped: [], script: null, ok });
+  const REC: HookMessage = { kind: 'reconcile', ownToolNames: ['get_balance'], ownToolCount: 1, guardedFormToolNames: [], guardedTruncated: false, truncated: false };
+
+  it('a reconnect replays the live registrations, then the last reconcile, then the outstanding calls', () => {
+    const { hook, port } = setup();
+    hook.send(reg('r-1'));
+    hook.send(CALL);
+    hook.send(reg('r-2'));
+    hook.send({ ...REC, ownToolCount: 7 });
+    hook.send(REC);
+    port().disconnect();
+    expect(port().posted).toEqual([
+      { ...(reg('r-1') as object), replayed: true },
+      { ...(reg('r-2') as object), replayed: true },
+      { ...(REC as object), replayed: true },
+      CALL,
+    ]);
+  });
+
+  it('unregister and a failed register leave the replay; a re-register replaces it', () => {
+    const { hook, port } = setup();
+    hook.send(reg('r-1'));
+    hook.send(reg('r-2'));
+    hook.send(reg('r-3', false));
+    hook.send({ kind: 'unregister', regId: 'r-1' });
+    hook.send(reg('r-2'));
+    port().disconnect();
+    expect((port().posted as { regId?: string }[]).map((m) => m.regId)).toEqual(['r-2']);
+  });
+
+  it('replayed registrations are capped; the oldest is dropped and the replay says it is incomplete', () => {
+    const { hook, port } = setup();
+    for (let i = 0; i < MAX_REPLAY_REGISTRATIONS + 3; i++) hook.send(reg(`r-${i}`));
+    port().disconnect();
+    const posted = port().posted as { kind: string; regId?: string; detail?: string }[];
+    const regs = posted.filter((m) => m.kind === 'register');
+    expect(regs).toHaveLength(MAX_REPLAY_REGISTRATIONS);
+    expect(regs[0]!.regId).toBe('r-3');
+    expect(posted.at(-1)).toEqual({ kind: 'inactive', reason: 'hook-error', detail: REPLAY_TRUNCATED_DETAIL });
+  });
+
+  it('a bfcache restore (pageshow persisted) replays on the open port; a plain pageshow does not', () => {
+    const { win, hook, port, rt } = setup();
+    hook.send(reg('r-1'));
+    hook.send(REC);
+    const before = port().posted.length;
+    win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }));
+    expect(port().posted).toHaveLength(before);
+    win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    expect(port().posted.slice(before)).toEqual([
+      { ...(reg('r-1') as object), replayed: true },
+      { ...(REC as object), replayed: true },
+    ]);
+    expect(rt.ports).toHaveLength(1);
   });
 
   it('a final verdict clears an outstanding call; pending and ask do not', () => {

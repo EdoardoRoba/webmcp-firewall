@@ -21,7 +21,8 @@ export const DEFAULT_SETTINGS: Settings = Object.freeze({
   userRules: Object.freeze({ format: 'webmcp-firewall.rules', version: 1, rules: Object.freeze([]) as unknown as Rule[] }),
 }) as Settings;
 
-export type LoadedSettings = { ok: true; settings: Settings } | { ok: false; error: string };
+/** `transient`: the storage read failed (worth retrying); otherwise the stored settings are invalid. */
+export type LoadedSettings = { ok: true; settings: Settings } | { ok: false; error: string; transient?: true };
 
 const describe = (e: unknown): string => (e instanceof Error ? `${e.name}: ${e.message}` : 'unknown error');
 
@@ -36,7 +37,7 @@ export async function loadSettings(area: chrome.storage.StorageArea): Promise<Lo
     const got = (await area.get(STORAGE_KEYS.settings)) as Record<string, unknown>;
     raw = got[STORAGE_KEYS.settings];
   } catch (e) {
-    return { ok: false, error: `settings could not be read: ${describe(e)}` };
+    return { ok: false, error: `settings could not be read: ${describe(e)}`, transient: true };
   }
   if (raw === undefined) return { ok: true, settings: structuredClone(DEFAULT_SETTINGS) };
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { ok: false, error: 'settings: must be an object' };

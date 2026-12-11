@@ -186,6 +186,17 @@ describe('registration', () => {
     expect(call.regId).toBe(reg.regId);
   });
 
+  it('the call message carries the tool name, cut to 128 characters', async () => {
+    const h = setupHook(allowAll);
+    const long = `get_${'x'.repeat(200)}`;
+    await h.mc.registerTool(tool('get_x', () => '1'));
+    await h.mc.registerTool(tool(long, () => '2'));
+    await h.mc.executeTool('get_x', {});
+    await h.mc.executeTool(long, {});
+    await flush();
+    expect(ofKind(h.sent, 'call').map((c) => c.name)).toEqual(['get_x', long.slice(0, 128)]);
+  });
+
   it('a rejection reason that is a Proxy runs no page code and is logged as Error', async () => {
     const h = setupHook();
     // jsdom implements DOMException's brand check in JS (it runs hasOwnProperty, so it traps);

@@ -13,7 +13,7 @@ import { LOG_RETENTION_DAYS_DEFAULT, PORT_NAME, STORAGE_KEYS } from '../shared/c
 import { isHookMessage, type EngineMessage } from '../shared/protocol';
 import { ApprovalManager, type Choice } from './approvals';
 import type { Badge } from './badge';
-import { Engine, type Sender } from './engine';
+import { Engine, senderFrom } from './engine';
 import { dnrKillSwitch } from './killswitch';
 import { idbLogStore, type LogEvent } from './log';
 import { storagePinStore } from './pins';
@@ -24,7 +24,16 @@ const ignore = (): void => undefined;
 // ---- settings, cached until they change ---------------------------------------------------------
 
 let settingsCache: Promise<LoadedSettings> | null = null;
-const settings = (): Promise<LoadedSettings> => (settingsCache ??= loadSettings(chrome.storage.local));
+/** Cached on success or on invalid settings; a storage read error is retried on the next call. */
+function settings(): Promise<LoadedSettings> {
+  if (settingsCache !== null) return settingsCache;
+  const loading = loadSettings(chrome.storage.local);
+  settingsCache = loading;
+  loading.then((r) => {
+    if (!r.ok && r.transient === true && settingsCache === loading) settingsCache = null;
+  }, ignore);
+  return loading;
+}
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === 'local' && Object.hasOwn(changes, STORAGE_KEYS.settings)) settingsCache = null;
 });
@@ -127,29 +136,11 @@ if (__TEST_HOOKS__ && testHooks) {
 
 // ---- hook ports (one per frame, from the relay) -------------------------------------------------
 
-function originOf(sender: chrome.runtime.MessageSender): string | null {
-  if (typeof sender.origin === 'string' && sender.origin !== '' && sender.origin !== 'null') return sender.origin;
-  try {
-    const o = new URL(sender.url ?? '').origin;
-    return o === 'null' ? null : o;
-  } catch {
-    return null;
-  }
-}
-
-function senderOf(port: chrome.runtime.Port): Sender | null {
-  const s = port.sender;
-  if (!s || s.id !== chrome.runtime.id) return null;
-  const tabId = s.tab?.id;
-  const origin = originOf(s);
-  if (typeof tabId !== 'number' || tabId < 0 || typeof s.frameId !== 'number' || typeof s.documentId !== 'string' || origin === null) return null;
-  return { tabId, frameId: s.frameId, documentId: s.documentId, origin };
-}
-
 chrome.runtime.onConnect.addListener((port) => {
   try {
     if (port.name !== PORT_NAME) return;
-    const from = senderOf(port);
+    // Opaque frames (sandboxed, data:) are accepted with an `opaque:<documentId>` origin.
+    const from = senderFrom(port.sender, chrome.runtime.id);
     if (from === null) return;
     let connected = true;
     const reply = (m: EngineMessage): boolean => {

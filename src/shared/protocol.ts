@@ -15,6 +15,8 @@ export type HookMessage =
       schemaUnserializable?: boolean;
       /** True: `script` is another extension's MAIN-world script; the engine treats it as third party. */
       scriptForeignExtension?: boolean;
+      /** True: re-sent by the relay after a reconnect or a bfcache restore (not a new registration). */
+      replayed?: boolean;
     }
   | { kind: 'unregister'; regId: string }
   /** The engine resolves 'page' to page-first-party / page-third-party. */
@@ -22,6 +24,8 @@ export type HookMessage =
       kind: 'call';
       callId: string;
       regId: string;
+      /** The tool's name, cut to 128 characters: shown, and looked up, when the engine lacks `regId`. */
+      name: string;
       args: unknown;
       caller: 'external' | 'page';
       callerScript: string | null;
@@ -69,6 +73,8 @@ export type HookMessage =
       guardedTruncated: boolean;
       /** True: the own-tool list is incomplete or has cut names. */
       truncated: boolean;
+      /** True: re-sent by the relay after a reconnect or a bfcache restore. */
+      replayed?: boolean;
     }
   /** Sent by the hook, or by the relay itself when the hook never connected (reason 'channel'). */
   | { kind: 'inactive'; reason: InactiveReason; detail?: string };
@@ -117,7 +123,8 @@ export function isHookMessage(x: unknown): x is HookMessage {
         isBool(x.ok) &&
         isOptStr(x.error) &&
         isOptBool(x.schemaUnserializable) &&
-        isOptBool(x.scriptForeignExtension)
+        isOptBool(x.scriptForeignExtension) &&
+        isOptBool(x.replayed)
       );
     case 'unregister':
       return isStr(x.regId);
@@ -125,6 +132,7 @@ export function isHookMessage(x: unknown): x is HookMessage {
       return (
         isStr(x.callId) &&
         isStr(x.regId) &&
+        isStr(x.name) &&
         (x.caller === 'external' || x.caller === 'page') &&
         isStrOrNull(x.callerScript) &&
         isOptBool(x.argsUnserializable)
@@ -147,7 +155,14 @@ export function isHookMessage(x: unknown): x is HookMessage {
         isBool(x.truncated)
       );
     case 'reconcile':
-      return isStrArray(x.ownToolNames) && isCount(x.ownToolCount) && isStrArray(x.guardedFormToolNames) && isBool(x.guardedTruncated) && isBool(x.truncated);
+      return (
+        isStrArray(x.ownToolNames) &&
+        isCount(x.ownToolCount) &&
+        isStrArray(x.guardedFormToolNames) &&
+        isBool(x.guardedTruncated) &&
+        isBool(x.truncated) &&
+        isOptBool(x.replayed)
+      );
     case 'inactive':
       return INACTIVE_REASONS.includes(x.reason) && isOptStr(x.detail);
     default:

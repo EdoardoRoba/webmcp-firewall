@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { idbLogStore, memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
+import { capForLog, idbLogStore, LOG_FIELD_HEAD_CHARS, LOG_FIELD_MAX_BYTES, memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
+import { LOG_MAX_EVENTS } from '../../src/shared/constants';
 
 const DAY = 86_400_000;
 const NOW = 1_800_000_000_000;
@@ -34,9 +35,23 @@ function call(t: number, tabId = 1, origin = 'http://localhost:5180'): LogEvent 
 }
 
 describe.each([
-  ['idbLogStore', (): LogStore => idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`)],
-  ['memoryLogStore', (): LogStore => memoryLogStore()],
+  ['idbLogStore', (max?: number): LogStore => idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, max)],
+  ['memoryLogStore', (max?: number): LogStore => memoryLogStore(max)],
 ])('%s', (_name, make) => {
+  it('keeps at most maxEvents events, dropping the oldest first', async () => {
+    const store = make(5);
+    // appended out of time order: the cap drops by `t`, not by arrival
+    for (const t of [9, 1, 8, 2, 7, 3, 6, 4]) await store.append(call(NOW - 100 + t));
+    const kept = await store.query({});
+    expect(kept.map((e) => e.t - (NOW - 100))).toEqual([9, 8, 7, 6, 4]);
+    expect(await store.prune(NOW, 30)).toBe(0);
+    expect(await store.query({})).toHaveLength(5);
+  });
+
+  it('the default cap is LOG_MAX_EVENTS', () => {
+    expect(LOG_MAX_EVENTS).toBe(50_000);
+  });
+
   it('is append-only: no update or delete-by-id method', () => {
     expect(Object.keys(make()).sort()).toEqual(['append', 'prune', 'query']);
   });
@@ -177,5 +192,20 @@ describe('idbLogStore reconnects', () => {
     const [a, b] = await Promise.all([store.append(call(NOW)), store.append(call(NOW + 1))]);
     expect(b).not.toBe(a);
     expect((await store.query({})).map((e) => e.t)).toEqual([NOW + 1, NOW]);
+  });
+});
+
+describe('capForLog', () => {
+  it('keeps small values and cuts large ones to a marker with the first characters', () => {
+    expect(capForLog({ a: 1 })).toEqual({ a: 1 });
+    expect(capForLog('short')).toBe('short');
+    const big = 'é'.repeat(9000); // 18,000 bytes in UTF-8
+    expect(capForLog(big)).toEqual({ truncated: true, bytes: 18_000, head: big.slice(0, LOG_FIELD_HEAD_CHARS) });
+    const obj = { text: 'x'.repeat(LOG_FIELD_MAX_BYTES) };
+    const cut = capForLog(obj) as { truncated: boolean; bytes: number; head: string };
+    expect(cut.truncated).toBe(true);
+    expect(cut.bytes).toBe(JSON.stringify(obj).length);
+    expect(cut.head).toBe(JSON.stringify(obj).slice(0, LOG_FIELD_HEAD_CHARS));
+    expect(capForLog('x'.repeat(LOG_FIELD_MAX_BYTES))).toBe('x'.repeat(LOG_FIELD_MAX_BYTES));
   });
 });

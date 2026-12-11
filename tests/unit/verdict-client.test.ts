@@ -3,7 +3,7 @@ import { VerdictClient, type ClientResult, type VerdictClientDeps } from '../../
 import { APPROVAL_TIMEOUT_MS, FAIL_OPEN_MS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 
-const CALL = { kind: 'call', callId: 'c-1', regId: 'r-1', args: { q: 'x' }, caller: 'external', callerScript: null } as const;
+const CALL = { kind: 'call', callId: 'c-1', regId: 'r-1', name: 'search', args: { q: 'x' }, caller: 'external', callerScript: null } as const;
 const FORM: Extract<HookMessage, { kind: 'form-submit' }> = {
   kind: 'form-submit',
   callId: 'f-1',

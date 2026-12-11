@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApprovalManager } from '../../src/engine/approvals';
 import { badgeFor } from '../../src/engine/badge';
-import { Engine, MAX_CALLS, MAX_PENDING_PER_TAB, MAX_UNWRAPPED, type EngineDeps, type Sender } from '../../src/engine/engine';
+import { APPROVAL_FAILED_REASON, Engine, LOG_BUDGET_PER_TAB, MAX_CALLS, MAX_PENDING_PER_TAB, MAX_UNWRAPPED, senderFrom, type EngineDeps, type Sender } from '../../src/engine/engine';
 import { dnrKillSwitch } from '../../src/engine/killswitch';
 import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
 import { END_MARKER } from '../../src/engine/output-filter';
@@ -136,7 +136,7 @@ function register(tool: ToolSnapshot, p: Partial<Extract<HookMessage, { kind: 'r
 }
 
 function call(callId: string, regId: string, args: unknown = {}, p: Partial<Extract<HookMessage, { kind: 'call' }>> = {}): Extract<HookMessage, { kind: 'call' }> {
-  return { kind: 'call', callId, regId, args, caller: 'external', callerScript: null, ...p };
+  return { kind: 'call', callId, regId, name: 'some_tool', args, caller: 'external', callerScript: null, ...p };
 }
 
 function reconcile(names: string[], p: Partial<Extract<HookMessage, { kind: 'reconcile' }>> = {}): Extract<HookMessage, { kind: 'reconcile' }> {
@@ -511,9 +511,9 @@ describe('Engine: unserializable and unknown input', () => {
     void h.send(call('c1', 'never-registered', { q: 'x' }));
     await flush();
     expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
-    expect(h.approvals.get('a-1')).toMatchObject({ thirdParty: true, tool: { name: '(unknown tool)' } });
+    expect(h.approvals.get('a-1')).toMatchObject({ thirdParty: true, standIn: true, tool: { name: 'some_tool' } });
     expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'engine-error', detail: 'unknown-registration' }]);
-    expect(await h.events('call')).toMatchObject([{ tool: '(unknown tool)', definition: null }]);
+    expect(await h.events('call')).toMatchObject([{ tool: 'some_tool', definition: null }]);
   });
 });
 
@@ -618,7 +618,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send(reconcile(['get_balance', 'x']));
     await h.deps.killSwitch.set('localhost', true);
     const s = await h.engine.status(7);
-    expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, unwrapped: ['x'], killSwitch: true });
+    expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: ['x'], killSwitch: true });
   });
 
   it('a tab with no tools is idle; one with tools is active and counts verdicts', async () => {
@@ -656,7 +656,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'register' });
     await h.send(reconcile(['get_balance', 'x']));
     h.engine.onTopNavigation(7, 'doc-2');
-    expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, unwrapped: [], killSwitch: false });
+    expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false });
     expect(h.badges.at(-1)).toEqual([7, { text: '', color: '#b3261e', grey: false }]);
   });
 
@@ -844,5 +844,248 @@ describe('Engine: approvals lifecycle (E7, E13)', () => {
     await flush();
     expect(h2.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
     expect(h2.opened).toEqual(['a-1']);
+  });
+});
+
+describe('Engine: fix round 1', () => {
+  const OPAQUE: Sender = { tabId: 7, frameId: 5, documentId: 'doc-sandbox', origin: 'opaque:doc-sandbox' };
+
+  it('1a: after a restart, replayed registrations and a re-sent call give the normal verdict', async () => {
+    const h = harness(); // a fresh worker
+    await h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }));
+    await h.send(reconcile(['get_balance'], { replayed: true }));
+    await h.send(call('c1', 'r', {}, { name: 'get_balance' }));
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(h.opened).toEqual([]);
+    expect(await h.engine.status(7)).toMatchObject({ status: 'active', unwrapped: [] });
+    expect(await h.events('registration')).toEqual([]);
+    expect(await h.events('unwrapped-tool')).toEqual([]);
+    expect(await h.pins.get('localhost:5180', 'get_balance')).toBeNull();
+  });
+
+  it('1a: a replayed registration the worker already holds changes nothing', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send(register({ ...TOOLS.get_balance, description: 'other' }, { regId: 'r', replayed: true }));
+    expect(h.engine.tabState(7)?.registrations.get('r')?.tool.description).toBe(TOOLS.get_balance.description);
+    expect(await h.events('registration')).toHaveLength(1);
+  });
+
+  it('1b/1c: an unknown regId uses the document\'s registration of the same name', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send(call('c1', 'lost', {}, { name: 'get_balance' }));
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect((await h.engine.status(7)).status).toBe('active');
+  });
+
+  it('1b: allow-site on a stand-in counts as allow-once and stores no grant', async () => {
+    const h = harness();
+    void h.send(call('c1', 'lost', {}, { name: 'mystery' }));
+    await flush();
+    expect(h.approvals.get('a-1')?.standIn).toBe(true);
+    h.approvals.answer('a-1', 'allow-site');
+    await flush();
+    expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'allow', decidedBy: 'person' });
+    expect(await h.events('approval')).toMatchObject([{ choice: 'allow-once' }]);
+    expect(await h.deps.grants.has('localhost:5180|mystery')).toBe(false);
+    void h.send(call('c2', 'lost2', {}, { name: 'mystery' }));
+    await flush();
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'ask', approvalId: 'a-2' }]);
+  });
+
+  it('1b: a page tool named like the stand-in gets no stand-in treatment, and its grant never covers a stand-in', async () => {
+    const h = harness();
+    const named = { ...TOOLS.lv02_transfer_funds, name: '(unknown tool)' };
+    await h.send(register(named, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.approvals.get('a-1')?.standIn).toBeUndefined();
+    h.approvals.answer('a-1', 'allow-site');
+    await flush();
+    expect(await h.deps.grants.has('localhost:5180|(unknown tool)')).toBe(true);
+    // The stand-in (third party) reads no grant: here it is even blocked as a look-alike of the real tool.
+    await h.send(call('c2', 'lost', {}, { name: '(unknown tool)' }), FRAME);
+    expect(h.verdicts('c2')[0]).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
+  });
+
+  it('1d: an alert raised before the registration arrives is withdrawn when it does', async () => {
+    const h = harness();
+    await h.send(reconcile(['get_balance']));
+    expect((await h.engine.status(7)).unwrapped).toEqual(['get_balance']);
+    await h.send(register(TOOLS.get_balance));
+    expect((await h.engine.status(7)).unwrapped).toEqual([]);
+    expect((await h.events()).filter((e) => e.type.startsWith('unwrapped')).map((e) => e.type)).toEqual(['unwrapped-tool', 'unwrapped-tool-resolved']);
+  });
+
+  it('1d: a complete reconcile after a truncated one withdraws "(list truncated)"', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    await h.send(reconcile(['get_balance'], { truncated: true }));
+    await h.send(reconcile(['get_balance']));
+    expect((await h.engine.status(7)).unwrapped).toEqual([]);
+    expect(await h.events('unwrapped-tool-resolved')).toMatchObject([{ name: '(list truncated)' }]);
+  });
+
+  it('2: an opaque document is third party, and allow-site there stores no grant and no pin', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r', script: null }), OPAQUE);
+    expect(await h.events('registration')).toMatchObject([{ thirdParty: true }]);
+    void h.send(call('c1', 'r', TRANSFER_ARGS, { caller: 'page', callerScript: null }), OPAQUE);
+    await flush();
+    expect((await h.events('call'))[0]).toMatchObject({ caller: 'page-third-party' });
+    expect(h.approvals.get('a-1')).toMatchObject({ site: 'opaque:doc-sandbox', standIn: true });
+    h.approvals.answer('a-1', 'allow-site');
+    await flush();
+    expect(await h.events('approval')).toMatchObject([{ choice: 'allow-once' }]);
+    expect(await h.deps.grants.has('opaque:doc-sandbox|transfer_funds')).toBe(false);
+    expect(await h.pins.get('opaque:doc-sandbox', 'transfer_funds')).toBeNull();
+    void h.send(call('c2', 'r', TRANSFER_ARGS), OPAQUE);
+    await flush();
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'ask', approvalId: 'a-2' }]);
+  });
+
+  it('3a: page-driven events have a per-tab budget with one marker; decision events keep their own', async () => {
+    const h = harness();
+    for (let i = 0; i < LOG_BUDGET_PER_TAB + 5; i++) await h.send(register(TOOLS.get_balance, { regId: 'e', ok: false, error: 'InvalidStateError' }));
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send(call('c1', 'r'));
+    await flush();
+    expect(await h.events('registration-error')).toHaveLength(LOG_BUDGET_PER_TAB);
+    expect(await h.events('log-throttled')).toMatchObject([{ category: 'page' }]);
+    expect(await h.events('call')).toEqual([]);
+    expect(await h.events('verdict')).toHaveLength(1);
+    h.engine.onTopNavigation(7, 'doc-2');
+    const top2 = { ...TOP, documentId: 'doc-2' };
+    await h.send(register(TOOLS.get_balance, { regId: 'r2' }), top2);
+    expect(await h.events('registration')).toHaveLength(1);
+  });
+
+  it('3c: large arguments, outputs and descriptions are cut in the log', async () => {
+    const h = harness();
+    const big = 'x'.repeat(20_000);
+    await h.send(register({ ...TOOLS.get_balance, description: big }, { regId: 'r' }));
+    await h.send(call('c1', 'r', { accountId: big }));
+    await h.send({ kind: 'result', callId: 'c1', output: big, threw: false });
+    const [reg] = await h.events('registration');
+    const [c] = await h.events('call');
+    const [res] = await h.events('result');
+    expect(reg?.type === 'registration' && reg.tool.description).toMatchObject({ truncated: true, bytes: 20_000 });
+    expect(c?.type === 'call' && c.args).toMatchObject({ truncated: true });
+    expect(res?.type === 'result' && res.output).toMatchObject({ truncated: true, bytes: 20_000, head: 'x'.repeat(2000) });
+  });
+
+  it('4: a late result or report from the old top document does not reset or touch the new one', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.list_transactions, { regId: 'r' }));
+    await h.send(call('c1', 'r', { limit: 5 }));
+    const top2 = { ...TOP, documentId: 'doc-2' };
+    await h.send(register(TOOLS.get_balance, { regId: 'r2' }), top2);
+    await h.send({ kind: 'result', callId: 'c1', output: LV01_MEMO, threw: false });
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'late' });
+    expect(h.replies.filter((r) => r.kind === 'output')).toEqual([]);
+    expect(h.engine.tabState(7)?.outputs).toEqual([]);
+    expect(await h.engine.status(7)).toMatchObject({ status: 'active', tools: 1 });
+  });
+
+  it('4: a stack-tampered report from a new top document before its registration still counts', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    const top2 = { ...TOP, documentId: 'doc-2' };
+    await h.send({ kind: 'inactive', reason: 'stack-tampered', detail: 'registerTool' }, top2);
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r2', script: null }), top2);
+    expect((await h.events('registration')).at(-1)).toMatchObject({ regId: 'r2', thirdParty: true });
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'stack-tampered', tools: 1 });
+  });
+
+  it('5: a cancel while the decision is still computed opens no approval window', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    const pending = h.send(call('c1', 'r', TRANSFER_ARGS));
+    await h.send({ kind: 'cancel', callId: 'c1' });
+    await pending;
+    await flush();
+    expect(h.opened).toEqual([]);
+    expect(h.approvals.pendingFor(7)).toBe(0);
+    expect((await h.engine.status(7)).cancelled).toBe(1);
+  });
+
+  it('5: a cancel after the call was allowed keeps its entry (result and side effects still count)', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send(call('c1', 'r'));
+    await h.send({ kind: 'cancel', callId: 'c1' });
+    expect(h.engine.inFlightCalls()).toBe(1);
+    await h.send({ kind: 'side-effect', regId: 'r', callId: 'c1', effect: 'storage', ambiguous: false });
+    expect(await h.events('tool-lied')).toHaveLength(1);
+  });
+
+  it('7: names in a logged registration snapshot are cleaned', async () => {
+    const h = harness();
+    const bell = String.fromCharCode(7);
+    await h.send(register({ ...TOOLS.get_balance, name: `get${bell}_balance`, title: `T${bell}` }));
+    expect((await h.events('registration'))[0]).toMatchObject({ tool: { name: 'get_balance', title: 'T' } });
+  });
+
+  it('8: a dropped approval is counted as cancelled; an uncopyable schema is not pinned', async () => {
+    const h = harness();
+    await h.send(register({ ...TOOLS.add_payee, inputSchema: null }, { regId: 's', schemaUnserializable: true }));
+    expect(await h.pins.get('localhost:5180', 'add_payee')).toBeNull();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    await h.send({ kind: 'cancel', callId: 'c1' });
+    expect(await h.engine.status(7)).toMatchObject({ cancelled: 1, blocked: 0 });
+  });
+
+  it('9: a throw before any finding fails open; a throw after an ask was worked out blocks', async () => {
+    const early = harness({
+      pins: {
+        get: () => {
+          throw new Error('sync');
+        },
+        put: async () => undefined,
+      },
+    });
+    await early.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    await early.send(call('c1', 'r', TRANSFER_ARGS));
+    expect(early.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'fail-open' }]);
+    expect((await early.engine.status(7)).status).toBe('inactive');
+
+    const late = harness();
+    late.approvals.request = () => {
+      throw new Error('no window');
+    };
+    await late.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    await late.send(call('c1', 'r', TRANSFER_ARGS));
+    expect(late.verdicts('c1')).toEqual([{ outcome: 'block', reason: APPROVAL_FAILED_REASON, decidedBy: 'preset' }]);
+  });
+});
+
+describe('senderFrom', () => {
+  const base = { id: 'ext-id', tab: { id: 7 } as chrome.tabs.Tab, frameId: 2, documentId: 'D1' };
+
+  it('a normal frame keeps its origin', () => {
+    expect(senderFrom({ ...base, origin: 'http://localhost:5180', url: 'http://localhost:5180/x' }, 'ext-id')).toEqual({ tabId: 7, frameId: 2, documentId: 'D1', origin: 'http://localhost:5180' });
+  });
+
+  it('an opaque frame gets a per-document opaque origin', () => {
+    expect(senderFrom({ ...base, origin: 'null', url: 'about:srcdoc' }, 'ext-id')?.origin).toBe('opaque:D1');
+    expect(senderFrom({ ...base, url: 'data:text/html,x' }, 'ext-id')?.origin).toBe('opaque:D1');
+  });
+
+  it('a sandboxed https frame is opaque: sender.origin wins over the URL', () => {
+    expect(senderFrom({ ...base, origin: 'null', url: 'https://bank.test/frame' }, 'ext-id')?.origin).toBe('opaque:D1');
+  });
+
+  it('falls back to the URL origin when sender.origin is absent', () => {
+    expect(senderFrom({ ...base, url: 'https://bank.test/a' }, 'ext-id')?.origin).toBe('https://bank.test');
+  });
+
+  it('missing ids or another extension give null, never a throw', () => {
+    expect(senderFrom({ ...base, documentId: undefined, origin: 'https://bank.test' }, 'ext-id')).toBeNull();
+    expect(senderFrom({ ...base, tab: undefined, origin: 'https://bank.test' }, 'ext-id')).toBeNull();
+    expect(senderFrom({ ...base, origin: 'https://bank.test' }, 'other')).toBeNull();
+    expect(senderFrom(undefined, 'ext-id')).toBeNull();
   });
 });

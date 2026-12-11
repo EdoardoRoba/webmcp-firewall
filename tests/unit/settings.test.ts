@@ -58,6 +58,14 @@ describe('loadSettings', () => {
     s.failWith = new Error('quota');
     const got = await loadSettings(s.area);
     expect(got.ok).toBe(false);
+    if (!got.ok) expect(got.transient).toBe(true);
+  });
+
+  it('invalid stored settings are not transient (no retry until they change)', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, { preset: 'paranoid' });
+    const got = await loadSettings(s.area);
+    expect(!got.ok && got.transient).toBeFalsy();
   });
 
   it('returns a copy: changing it does not change the defaults', async () => {

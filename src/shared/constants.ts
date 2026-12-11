@@ -9,6 +9,8 @@ export const BLOCK_PREFIX = 'Blocked by WebMCP Firewall: ';
 /** The single reason text for an unanswered approval (engine timeout and hook cap). */
 export const TIMEOUT_REASON = 'no answer in 2 minutes';
 export const LOG_RETENTION_DAYS_DEFAULT = 30;
+/** The audit log keeps at most this many events; the oldest go first. */
+export const LOG_MAX_EVENTS = 50_000;
 /** Name of the runtime port between the relay and the engine. */
 export const PORT_NAME = 'webmcp-firewall';
 export const STORAGE_KEYS = {

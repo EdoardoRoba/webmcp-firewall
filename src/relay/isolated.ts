@@ -21,6 +21,10 @@ type Port = chrome.runtime.Port;
 
 /** Most messages kept for re-sending; the oldest is dropped beyond this. */
 export const MAX_OUTSTANDING = 500;
+/** Most live registrations kept for replay; the oldest is dropped beyond this (and the replay says so). */
+export const MAX_REPLAY_REGISTRATIONS = 1000;
+/** Sent after a replay that lost registrations past MAX_REPLAY_REGISTRATIONS. */
+export const REPLAY_TRUNCATED_DETAIL = 'replay-truncated';
 /** Delay before reconnect attempt n (1-based) within one failure run; the first is immediate. */
 const RECONNECT_DELAYS_MS = [0, 250, 1000];
 /** This many disconnects within FAILURE_WINDOW_MS, with no port message in between, stop the relay. */
@@ -31,6 +35,13 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   const channel = openRelaySide(win, doc);
   /** Calls and form submits awaiting a final verdict, results awaiting an output; re-sent after a reconnect. */
   const outstanding = new Map<string, HookMessage>();
+  /**
+   * Replay state (a restarted worker, or a bfcache restore, knows nothing of this frame): the live
+   * registrations (last `register` per regId) and the last `reconcile`.
+   */
+  const registrations = new Map<string, Extract<HookMessage, { kind: 'register' }>>();
+  let registrationsDropped = false;
+  let lastReconcile: Extract<HookMessage, { kind: 'reconcile' }> | null = null;
   let port: Port | null = null;
   let hookReady = false;
   let reported = false;
@@ -107,14 +118,37 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
         stopped = true;
         return;
       }
-      for (const m of outstanding.values()) post(m);
+      replay();
     } catch {
       // never throw out of a timer or port callback
     }
   }
 
+  /** In this order: the registrations, the last reconcile, then the outstanding calls. */
+  function replay(): void {
+    for (const m of registrations.values()) post({ ...m, replayed: true });
+    if (registrationsDropped) post({ kind: 'inactive', reason: 'hook-error', detail: REPLAY_TRUNCATED_DETAIL });
+    if (lastReconcile !== null) post({ ...lastReconcile, replayed: true });
+    for (const m of outstanding.values()) post(m);
+  }
+
+  function remember(m: HookMessage): void {
+    if (m.kind === 'register') {
+      registrations.delete(m.regId);
+      if (!m.ok) return;
+      registrations.set(m.regId, m); // re-added as the newest
+      if (registrations.size > MAX_REPLAY_REGISTRATIONS) {
+        const oldest = registrations.keys().next();
+        if (!oldest.done) registrations.delete(oldest.value);
+        registrationsDropped = true;
+      }
+    } else if (m.kind === 'unregister') registrations.delete(m.regId);
+    else if (m.kind === 'reconcile') lastReconcile = m;
+  }
+
   /** Spike item 9: a worker restart loses in-flight calls, so they are kept until answered. */
   function track(m: HookMessage): void {
+    remember(m);
     if (m.kind === 'cancel') {
       outstanding.delete(m.callId);
       return;
@@ -164,6 +198,17 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
       // never throw out of an event handler
     }
   };
+
+  // A document restored from the back/forward cache: the engine may have reset the tab meanwhile.
+  win.addEventListener('pageshow', (e) => {
+    try {
+      if (!(e as PageTransitionEvent).persisted || stopped) return;
+      if (port === null) reconnect();
+      else replay();
+    } catch {
+      // never throw out of an event handler
+    }
+  });
 
   connect();
   if (doc.readyState === 'loading') {

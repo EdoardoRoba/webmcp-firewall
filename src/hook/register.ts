@@ -7,6 +7,9 @@ import { P, bare, dict, fromWire, newPromise, toWire } from './pristine';
 import { READ_ONLY_FRAME, type SideEffectWatch } from './side-effects';
 import type { ClientResult, VerdictClient } from './verdict-client';
 
+/** `call.name` is the tool name cut to this length (as reconcile cuts names). */
+const MAX_CALL_NAME_CHARS = 128;
+
 /*
  * Patches ModelContext.prototype.registerTool / unregisterTool / executeTool in the page's MAIN
  * world, so every tool's execute goes through the gate below.
@@ -373,11 +376,13 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
         callId = ids();
         const entry = claim(reg.name);
         const copy = args === undefined ? { ok: true, wire: null, value: null } : snapshot(args);
+        const name = reg.name.length > MAX_CALL_NAME_CHARS ? P.slice(reg.name, 0, MAX_CALL_NAME_CHARS) : reg.name;
         const call: Extract<HookMessage, { kind: 'call' }> = copy.ok
           ? {
               kind: 'call',
               callId,
               regId: reg.regId,
+              name,
               args: copy.value,
               caller: entry === null ? 'external' : 'page',
               callerScript: entry === null ? null : entry.script,
@@ -386,6 +391,7 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
               kind: 'call',
               callId,
               regId: reg.regId,
+              name,
               args: null,
               caller: entry === null ? 'external' : 'page',
               callerScript: entry === null ? null : entry.script,

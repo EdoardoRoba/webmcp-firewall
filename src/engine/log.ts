@@ -8,22 +8,61 @@
  *
  * Store calls never throw synchronously: a storage failure is a rejected promise, which the engine
  * turns into fail-open.
+ *
+ * Every string in an event can come from a page (tool names, descriptions, arguments, outputs,
+ * details). The engine strips control and bidi characters from names, titles and details and cuts
+ * large fields (`capForLog`); descriptions, arguments and outputs are stored as the page sent them.
+ * Whatever reads the log (dashboard, export) must render every string as text (`textContent`, Preact
+ * text nodes), never as HTML. The store keeps at most LOG_MAX_EVENTS events (oldest dropped first).
  */
+import { LOG_MAX_EVENTS } from '../shared/constants';
 import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot } from '../shared/types';
 
+/** A logged field that was too large: its size and its first LOG_FIELD_HEAD_CHARS characters. */
+export interface TruncatedField {
+  truncated: true;
+  bytes: number;
+  head: string;
+}
+
+/** A tool definition as logged: description and schema may be cut (see `capForLog`). */
+export type LoggedTool = Omit<ToolSnapshot, 'description' | 'inputSchema'> & { description: string | TruncatedField; inputSchema: unknown };
+
+/** Fields whose JSON is larger than this many UTF-8 bytes are logged as a TruncatedField. */
+export const LOG_FIELD_MAX_BYTES = 16_384;
+export const LOG_FIELD_HEAD_CHARS = 2000;
+
+/** `v` itself, or a TruncatedField when its JSON (a string: the string) is over LOG_FIELD_MAX_BYTES. */
+export function capForLog<T>(v: T): T | TruncatedField {
+  let text: string;
+  try {
+    text = typeof v === 'string' ? v : (JSON.stringify(v) ?? '');
+  } catch {
+    return { truncated: true, bytes: -1, head: '' };
+  }
+  // Every UTF-16 unit is at most 3 UTF-8 bytes: short texts need no encoding.
+  if (text.length * 3 <= LOG_FIELD_MAX_BYTES) return v;
+  const bytes = new TextEncoder().encode(text).length;
+  return bytes <= LOG_FIELD_MAX_BYTES ? v : { truncated: true, bytes, head: text.slice(0, LOG_FIELD_HEAD_CHARS) };
+}
+
 export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: string | null } & (
-  | { type: 'registration'; tool: ToolSnapshot; regId: string; script: string | null; thirdParty: boolean; stripped: string[] }
+  | { type: 'registration'; tool: LoggedTool; regId: string; script: string | null; thirdParty: boolean; stripped: string[] }
   | { type: 'unregistration'; name: string; regId: string }
   // script/thirdParty: superset of recorder v1
   | { type: 'registration-error'; name: string; error: string; handling: 'thrown'; script: string | null; thirdParty: boolean }
-  | { type: 'call'; callId: string; tool: string; args: unknown; caller: CallerKind; definition: ToolSnapshot | null }
-  | { type: 'result'; callId: string; ok: boolean; output: string }
+  | { type: 'call'; callId: string; tool: string; args: unknown; caller: CallerKind; definition: LoggedTool | null }
+  | { type: 'result'; callId: string; ok: boolean; output: string | TruncatedField }
   | { type: 'verdict'; callId: string; outcome: Outcome; findings: Finding[]; decidedBy: DecidedBy; reason?: string }
   | { type: 'approval'; approvalId: string; callId: string; choice: 'deny' | 'allow-once' | 'allow-site' | 'timeout' }
   | { type: 'form-submit'; toolName: string; agentInvoked: boolean }
   | { type: 'firewall_inactive'; reason: InactiveReason; detail?: string }
   | { type: 'kill-switch'; site: string; on: boolean }
   | { type: 'unwrapped-tool'; name: string }
+  /** An earlier unwrapped-tool alert is now explained (the registration arrived, or the tool went). */
+  | { type: 'unwrapped-tool-resolved'; name: string }
+  /** The tab's log budget for this category ran out; its later events are dropped until the next top navigation. */
+  | { type: 'log-throttled'; category: 'page' | 'decision' }
   /** ambiguous: true means logged as a candidate only, no liar marked. */
   | { type: 'tool-lied'; name: string; effect: string; ambiguous: boolean }
 );
@@ -122,9 +161,10 @@ function walkNewestFirst(
   index: IDBIndex,
   range: IDBKeyRange | null,
   visit: (cursor: IDBCursorWithValue) => boolean,
+  direction: IDBCursorDirection = 'prev',
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    const req = index.openCursor(range, 'prev');
+    const req = index.openCursor(range, direction);
     req.onerror = () => reject(req.error);
     req.onsuccess = () => {
       const cursor = req.result;
@@ -141,7 +181,10 @@ function timeRange(since: number | undefined, until: number | undefined): IDBKey
   return null;
 }
 
-export function idbLogStore(dbName = 'webmcp-firewall-log'): LogStore {
+/** `maxEvents`: the count cap (oldest events, by `t`, are dropped first). */
+export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_EVENTS): LogStore {
+  /** Events in the store as last counted plus appends since; null until the first count. */
+  let known: number | null = null;
   let dbPromise: Promise<IDBDatabase> | null = null;
   const db = (): Promise<IDBDatabase> => {
     if (!dbPromise) {
@@ -174,6 +217,8 @@ export function idbLogStore(dbName = 'webmcp-firewall-log'): LogStore {
       const t = await tx('readwrite');
       // Await both together so neither rejection is left unhandled.
       const [seq] = await Promise.all([request(t.objectStore(STORE).add(record)), done(t)]);
+      if (known !== null) known++;
+      if (known === null || known > maxEvents) await trim();
       return seq as number;
     },
     async query(q) {
@@ -200,20 +245,50 @@ export function idbLogStore(dbName = 'webmcp-firewall-log'): LogStore {
         return true;
       });
       await Promise.all([walked, done(t)]);
+      if (known !== null) known = Math.max(0, known - deleted);
+      await trim();
       return deleted;
     },
   };
+
+  /** Counts the store and drops the oldest events beyond `maxEvents`. */
+  async function trim(): Promise<void> {
+    const t = await tx('readwrite');
+    const store = t.objectStore(STORE);
+    const counted = request(store.count());
+    const trimmed = counted.then((n) => {
+      let excess = n - maxEvents;
+      known = Math.min(n, maxEvents);
+      if (excess <= 0) return;
+      return walkNewestFirst(
+        store.index(T_INDEX),
+        null,
+        (cursor) => {
+          cursor.delete();
+          return --excess > 0;
+        },
+        'next',
+      );
+    });
+    await Promise.all([trimmed, done(t)]);
+  }
 }
 
-export function memoryLogStore(): LogStore {
+export function memoryLogStore(maxEvents = LOG_MAX_EVENTS): LogStore {
   const events: LogEvent[] = [];
   let nextSeq = 1;
   const newestFirst = (a: LogEvent, b: LogEvent) => b.t - a.t || (b.seq ?? 0) - (a.seq ?? 0);
+  const trim = (): void => {
+    if (events.length <= maxEvents) return;
+    events.sort((a, b) => -newestFirst(a, b));
+    events.splice(0, events.length - maxEvents);
+  };
   return {
     async append(e) {
       const record = withoutSeq(e);
       record.seq = nextSeq++;
       events.push(record);
+      trim();
       return record.seq;
     },
     async query(q) {
@@ -225,6 +300,7 @@ export function memoryLogStore(): LogStore {
       const kept = events.filter((e) => e.t >= cutoff);
       const deleted = events.length - kept.length;
       events.splice(0, events.length, ...kept);
+      trim();
       return deleted;
     },
   };

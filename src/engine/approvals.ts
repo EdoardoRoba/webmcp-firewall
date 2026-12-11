@@ -15,6 +15,11 @@ export interface ApprovalRequest {
   args: unknown;
   findings: Finding[];
   pinned: ToolSnapshot | null;
+  /**
+   * The engine never received this tool's registration and decided on a stand-in: the approval
+   * page offers no "Allow this tool on this site" (an `allow-site` answer counts as `allow-once`).
+   */
+  standIn?: boolean;
   createdAt: number;
   expiresAt: number;
 }
