@@ -1110,6 +1110,12 @@ describe('senderFrom', () => {
     expect(senderFrom({ ...base, origin: 'null', url: 'https://bank.test/frame' }, 'ext-id')?.origin).toBe('opaque:D1');
   });
 
+  it('an opaque sender carries its URL host, when the URL has one (final review 4)', () => {
+    expect(senderFrom({ ...base, origin: 'null', url: 'https://bank.test/frame' }, 'ext-id')).toMatchObject({ origin: 'opaque:D1', urlHost: 'bank.test' });
+    expect(senderFrom({ ...base, origin: 'null', url: 'about:srcdoc' }, 'ext-id')?.urlHost).toBeUndefined();
+    expect(senderFrom({ ...base, url: 'data:text/html,x' }, 'ext-id')?.urlHost).toBeUndefined();
+  });
+
   it('falls back to the URL origin when sender.origin is absent', () => {
     expect(senderFrom({ ...base, url: 'https://bank.test/a' }, 'ext-id')?.origin).toBe('https://bank.test');
   });
@@ -1898,5 +1904,26 @@ describe('Engine: final review 3 (the approval says who asked)', () => {
     await flush();
     expect(h.approvals.get('a-1')).toMatchObject({ caller: 'external', callerOrigin: null });
     expect(h.approvals.get('a-2')).toMatchObject({ caller: 'page-third-party', callerOrigin: 'http://127.0.0.1:5181' });
+  });
+});
+
+describe('Engine: final review 4 (kill switch on a sandboxed top document)', () => {
+  const SANDBOXED_TOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-top', origin: 'opaque:doc-top', urlHost: 'localhost' };
+
+  it('setKillSwitch(on) stores the page host, and status reports it on', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }), SANDBOXED_TOP);
+    await h.engine.setKillSwitch(7, true, 'opaque:doc-top');
+    expect(await h.deps.killSwitch.isOn('localhost')).toBe(true);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, status: 'kill-switch' });
+    expect(await h.events('kill-switch')).toMatchObject([{ site: 'localhost', on: true }]);
+  });
+
+  it('a kill switch already on for the host shows on a sandboxed page', async () => {
+    const h = harness();
+    await h.deps.killSwitch.set('localhost', true);
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }), SANDBOXED_TOP);
+    await flush();
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: true });
   });
 });

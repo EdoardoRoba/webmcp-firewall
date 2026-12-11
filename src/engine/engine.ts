@@ -104,6 +104,11 @@ export interface Sender {
   origin: string;
   /** The tab record's epoch when this frame's port connected (`Engine.onConnect`); unset in direct use. */
   epoch?: number;
+  /**
+   * Only for an opaque document whose URL has a host (a page served with CSP `sandbox`): that host.
+   * The kill switch works on hosts, so it still applies to such a page (final review 4).
+   */
+  urlHost?: string;
 }
 
 export interface StatusView {
@@ -206,6 +211,8 @@ interface TabRecord {
   state: TabState;
   topDocumentId: string | null;
   topOrigin: string | null;
+  /** For an opaque top document: its URL host (Sender.urlHost), for the kill switch; else null. */
+  topHost: string | null;
   /** The latest evaluation's alert names, cleaned for display; capped at MAX_UNWRAPPED (+ MORE_UNWRAPPED). */
   unwrapped: string[];
   /** documentId → guardedFormToolNames of its last reconcile (cut names). */
@@ -346,7 +353,9 @@ export function senderFrom(s: chrome.runtime.MessageSender | undefined, extensio
         origin = opaque;
       }
     }
-    return { tabId, frameId, documentId, origin };
+    if (origin !== opaque) return { tabId, frameId, documentId, origin };
+    const urlHost = urlHostOf(s.url);
+    return urlHost === null ? { tabId, frameId, documentId, origin } : { tabId, frameId, documentId, origin, urlHost };
   } catch {
     return null;
   }
@@ -425,6 +434,21 @@ function scriptOrigin(script: string | null): string | null {
   }
 }
 
+/** The host of an http(s) URL, or null. */
+function urlHostOf(url: string | undefined): string | null {
+  try {
+    const u = new URL(url ?? '');
+    return (u.protocol === 'http:' || u.protocol === 'https:') && u.hostname !== '' ? u.hostname : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The host the tab's kill switch applies to: the top origin's, else (opaque top) its URL host, else `fallback`'s. */
+function killSwitchHost(rec: TabRecord | undefined, fallback: string | null = null): string | null {
+  return hostOf(rec?.topOrigin ?? null) ?? rec?.topHost ?? hostOf(fallback);
+}
+
 function hostOf(origin: string | null): string | null {
   if (origin === null || isOpaque(origin)) return null;
   try {
@@ -450,6 +474,7 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
     state: new TabState(),
     topDocumentId,
     topOrigin: null,
+    topHost: null,
     unwrapped: [],
     guardedByDoc: new Map(),
     truncatedDocs: new Set(),
@@ -629,7 +654,7 @@ export class Engine {
 
   async status(tabId: number): Promise<StatusView> {
     const before = this.tabs.get(tabId);
-    const host = hostOf(before?.topOrigin ?? null);
+    const host = killSwitchHost(before);
     if (before && host !== null) {
       try {
         const on = await this.deps.killSwitch.isOn(host);
@@ -666,7 +691,7 @@ export class Engine {
   /** Turns the kill switch for the tab's top host on or off (`origin` when the tab sent nothing yet). Never rejects. */
   async setKillSwitch(tabId: number, on: boolean, origin?: string): Promise<void> {
     const rec = this.tabs.get(tabId);
-    const host = hostOf(rec?.topOrigin ?? origin ?? null);
+    const host = killSwitchHost(rec, origin ?? null);
     if (host === null) return;
     try {
       await this.deps.killSwitch.set(host, on);
@@ -795,6 +820,7 @@ export class Engine {
     rec.topDocumentId = from.documentId;
     if (first) {
       rec.topOrigin = from.origin;
+      rec.topHost = from.urlHost ?? null;
       this.applyStashed(from, rec);
       void this.refreshKillSwitch(from.tabId, rec);
     }
@@ -882,7 +908,7 @@ export class Engine {
   }
 
   private async refreshKillSwitch(tabId: number, rec: TabRecord): Promise<void> {
-    const host = hostOf(rec.topOrigin);
+    const host = killSwitchHost(rec);
     if (host === null) return;
     try {
       const on = await this.deps.killSwitch.isOn(host);
