@@ -71,6 +71,12 @@ describe('findingText', () => {
   });
 });
 
+describe('calls-evicted detail', () => {
+  it('explains a tab that lost track of calls', () => {
+    expect(inactiveText('engine-error', 'calls-evicted', { failOpen: true }).explain).toContain('lost track of some of them');
+  });
+});
+
 describe('cut and argsText', () => {
   it('cuts with a visible marker', () => {
     expect(cut('abcdef', 3)).toBe('abc… (cut)');

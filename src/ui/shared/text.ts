@@ -75,6 +75,7 @@ const DETAILS: Record<string, string> = {
   'stale-frame': 'A frame on this page is out of date with the firewall; it reconnects on its own.',
   'unknown-registration': 'A tool was called that the firewall never saw registered.',
   'replay-truncated': 'Some tool registrations were lost when the firewall restarted; their calls are checked as unknown tools.',
+  'calls-evicted': 'Too many tool calls were running on this page at once; the firewall lost track of some of them, so their results and side effects were not checked.',
 };
 
 const APPROVAL_CAP_DETAILS = new Set(['approvals-cancelled', 'approvals-capped', 'approvals-rate']);

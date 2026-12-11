@@ -15,6 +15,8 @@ import {
   RESTORE_WAIT_MS,
   MAX_CALLS,
   MAX_CALLS_PER_DOCUMENT,
+  MAX_TOMBSTONES_PER_TAB,
+  CALLS_EVICTED_DETAIL,
   MAX_PENDING_PER_TAB,
   MAX_REGISTRATIONS_PER_TAB,
   MAX_UNWRAPPED,
@@ -2071,6 +2073,7 @@ describe('Engine: M2 task 1 (hardening from the M1 backlog)', () => {
     expect(lateness(h)).toBe(0);
   });
 
+  const tombstones = (h: Harness) => (h.engine as unknown as { tombstones: Map<string, unknown> }).tombstones.size;
   const sandbox = (n: number): Sender => ({ tabId: 7, frameId: 40 + n, documentId: `doc-sbx${n}`, origin: `opaque:doc-sbx${n}` });
 
   it('calls map evicts first-party entries first', async () => {
@@ -2127,14 +2130,75 @@ describe('Engine: M2 task 1 (hardening from the M1 backlog)', () => {
     expect(h.engine.tabState(7)?.outputs.map((o) => o.tool)).toEqual(['get_balance']);
   });
 
-  it('regression guard: with only external calls, the oldest overall is evicted', async () => {
+  it('regression guard: with only external calls, the oldest overall is evicted (kept as a tombstone)', async () => {
     const h = harness();
     const docs = Array.from({ length: 6 }, (_, d): Sender => ({ ...FRAME, frameId: 20 + d, documentId: `doc-f${d}` }));
     for (const [d, from] of docs.entries()) await h.send(register(TOOLS.list_transactions, { regId: `l${d}` }), from);
     for (let i = 0; i <= MAX_CALLS; i++) await h.send(call(`c${i}`, `l${i % 6}`, { limit: 5 }), docs[i % 6]);
     expect(h.engine.inFlightCalls()).toBe(MAX_CALLS);
+    expect(tombstones(h)).toBe(1);
     await h.send({ kind: 'result', callId: 'c0', output: 'plain', threw: false }, docs[0]);
-    expect(h.engine.tabState(7)?.outputs.map((o) => o.tool)).toEqual(['(unknown tool)']);
+    expect(h.engine.tabState(7)?.outputs.map((o) => o.tool)).toEqual(['list_transactions']);
+    expect(tombstones(h)).toBe(0);
+  });
+
+  it('100 external-labelled never-returning calls in the same document do not lose an agent call', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(call('x', 'bal'));
+    expect(h.verdicts('x')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    for (let i = 0; i < MAX_CALLS_PER_DOCUMENT; i++) await h.send(call(`e${i}`, 'bal'));
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS_PER_DOCUMENT);
+    await h.send({ kind: 'side-effect', regId: 'bal', callId: 'x', effect: 'storage', ambiguous: false });
+    expect(await h.events('tool-lied')).toMatchObject([{ name: 'get_balance', effect: 'storage', ambiguous: false }]);
+    await h.send({ kind: 'result', callId: 'x', output: 'balance 100', threw: false });
+    expect(h.engine.tabState(7)?.outputs).toEqual([{ kind: 'output', tool: 'get_balance', text: 'balance 100', untrusted: false }]);
+    await h.send(call('y', 'bal'));
+    expect(h.verdicts('y')[0]).toMatchObject({ outcome: 'block' });
+    expect((await h.engine.status(7)).status).toBe('active');
+  });
+
+  it('a call waiting for a person survives 600 flooding calls; its allow finalises normally', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'pay' }));
+    void h.send(call('ask', 'pay', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('ask')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    for (let i = 0; i < 600; i++) await h.send(call(`e${i}`, 'bal'));
+    h.approvals.answer('a-1', 'allow-once');
+    await flush();
+    expect(h.verdicts('ask').at(-1)).toEqual({ outcome: 'allow', decidedBy: 'person' });
+    await h.send({ kind: 'result', callId: 'ask', output: 'sent', threw: false });
+    expect(h.engine.tabState(7)?.outputs.map((o) => o.tool)).toEqual(['transfer_funds']);
+  });
+
+  it('past the tombstone cap the tab greys, with one calls-evicted row per navigation', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    const total = MAX_CALLS_PER_DOCUMENT + MAX_TOMBSTONES_PER_TAB + 50;
+    for (let i = 0; i < total; i++) await h.send(call(`e${i}`, 'bal'));
+    expect(tombstones(h)).toBe(MAX_TOMBSTONES_PER_TAB);
+    const status = await h.engine.status(7);
+    expect(status).toMatchObject({ status: 'inactive', reason: 'engine-error', failOpen: { reason: 'engine-error', detail: CALLS_EVICTED_DETAIL } });
+    const rows = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === CALLS_EVICTED_DETAIL);
+    expect(rows).toHaveLength(1);
+  });
+
+  it('top navigation and tab removal clear tombstones', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    for (let i = 0; i < MAX_CALLS_PER_DOCUMENT + 30; i++) await h.send(call(`e${i}`, 'bal'));
+    expect(tombstones(h)).toBe(30);
+    h.engine.onTopNavigation(7, 'doc-2');
+    expect(tombstones(h)).toBe(0);
+    const top2 = { ...TOP, documentId: 'doc-2' };
+    await h.send(register(TOOLS.get_balance, { regId: 'bal2' }), top2);
+    for (let i = 0; i < MAX_CALLS_PER_DOCUMENT + 30; i++) await h.send(call(`f${i}`, 'bal2'), top2);
+    expect(tombstones(h)).toBe(30);
+    h.engine.onTabRemoved(7);
+    expect(tombstones(h)).toBe(0);
+    expect(h.engine.inFlightCalls()).toBe(0);
   });
 
   it('calls map: a first-party call among only other callers\' calls is kept (the oldest other is dropped)', async () => {

@@ -13,6 +13,8 @@ export const APPROVAL_ARGS_MAX_BYTES = 262_144;
 /** What the approval window is sent for `args`: one walk, and one size check of bounded text. */
 export function approvalArgs(args: unknown, maxBytes = APPROVAL_ARGS_MAX_BYTES): Pick<ApprovalRequest, 'argsShown' | 'argsTruncated'> {
   let shown: ArgsText = argsText(args);
+  // A defensive bound: at the default caps it is not reachable (at most ARGS_MAX_CHARS units, each
+  // at most a 12-byte ⟨U+XXXX⟩ token, is under 256 KiB); a smaller maxBytes or larger caps reach it.
   if (shown.text.length * 3 > maxBytes) {
     const bytes = new TextEncoder().encode(shown.text).length;
     if (bytes > maxBytes) shown = { text: argsTooLarge(bytes), incomplete: true };

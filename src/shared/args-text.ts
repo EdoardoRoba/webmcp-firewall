@@ -50,22 +50,68 @@ export interface ArgsText {
   incomplete: boolean;
 }
 
+/**
+ * Strings up to this many UTF-16 units get an exact "characters not shown" count (one pass that
+ * allocates nothing); longer ones get "about N", N in UTF-16 units, so a render never scans tens of
+ * megabytes. Nothing here copies or splits a whole string: head and tail are found by walking code
+ * points from each end.
+ */
+export const EXACT_COUNT_UNITS = 1_000_000;
+
+const isHigh = (c: number): boolean => c >= 0xd800 && c <= 0xdbff;
+const isLow = (c: number): boolean => c >= 0xdc00 && c <= 0xdfff;
+
+/** The index just after the first `n` code points of `s` (a lone surrogate counts as one, as in `Array.from`). */
+function afterCodePoints(s: string, n: number): number {
+  let i = 0;
+  for (let k = 0; k < n && i < s.length; k++) i += isHigh(s.charCodeAt(i)) && i + 1 < s.length && isLow(s.charCodeAt(i + 1)) ? 2 : 1;
+  return i;
+}
+
+/** The index where the last `n` code points of `s` begin. */
+function beforeCodePoints(s: string, n: number): number {
+  let j = s.length;
+  for (let k = 0; k < n && j > 0; k++) j -= isLow(s.charCodeAt(j - 1)) && j >= 2 && isHigh(s.charCodeAt(j - 2)) ? 2 : 1;
+  return j;
+}
+
+/** Whether `s` has more than `n` code points; reads at most 2n + 2 units. */
+function longerThan(s: string, n: number): boolean {
+  return s.length > n && afterCodePoints(s, n) < s.length;
+}
+
+/** Code points in `s` (only called for strings up to EXACT_COUNT_UNITS). */
+function codePoints(s: string): number {
+  let pairs = 0;
+  for (let i = 0; i + 1 < s.length; i++) {
+    if (isHigh(s.charCodeAt(i)) && isLow(s.charCodeAt(i + 1))) {
+      pairs++;
+      i++;
+    }
+  }
+  return s.length - pairs;
+}
+
+/** How many characters of `s` lie between `from` and `to`, in words: exact, or "about" for huge strings. */
+function notShown(s: string, from: number, to: number, keptCodePoints: number): string {
+  return s.length <= EXACT_COUNT_UNITS ? String(codePoints(s) - keptCodePoints) : `about ${to - from}`;
+}
+
 /** A string value: whole, or head and tail around a count, cut on code points. `cut` is set if cut. */
 function stringValue(s: string, cutFlag: { cut: boolean }): string {
-  if (s.length <= ARG_STRING_CHARS) return JSON.stringify(s); // UTF-16 length ≥ code points
-  const cps = Array.from(s);
-  if (cps.length <= ARG_STRING_CHARS) return JSON.stringify(s);
+  if (!longerThan(s, ARG_STRING_CHARS)) return JSON.stringify(s);
   cutFlag.cut = true;
-  const head = cps.slice(0, ARG_HEAD_CHARS).join('');
-  const tail = cps.slice(cps.length - ARG_TAIL_CHARS).join('');
-  return `${JSON.stringify(head)} … (${cps.length - ARG_HEAD_CHARS - ARG_TAIL_CHARS} characters not shown) … ${JSON.stringify(tail)}`;
+  const headEnd = afterCodePoints(s, ARG_HEAD_CHARS);
+  const tailStart = beforeCodePoints(s, ARG_TAIL_CHARS);
+  const count = notShown(s, headEnd, tailStart, ARG_HEAD_CHARS + ARG_TAIL_CHARS);
+  return `${JSON.stringify(s.slice(0, headEnd))} … (${count} characters not shown) … ${JSON.stringify(s.slice(tailStart))}`;
 }
 
 function keyText(k: string, cutFlag: { cut: boolean }): string {
-  const cps = k.length <= ARG_KEY_CHARS ? null : Array.from(k);
-  if (cps === null || cps.length <= ARG_KEY_CHARS) return JSON.stringify(k);
+  if (!longerThan(k, ARG_KEY_CHARS)) return JSON.stringify(k);
   cutFlag.cut = true;
-  return `${JSON.stringify(cps.slice(0, ARG_KEY_CHARS).join(''))}… (${cps.length - ARG_KEY_CHARS} more characters)`;
+  const headEnd = afterCodePoints(k, ARG_KEY_CHARS);
+  return `${JSON.stringify(k.slice(0, headEnd))}… (${notShown(k, headEnd, k.length, ARG_KEY_CHARS)} more characters)`;
 }
 
 /**

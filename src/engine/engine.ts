@@ -146,6 +146,14 @@ export const MAX_CALLS = 500;
 /** In-flight calls kept per document: one frame's flood cannot push out another document's calls. */
 export const MAX_CALLS_PER_DOCUMENT = 100;
 /**
+ * Evicted calls are kept as tombstones (their result and side effects still count), at most this
+ * many in all and per tab; past either cap the oldest is dropped and its tab greys with
+ * CALLS_EVICTED_DETAIL (logged once per navigation).
+ */
+export const MAX_TOMBSTONES = 5000;
+export const MAX_TOMBSTONES_PER_TAB = 1000;
+export const CALLS_EVICTED_DETAIL = 'calls-evicted';
+/**
  * The longest a call or form submit waits for an earlier worker's approval-window times. Past it
  * the decision goes ahead with what is known (the times are still merged in when they arrive).
  */
@@ -267,18 +275,44 @@ interface TabRecord {
    * the new page may have connected before it.
    */
   resetOnConnect: boolean;
+  /** `calls-evicted` was logged for this navigation (tombstones dropped: the tab lost track of calls). */
+  callsEvictedLogged: boolean;
 }
 
 interface CallEntry {
   tabId: number;
-  /** The document the call came from (the first part of its key). */
+  /** The document the call came from (the first part of its key), and its origin. */
   documentId: string;
+  origin: string;
+  startedAt: number;
   reg: Registration;
   caller: CallerKind;
   site: string;
   /** Allowed and not yet answered by a result: side effects may be pinned on it. */
   running: boolean;
   /** Effects already logged as `tool-lied` for this call (at most TOOL_LIED_PER_CALL). */
+  lied?: Set<string>;
+}
+
+/**
+ * What is kept of an in-flight call evicted from the live map: only what its later `result` and
+ * `side-effect` messages need (no arguments, no output, no tool definition).
+ */
+interface Tombstone {
+  tabId: number;
+  documentId: string;
+  origin: string;
+  startedAt: number;
+  caller: CallerKind;
+  regId: string;
+  regDocumentId: string;
+  /** The registering document is opaque: its liars are kept per document, in memory. */
+  opaque: boolean;
+  site: string;
+  toolName: string;
+  untrusted: boolean;
+  readOnly: boolean;
+  running: boolean;
   lied?: Set<string>;
 }
 
@@ -331,6 +365,8 @@ export function cleanText(s: string, max = DETAIL_CHARS): string {
 const cut = (name: string): string => name.slice(0, NAME_CHARS);
 /** Stands for a tool whose definition this worker does not have: schema unknown (consequential, URL-shaped). */
 const unknownTool = (name: string): ToolSnapshot => ({ name, title: '', description: '', inputSchema: UNKNOWN_SCHEMA, annotations: null });
+/** What output filtering needs of an evicted call's tool: its name and its untrusted-content hint. */
+const tombstoneTool = (t: Tombstone): ToolSnapshot => ({ ...unknownTool(t.toolName), annotations: t.untrusted ? { untrustedContentHint: true } : null });
 const KEY_SEP = String.fromCharCode(0);
 const callKey = (documentId: string, callId: string): string => `${documentId}${KEY_SEP}${callId}`;
 
@@ -519,6 +555,7 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
     approvalsCapped: false,
     epoch: ++epochs,
     resetOnConnect: false,
+    callsEvictedLogged: false,
   };
 }
 
@@ -527,6 +564,9 @@ export class Engine {
   private readonly tabs = new Map<number, TabRecord>();
   /** `${documentId}\0${callId}` → the call, from `call` until its `result` (or its block). */
   private readonly calls = new Map<string, CallEntry>();
+  /** Same key → an evicted call's tombstone, from its eviction until its `result`. */
+  private readonly tombstones = new Map<string, Tombstone>();
+  private readonly tombstonesPerTab = new Map<number, number>();
   /** Same key → the pending approval of a call or form submit. */
   private readonly waiting = new Map<string, Waiting>();
   /** Same key: calls and form submits whose decision is being computed. */
@@ -989,6 +1029,68 @@ export class Engine {
 
   private forgetCalls(tabId: number): void {
     for (const [key, c] of this.calls) if (c.tabId === tabId) this.calls.delete(key);
+    for (const [key, t] of this.tombstones) if (t.tabId === tabId) this.tombstones.delete(key);
+    this.tombstonesPerTab.delete(tabId);
+  }
+
+  /** The call is over (result, block, cancel): neither its entry nor its tombstone is kept. */
+  private forgetCall(key: string): void {
+    this.calls.delete(key);
+    const t = this.tombstones.get(key);
+    if (t) this.unbury(key, t);
+  }
+
+  private unbury(key: string, t: Tombstone): void {
+    this.tombstones.delete(key);
+    const n = (this.tombstonesPerTab.get(t.tabId) ?? 1) - 1;
+    if (n > 0) this.tombstonesPerTab.set(t.tabId, n);
+    else this.tombstonesPerTab.delete(t.tabId);
+  }
+
+  /**
+   * Keeps what an evicted call's result and side effects need. Past MAX_TOMBSTONES_PER_TAB or
+   * MAX_TOMBSTONES the oldest (of the tab, or overall) is dropped: that tab lost track of a call,
+   * so it greys, logged once per navigation.
+   */
+  private bury(key: string, c: CallEntry): void {
+    const t: Tombstone = {
+      tabId: c.tabId,
+      documentId: c.documentId,
+      origin: c.origin,
+      startedAt: c.startedAt,
+      caller: c.caller,
+      regId: c.reg.regId,
+      regDocumentId: c.reg.documentId,
+      opaque: isOpaque(c.reg.documentOrigin),
+      site: c.site,
+      toolName: c.reg.tool.name,
+      untrusted: c.reg.tool.annotations?.untrustedContentHint === true,
+      readOnly: isReadOnlyClaim(c.reg.tool),
+      running: c.running,
+      ...(c.lied ? { lied: c.lied } : {}),
+    };
+    this.tombstones.set(key, t);
+    const n = (this.tombstonesPerTab.get(t.tabId) ?? 0) + 1;
+    this.tombstonesPerTab.set(t.tabId, n);
+    if (n > MAX_TOMBSTONES_PER_TAB) {
+      for (const [k, o] of this.tombstones) {
+        if (o.tabId !== t.tabId) continue;
+        this.dropTombstone(k, o);
+        break;
+      }
+    }
+    if (this.tombstones.size > MAX_TOMBSTONES) {
+      const oldest = this.tombstones.entries().next();
+      if (!oldest.done) this.dropTombstone(oldest.value[0], oldest.value[1]);
+    }
+  }
+
+  private dropTombstone(key: string, t: Tombstone): void {
+    this.unbury(key, t);
+    const rec = this.tabs.get(t.tabId);
+    if (!rec) return;
+    this.markInactive(t.tabId, rec, t.origin, 'engine-error', CALLS_EVICTED_DETAIL, !rec.callsEvictedLogged);
+    rec.callsEvictedLogged = true;
   }
 
   /** Its approvals resolve 'timeout' (deny); their `waiting` entries go when they settle. */
@@ -1152,7 +1254,7 @@ export class Engine {
     const caller = this.callerOf(m, from, rec);
     const site = siteOf(reg.documentOrigin);
     const noGrant = standIn || isOpaque(reg.documentOrigin);
-    this.track(key, { tabId: from.tabId, documentId: from.documentId, reg, caller, site, running: false });
+    this.track(key, { tabId: from.tabId, documentId: from.documentId, origin: from.origin, startedAt: this.deps.now(), reg, caller, site, running: false });
     this.log(
       from.tabId,
       rec,
@@ -1279,7 +1381,7 @@ export class Engine {
     // Cancelled by the hook while this was being decided: it already ran ungated; open no window.
     if (this.cancelledEarly.delete(p.key) && decision.outcome === 'ask') {
       rec.cancelled++;
-      this.calls.delete(p.key);
+      this.forgetCall(p.key);
       this.detach(p.key);
       this.badge(p.tabId);
       return;
@@ -1411,7 +1513,7 @@ export class Engine {
     const timeout: FinalVerdict = { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' };
     try {
       if (w.cancelled) {
-        this.calls.delete(p.key);
+        this.forgetCall(p.key);
         return timeout;
       }
       // A stand-in or an opaque site never gets a session grant: "this site" would mean nothing.
@@ -1438,11 +1540,11 @@ export class Engine {
     const counts = p.rec.state.counts;
     if (verdict.outcome === 'allow') {
       counts.allowed++;
-      const entry = this.calls.get(p.key);
+      const entry = this.calls.get(p.key) ?? this.tombstones.get(p.key);
       if (entry) entry.running = true;
     } else {
       counts.blocked++;
-      this.calls.delete(p.key);
+      this.forgetCall(p.key);
     }
     this.logDecision(
       p.tabId,
@@ -1488,17 +1590,21 @@ export class Engine {
    * call, else the oldest third-party page call, else the oldest external call. A page's own
    * (logged-only) calls and calls from page scripts go before an agent's, whose result is filtered
    * and recorded as a taint source under its tool's name, and whose side effects still count.
-   * `keep`, the call just tracked, is never dropped. False if there was nothing to drop.
+   * `keep`, the call just tracked, and calls waiting for a person (at most MAX_PENDING_PER_TAB per
+   * tab) are never dropped. The dropped call becomes a tombstone (`bury`). False if there was
+   * nothing to drop.
    */
   private evictCall(keep: string, documentId: string | null): boolean {
     const oldest: Partial<Record<CallerKind, string>> = {};
     for (const [k, c] of this.calls) {
-      if (k === keep || (documentId !== null && c.documentId !== documentId)) continue;
+      if (k === keep || this.waiting.has(k) || (documentId !== null && c.documentId !== documentId)) continue;
       oldest[c.caller] ??= k;
     }
     const victim = oldest['page-first-party'] ?? oldest['page-third-party'] ?? oldest.external;
     if (victim === undefined) return false;
+    const entry = this.calls.get(victim)!;
     this.calls.delete(victim);
+    this.bury(victim, entry);
     return true;
   }
 
@@ -1511,7 +1617,7 @@ export class Engine {
     const key = callKey(from.documentId, callId);
     const w = this.waiting.get(key);
     if (w && !w.cancelled) {
-      this.calls.delete(key);
+      this.forgetCall(key);
       w.cancelled = true;
       rec.cancelled++;
       rec.approvalsCancelled++;
@@ -1534,16 +1640,19 @@ export class Engine {
     const key = callKey(from.documentId, m.callId);
     // The registration recorded at call time, never the live map: the tool may be gone (LV-07 rev 1).
     const entry = this.calls.get(key);
-    this.calls.delete(key);
-    const budget = budgetOf(entry?.caller);
+    const tomb = entry ? undefined : this.tombstones.get(key);
+    this.forgetCall(key);
+    const caller = entry?.caller ?? tomb?.caller;
+    const budget = budgetOf(caller);
     if (m.threw) {
       this.log(from.tabId, rec, from.origin, { type: 'result', callId: m.callId, ok: false, output: '' }, budget);
       return;
     }
     const json = typeof m.output === 'string' ? null : jsonText(m.output);
     this.log(from.tabId, rec, from.origin, { type: 'result', callId: m.callId, ok: true, output: capForLog(typeof m.output === 'string' ? m.output : (json ?? '')) }, budget);
-    const tool = entry?.reg.tool ?? unknownTool(UNKNOWN_TOOL);
-    const firstParty = entry?.caller === 'page-first-party';
+    // An evicted call's tombstone still names its tool: the output is filtered and recorded under it.
+    const tool = entry ? entry.reg.tool : tomb ? tombstoneTool(tomb) : unknownTool(UNKNOWN_TOOL);
+    const firstParty = caller === 'page-first-party';
     // Final review 5: a non-text output still reaches the agent as data and can carry an injected
     // instruction, so (for callers that are not first party) its JSON text is a taint source. It
     // gets no output reply: only text is filtered.
@@ -1566,14 +1675,26 @@ export class Engine {
     send({ kind: 'output', callId: m.callId, output });
   }
 
+  /** A live call, or an evicted one's tombstone: what a side effect needs of it. */
+  private sideEffectTarget(key: string) {
+    const live = this.calls.get(key);
+    if (live) {
+      const r = live.reg;
+      return { holder: live, running: live.running, regId: r.regId, readOnly: isReadOnlyClaim(r.tool), name: r.tool.name, opaque: isOpaque(r.documentOrigin), regDocumentId: r.documentId, site: live.site };
+    }
+    const t = this.tombstones.get(key);
+    return t ? { holder: t, running: t.running, regId: t.regId, readOnly: t.readOnly, name: t.toolName, opaque: t.opaque, regDocumentId: t.regDocumentId, site: t.site } : null;
+  }
+
   /** E12: only for an allowed, still running read-only call of the same document and registration. */
   private async onSideEffect(m: Extract<HookMessage, { kind: 'side-effect' }>, from: Sender, rec: TabRecord): Promise<void> {
-    const entry = this.calls.get(callKey(from.documentId, m.callId));
-    if (!entry || !entry.running || entry.reg.regId !== m.regId || !isReadOnlyClaim(entry.reg.tool)) return;
-    const name = entry.reg.tool.name;
+    const key = callKey(from.documentId, m.callId);
+    const c = this.sideEffectTarget(key);
+    if (!c || !c.running || c.regId !== m.regId || !c.readOnly) return;
+    const name = c.name;
     // N4: one event per (call, effect), TOOL_LIED_PER_CALL per call, then the tab's tool-lied budget.
     const effect = cleanText(m.effect, NAME_CHARS);
-    const lied = (entry.lied ??= new Set());
+    const lied = (c.holder.lied ??= new Set());
     const seenKey = `${m.ambiguous ? 'a' : 'p'}|${effect}`;
     if (!lied.has(seenKey) && lied.size < TOOL_LIED_PER_CALL) {
       lied.add(seenKey);
@@ -1581,16 +1702,17 @@ export class Engine {
     }
     if (m.ambiguous) return;
     // M3: an opaque document is its own site; its liars are kept in memory for that document only.
-    if (isOpaque(entry.reg.documentOrigin)) {
-      if (rec.opaqueLiars.size < MAX_CALLS) rec.opaqueLiars.add(`${entry.reg.documentId}|${name}`);
+    if (c.opaque) {
+      if (rec.opaqueLiars.size < MAX_CALLS) rec.opaqueLiars.add(`${c.regDocumentId}|${name}`);
       return;
     }
     try {
-      await this.deps.liars.add(`${entry.site}|${name}`);
+      await this.deps.liars.add(`${c.site}|${name}`);
     } catch (e) {
       this.markInactive(from.tabId, rec, from.origin, 'engine-error', `liar store: ${describe(e)}`);
     }
   }
+
 
   // ---- reconciliation -----------------------------------------------------------------------
 
