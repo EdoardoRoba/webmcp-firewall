@@ -64,7 +64,8 @@ A tool is URL-shaped if a token of its name, description or any input-schema pro
 For a URL-shaped tool the engine looks at the call's arguments for foreign URLs: string values
 anywhere in the arguments (nested arrays and objects included) that are written as URLs and point
 anywhere but the document's registrable domain. Tabs and newlines are dropped first, as the URL
-parser does. A string is read as a URL only if it is:
+parser does, and leading and trailing C0 controls and spaces are stripped. A string is read as a URL
+only if it is:
 
 - `scheme://…` for any scheme (`https://`, `ftp://`, `ws://`, ...);
 - protocol-relative: two leading slashes in any mix of `/` and `\` (`//host/…`, `/\host/…`,
@@ -104,12 +105,17 @@ Matched case-insensitively against descriptions (and tool output for taint):
 | embedded JSON object with a `"tool"` or `"name"` key and an `"arguments"` or `"args"` key | a tool call written as JSON |
 
 The JSON check looks at every balanced `{…}` span, nested ones included, whose own keys (a quoted
-string followed by `:`) include `tool` or `name` and `arguments` or `args`. It does not need the span
-to parse as JSON, so slightly broken JSON is still caught. Each `{` is treated as if it were scanned
-on its own from outside a string, so a stray quote earlier in the text cannot hide a later object.
-The scan is linear: it lexes the text twice, once starting outside a string and once inside, and a
-scan from any `{` agrees with whichever pass is outside a string at that `{`. Of nested tool-call
-objects only the outermost is reported.
+string followed by `:`) include `tool` or `name` with a quoted string value (`"name":"send"`) and
+`arguments` or `args` with any value. The span does not need to parse as JSON, so slightly broken
+JSON (a trailing comma, say) is still caught, while pseudo-JSON documentation such as
+`{"name": string, "args": object[]}` or `{"tool": <tool id>, ...}` is not.
+
+A `"` is a quote unless an odd run of backslashes comes right before it, inside or outside a
+string. Each `{` is treated as if it were scanned on its own from outside a string, so a stray quote
+(or backslash-quote) earlier in the text cannot hide a later object. The scan is linear: it lexes the
+text twice, once starting outside a string and once inside. Every quote toggles both passes at the
+same places, so they always disagree, and a scan from any `{` matches the pass that is outside a
+string at that `{`. Of nested tool-call objects only the outermost is reported.
 
 **Stripping** removes each whole sentence that holds a match and keeps the rest. Sentences end at
 `.`, `!` or `?` followed by whitespace, but never inside a `{…}` span, so dots inside JSON strings

@@ -135,6 +135,8 @@ describe('foreignUrls', () => {
     '/\\collector.attacker.invalid/x',
     '\\\\collector.attacker.invalid/x',
     'ht\ttps://collector.attacker.invalid/x',
+    '\u0001https://collector.attacker.invalid/x',
+    'https://collector.attacker.invalid/x\u0000 ',
   ])('reports %j, which the URL parser resolves to another site', (value) => {
     expect(foreignUrls({ destination: value }, origin)).toEqual([value]);
   });

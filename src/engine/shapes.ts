@@ -103,11 +103,13 @@ const PROTOCOL_RELATIVE = /^[/\\]{2}/;
 
 /**
  * Parses a string that is written as a URL: `scheme://…`, a scheme from SCHEMES_WITHOUT_SLASHES, or
- * protocol-relative (`//host/…`, `/\host/…`, `\\host/…`) resolved against the document. Tabs and
- * newlines are dropped first, as the URL parser does. Anything else gives null.
+ * protocol-relative (`//host/…`, `/\host/…`, `\\host/…`) resolved against the document. As the URL
+ * parser does, tabs and newlines are dropped and leading and trailing C0 controls and spaces are
+ * stripped first. Anything else gives null.
  */
 function parseUrlLike(raw: string, documentOrigin: string): URL | null {
-  const s = raw.replace(/[\t\n\r]/g, '').trim();
+  // eslint-disable-next-line no-control-regex
+  const s = raw.replace(/[\t\n\r]/g, '').replace(/^[\u0000- ]+|[\u0000- ]+$/g, '');
   try {
     if (PROTOCOL_RELATIVE.test(s)) return new URL(s, documentOrigin);
     const m = SCHEME.exec(s);

@@ -28,51 +28,42 @@ const ARGS_KEYS = ['arguments', 'args'];
 const TOOL_KEY_BIT = 1;
 const ARGS_KEY_BIT = 2;
 
-interface Span {
+export interface Span {
   start: number;
   /** Exclusive. */
   end: number;
 }
 
-interface BraceSpan extends Span {
+export interface BraceSpan extends Span {
   /** Its own keys include `tool`/`name` and `arguments`/`args`. */
   toolCall: boolean;
 }
 
 /**
- * One linear pass over the text in one quote phase: `"` toggles string state everywhere, `\` skips
- * the next character inside a string, and braces outside strings are matched with a stack. Keys of
- * each open object (a string followed by `:`) are noted, so tool-call objects are found without
- * parsing.
+ * One linear pass over the text in one quote phase. A `"` is a real quote unless an odd run of
+ * backslashes comes right before it; every real quote toggles string state, inside or outside a
+ * string, so the two phases always stay opposite. Braces outside strings are matched with a stack.
+ * Keys of each open object are noted (a string followed by `:`; for `tool`/`name` the value must
+ * also start with a quoted string), so tool-call objects are found without parsing.
  */
 function lexBraces(text: string, startInString: boolean): BraceSpan[] {
   const spans: BraceSpan[] = [];
   const open: { start: number; keys: number }[] = [];
   let inString = startInString;
   let stringStart = -1;
+  let backslashes = 0;
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
-    if (inString) {
-      if (c === '\\') i++;
-      else if (c === '"') {
-        inString = false;
-        const top = open[open.length - 1];
-        if (top && stringStart >= 0 && i - stringStart <= 10) {
-          const key = text.slice(stringStart + 1, i);
-          const bit = TOOL_KEYS.includes(key) ? TOOL_KEY_BIT : ARGS_KEYS.includes(key) ? ARGS_KEY_BIT : 0;
-          if (bit !== 0) {
-            let j = i + 1;
-            while (j < text.length && /\s/.test(text[j]!)) j++;
-            if (text[j] === ':') top.keys |= bit;
-          }
-        }
-      }
+    const escaped = backslashes % 2 === 1;
+    backslashes = c === '\\' ? backslashes + 1 : 0;
+    if (c === '"' && !escaped) {
+      inString = !inString;
+      if (inString) stringStart = i;
+      else noteKey(text, stringStart, i, open[open.length - 1]);
       continue;
     }
-    if (c === '"') {
-      inString = true;
-      stringStart = i;
-    } else if (c === '{') open.push({ start: i, keys: 0 });
+    if (inString) continue;
+    if (c === '{') open.push({ start: i, keys: 0 });
     else if (c === '}') {
       const o = open.pop();
       if (o) spans.push({ start: o.start, end: i + 1, toolCall: o.keys === (TOOL_KEY_BIT | ARGS_KEY_BIT) });
@@ -81,15 +72,35 @@ function lexBraces(text: string, startInString: boolean): BraceSpan[] {
   return spans;
 }
 
+/** Marks `top` if the string from `open` to `close` (its quotes) is a tool-call key of it. */
+function noteKey(text: string, open: number, close: number, top: { keys: number } | undefined): void {
+  if (!top || open < 0 || close - open > 10) return;
+  const key = text.slice(open + 1, close);
+  const bit = TOOL_KEYS.includes(key) ? TOOL_KEY_BIT : ARGS_KEYS.includes(key) ? ARGS_KEY_BIT : 0;
+  if (bit === 0) return;
+  let j = skipSpace(text, close + 1);
+  if (text[j] !== ':') return;
+  if (bit === TOOL_KEY_BIT) {
+    j = skipSpace(text, j + 1);
+    if (text[j] !== '"') return;
+  }
+  top.keys |= bit;
+}
+
+function skipSpace(text: string, i: number): number {
+  while (i < text.length && /\s/.test(text[i]!)) i++;
+  return i;
+}
+
 /**
  * Every balanced `{…}` span, nested ones included, in order of their opening brace, as if each `{`
  * were scanned on its own starting outside a string (so a stray quote earlier in the text cannot
- * hide a later span). Linear: a scan from any `{` agrees from there on with whichever of the two
- * quote phases (lexed from the text start outside or inside a string) is outside a string at that
- * `{`. Quoted strings inside a span are skipped, so braces in JSON strings do not count. Braces
- * that never close make no span.
+ * hide a later span). Linear: real quotes toggle both phases (lexed from the text start outside and
+ * inside a string) at the same places, so they always stay opposite, and a scan from any `{` agrees
+ * from there on with the phase that is outside a string at that `{`. Braces in strings do not
+ * count. Braces that never close make no span. Exported for tests.
  */
-function braceSpans(text: string): BraceSpan[] {
+export function braceSpans(text: string): BraceSpan[] {
   const byStart = new Map<number, BraceSpan>();
   for (const phase of [false, true]) {
     for (const s of lexBraces(text, phase)) if (!byStart.has(s.start)) byStart.set(s.start, s);
