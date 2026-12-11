@@ -83,3 +83,38 @@ describe('work budgets', () => {
     expect(markedCanonicalJson(dag(40)).text).toBe(markedCanonicalJson(dag(40)).text);
   });
 });
+
+describe('exhausted budget stops each open container', () => {
+  function chain(levels: number, width: number): unknown[] {
+    let a: unknown[] = new Array<unknown>(width).fill(0);
+    for (let i = 0; i < levels; i++) {
+      const next = new Array<unknown>(width + 1).fill(0);
+      next[0] = a;
+      a = next;
+    }
+    return a;
+  }
+
+  it('a 60-deep chain of distinct 99k arrays gives a small text, fast', () => {
+    const v = chain(60, 99_000);
+    const t0 = performance.now();
+    const r = markedCanonicalJson(v, 256);
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(r.complete).toBe(false);
+    expect(r.text.length).toBeLessThan(1_000_000);
+  });
+
+  it('a 200-deep chain of 10k arrays gives a small text, fast, and is deterministic', () => {
+    const v = chain(200, 10_000);
+    const t0 = performance.now();
+    const r = markedCanonicalJson(v, 256);
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(r.text.length).toBeLessThan(1_000_000);
+    expect(markedCanonicalJson(v, 256).text).toBe(r.text);
+  });
+
+  it('within the budget the output is still canonicalJson', () => {
+    const v = chain(5, 100);
+    expect(markedCanonicalJson(v, 256)).toEqual({ text: canonicalJson(v), complete: true });
+  });
+});

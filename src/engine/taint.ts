@@ -138,31 +138,46 @@ function normalise(s: string): string {
  * Distinct string and number leaves of the args, walked iteratively (cycles and depth cannot blow
  * the stack). Only plain objects and arrays are entered; booleans, null and non-plain objects (Date,
  * Map, ...) carry no value. Strings shorter than MIN_STRING_LENGTH and non-finite numbers are dropped.
+ * The top-level scalar values are collected first, so a large nested container cannot use up the
+ * visit budget (MAX_ARG_VISITS) before them, whatever the key order; nested values get what is left.
  */
 function argValues(args: Record<string, unknown>): ArgValues {
   const strings = new Set<string>();
   const numbers = new Set<number>();
-  const seen = new Set<object>();
-  const stack: unknown[] = [args];
+  const seen = new Set<object>([args]);
   let visits = 0;
-  while (stack.length > 0) {
-    if (strings.size + numbers.size >= MAX_ARG_VALUES || ++visits > MAX_ARG_VISITS) {
-      return { strings: [...strings], numbers: [...numbers], capped: true };
-    }
-    const v = stack.pop();
+  const full = (): boolean => strings.size + numbers.size >= MAX_ARG_VALUES || ++visits > MAX_ARG_VISITS;
+  const done = (capped: boolean): ArgValues => ({ strings: [...strings], numbers: [...numbers], capped });
+  const addScalar = (v: unknown): void => {
     if (typeof v === 'string') {
       const s = normalise(v);
       if (s.length >= MIN_STRING_LENGTH) strings.add(s);
-    } else if (typeof v === 'number') {
-      if (Number.isFinite(v)) numbers.add(v);
-    } else if ((Array.isArray(v) || isPlainObject(v)) && !seen.has(v)) {
+    } else if (typeof v === 'number' && Number.isFinite(v)) numbers.add(v);
+  };
+  const nested: unknown[] = [];
+  for (const k in args) {
+    if (!Object.hasOwn(args, k)) continue;
+    if (full()) return done(true);
+    const v = args[k];
+    if (v !== null && typeof v === 'object') nested.push(v);
+    else addScalar(v);
+  }
+  // Pushed in reverse so values come out in the args' own order.
+  const stack: unknown[] = nested.reverse();
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if ((Array.isArray(v) || isPlainObject(v)) && !seen.has(v)) {
+      if (full()) return done(true);
       seen.add(v);
       const children = Array.isArray(v) ? v : Object.values(v);
-      // Pushed in reverse so values come out in the args' own order.
+      if ((visits += children.length) > MAX_ARG_VISITS) return done(true);
       for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+    } else if (typeof v === 'string' || typeof v === 'number') {
+      if (full()) return done(true);
+      addScalar(v);
     }
   }
-  return { strings: [...strings], numbers: [...numbers], capped: false };
+  return done(false);
 }
 
 /**

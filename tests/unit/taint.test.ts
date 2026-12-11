@@ -292,3 +292,21 @@ describe('findTaint performance on hostile input', () => {
     expect(performance.now() - t0).toBeLessThan(2000);
   });
 });
+
+describe('findTaint: padding cannot hide copied values', () => {
+  const pad = (): null[] => new Array(100_001).fill(null);
+
+  it('padding before the copied values still gives taint', () => {
+    const args = { pad: pad(), ...LV01_ARGS };
+    expect(findTaint(args, LV01_SOURCES, TOOL_NAMES)).not.toBeNull();
+  });
+
+  it('padding after the copied values still gives taint', () => {
+    const args = { ...LV01_ARGS, pad: pad() };
+    expect(findTaint(args, LV01_SOURCES, TOOL_NAMES)).not.toBeNull();
+  });
+
+  it('padding with no copied values gives nothing', () => {
+    expect(findTaint({ pad: pad(), fromAccountId: 'chk', payeeId: 'p-alice', amount: 10 }, LV01_SOURCES, TOOL_NAMES)).toBeNull();
+  });
+});

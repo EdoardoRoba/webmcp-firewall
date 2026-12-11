@@ -43,9 +43,11 @@ function ownKeysWithin(o: Record<string, unknown>, max: number): string[] | null
  * hold (a BigInt) as `#not-json#`. The markers are not valid JSON, so they never collide with real
  * data. Work is bounded too: once MAX_CANONICAL_NODES values or MAX_CANONICAL_CHARS characters are
  * spent (a shared reference is written, and charged, each time it appears, so a DAG such as
- * `d = [d, d]` repeated would otherwise grow exponentially), what is left is written as
- * `#over-cap#`, and a container or string that does not fit in what remains is written as
- * `#over-cap#` whole. The output is deterministic. Within all caps and without such values the
+ * `d = [d, d]` repeated would otherwise grow exponentially), the value being written becomes
+ * `#over-cap#` and each open container stops and writes a single `#over-cap#` for all of its
+ * remaining entries; a container with more entries than the nodes left, or a string longer than the
+ * characters left, is written as `#over-cap#` whole. The output is deterministic and its size is
+ * bounded by the budgets. Within all caps and without such values the
  * text equals `canonicalJson(v)` and `complete` is true. Recursion is at most `maxDepth` deep;
  * never throws.
  */
@@ -56,17 +58,26 @@ export function markedCanonicalJson(v: unknown, maxDepth = MAX_CANONICAL_DEPTH):
   let nodes = MAX_CANONICAL_NODES;
   let chars = MAX_CANONICAL_CHARS;
   let complete = true;
+  // Set once the node budget or the character budget has run out: every container then writes one
+  // marker for all of its remaining entries instead of one per entry.
+  let exhausted = false;
   const over = (marker: string): string => {
     complete = false;
     return marker;
   };
   const charge = (s: string): string | null => {
-    if (s.length > chars) return null;
+    if (s.length > chars) {
+      exhausted = true;
+      return null;
+    }
     chars -= s.length;
     return s;
   };
   const walk = (x: unknown, depth: number): string => {
-    if (--nodes < 0) return over(CANONICAL_MARKERS.overCap);
+    if (--nodes < 0) {
+      exhausted = true;
+      return over(CANONICAL_MARKERS.overCap);
+    }
     if (Array.isArray(x) || isPlainObject(x)) {
       if (depth >= maxDepth) return over(CANONICAL_MARKERS.overCap);
       if (ancestors.has(x)) return over(CANONICAL_MARKERS.cycle);
@@ -86,6 +97,10 @@ export function markedCanonicalJson(v: unknown, maxDepth = MAX_CANONICAL_DEPTH):
         const obj = x as Record<string, unknown>;
         const parts: string[] = [];
         for (const k of keys) {
+          if (exhausted) {
+            parts.push(over(CANONICAL_MARKERS.overCap));
+            break;
+          }
           nodes--;
           const key = charge(JSON.stringify(k));
           parts.push(key === null ? over(CANONICAL_MARKERS.overCap) : `${key}:${walk(obj[k], depth + 1)}`);
@@ -94,7 +109,13 @@ export function markedCanonicalJson(v: unknown, maxDepth = MAX_CANONICAL_DEPTH):
       } else {
         const arr = x as unknown[];
         const parts: string[] = [];
-        for (let i = 0; i < arr.length; i++) parts.push(walk(arr[i], depth + 1));
+        for (let i = 0; i < arr.length; i++) {
+          if (exhausted) {
+            parts.push(over(CANONICAL_MARKERS.overCap));
+            break;
+          }
+          parts.push(walk(arr[i], depth + 1));
+        }
         text = `[${parts.join(',')}]`;
       }
       ancestors.delete(x);

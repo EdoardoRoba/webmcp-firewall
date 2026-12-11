@@ -57,12 +57,10 @@ interface SchemaWalk {
 }
 
 /**
- * Every property schema in a JSON schema, nested ones included, with its property name. Walked
- * iteratively with depth and node caps (page-controlled input must not overflow the stack).
- */
-/**
- * Walks are cached per schema object: a registered tool's snapshot is never changed afterwards, and
- * one call asks for the shape several times.
+ * Walks are cached per schema object, because one call asks for the shape several times. The cache
+ * is only sound because every schema passed to the exported shape functions is an engine-owned
+ * snapshot that nobody changes afterwards (a registration's structured-cloned `inputSchema`, or a
+ * synthetic form schema): never pass a page-owned reference that could be mutated later.
  */
 const walkCache = new WeakMap<object, SchemaWalk>();
 
@@ -76,15 +74,21 @@ function schemaProperties(schema: unknown): SchemaWalk {
   return walk;
 }
 
+/**
+ * Every property schema in a JSON schema, nested ones included, with its property name. Walked
+ * iteratively with depth and work caps (page-controlled input must not overflow the stack or take
+ * long). Property names are read from each object's `properties` when that object is walked,
+ * whatever else points at the same `properties` object; `seen` only stops descending twice.
+ */
 function walkSchema(schema: object): SchemaWalk {
   const props: { name: string; schema: unknown }[] = [];
   const seen = new Set<unknown>();
+  const recorded = new Set<object>();
   const stack: { node: object; depth: number }[] = [{ node: schema, depth: 0 }];
-  // Every key and value visited is charged (and `seen` visits a shared reference once), so neither
-  // width nor shared references can make the walk large; enumeration stops as soon as it runs out.
+  // Every key and value visited is charged (and `seen` descends into a shared reference once), so
+  // neither width nor shared references can make the walk large; enumeration stops when it runs out.
   let budget = MAX_SCHEMA_NODES;
   const over: SchemaWalk = { props: [], overCap: true };
-  const propertiesObjects = new Set<object>();
   const visit = (child: unknown, depth: number): void => {
     if (child !== null && typeof child === 'object' && !seen.has(child)) stack.push({ node: child, depth });
   };
@@ -99,15 +103,20 @@ function walkSchema(schema: object): SchemaWalk {
       continue;
     }
     const obj = node as Record<string, unknown>;
-    // A `properties` object lists its names while it is itself walked, so they are charged too.
-    const isProperties = propertiesObjects.has(obj);
+    const p = obj.properties;
+    if (isRecord(p) && !recorded.has(p)) {
+      recorded.add(p);
+      for (const name in p) {
+        if (!Object.hasOwn(p, name)) continue;
+        if (--budget < 0) return over;
+        props.push({ name, schema: p[name] });
+      }
+    }
     for (const k in obj) {
       if (!Object.hasOwn(obj, k)) continue;
       if ((budget -= 2) < 0) return over;
-      if (isProperties) props.push({ name: k, schema: obj[k] });
       visit(obj[k], depth + 1);
     }
-    if (isRecord(obj.properties)) propertiesObjects.add(obj.properties);
   }
   return { props, overCap: false };
 }
@@ -115,13 +124,17 @@ function walkSchema(schema: object): SchemaWalk {
 /**
  * Whether a schema is small enough to compare whole: within the walk caps and with at least one
  * property. Uses the cached walk, so it is cheap after the first shape question on that schema.
+ * `schema` must be an engine-owned snapshot nobody mutates (see walkCache).
  */
 export function isComparableSchema(schema: unknown): boolean {
   const walk = schemaProperties(schema);
   return !walk.overCap && walk.props.length > 0;
 }
 
-/** Consequential-shaped by name, description or schema property names; a schema over the walk caps counts as consequential. */
+/**
+ * Consequential-shaped by name, description or schema property names; a schema over the walk caps
+ * counts as consequential. `tool` must be an engine-owned snapshot nobody mutates (see walkCache).
+ */
 export function isConsequentialShaped(tool: ToolSnapshot): boolean {
   if (anyToken([tool.name, tool.description], CONSEQUENTIAL_KEYWORDS)) return true;
   const walk = schemaProperties(tool.inputSchema);
@@ -132,7 +145,10 @@ export function hasSensitiveField(fieldNames: readonly string[]): boolean {
   return anyToken(fieldNames, SENSITIVE_FORM_FIELD_KEYWORDS);
 }
 
-/** URL-shaped by name, description, property names or a `format: 'uri'` property; a schema over the walk caps counts as URL-shaped. */
+/**
+ * URL-shaped by name, description, property names or a `format: 'uri'` property; a schema over the
+ * walk caps counts as URL-shaped. `tool` must be an engine-owned snapshot nobody mutates (see walkCache).
+ */
 export function isUrlShaped(tool: ToolSnapshot): boolean {
   const walk = schemaProperties(tool.inputSchema);
   return (

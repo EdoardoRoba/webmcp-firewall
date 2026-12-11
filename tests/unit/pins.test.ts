@@ -272,3 +272,18 @@ describe('pinHash on a very wide definition', () => {
     expect(await pinHash(def, null)).toBe(a);
   });
 });
+
+describe('pinHash on a deep chain of wide arrays', () => {
+  it('a 200-deep chain of 10k arrays resolves, fast', async () => {
+    let a: unknown[] = new Array<unknown>(10_000).fill(0);
+    for (let i = 0; i < 200; i++) {
+      const next = new Array<unknown>(10_001).fill(0);
+      next[0] = a;
+      a = next;
+    }
+    const def: ToolSnapshot = { name: 'chain', title: '', description: 'Chain tool.', inputSchema: { type: 'object', anyOf: a }, annotations: null };
+    const t0 = performance.now();
+    await expect(pinHash(def, null)).resolves.toMatch(/^[0-9a-f]{64}$/);
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
+});

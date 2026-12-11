@@ -189,3 +189,35 @@ describe('hostile schemas and args', () => {
     expect(foreignUrls({ a: v }, 'http://localhost:5180')).toEqual(['https://evil.invalid/x']);
   });
 });
+
+describe('shared properties objects keep their names', () => {
+  const lookup = (inputSchema: unknown, annotations: Record<string, unknown> | null = null): ToolSnapshot => ({
+    name: 'lookup',
+    title: '',
+    description: 'Look something up.',
+    inputSchema,
+    annotations,
+  });
+  const money = () => ({ payeeId: { type: 'string' }, amount: { type: 'number' } });
+
+  it('P under properties and again under another key', () => {
+    const P = money();
+    expect(isConsequentialShaped(lookup({ type: 'object', x: { properties: P }, y: P }))).toBe(true);
+  });
+
+  it('P under anyOf properties and again inside an array', () => {
+    const P = money();
+    expect(isConsequentialShaped(lookup({ type: 'object', anyOf: [{ properties: P }], z: [P] }))).toBe(true);
+  });
+
+  it('a shared callbackUrl property keeps a read-only tool URL-shaped', () => {
+    const P = { callbackUrl: { type: 'string' } };
+    expect(isUrlShaped(lookup({ type: 'object', x: { properties: P }, y: P }, { readOnlyHint: true }))).toBe(true);
+  });
+
+  it('P reached first through a non-properties key, deeper down', () => {
+    const P = money();
+    expect(isConsequentialShaped(lookup({ type: 'object', later: { properties: P }, first: { deep: P } }))).toBe(true);
+    expect(isConsequentialShaped(lookup({ type: 'object', first: { deep: P }, later: { properties: P } }))).toBe(true);
+  });
+});
