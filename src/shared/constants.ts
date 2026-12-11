@@ -37,5 +37,9 @@ export const APPROVAL_RATE_WINDOW_MS = 60_000;
 export const MAX_INPUT_DEPTH = 256;
 /** Arguments, schemas and outputs with more values than this are not copied or inspected (treated as unserialisable). */
 export const MAX_INPUT_NODES = 100_000;
-/** Of LOG_MAX_EVENTS, events marked `keep` (approvals, person-decided verdicts, ...) kept at most; the oldest kept go first past it. */
-export const LOG_MAX_KEPT_EVENTS = 10_000;
+/**
+ * Of LOG_MAX_EVENTS, page-caused events marked `keep` (warnings a page can cause: the first
+ * `firewall_inactive` of each reason, `log-throttled` markers, unanswered approvals) kept at most;
+ * the oldest of them go first past it. A person's own actions (`person`) are not counted here.
+ */
+export const LOG_MAX_PAGE_WARNINGS = 2000;

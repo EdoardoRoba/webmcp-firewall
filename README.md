@@ -59,11 +59,15 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   page's own scripts, third-party scripts and outside callers get 2,000 events each and tool-lie
   reports 500; past their budget, asks and blocks of third-party scripts and outside callers are
   kept as up to 5,000 short records. After that, decisions are only counted, and the popup shows
-  them as dropped log entries. Approvals, and decisions made by a person or by the approval timeout,
-  are always logged and are kept first when the log is full (up to 10,000 of them). Those 10,000
-  slots are shared with warnings a page can cause (the first "firewall inactive" report of each
-  kind and the "log throttled" markers, per page load), so a page that reloads itself for long
-  enough (tens of minutes) can push out the oldest approvals and decisions.
+  them as dropped log entries. Approval requests, your answers, decisions made by you or by the
+  approval timeout, and kill-switch changes are always logged. Your own actions (an answer to an
+  approval window, a decision you made, a kill-switch change) are kept apart from what a page can
+  cause: they go only after the retention period, or when the log is full and holds nothing else
+  (oldest first). Warnings a page can cause (the first "firewall inactive" report of each kind and
+  the "log throttled" markers, per page load; approval requests, and approvals and decisions that
+  nobody answered) are kept separately, up to 2,000 of them; past that the oldest go. A page that
+  keeps opening approval windows nobody answers can push out the oldest of these warnings, never
+  your own decisions.
 - **A hostile page can make the firewall fail open.** If the engine does not answer within 3 seconds
   (for example because the page keeps it or its own main thread busy), or goes silent while an
   approval window is open, the call runs unchecked. Each such fail-open turns the icon grey with "!"

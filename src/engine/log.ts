@@ -15,15 +15,19 @@
  * Whatever reads the log (dashboard, export) must render every string as text (`textContent`, Preact
  * text nodes), never as HTML.
  *
- * Size (final review 2): the store keeps at most LOG_MAX_EVENTS events. Events marked `keep` (see
- * LogCategory) are trimmed separately: past LOG_MAX_KEPT_EVENTS the oldest kept events go; past
- * LOG_MAX_EVENTS the oldest unmarked events go first, kept ones only when no unmarked event is
- * left. Retention by age (`prune`) applies to both.
+ * Size (final review 2, Task 6): the store keeps at most LOG_MAX_EVENTS events, in three disjoint
+ * classes (see LogEvent): a person's own actions (`person`), page-caused events kept apart from the
+ * rest (`keep`) and everything else (unmarked). Past LOG_MAX_PAGE_WARNINGS kept events the oldest
+ * kept events go; past LOG_MAX_EVENTS the oldest unmarked events go first, then the oldest kept
+ * ones, and person events only when nothing else is left (oldest first). No page-caused event is
+ * in the person class, so a page cannot push a person's decisions out. Retention by age (`prune`)
+ * applies to all three.
  *
  * Schema v3 (milestone 2): compound indexes `tab_t` [tabId, t], `origin_t` [origin, t], `type_t`
- * [type, t], a `tid` index for per-call traces (see `LogEvent.tid`), `pt` (filled by the person-decided class), and
+ * [type, t], a `tid` index for per-call traces (see `LogEvent.tid`), `pt` (the person class), and
  * a `scans` store for scan reports (`ScanStore`). IndexedDB builds the new indexes over existing
- * records inside the upgrade; no record is rewritten. Records lacking a key path (a null `tabId`
+ * records inside the upgrade; the only records rewritten are a v2 database's kept records of a
+ * person's actions, moved to the person class (`movePersonRecords`). Records lacking a key path (a null `tabId`
  * or `origin`, no `tid`) are simply not in that index. `page()` and `trace()` read one index
  * range each, at most LOG_SCAN_MAX records per call, and treat a filter value of the wrong type as
  * matching nothing (no array, date or number reaches a key range where a string belongs).
@@ -33,7 +37,7 @@
  * retried on every append. A blocked open that completes later is adopted at once. The engine
  * treats each rejection as fail-open (calls go on) and counts the row as dropped.
  */
-import { LOG_MAX_EVENTS, LOG_MAX_KEPT_EVENTS } from '../shared/constants';
+import { LOG_MAX_EVENTS, LOG_MAX_PAGE_WARNINGS } from '../shared/constants';
 import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot } from '../shared/types';
 import { siteKey } from './rules';
 
@@ -66,14 +70,20 @@ export function capForLog<T>(v: T): T | TruncatedField {
 }
 
 /**
- * `keep`: trimmed last (see the file header); set by the engine on its never-throttled events.
+ * `person`: a person's own action (an answered approval: deny, allow once, allow for the site; a
+ * verdict a person decided; a kill-switch change). Trimmed only by age, or past LOG_MAX_EVENTS
+ * when nothing else is left (see the file header). Nothing a page can cause carries it.
+ * `keep`: a never-throttled event a page can cause (the first `firewall_inactive` of each reason,
+ * `log-throttled` markers, `approval-requested`, approvals and verdicts nobody answered (timeout,
+ * cancelled), `decoy-hit`): kept apart from unmarked events, at most LOG_MAX_PAGE_WARNINGS of them.
+ * An event is in one class only: `person` wins over `keep` (the stored copy drops `keep`).
  * `tid`: the trace id of the call or form submit the row belongs to (schema v3). The engine mints it
  * when it starts tracking a call (worker-generated, never derived from page data: a page picks its
  * callIds, so a callId is no trace key) and stamps it on every row logged for that call. Rows from
  * before v3 have none and are not traceable. A call replayed after a worker restart gets a new tid
  * (its earlier rows keep the old one).
  */
-export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: string | null; keep?: true; tid?: string } & (
+export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: string | null; keep?: true; person?: true; tid?: string } & (
   | { type: 'registration'; tool: LoggedTool; regId: string; script: string | null; thirdParty: boolean; stripped: string[] }
   | { type: 'unregistration'; name: string; regId: string }
   // script/thirdParty: superset of recorder v1
@@ -125,10 +135,11 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
  * - `compact`: past the external or third-party budget, every ask or block decision is still
  *   logged as a `verdict-compact` (no arguments, outputs or findings), up to 5,000 per tab.
  *
- * Never throttled, and marked `keep` so a full store drops them last (final review 2): approval
- * events (`approval-requested`, `approval`), verdicts decided by a person or a timeout, kill-switch
- * changes, the first `firewall_inactive` of each reason per tab and top navigation, and the
- * `log-throttled` markers (one per category). Approval events are bounded per tab: at most
+ * Never throttled (final review 2): approval events (`approval-requested`, `approval`), verdicts
+ * decided by a person or a timeout, kill-switch changes, the first `firewall_inactive` of each
+ * reason per tab and top navigation, and the `log-throttled` markers (one per category). Of these,
+ * a person's own actions are marked `person` and the rest (page-caused: a page can open approval
+ * windows nobody answers) `keep` (Task 6; see LogEvent). Approval events are bounded per tab: at most
  * MAX_PENDING_PER_TAB windows waiting at once, MAX_APPROVAL_WINDOWS_PER_TAB per top navigation, of which at most
  * MAX_CANCELLED_APPROVALS_PER_TAB cancelled, and APPROVAL_WINDOWS_PER_TAB_PER_MINUTE windows in any
  * minute across navigations; past any of these, asks become blocks with no window (logged as
@@ -140,8 +151,9 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
  * 5,000 compact forged external or third-party ask/block decisions on one tab, later non-person
  * decisions (an agent's included) are only counted (`StatusView.logDropped`, the compact marker),
  * as are allowed external calls past the budget. A person's approvals and decisions are always
- * logged; a full store drops them last, and only past LOG_MAX_KEPT_EVENTS kept events or after the
- * retention period (LOG_RETENTION_DAYS_DEFAULT days by default).
+ * logged; a full store drops them last, only past LOG_MAX_EVENTS with nothing else left or after
+ * the retention period (LOG_RETENTION_DAYS_DEFAULT days by default). Page-caused kept events
+ * (unanswered approvals among them) keep at most LOG_MAX_PAGE_WARNINGS, the oldest going first.
  */
 export type LogCategory = 'page' | 'third-party' | 'external' | 'tool-lied' | 'compact';
 
@@ -392,7 +404,7 @@ const TAB_INDEX = 'tab_t';
 const ORIGIN_INDEX = 'origin_t';
 const TYPE_INDEX = 'type_t';
 const TRACE_INDEX = 'tid';
-/** The person-decided class (Task 6 fills it; records carry `pt`, like `kt`). Created in v3 so v3 is the last schema change. */
+/** The person class by time: a record of a `person` event carries `pt` (its `t`), like `kt`. Stripped from query results. */
 const PERSON_INDEX = 'pt';
 const SCANS = 'scans';
 const SITE_INDEX = 'site_t';
@@ -438,6 +450,53 @@ function done(tx: IDBTransaction): Promise<void> {
   });
 }
 
+/** Whether a record a v2 store kept (`keep`) is a person's own action (see `LogEvent.person`). */
+function isPersonAction(v: unknown): boolean {
+  if (v === null || typeof v !== 'object') return false;
+  const r = v as Record<string, unknown>;
+  if (r.type === 'approval') return r.choice === 'deny' || r.choice === 'allow-once' || r.choice === 'allow-site';
+  if (r.type === 'verdict') return r.decidedBy === 'person';
+  return r.type === 'kill-switch';
+}
+
+/**
+ * Inside the v3 upgrade (Task 6): one cursor pass over the `kt` index (at most the v2 kept cap,
+ * 10,000 records) moves each kept record of a person's action to the person class (`person`,
+ * `pt` = its `kt`; `keep` and `kt` dropped). Never throws and never aborts the upgrade: a record of
+ * an unexpected shape is skipped, and a failed read or write only ends the pass or leaves that
+ * record kept (its error is not let through to the transaction).
+ */
+function movePersonRecords(store: IDBObjectStore): void {
+  let req: IDBRequest<IDBCursorWithValue | null>;
+  try {
+    req = store.index(KEPT_INDEX).openCursor();
+  } catch {
+    return;
+  }
+  req.onerror = (ev) => ev.preventDefault();
+  req.onsuccess = () => {
+    const cursor = req.result;
+    if (!cursor) return;
+    try {
+      const v: unknown = cursor.value;
+      const kt = (v as { kt?: unknown } | null)?.kt;
+      if (isPersonAction(v) && typeof kt === 'number') {
+        const moved: Record<string, unknown> = { ...(v as object), person: true, pt: kt };
+        delete moved.kt;
+        delete moved.keep;
+        cursor.update(moved).onerror = (ev) => ev.preventDefault();
+      }
+    } catch {
+      // an unexpected shape: left as it is
+    }
+    try {
+      cursor.continue();
+    } catch {
+      // the pass ends here; the rest stays kept
+    }
+  };
+}
+
 /**
  * `late`: called with a connection that opened after the open had already rejected as blocked; it
  * returns whether it adopted the connection (else it is closed).
@@ -459,6 +518,8 @@ function open(dbName: string, late: (db: IDBDatabase) => boolean = () => false):
         store.createIndex(TRACE_INDEX, 'tid');
         store.createIndex(PERSON_INDEX, 'pt');
         d.createObjectStore(SCANS, { keyPath: 'id', autoIncrement: true }).createIndex(SITE_INDEX, ['site', 't']);
+        // Version 1 had no `keep`: nothing to move.
+        if (ev.oldVersion >= 2) movePersonRecords(store);
       }
     };
     let gaveUp = false;
@@ -555,22 +616,31 @@ function timeRange(since: number | undefined, until: number | undefined): IDBKey
 /** Events an IndexedDB log may hold past its cap before one trim brings it back to the cap (M4). */
 export const LOG_TRIM_SLACK = 1000;
 
-type Stored = LogEvent & { kt?: number };
+type Stored = LogEvent & { kt?: number; pt?: number };
 
 /** The event as the caller appended it: no internal index field. */
 function fromStored(v: unknown): LogEvent {
   const e = v as Stored;
   delete e.kt;
+  delete e.pt;
   return e;
+}
+
+/** A copy of `e` for storing: no `seq`, and in one class only (`person` drops `keep`). */
+function toRecord(e: LogEvent): LogEvent {
+  const record = withoutSeq(e);
+  if (record.person === true) delete record.keep;
+  return record;
 }
 
 /**
  * Trims with slack: the store is counted once, then the counts (all events, kept events) are kept
  * by hand; only past `maxEvents + slack` events or `maxKept + slack` kept events is it trimmed back
  * (see the file header), so appends at the cap do not each cost a count and a delete. A trim skips
- * at most the kept events (bounded by `maxKept + slack`) while it looks for unmarked ones.
+ * the kept events (bounded by `maxKept + slack`) and the person events older than the oldest
+ * unmarked ones while it looks for unmarked ones.
  */
-export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_EVENTS, slack = LOG_TRIM_SLACK, maxKept = LOG_MAX_KEPT_EVENTS): LogStore {
+export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_EVENTS, slack = LOG_TRIM_SLACK, maxKept = LOG_MAX_PAGE_WARNINGS): LogStore {
   /** Events in the store as last counted plus appends since; null until the first count. */
   let known: number | null = null;
   /** Kept events, likewise. */
@@ -580,9 +650,10 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
 
   return {
     async append(e) {
-      const record: Stored = withoutSeq(e);
+      const record: Stored = toRecord(e);
       const keep = record.keep === true;
-      if (keep) record.kt = record.t;
+      if (record.person === true) record.pt = record.t;
+      else if (keep) record.kt = record.t;
       const t = await tx('readwrite');
       // Await both together so neither rejection is left unhandled.
       const [seq] = await Promise.all([request(t.objectStore(STORE).add(record)), done(t)]);
@@ -669,12 +740,16 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
     },
   };
 
-  /** Counts the store, then drops the oldest kept events beyond `maxKept` and the oldest events (unmarked first) beyond `maxEvents`. */
+  /**
+   * Counts the store, then drops the oldest kept events beyond `maxKept` and the oldest events
+   * beyond `maxEvents`: unmarked first, then kept, then person events.
+   */
   async function trim(): Promise<void> {
     const t = await tx('readwrite');
     const store = t.objectStore(STORE);
     const byTime = store.index(T_INDEX);
     const kept = store.index(KEPT_INDEX);
+    const person = store.index(PERSON_INDEX);
     let total = 0;
     let keptCount = 0;
     /** Deletes up to `n` events from the oldest in `index`, those `pick` accepts; returns how many. */
@@ -699,11 +774,12 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
         const keptOver = await dropOldest(kept, keptCount - maxKept, () => true);
         total -= keptOver;
         keptCount -= keptOver;
-        const unmarked = await dropOldest(byTime, total - maxEvents, (v) => v.kt === undefined);
+        const unmarked = await dropOldest(byTime, total - maxEvents, (v) => v.kt === undefined && v.pt === undefined);
         total -= unmarked;
-        const lastResort = await dropOldest(kept, total - maxEvents, () => true);
-        total -= lastResort;
-        keptCount -= lastResort;
+        const keptLast = await dropOldest(kept, total - maxEvents, () => true);
+        total -= keptLast;
+        keptCount -= keptLast;
+        total -= await dropOldest(person, total - maxEvents, () => true);
       })
       .finally(() => {
         known = total;
@@ -713,10 +789,12 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
   }
 }
 
-/** The same trimming as idbLogStore, without slack: two lists (unmarked, kept), each oldest first. */
-export function memoryLogStore(maxEvents = LOG_MAX_EVENTS, maxKept = LOG_MAX_KEPT_EVENTS): LogStore {
+/** The same trimming as idbLogStore, without slack: three lists (unmarked, kept, person), each oldest first. */
+export function memoryLogStore(maxEvents = LOG_MAX_EVENTS, maxKept = LOG_MAX_PAGE_WARNINGS): LogStore {
   const unmarked: LogEvent[] = [];
   const kept: LogEvent[] = [];
+  const person: LogEvent[] = [];
+  const all = (): LogEvent[] => [...unmarked, ...kept, ...person];
   let nextSeq = 1;
   const newestFirst = (a: LogEvent, b: LogEvent) => b.t - a.t || (b.seq ?? 0) - (a.seq ?? 0);
   /** Inserts keeping the list oldest first (appends are usually the newest: a push). */
@@ -733,28 +811,30 @@ export function memoryLogStore(maxEvents = LOG_MAX_EVENTS, maxKept = LOG_MAX_KEP
   };
   const trim = (): void => {
     if (kept.length > maxKept) kept.splice(0, kept.length - maxKept);
-    const over = unmarked.length + kept.length - maxEvents;
-    if (over <= 0) return;
-    const fromUnmarked = Math.min(over, unmarked.length);
-    unmarked.splice(0, fromUnmarked);
-    if (over > fromUnmarked) kept.splice(0, over - fromUnmarked);
+    let over = unmarked.length + kept.length + person.length - maxEvents;
+    for (const list of [unmarked, kept, person]) {
+      if (over <= 0) return;
+      const n = Math.min(over, list.length);
+      list.splice(0, n);
+      over -= n;
+    }
   };
   return {
     async append(e) {
-      const record = withoutSeq(e);
+      const record = toRecord(e);
       record.seq = nextSeq++;
-      insert(record.keep === true ? kept : unmarked, record);
+      insert(record.person === true ? person : record.keep === true ? kept : unmarked, record);
       trim();
       return record.seq;
     },
     async query(q) {
-      const found = [...unmarked, ...kept].filter((e) => matches(e, q)).sort(newestFirst);
+      const found = all().filter((e) => matches(e, q)).sort(newestFirst);
       return structuredClone(found.slice(0, limitOf(q)));
     },
     async prune(now, retentionDays) {
       const cutoff = cutoffOf(now, retentionDays);
       let deleted = 0;
-      for (const list of [unmarked, kept]) {
+      for (const list of [unmarked, kept, person]) {
         const recent = list.filter((e) => e.t >= cutoff);
         deleted += list.length - recent.length;
         list.splice(0, list.length, ...recent);
@@ -767,7 +847,7 @@ export function memoryLogStore(maxEvents = LOG_MAX_EVENTS, maxKept = LOG_MAX_KEP
       const clean = cleanPageQuery(q);
       if (clean === null) return EMPTY_PAGE();
       const plan = planQuery(clean.filter);
-      const range = [...unmarked, ...kept].filter((e) => inPlanRange(e, plan, clean)).sort(newestFirst);
+      const range = all().filter((e) => inPlanRange(e, plan, clean)).sort(newestFirst);
       const walk = new PageWalk(clean);
       const b = clean.before;
       for (let i = 0; i < range.length; i++) {
@@ -783,7 +863,7 @@ export function memoryLogStore(maxEvents = LOG_MAX_EVENTS, maxKept = LOG_MAX_KEP
       const args = cleanTraceArgs(tid, tabId);
       if (args === null) return [];
       // The tid index's order: by seq.
-      const indexed = [...unmarked, ...kept].filter((e) => e.tid === args.tid).sort((a, b) => a.seq! - b.seq!);
+      const indexed = all().filter((e) => e.tid === args.tid).sort((a, b) => a.seq! - b.seq!);
       const out = indexed.slice(0, LOG_SCAN_MAX).filter((e) => e.tabId === args.tabId).slice(0, TRACE_MAX);
       return structuredClone(out).sort(oldestFirst);
     },

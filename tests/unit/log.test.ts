@@ -5,6 +5,7 @@ import {
   idbScanStore,
   LOG_FIELD_HEAD_CHARS,
   LOG_FIELD_MAX_BYTES,
+  LOG_TRIM_SLACK,
   MAX_SCAN_SITES,
   MAX_SCANS_PER_SITE,
   memoryLogStore,
@@ -15,7 +16,7 @@ import {
   type LogStore,
   type ScanStore,
 } from '../../src/engine/log';
-import { LOG_MAX_EVENTS, LOG_MAX_KEPT_EVENTS } from '../../src/shared/constants';
+import { LOG_MAX_EVENTS, LOG_MAX_PAGE_WARNINGS } from '../../src/shared/constants';
 
 const DAY = 86_400_000;
 const NOW = 1_800_000_000_000;
@@ -238,29 +239,35 @@ describe('idbLogStore trim slack (M4)', () => {
   });
 });
 
-function approval(t: number): LogEvent {
-  return { ...base(t), type: 'approval', approvalId: `a-${t}`, callId: `c-${t}`, choice: 'deny', keep: true };
+/** A page-caused kept event (a warning a page can cause). */
+function warning(t: number): LogEvent {
+  return { ...base(t), type: 'firewall_inactive', reason: 'hook-error', keep: true };
+}
+
+/** A person's action: an answered approval. */
+function personApproval(t: number): LogEvent {
+  return { ...base(t), type: 'approval', approvalId: `a-${t}`, callId: `c-${t}`, choice: 'deny', person: true };
 }
 
 describe.each([
   ['idbLogStore', (max: number, maxKept: number): LogStore => idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, max, 0, maxKept)],
   ['memoryLogStore', (max: number, maxKept: number): LogStore => memoryLogStore(max, maxKept)],
 ])('%s: kept events (final review 2)', (_name, make) => {
-  it('a page flood trims unmarked events first: an approval survives', async () => {
+  it('a page flood trims unmarked events first: a kept warning survives', async () => {
     const store = make(20, 5);
-    await store.append(approval(NOW - 1000));
+    await store.append(warning(NOW - 1000));
     for (let i = 0; i < 60; i++) await store.append(call(NOW - 900 + i));
     const all = await store.query({});
     expect(all).toHaveLength(20);
-    expect(all.filter((e) => e.type === 'approval').map((e) => e.t)).toEqual([NOW - 1000]);
-    expect(Object.keys(all.find((e) => e.type === 'approval')!).sort()).toEqual(['approvalId', 'callId', 'choice', 'keep', 'origin', 'seq', 't', 'tabId', 'type']);
+    expect(all.filter((e) => e.type === 'firewall_inactive').map((e) => e.t)).toEqual([NOW - 1000]);
+    expect(Object.keys(all.find((e) => e.type === 'firewall_inactive')!).sort()).toEqual(['keep', 'origin', 'reason', 'seq', 't', 'tabId', 'type']);
   });
 
   it('past their own cap, the oldest kept events are dropped', async () => {
     const store = make(20, 5);
-    for (let i = 0; i < 6; i++) await store.append(approval(NOW - 100 + i));
+    for (let i = 0; i < 6; i++) await store.append(warning(NOW - 100 + i));
     await store.append(call(NOW - 50));
-    const kept = (await store.query({ types: ['approval'] })).map((e) => e.t);
+    const kept = (await store.query({ types: ['firewall_inactive'] })).map((e) => e.t);
     expect(kept).toEqual([5, 4, 3, 2, 1].map((i) => NOW - 100 + i));
     expect(await store.query({ types: ['call'] })).toHaveLength(1);
   });
@@ -268,54 +275,144 @@ describe.each([
   it('kept events go only when no unmarked event is left', async () => {
     const store = make(3, 10);
     await store.append(call(NOW - 10));
-    for (let i = 0; i < 4; i++) await store.append(approval(NOW - 5 + i));
+    for (let i = 0; i < 4; i++) await store.append(warning(NOW - 5 + i));
     expect((await store.query({})).map((e) => e.t)).toEqual([NOW - 2, NOW - 3, NOW - 4]);
   });
 
   it('retention applies to kept events too', async () => {
     const store = make(20, 5);
-    await store.append(approval(NOW - 31 * DAY));
+    await store.append(warning(NOW - 31 * DAY));
     await store.append(call(NOW - 31 * DAY));
-    await store.append(approval(NOW - DAY));
+    await store.append(warning(NOW - DAY));
     expect(await store.prune(NOW, 30)).toBe(2);
     expect((await store.query({})).map((e) => e.t)).toEqual([NOW - DAY]);
   });
 });
 
 describe('memoryLogStore at full size (final review 2)', () => {
-  // The default caps are LOG_MAX_EVENTS and LOG_MAX_KEPT_EVENTS, each reached once (one trim each);
+  // The default caps are LOG_MAX_EVENTS and LOG_MAX_PAGE_WARNINGS, each reached once (one trim each);
   // how the two caps interact is shown at small caps, with the same steps as at full size.
-  it('by default, LOG_MAX_EVENTS events in all: one more drops the oldest page event, not the approval', async () => {
+  it('by default, LOG_MAX_EVENTS events in all: one more drops the oldest page event, not the kept warning', async () => {
     const store = memoryLogStore();
-    await store.append(approval(NOW - 100_000));
+    await store.append(warning(NOW - 100_000));
     for (let i = 0; i < LOG_MAX_EVENTS; i++) await store.append(call(NOW - 90_000 + i));
-    expect(await store.query({ types: ['approval'] })).toHaveLength(1);
+    expect(await store.query({ types: ['firewall_inactive'] })).toHaveLength(1);
     const calls = await store.query({ types: ['call'] });
     expect(calls).toHaveLength(LOG_MAX_EVENTS - 1);
     expect(calls.at(-1)?.t).toBe(NOW - 90_000 + 1);
   });
 
-  it('by default, LOG_MAX_KEPT_EVENTS kept events: one more drops the oldest of them', async () => {
+  it('by default, LOG_MAX_PAGE_WARNINGS kept events: one more drops the oldest of them', async () => {
     const store = memoryLogStore();
-    for (let i = 0; i <= LOG_MAX_KEPT_EVENTS; i++) await store.append(approval(NOW - 20_000 + i));
-    const kept = await store.query({ types: ['approval'] });
-    expect(kept).toHaveLength(LOG_MAX_KEPT_EVENTS);
+    for (let i = 0; i <= LOG_MAX_PAGE_WARNINGS; i++) await store.append(warning(NOW - 20_000 + i));
+    const kept = await store.query({ types: ['firewall_inactive'] });
+    expect(kept).toHaveLength(LOG_MAX_PAGE_WARNINGS);
     expect(kept.at(-1)?.t).toBe(NOW - 20_000 + 1);
   });
 
-  it('more page events than the cap and 1 approval: the approval survives; cap + 1 kept events: the oldest is dropped', async () => {
+  it('more page events than the cap and 1 kept warning: it survives; cap + 1 kept events: the oldest is dropped', async () => {
     const maxEvents = 50;
     const maxKept = 10;
     const store = memoryLogStore(maxEvents, maxKept);
-    await store.append(approval(NOW - 100_000));
+    await store.append(warning(NOW - 100_000));
     for (let i = 0; i < 60; i++) await store.append(call(NOW - 90_000 + i));
-    expect(await store.query({ types: ['approval'] })).toHaveLength(1);
+    expect(await store.query({ types: ['firewall_inactive'] })).toHaveLength(1);
     expect(await store.query({})).toHaveLength(maxEvents);
-    for (let i = 0; i < maxKept; i++) await store.append(approval(NOW - 20_000 + i));
-    const kept = await store.query({ types: ['approval'] });
+    for (let i = 0; i < maxKept; i++) await store.append(warning(NOW - 20_000 + i));
+    const kept = await store.query({ types: ['firewall_inactive'] });
     expect(kept).toHaveLength(maxKept);
     expect(kept.at(-1)?.t).toBe(NOW - 20_000);
     expect(await store.query({})).toHaveLength(maxEvents);
+  });
+});
+
+/** `slack`: the idb store's (0 when not given); the memory store has none. */
+type MakeStore = (max?: number, maxKept?: number, slack?: number) => LogStore;
+
+describe.each<[string, MakeStore, number]>([
+  ['idbLogStore', (max, maxKept, slack = 0) => idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, max, slack, maxKept), LOG_TRIM_SLACK],
+  ['memoryLogStore', (max, maxKept) => memoryLogStore(max, maxKept), 0],
+])('%s: person class (Task 6)', (_name, make, defaultSlack) => {
+  it('page warnings cannot push out person decisions', async () => {
+    const store = make(undefined, undefined, LOG_TRIM_SLACK);
+    for (let i = 0; i < 100; i++) await store.append(personApproval(NOW - 100_000 + i));
+    for (let i = 0; i < 20_000; i++) await store.append(warning(NOW - 50_000 + i));
+    expect(await store.query({ types: ['approval'] })).toHaveLength(100);
+    const warnings = await store.query({ types: ['firewall_inactive'] });
+    expect(warnings.length).toBeGreaterThanOrEqual(LOG_MAX_PAGE_WARNINGS);
+    expect(warnings.length).toBeLessThanOrEqual(LOG_MAX_PAGE_WARNINGS + defaultSlack);
+    // the newest warnings are the ones left
+    expect(warnings[0]!.t).toBe(NOW - 50_000 + 19_999);
+  }, 60_000);
+
+  it('the kept cap is LOG_MAX_PAGE_WARNINGS', () => {
+    expect(LOG_MAX_PAGE_WARNINGS).toBe(2000);
+  });
+
+  it('person events still go by age', async () => {
+    const store = make(20, 5);
+    await store.append(personApproval(NOW - 31 * DAY));
+    await store.append(personApproval(NOW - DAY));
+    expect(await store.prune(NOW, 30)).toBe(1);
+    expect((await store.query({})).map((e) => e.t)).toEqual([NOW - DAY]);
+  });
+
+  it('a full store drops unmarked events first, then kept warnings, then the oldest person events', async () => {
+    const store = make(5, 10);
+    for (let i = 0; i < 3; i++) await store.append(personApproval(NOW - 100 + i));
+    for (let i = 0; i < 2; i++) await store.append(warning(NOW - 90 + i));
+    for (let i = 0; i < 10; i++) await store.append(call(NOW - 80 + i));
+    expect((await store.query({})).map((e) => e.type).sort()).toEqual(['approval', 'approval', 'approval', 'firewall_inactive', 'firewall_inactive']);
+    await store.append(warning(NOW - 50));
+    expect((await store.query({})).map((e) => e.t)).toEqual([NOW - 50, NOW - 89, NOW - 98, NOW - 99, NOW - 100]);
+    // Past LOG_MAX_EVENTS with nothing else left: the oldest person events go.
+    for (let i = 0; i < 5; i++) await store.append(personApproval(NOW - 40 + i));
+    const left = await store.query({});
+    expect(left.map((e) => e.t)).toEqual([4, 3, 2, 1, 0].map((i) => NOW - 40 + i));
+  });
+
+  it('kill-switch events are person events', async () => {
+    const store = make(50, 3);
+    await store.append({ ...base(NOW - 1000), type: 'kill-switch', site: 'bank.test', on: true, person: true });
+    for (let i = 0; i < 20; i++) await store.append(warning(NOW - 900 + i));
+    const [ks] = await store.query({ types: ['kill-switch'] });
+    expect(ks).toMatchObject({ type: 'kill-switch', site: 'bank.test', on: true, person: true });
+    expect(Object.keys(ks!).sort()).toEqual(['on', 'origin', 'person', 'seq', 'site', 't', 'tabId', 'type']);
+    expect(await store.query({ types: ['firewall_inactive'] })).toHaveLength(3);
+  });
+
+  it('an event marked both person and keep is in the person class only', async () => {
+    const store = make(50, 2);
+    await store.append({ ...personApproval(NOW - 1000), keep: true });
+    for (let i = 0; i < 10; i++) await store.append(warning(NOW - 900 + i));
+    expect(await store.query({ types: ['approval'] })).toHaveLength(1);
+    expect(await store.query({ types: ['firewall_inactive'] })).toHaveLength(2);
+  });
+
+  it('trace and page return unmarked, kept and person rows of a call, in order', async () => {
+    const store = make();
+    const tid = 'tid-1';
+    const rows: LogEvent[] = [
+      { ...call(NOW - 10), tid },
+      { ...base(NOW - 9), type: 'verdict', callId: 'c-1', outcome: 'ask', findings: [], decidedBy: 'preset', tid },
+      { ...base(NOW - 9), type: 'approval-requested', approvalId: 'a-1', callId: 'c-1', tool: 'transfer_funds', keep: true, tid },
+      { ...base(NOW - 5), type: 'approval', approvalId: 'a-1', callId: 'c-1', choice: 'allow-once', person: true, tid },
+      { ...base(NOW - 5), type: 'verdict', callId: 'c-1', outcome: 'allow', findings: [], decidedBy: 'person', person: true, tid },
+      { ...base(NOW - 4), type: 'result', callId: 'c-1', ok: true, output: 'done', tid },
+    ];
+    // noise: another call's rows in each class
+    await store.append({ ...personApproval(NOW - 7), tid: 'tid-2' });
+    await store.append({ ...warning(NOW - 7), tid: 'tid-2' });
+    for (const r of rows) await store.append(r);
+    const traced = await store.trace(tid, 1);
+    expect(traced.map((e) => (e.type === 'verdict' ? `verdict:${e.decidedBy}` : e.type))).toEqual(['call', 'verdict:preset', 'approval-requested', 'approval', 'verdict:person', 'result']);
+    expect(traced.every((e) => !('kt' in e) && !('pt' in e))).toBe(true);
+    const page = await store.page({ tabId: 1, pageSize: 50 });
+    const ofCall = page.events.filter((e) => e.tid === tid);
+    expect(ofCall.map((e) => e.seq)).toEqual(traced.map((e) => e.seq).reverse());
+    expect(page.events).toHaveLength(8);
+    expect(page.events.every((e) => !('kt' in e) && !('pt' in e))).toBe(true);
+    expect((await store.page({ types: ['approval'], pageSize: 50 })).events.map((e) => e.tid)).toEqual([tid, 'tid-2']);
   });
 });
 
@@ -336,7 +433,7 @@ describe('idbLogStore upgrade (final review 2)', () => {
       req.onerror = () => reject(req.error);
     });
     const store = idbLogStore(name, 2, 0, 5);
-    await store.append(approval(NOW - 4));
+    await store.append(warning(NOW - 4));
     await store.append(call(NOW - 3));
     await store.append(call(NOW - 2));
     expect((await store.query({})).map((e) => e.t)).toEqual([NOW - 2, NOW - 4]);
@@ -398,6 +495,71 @@ describe.each([1, 2] as const)('idbLogStore upgrade from v%i to v3', (version) =
     const scans = idbScanStore<{ n: number }>(name);
     await scans.put('bank.test', NOW, { n: 1 });
     expect(await scans.list('bank.test')).toEqual([{ t: NOW, report: { n: 1 } }]);
+  });
+});
+
+describe('idbLogStore upgrade from v2: the person class (Task 6)', () => {
+  it('upgrade from v2 moves kept approvals to the person class', async () => {
+    const name = `webmcp-firewall-log-test-${++dbCounter}`;
+    const kept = (t: number, body: Record<string, unknown>): Record<string, unknown> & { t: number } => ({ ...base(t, 4), ...body, keep: true, kt: t });
+    const person = [
+      kept(NOW - 100, { type: 'approval', approvalId: 'a-1', callId: 'c-1', choice: 'deny' }),
+      kept(NOW - 99, { type: 'approval', approvalId: 'a-2', callId: 'c-2', choice: 'allow-once' }),
+      kept(NOW - 98, { type: 'approval', approvalId: 'a-3', callId: 'c-3', choice: 'allow-site' }),
+      kept(NOW - 97, { type: 'verdict', callId: 'c-1', outcome: 'block', findings: [], decidedBy: 'person', reason: 'r' }),
+      kept(NOW - 96, { type: 'kill-switch', site: 'bank.test', on: true }),
+    ];
+    const pageCaused = [
+      kept(NOW - 95, { type: 'firewall_inactive', reason: 'hook-error' }),
+      kept(NOW - 94, { type: 'firewall_inactive', reason: 'timeout' }),
+      kept(NOW - 93, { type: 'firewall_inactive', reason: 'engine-error', detail: 'x' }),
+      kept(NOW - 92, { type: 'approval-requested', approvalId: 'a-4', callId: 'c-4', tool: 'transfer_funds' }),
+      kept(NOW - 91, { type: 'approval', approvalId: 'a-4', callId: 'c-4', choice: 'timeout' }),
+      kept(NOW - 90, { type: 'verdict', callId: 'c-4', outcome: 'block', findings: [], decidedBy: 'timeout', reason: 'r' }),
+    ];
+    // Unexpected shapes are skipped (left kept), never a reason to abort the upgrade.
+    const odd = [{ kt: NOW - 89 }, { t: NOW - 88, kt: NOW - 88, type: 'approval', choice: 42 }, { t: NOW - 87, kt: NOW - 87, type: ['verdict'], decidedBy: 'person' }, { t: 'x', kt: NOW - 86, type: 'kill-switch' }];
+    (await rawOldDatabase(name, 2, [...person, ...pageCaused, ...odd, m1Call(NOW - 85, 'http://bank.test', 'c-9')])).close();
+    const store = idbLogStore(name);
+    for (let i = 0; i < 3000; i++) await store.append(warning(NOW + i));
+    const all = await store.query({ until: NOW - 80 });
+    const byT = (t: number) => all.find((e) => e.t === t);
+    for (const p of person) {
+      const e = byT(p.t)!;
+      expect(e).toMatchObject({ type: p.type, person: true });
+      expect('keep' in e || 'kt' in e || 'pt' in e).toBe(false);
+    }
+    // The page-caused kept rows were older than 3,000 new warnings: trimmed in their class.
+    for (const p of pageCaused) expect(byT(p.t)).toBeUndefined();
+    expect(all.filter((e) => e.type === 'call')).toHaveLength(1);
+    expect((await store.query({ types: ['firewall_inactive'] })).length).toBeLessThanOrEqual(LOG_MAX_PAGE_WARNINGS + LOG_TRIM_SLACK);
+  }, 60_000);
+
+  it('the moved rows are in the person index, the others stay in the kept index', async () => {
+    const name = `webmcp-firewall-log-test-${++dbCounter}`;
+    const kept = (t: number, body: object) => ({ ...base(t, 4), ...body, keep: true, kt: t });
+    const rows = [
+      kept(NOW - 3, { type: 'approval', approvalId: 'a-1', callId: 'c-1', choice: 'deny' }),
+      kept(NOW - 2, { type: 'approval', approvalId: 'a-2', callId: 'c-2', choice: 'cancelled' }),
+      kept(NOW - 1, { type: 'log-throttled', category: 'page' }),
+    ];
+    (await rawOldDatabase(name, 2, rows)).close();
+    await idbLogStore(name).query({});
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(name);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const keys = (index: string) =>
+      new Promise<IDBValidKey[]>((resolve, reject) => {
+        const req = db.transaction('events').objectStore('events').index(index).getAllKeys();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    const [pt, kt] = [await keys('pt'), await keys('kt')];
+    db.close();
+    expect(pt).toHaveLength(1);
+    expect(kt).toHaveLength(2);
   });
 });
 

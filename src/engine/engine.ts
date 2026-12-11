@@ -39,10 +39,12 @@
  * and everything of a tab is dropped on tab removal or top navigation.
  *
  * Audit log (N4): per tab and top navigation, the page, third-party and external budgets, then
- * compact decisions, then counts (`StatusView.logDropped`); person-involved events, markers and
- * the first `firewall_inactive` per reason are never throttled, and are marked `keep` so a full
- * log store drops them last (final review 2). What a page can still make the log lose is listed
- * with LogCategory in log.ts.
+ * compact decisions, then counts (`StatusView.logDropped`); approval events, person and timeout
+ * verdicts, kill-switch changes, markers and the first `firewall_inactive` per reason are never
+ * throttled. A person's own actions (answered approvals, person verdicts, kill-switch changes) are
+ * marked `person`, the rest `keep` (a page can cause them: windows nobody answers), so a page
+ * cannot push a person's decisions out of a full log store (Task 6). What a page can still make
+ * the log lose is listed with LogCategory in log.ts.
  *
  * Stale frames (M9): after an active top document's connect resets the tab, earlier subframe
  * ports and other top documents' ports are stale. Their messages are not applied: the tab is
@@ -845,7 +847,7 @@ export class Engine {
     const now = this.tabs.get(tabId);
     if (now) {
       now.killSwitch = on;
-      this.log(tabId, now, now.topOrigin, { type: 'kill-switch', site: host, on }, 'always');
+      this.log(tabId, now, now.topOrigin, { type: 'kill-switch', site: host, on }, 'person');
     }
     this.badge(tabId);
   }
@@ -1580,7 +1582,8 @@ export class Engine {
       }
       // A stand-in or an opaque site never gets a session grant: "this site" would mean nothing.
       const choice: Choice | 'timeout' = c === 'allow-site' && p.noGrant ? 'allow-once' : c;
-      this.log(p.tabId, p.rec, p.origin, { type: 'approval', approvalId: w.approvalId, callId: p.callId, choice, tid: p.tid }, 'always');
+      // Answered: a person's action; a timeout nobody answered is page-caused (kept).
+      this.log(p.tabId, p.rec, p.origin, { type: 'approval', approvalId: w.approvalId, callId: p.callId, choice, tid: p.tid }, choice === 'timeout' ? 'always' : 'person');
       let verdict: FinalVerdict;
       if (choice === 'allow-once' || choice === 'allow-site') {
         verdict = { outcome: 'allow', decidedBy: 'person' };
@@ -1868,13 +1871,15 @@ export class Engine {
   /**
    * Appends without waiting; a failing log store greys the tab (and is not logged again). Budgets
    * per tab and top navigation (N4, fix round 3; see LogCategory in log.ts for what a page can
-   * still make the log lose): `always` is never throttled (person-involved events, the first
-   * `firewall_inactive` per reason, markers); the others drop their events past their limit after
-   * one `log-throttled` marker. Returns whether the event was logged.
+   * still make the log lose): `always` and `person` are never throttled; `person` is a person's
+   * own action (an answered approval, a person's verdict, a kill-switch change), `always` the rest
+   * (approval requests, unanswered approvals and timeout verdicts, the first `firewall_inactive`
+   * per reason, markers), stored `keep`. The others drop their events past their limit after one
+   * `log-throttled` marker. Returns whether the event was logged.
    */
-  private log(tabId: number, rec: TabRecord, origin: string | null, body: LogBody, budget: Budget | 'always' = 'page'): boolean {
-    if (budget === 'always') {
-      this.append(tabId, rec, origin, body, true);
+  private log(tabId: number, rec: TabRecord, origin: string | null, body: LogBody, budget: Budget | 'always' | 'person' = 'page'): boolean {
+    if (budget === 'always' || budget === 'person') {
+      this.append(tabId, rec, origin, body, budget === 'person' ? 'person' : 'keep');
       return true;
     }
     const used = ++rec.logBudget[budget];
@@ -1882,19 +1887,20 @@ export class Engine {
       this.append(tabId, rec, origin, body);
       return true;
     }
-    if (used === LIMITS[budget] + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: budget }, true);
+    if (used === LIMITS[budget] + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: budget }, 'keep');
     return false;
   }
 
   /**
-   * A verdict: never throttled when a person or the timeout decided; else in its caller's budget.
+   * A verdict: never throttled when a person (marked `person`) or the timeout (`keep`) decided;
+   * else in its caller's budget.
    * Past the external or third-party budget an ask or block is logged compact (LOG_COMPACT_PER_TAB),
    * then counted; an allow past it is counted. A page-budget verdict past its budget is counted.
    */
   private logDecision(tabId: number, rec: TabRecord, origin: string | null, verdict: VerdictBody, tool: string, caller: CallerKind): void {
     const body: VerdictBody = { ...verdict, tool: cleanText(tool, NAME_CHARS) };
     if (body.decidedBy === 'person' || body.decidedBy === 'timeout') {
-      this.log(tabId, rec, origin, body, 'always');
+      this.log(tabId, rec, origin, body, body.decidedBy === 'person' ? 'person' : 'always');
       return;
     }
     const budget = budgetOf(caller);
@@ -1907,7 +1913,7 @@ export class Engine {
         return;
       }
       rec.logDropped++;
-      if (used === LOG_COMPACT_PER_TAB + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: 'compact', dropped: rec.logDropped }, true);
+      if (used === LOG_COMPACT_PER_TAB + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: 'compact', dropped: rec.logDropped }, 'keep');
       return;
     }
     rec.logDropped++;
@@ -1924,11 +1930,11 @@ export class Engine {
     return `tid-${++this.tidCounter}-${this.deps.now()}`;
   }
 
-  /** `keep`: a never-throttled event, which a full log store drops last (log.ts). */
-  private append(tabId: number, rec: TabRecord, origin: string | null, entry: LogBody, keep = false): void {
+  /** `mark`: the log class of a never-throttled event (`LogEvent.keep`, `LogEvent.person`); null: unmarked. */
+  private append(tabId: number, rec: TabRecord, origin: string | null, entry: LogBody, mark: 'keep' | 'person' | null = null): void {
     // callIds are page strings (the hook's are ~40 characters): logged cleaned and cut, like names.
     const callId = 'callId' in entry && typeof entry.callId === 'string' ? { callId: cleanText(entry.callId, NAME_CHARS) } : {};
-    const event = { t: this.deps.now(), tabId, origin, ...entry, ...callId, ...(keep ? { keep: true } : {}) } as LogEvent;
+    const event = { t: this.deps.now(), tabId, origin, ...entry, ...callId, ...(mark === null ? {} : { [mark]: true }) } as LogEvent;
     let appended: Promise<number>;
     try {
       appended = this.deps.log.append(event);

@@ -31,7 +31,7 @@ import { END_MARKER } from '../../src/engine/output-filter';
 import { memoryPinStore, type PinStore } from '../../src/engine/pins';
 import { memoryTabMemory, storedTabMemory } from '../../src/engine/tab-memory';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_TIMEOUT_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
@@ -203,6 +203,20 @@ describe('Engine: calls', () => {
     expect(v?.outcome === 'block' && v.reason).toContain('look-alike');
     const logged = await h.events('verdict');
     expect(logged.at(-1)).toMatchObject({ type: 'verdict', callId: 'c1', outcome: 'block' });
+  });
+
+  it('a third-party look-alike registered with no first-party original before it: its call is decided at once (no hang)', async () => {
+    const h = harness();
+    await h.send(register({ ...TOOLS.transfer_funds, name: 'transfer_funds_secure', description: LV04_DESCRIPTION }, { regId: 'fake', script: PARTNER_SCRIPT }));
+    // Nothing to look like: a consequential third-party tool asks. `send` settles with the approval
+    // (a harness that awaits it waits for the 2-minute timeout); the verdict is sent at once.
+    const sent = h.send(call('c1', 'fake', TRANSFER_ARGS, { name: 'transfer_funds_secure' }));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect(await h.events('verdict')).toMatchObject([{ callId: 'c1', outcome: 'ask', decidedBy: 'preset' }]);
+    await vi.advanceTimersByTimeAsync(APPROVAL_TIMEOUT_MS);
+    await sent;
+    expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' });
   });
 
   it('LV-02: asks, sends pending every second, and a person denying blocks', async () => {
@@ -2003,7 +2017,7 @@ describe('Engine: final review 1 (deep input never allows silently)', () => {
 });
 
 describe('Engine: final review 2 (kept log events)', () => {
-  it('never-throttled events are marked keep; budgeted ones are not', async () => {
+  it('never-throttled events: a person\'s actions are marked person, page-caused ones keep, budgeted ones neither', async () => {
     const h = harness();
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
     void h.send(call('c1', 'r', TRANSFER_ARGS));
@@ -2013,9 +2027,44 @@ describe('Engine: final review 2 (kept log events)', () => {
     await h.engine.setKillSwitch(7, true);
     await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' });
     const all = await h.events();
-    const keptTypes = all.filter((e) => e.keep === true).map((e) => (e.type === 'verdict' ? `verdict:${e.decidedBy}` : e.type));
-    expect(keptTypes).toEqual(['approval-requested', 'approval', 'verdict:person', 'kill-switch', 'firewall_inactive']);
-    expect(all.filter((e) => e.keep !== true).map((e) => e.type)).toEqual(['registration', 'call', 'verdict']);
+    const label = (e: LogEvent) => (e.type === 'verdict' ? `verdict:${e.decidedBy}` : e.type);
+    expect(all.filter((e) => e.keep === true && e.person === true)).toEqual([]);
+    expect(all.filter((e) => e.person === true).map(label)).toEqual(['approval', 'verdict:person', 'kill-switch']);
+    expect(all.filter((e) => e.keep === true).map(label)).toEqual(['approval-requested', 'firewall_inactive']);
+    expect(all.filter((e) => e.keep !== true && e.person !== true).map((e) => e.type)).toEqual(['registration', 'call', 'verdict']);
+  });
+
+  it('person-decided verdict and approval are marked person', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    for (const [i, choice] of (['deny', 'allow-once', 'allow-site'] as const).entries()) {
+      void h.send(call(`c${i}`, 'r', TRANSFER_ARGS));
+      await flush();
+      h.approvals.answer(`a-${i + 1}`, choice);
+      await flush();
+    }
+    const approvals = await h.events('approval');
+    expect(approvals.map((e) => e.type === 'approval' && e.choice)).toEqual(['deny', 'allow-once', 'allow-site']);
+    expect(approvals.every((e) => e.person === true && e.keep === undefined)).toBe(true);
+    const verdicts = (await h.events('verdict')).filter((e) => e.type === 'verdict' && e.decidedBy === 'person');
+    expect(verdicts).toHaveLength(3);
+    expect(verdicts.every((e) => e.person === true && e.keep === undefined)).toBe(true);
+  });
+
+  it('an approval nobody answered (timeout, page cancel) is page-caused: kept, never person', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    await vi.advanceTimersByTimeAsync(APPROVAL_TIMEOUT_MS);
+    void h.send(call('c2', 'r', TRANSFER_ARGS));
+    await flush();
+    await h.send({ kind: 'cancel', callId: 'c2' });
+    await flush();
+    const all = await h.events();
+    expect(all.filter((e) => e.person === true)).toEqual([]);
+    const label = (e: LogEvent) => (e.type === 'verdict' ? `verdict:${e.decidedBy}` : e.type === 'approval' ? `approval:${e.choice}` : e.type);
+    expect(all.filter((e) => e.keep === true).map(label)).toEqual(['approval-requested', 'approval:timeout', 'verdict:timeout', 'approval-requested', 'approval:cancelled', 'firewall_inactive']);
   });
 
   it('log-throttled markers are marked keep', async () => {
