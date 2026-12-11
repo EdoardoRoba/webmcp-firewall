@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import Ajv2020 from 'ajv/dist/2020';
 import { canonicalJson } from '../../src/shared/canonical';
-import { firstMatchingRule, globMatch, RULESET_LIMITS, siteKey, validateRuleSet, type Rule } from '../../src/engine/rules';
+import { firstMatchingRule, globMatch, isSiteKey, legacySiteKey, plainSiteKey, RULESET_LIMITS, siteKey, validateRuleSet, type Rule } from '../../src/engine/rules';
 
 const valid = {
   format: 'webmcp-firewall.rules',
@@ -138,6 +138,31 @@ test('siteKey', () => {
   expect(siteKey('http://localhost:5180')).toBe('localhost:5180');
   expect(siteKey('https://a.test')).toBe('a.test');
   expect(siteKey('https://a.test:443')).toBe('a.test');
+});
+
+test('siteKey drops one trailing dot of the host: example.test. is the site example.test', () => {
+  expect(siteKey('http://example.test.')).toBe('example.test');
+  expect(siteKey('http://example.test.:8080')).toBe('example.test:8080');
+  expect(siteKey('https://example.test.:443')).toBe('example.test');
+  expect(siteKey('http://127.0.0.1.')).toBe('127.0.0.1');
+  expect(siteKey('http://[::1]:5180')).toBe('[::1]:5180');
+});
+
+test('isSiteKey: only what siteKey makes from an http(s) origin', () => {
+  for (const ok of ['a.test', 'localhost:5180', 'a.test:80', 'a.test:443', '127.0.0.1', '[::1]:5180']) expect(isSiteKey(ok), ok).toBe(true);
+  for (const bad of ['', 'a.test.', 'A.test', 'a.test/', 'a.test:0080', 'opaque:doc-1', 'http://a.test', 'u@a.test', 'a b']) expect(isSiteKey(bad), bad).toBe(false);
+});
+
+test('legacySiteKey: the dotted form a key had before', () => {
+  expect(legacySiteKey('a.test')).toBe('a.test.');
+  expect(legacySiteKey('a.test:8080')).toBe('a.test.:8080');
+  expect(legacySiteKey('a.test.')).toBeNull();
+  expect(legacySiteKey('[::1]:5180')).toBeNull();
+  expect(legacySiteKey('opaque:doc-1')).toBeNull();
+  expect(plainSiteKey('a.test.:8080')).toBe('a.test:8080');
+  expect(plainSiteKey('a.test.')).toBe('a.test');
+  expect(plainSiteKey('a.test')).toBeNull();
+  expect(plainSiteKey('a.test..')).toBeNull();
 });
 
 describe('firstMatchingRule', () => {

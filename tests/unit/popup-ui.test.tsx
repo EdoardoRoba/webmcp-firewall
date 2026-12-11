@@ -4,19 +4,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { StatusView } from '../../src/engine/engine';
 import { findTabId, Popup } from '../../src/ui/popup/Popup';
 import type { FirewallApi } from '../../src/ui/shared/api';
+import { fakeApi as baseFakeApi, statusView } from '../helpers/fake-api';
 
-function view(over: Partial<StatusView> = {}): StatusView {
-  return { status: 'active', tools: 3, allowed: 2, asked: 1, blocked: 4, cancelled: 0, unwrapped: [], killSwitch: false, logDropped: 0, failOpen: null, ...over };
-}
+const view = statusView;
 
 function fakeApi(...given: [StatusView | undefined | Error] | []) {
   const v = given.length > 0 ? given[0] : view();
-  return {
+  return baseFakeApi({
     status: vi.fn(() => (v instanceof Error ? Promise.reject(v) : Promise.resolve(v as StatusView))),
-    approvalGet: vi.fn(),
-    approvalAnswer: vi.fn(),
     killSwitch: vi.fn(() => Promise.resolve()),
-  } satisfies FirewallApi;
+  }) satisfies FirewallApi;
 }
 
 let root: HTMLElement;

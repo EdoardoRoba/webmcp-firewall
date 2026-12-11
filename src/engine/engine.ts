@@ -148,6 +148,8 @@ export interface StatusView {
   killSwitch: boolean;
   /** Decisions on this tab not logged in any form (past every log budget). */
   logDropped: number;
+  /** The decoy tool called on this tab, if one was (Task 15 fills it; null until then). Text from the page. */
+  decoyHit: string | null;
 }
 
 /** Sends to the hook; returns false once its port is gone (heartbeats then stop). */
@@ -236,7 +238,7 @@ export const DENIED_REASON = 'denied by the person using this browser';
 export const APPROVAL_FAILED_REASON = 'the firewall could not ask for approval';
 export const OPAQUE_PREFIX = 'opaque:';
 /** engine-error details that grey the tab without failing open: calls are still blocked, or the grey heals itself. */
-const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, STALE_FRAME_DETAIL]);
+export const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, STALE_FRAME_DETAIL]);
 
 const ARGS_UNREADABLE: Finding = { kind: 'incomplete-input', reason: 'the arguments could not be read, so they were not checked' };
 const FORM_TRUNCATED: Finding = { kind: 'incomplete-input', reason: 'the form was too large to read whole, so part of it was not checked' };
@@ -556,6 +558,15 @@ function urlHostOf(url: string | undefined): string | null {
 /** The host the tab's kill switch applies to: the top origin's, else (opaque top) its URL host, else `fallback`'s. */
 function killSwitchHost(rec: TabRecord | undefined, fallback: string | null = null): string | null {
   return hostOf(rec?.topOrigin ?? null) ?? rec?.topHost ?? hostOf(fallback);
+}
+
+/** Hosts compared as the kill switch compares them: lower-cased, one trailing dot ignored. */
+export function sameHost(a: string, b: string): boolean {
+  const plain = (h: string): string => {
+    const l = h.toLowerCase();
+    return l.length > 1 && l.endsWith('.') ? l.slice(0, -1) : l;
+  };
+  return plain(a) === plain(b);
 }
 
 function hostOf(origin: string | null): string | null {
@@ -920,6 +931,7 @@ export class Engine {
       unwrapped: rec ? [...rec.unwrapped] : [],
       killSwitch: rec?.killSwitch ?? false,
       logDropped: rec?.logDropped ?? 0,
+      decoyHit: null,
       failOpen: rec?.state.failOpen ? { ...rec.state.failOpen } : null,
     };
     if (status === 'inactive' && rec?.state.inactive) {
@@ -929,15 +941,20 @@ export class Engine {
     return view;
   }
 
-  /** Turns the kill switch for the tab's top host on or off (`origin` when the tab sent nothing yet). Never rejects. */
-  async setKillSwitch(tabId: number, on: boolean, origin?: string): Promise<void> {
+  /**
+   * Turns the kill switch for the tab's top host on or off (`origin` when the tab sent nothing yet).
+   * Turning off a host in `locked` (policy keeps its switch on; compared as `sameHost`) is refused.
+   * Resolves whether the switch was set. Never rejects.
+   */
+  async setKillSwitch(tabId: number, on: boolean, origin?: string, locked: readonly string[] = []): Promise<boolean> {
     const rec = this.tabs.get(tabId);
     const host = killSwitchHost(rec, origin ?? null);
-    if (host === null) return;
+    if (host === null) return false;
+    if (!on && locked.some((l) => sameHost(l, host))) return false;
     try {
       await this.deps.killSwitch.set(host, on);
     } catch {
-      return;
+      return false;
     }
     const now = this.tabs.get(tabId);
     if (now) {
@@ -945,6 +962,7 @@ export class Engine {
       this.log(tabId, now, now.topOrigin, { type: 'kill-switch', site: host, on }, 'person');
     }
     this.badge(tabId);
+    return true;
   }
 
   /**
@@ -1439,7 +1457,10 @@ export class Engine {
 
     const { findings, errors } = runCallChecks({ reg, args: m.args, caller, tab: rec.state, pin, currentHash, site, liar });
     if (m.argsUnserializable === true) findings.push(ARGS_UNREADABLE);
-    const siteAction = isOpaque(reg.documentOrigin) ? null : siteActionFor(settings.settings, site);
+    // A stand-in is not the site's tool: like a session grant, the person's allow for the site does
+    // not answer for it (their ask or block for the site still applies: it never loosens a call).
+    const action = isOpaque(reg.documentOrigin) ? null : siteActionFor(settings.settings, site);
+    const siteAction = standIn && action === 'allow' ? null : action;
     const decision = this.decideOn(findings, errors, preset, reg, site, m.args, caller, managed, settings.settings.userRules.rules, siteAction, granted, grantKey, from, rec);
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
     const callerOrigin = caller === 'page-third-party' ? scriptOrigin(m.callerScript) : null;

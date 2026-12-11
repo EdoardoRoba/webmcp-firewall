@@ -124,6 +124,12 @@ describe('loadSettings: milestone 2 fields', () => {
   it.each([
     ['duplicate site', { siteActions: [{ site: 'a.test', action: 'block' }, { site: 'a.test', action: 'allow' }] }],
     ['empty site', { siteActions: [{ site: '', action: 'block' }] }],
+    ['a site with a trailing dot (siteKey drops it: it would never match)', { siteActions: [{ site: 'a.test.', action: 'block' }] }],
+    ['an upper-case site', { siteActions: [{ site: 'A.test', action: 'block' }] }],
+    ['a site with a scheme', { siteActions: [{ site: 'https://a.test', action: 'block' }] }],
+    ['a site with a path', { siteActions: [{ site: 'a.test/x', action: 'block' }] }],
+    ['a site with a padded port', { siteActions: [{ site: 'a.test:0080', action: 'block' }] }],
+    ['an opaque site', { siteActions: [{ site: 'opaque:doc-1', action: 'allow' }] }],
     ['unknown key in a site action', { siteActions: [{ site: 'a.test', action: 'block', x: 1 }] }],
     ['too many site actions', { siteActions: Array.from({ length: MAX_SITE_ACTIONS + 1 }, (_, i) => ({ site: `s${i}.test`, action: 'ask' })) }],
     ['decoys not a boolean', { decoys: 'yes' }],
@@ -149,6 +155,15 @@ describe('loadSettings: milestone 2 fields', () => {
 });
 
 describe('validateSettingsPatch', () => {
+  it('accepts site actions in siteKey form only', () => {
+    for (const site of ['a.test', 'localhost:5180', '127.0.0.1:8080', '[::1]:5180', 'xn--bcher-kva.test']) {
+      expect(validateSettingsPatch({ siteActions: [{ site, action: 'block' }] }).ok, site).toBe(true);
+    }
+    for (const site of ['a.test.', 'a.test.:8080', 'A.TEST', 'bücher.test', 'a.test:443x', 'user@a.test', 'a.test?x', 'a.test#x', ' a.test']) {
+      expect(validateSettingsPatch({ siteActions: [{ site, action: 'block' }] }).ok, site).toBe(false);
+    }
+  });
+
   it('accepts a partial patch', () => {
     expect(validateSettingsPatch({ preset: 'relaxed' })).toEqual({ ok: true, value: { preset: 'relaxed' } });
     expect(validateSettingsPatch({ siteActions: [{ site: 'a.test', action: 'allow' }], decoys: true, logRetentionDays: 365, advanced: true }).ok).toBe(true);
@@ -216,10 +231,11 @@ describe('settingsWriter', () => {
     expect((await w.write(0, { decoys: true })).ok).toBe(true);
   });
 
-  it('a policy that cannot be read refuses the write', async () => {
+  it('a policy that cannot be read refuses the write and the reset, reported as policy', async () => {
     const s = fakeStorageArea();
     const w = settingsWriter(s.area, { getManaged: async () => null, getLocks: async () => Promise.reject(new Error('policy gone')) });
-    expect(await w.write(0, { decoys: true })).toMatchObject({ ok: false, error: 'storage' });
+    expect(await w.write(0, { decoys: true })).toMatchObject({ ok: false, error: 'policy' });
+    expect(await w.reset()).toMatchObject({ ok: false, error: 'policy' });
     expect(s.data.has(STORAGE_KEYS.settings)).toBe(false);
   });
 
@@ -258,12 +274,52 @@ describe('settingsWriter', () => {
     expect(s.data.has(STORAGE_KEYS.settings)).toBe(false);
   });
 
-  it('a write on top of an invalid stored value answers invalid (only reset repairs)', async () => {
+  it('a patch that replaces the invalid field repairs the stored value without a reset', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', decoys: true, rev: 5 });
+    const r = await settingsWriter(s.area, noManagedPolicy).write(5, { preset: 'balanced' });
+    expect(r).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, decoys: true, rev: 6 } });
+    expect(await loadSettings(s.area)).toEqual(r);
+  });
+
+  it('a patch that leaves the invalid field answers invalid and stores nothing', async () => {
     const s = fakeStorageArea();
     s.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', rev: 5 });
-    const r = await settingsWriter(s.area, noManagedPolicy).write(5, { preset: 'balanced' });
+    const r = await settingsWriter(s.area, noManagedPolicy).write(5, { decoys: true });
     expect(r).toMatchObject({ ok: false, error: 'invalid' });
+    if (!r.ok) expect(r.errors?.[0]).toContain('preset');
     expect(s.data.get(STORAGE_KEYS.settings)).toEqual({ preset: 'paranoid', rev: 5 });
+  });
+
+  it('a patch replacing bad user rules repairs them, merged onto the stored object (not the defaults)', async () => {
+    const s = fakeStorageArea();
+    const bad = { format: 'webmcp-firewall.rules', version: 2, rules: [] };
+    s.data.set(STORAGE_KEYS.settings, { preset: 'strict', userRules: bad, logRetentionDays: 9, rev: 3 });
+    const r = await settingsWriter(s.area, noManagedPolicy).write(3, { userRules: RULES as Settings['userRules'] });
+    expect(r).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'strict', userRules: RULES, logRetentionDays: 9, rev: 4 } });
+  });
+
+  it('a stale baseRev over an invalid stored value is a conflict with no current settings', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', rev: 5 });
+    expect(await settingsWriter(s.area, noManagedPolicy).write(4, { preset: 'balanced' })).toEqual({ ok: false, error: 'conflict' });
+  });
+
+  it.each([
+    ['not an object', 'garbage'],
+    ['an unreadable rev', { preset: 'balanced', rev: -1 }],
+  ])('a write over a stored value that is %s answers invalid (only reset repairs)', async (_name, stored) => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, stored);
+    expect(await settingsWriter(s.area, noManagedPolicy).write(0, { preset: 'balanced' })).toMatchObject({ ok: false, error: 'invalid' });
+    expect(s.data.get(STORAGE_KEYS.settings)).toEqual(stored);
+  });
+
+  it('a write at the largest safe rev answers invalid, never storing an unsafe rev', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, { rev: Number.MAX_SAFE_INTEGER });
+    expect(await settingsWriter(s.area, noManagedPolicy).write(Number.MAX_SAFE_INTEGER, { decoys: true })).toMatchObject({ ok: false, error: 'invalid' });
+    expect(s.data.get(STORAGE_KEYS.settings)).toEqual({ rev: Number.MAX_SAFE_INTEGER });
   });
 
   it('never writes what loadSettings would reject (duplicate site keys)', async () => {
@@ -309,6 +365,65 @@ describe('settingsWriter', () => {
     s.failWith = new Error('quota');
     expect(await settingsWriter(s.area, noManagedPolicy).reset()).toMatchObject({ ok: false, error: 'storage' });
   });
+
+  it('a reset whose read fails answers storage and writes nothing (the rev is not known)', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, { preset: 'strict', rev: 7 });
+    const set = s.area.set.bind(s.area);
+    let sets = 0;
+    (s.area as { get: unknown }).get = async () => Promise.reject(new Error('read failed'));
+    (s.area as { set: unknown }).set = async (x: Record<string, unknown>) => {
+      sets++;
+      return set(x);
+    };
+    expect(await settingsWriter(s.area, noManagedPolicy).reset()).toMatchObject({ ok: false, error: 'storage' });
+    expect(sets).toBe(0);
+    expect(s.data.get(STORAGE_KEYS.settings)).toEqual({ preset: 'strict', rev: 7 });
+  });
+
+  it('a reset at the largest safe rev starts again at rev 1', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, { preset: 'strict', rev: Number.MAX_SAFE_INTEGER });
+    expect(await settingsWriter(s.area, noManagedPolicy).reset()).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, rev: 1 } });
+  });
+
+  it('reset stores only what the loader accepts (the same parser as writes)', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', extra: 'x', rev: 2 });
+    const r = await settingsWriter(s.area, noManagedPolicy).reset();
+    expect(r).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, rev: 3 } });
+    expect(s.data.get(STORAGE_KEYS.settings)).toEqual({ ...DEFAULT_SETTINGS, rev: 3 });
+    expect(await loadSettings(s.area)).toEqual(r);
+  });
+});
+
+describe('settingsWriter.read', () => {
+  it('valid settings', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, { preset: 'strict', rev: 2 });
+    expect(await settingsWriter(s.area, noManagedPolicy).read()).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'strict', rev: 2 } });
+  });
+
+  it('invalid settings come back with the raw value and its rev', async () => {
+    const s = fakeStorageArea();
+    const raw = { preset: 'paranoid', userRules: RULES, rev: 4 };
+    s.data.set(STORAGE_KEYS.settings, raw);
+    const r = await settingsWriter(s.area, noManagedPolicy).read();
+    expect(r).toMatchObject({ ok: false, error: 'invalid', raw, rev: 4 });
+    if (!r.ok) expect(r.errors[0]).toContain('preset');
+  });
+
+  it('a value that is not an object has no rev', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, [1, 2]);
+    expect(await settingsWriter(s.area, noManagedPolicy).read()).toMatchObject({ ok: false, error: 'invalid', raw: [1, 2], rev: null });
+  });
+
+  it('a read failure is storage, never a rejection', async () => {
+    const s = fakeStorageArea();
+    s.failWith = new Error('gone');
+    expect(await settingsWriter(s.area, noManagedPolicy).read()).toMatchObject({ ok: false, error: 'storage' });
+  });
 });
 
 describe('noManagedPolicy', () => {
@@ -346,6 +461,38 @@ describe('storedKeySet', () => {
     await set.add('c');
     expect(await set.has('c')).toBe(false);
     expect(await set.has('a')).toBe(true);
+  });
+
+  it('list gives the keys in the order added, at most limit; remove removes one', async () => {
+    const s = fakeStorageArea();
+    const set = storedKeySet(s.area, STORAGE_KEYS.grants);
+    for (const k of ['a.test|x', 'b.test|y', 'c.test|z']) await set.add(k);
+    expect(await set.list()).toEqual(['a.test|x', 'b.test|y', 'c.test|z']);
+    expect(await set.list(2)).toEqual(['a.test|x', 'b.test|y']);
+    await Promise.all([set.remove('b.test|y'), set.remove('missing|k'), set.add('d.test|w')]);
+    expect(await set.list()).toEqual(['a.test|x', 'c.test|z', 'd.test|w']);
+    expect(await set.has('b.test|y')).toBe(false);
+  });
+
+  it('a key stored for a dotted host counts for the plain site: has, list (plain form) and remove', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.lying, { 'a.test.|x': true, 'b.test.:8080|y': true, 'c.test|z': true, 'c.test.|z': true });
+    const set = storedKeySet(s.area, STORAGE_KEYS.lying);
+    expect(await set.has('a.test|x')).toBe(true);
+    expect(await set.has('b.test:8080|y')).toBe(true);
+    expect(await set.has('b.test|y')).toBe(false);
+    expect(await set.list()).toEqual(['a.test|x', 'b.test:8080|y', 'c.test|z']);
+    await set.remove('c.test|z');
+    expect(await set.has('c.test|z')).toBe(false);
+    expect(Object.keys(s.data.get(STORAGE_KEYS.lying) as object)).toEqual(['a.test.|x', 'b.test.:8080|y']);
+  });
+
+  it('list and remove reject on a storage failure', async () => {
+    const s = fakeStorageArea();
+    s.failWith = new Error('gone');
+    const set = storedKeySet(s.area, STORAGE_KEYS.grants);
+    await expect(set.list()).rejects.toThrow('gone');
+    await expect(set.remove('a')).rejects.toThrow('gone');
   });
 
   it('a storage failure rejects', async () => {

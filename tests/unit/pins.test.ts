@@ -124,6 +124,45 @@ describe.each([
     expect(await store.get('t.test', 'a')).toEqual(p1);
   });
 
+  it('list: every pin sorted by site then tool, or one site, at most limit; no hash or definition', async () => {
+    const store = make();
+    const p = await pinned();
+    await store.put('b.test', 'z', { ...p, pinnedAt: 3 });
+    await store.put('a.test', 'y', { ...p, pinnedAt: 2 });
+    await store.put('a.test', 'x', { ...p, pinnedAt: 1 });
+    expect(await store.list()).toEqual([
+      { site: 'a.test', tool: 'x', ownerOrigin: OWNER, pinnedAt: 1 },
+      { site: 'a.test', tool: 'y', ownerOrigin: OWNER, pinnedAt: 2 },
+      { site: 'b.test', tool: 'z', ownerOrigin: OWNER, pinnedAt: 3 },
+    ]);
+    expect((await store.list('a.test')).map((v) => v.tool)).toEqual(['x', 'y']);
+    expect((await store.list(undefined, 2)).map((v) => v.tool)).toEqual(['x', 'y']);
+    expect(await store.list('c.test')).toEqual([]);
+  });
+
+  it('a tool name holding | stays whole in list and remove', async () => {
+    const store = make();
+    await store.put('a.test', 'x|y', await pinned());
+    expect((await store.list('a.test')).map((v) => v.tool)).toEqual(['x|y']);
+    expect(await store.remove('a.test', 'x|y')).toBe(1);
+    expect(await store.get('a.test', 'x|y')).toBeNull();
+  });
+
+  it('remove: one tool, or a whole site; the next put pins again', async () => {
+    const store = make();
+    const p = await pinned();
+    await Promise.all([store.put('a.test', 'x', p), store.put('a.test', 'y', p), store.put('b.test', 'x', p)]);
+    expect(await store.remove('a.test', 'x')).toBe(1);
+    expect(await store.get('a.test', 'x')).toBeNull();
+    expect(await store.get('a.test', 'y')).toEqual(p);
+    expect(await store.remove('a.test')).toBe(1);
+    expect(await store.list('a.test')).toEqual([]);
+    expect(await store.get('b.test', 'x')).toEqual(p);
+    expect(await store.remove('a.test')).toBe(0);
+    await store.put('a.test', 'x', p);
+    expect(await store.get('a.test', 'x')).toEqual(p);
+  });
+
   it('returned pins are copies', async () => {
     const store = make();
     const p = await pinned();
@@ -141,6 +180,40 @@ describe('storagePinStore', () => {
     await storagePinStore(fake.area).put('localhost:5180', 'transfer_funds', p);
     expect([...fake.data.keys()]).toEqual([STORAGE_KEYS.pins]);
     expect(fake.data.get(STORAGE_KEYS.pins)).toEqual({ 'localhost:5180|transfer_funds': p });
+  });
+
+  it('a pin stored for a dotted host (before siteKey dropped the dot) counts for the plain site', async () => {
+    const fake = fakeStorageArea();
+    const p = await pinned();
+    const q = { ...p, pinnedAt: 5 };
+    fake.data.set(STORAGE_KEYS.pins, { 'a.test.|x': p, 'a.test.:8080|x': p, 'b.test.|x': p, 'b.test|x': q });
+    const store = storagePinStore(fake.area);
+    expect(await store.get('a.test', 'x')).toEqual(p);
+    expect(await store.get('a.test:8080', 'x')).toEqual(p);
+    // The plain key wins over its legacy twin.
+    expect(await store.get('b.test', 'x')).toEqual(q);
+    expect(await store.list()).toEqual([
+      { site: 'a.test', tool: 'x', ownerOrigin: OWNER, pinnedAt: p.pinnedAt },
+      { site: 'a.test:8080', tool: 'x', ownerOrigin: OWNER, pinnedAt: p.pinnedAt },
+      { site: 'b.test', tool: 'x', ownerOrigin: OWNER, pinnedAt: 5 },
+    ]);
+    expect(await store.remove('b.test', 'x')).toBe(1);
+    expect(await store.remove('a.test')).toBe(1);
+    expect(Object.keys(fake.data.get(STORAGE_KEYS.pins) as object)).toEqual(['a.test.:8080|x']);
+  });
+
+  it('list skips malformed entries; list and remove reject on a corrupted map or a storage failure', async () => {
+    const fake = fakeStorageArea();
+    fake.data.set(STORAGE_KEYS.pins, { 'a.test|x': { nope: 1 } });
+    const store = storagePinStore(fake.area);
+    expect(await store.list()).toEqual([]);
+    fake.data.set(STORAGE_KEYS.pins, 'garbage');
+    await expect(store.list()).rejects.toThrow(PIN_STORE_CORRUPTED);
+    await expect(store.remove('a.test')).rejects.toThrow(PIN_STORE_CORRUPTED);
+    fake.data.delete(STORAGE_KEYS.pins);
+    fake.failWith = new Error('quota');
+    await expect(store.list()).rejects.toThrow('quota');
+    await expect(store.remove('a.test')).rejects.toThrow('quota');
   });
 
   it('a storage failure rejects (never throws synchronously) and a later call works again', async () => {

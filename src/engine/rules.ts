@@ -140,13 +140,61 @@ export function globMatch(glob: string, value: string): boolean {
   return new RegExp(`^${body}$`, 'is').test(value);
 }
 
-/** Host plus ':port' when the port is not the scheme's default, e.g. 'localhost:5180'. Unparseable input is returned as is. */
+/**
+ * Host plus ':port' when the port is not the scheme's default, e.g. 'localhost:5180'. One trailing
+ * dot of the host is dropped: `example.test.` (the same name, fully qualified) is the site
+ * `example.test` for rules, site actions, grants, liars and pins. Unparseable input is returned as is.
+ */
 export function siteKey(origin: string): string {
   try {
-    return new URL(origin).host;
+    const u = new URL(origin);
+    const h = u.hostname;
+    const host = h.length > 1 && h.endsWith('.') ? h.slice(0, -1) : h;
+    return u.port === '' ? host : `${host}:${u.port}`;
   } catch {
     return origin;
   }
+}
+
+/**
+ * Whether `site` is a site key exactly as `siteKey` makes it from an http(s) origin: lower-case
+ * host (no trailing dot), optional non-default port, nothing else. Anything `siteKey` would
+ * rewrite, and any `opaque:` site, is not.
+ */
+export function isSiteKey(site: string): boolean {
+  if (site.length === 0) return false;
+  for (const scheme of ['http:', 'https:']) {
+    let u: URL;
+    try {
+      u = new URL(`${scheme}//${site}/`);
+    } catch {
+      continue;
+    }
+    if (u.username === '' && u.password === '' && u.pathname === '/' && u.search === '' && u.hash === '' && siteKey(u.origin) === site) return true;
+  }
+  return false;
+}
+
+const SITE_PARTS = /^([^[\]:|/]+)(:\d+)?$/;
+
+/**
+ * The key a site was stored under before `siteKey` dropped trailing dots (`example.test.:8080` for
+ * `example.test:8080`), or null when no other form existed (an IP literal, an opaque site, a key
+ * not in `siteKey` form). Stores look it up after the plain key, so what was stored for the dotted
+ * name still counts for the site.
+ */
+export function legacySiteKey(site: string): string | null {
+  const m = SITE_PARTS.exec(site);
+  if (m === null || m[1]!.endsWith('.')) return null;
+  return `${m[1]}.${m[2] ?? ''}`;
+}
+
+/** The inverse of `legacySiteKey`: the plain site of a key stored in the dotted form, or null when `stored` is not one. */
+export function plainSiteKey(stored: string): string | null {
+  const m = /^(.+)\.(:\d+)?$/.exec(stored);
+  if (m === null) return null;
+  const plain = `${m[1]}${m[2] ?? ''}`;
+  return legacySiteKey(plain) === stored ? plain : null;
 }
 
 /**

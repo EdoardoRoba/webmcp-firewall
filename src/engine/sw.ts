@@ -1,6 +1,6 @@
 /**
- * Engine service worker: wires the Engine to chrome.* (ports from the relay, messages from the
- * popup and approval pages, tabs, storage, badge, approval windows, kill switch).
+ * Engine service worker: wires the Engine to chrome.* (ports from the relay, the page API for the
+ * popup, approval and dashboard pages, tabs, storage, badge, approval windows, kill switch).
  *
  * Listeners are registered synchronously at the top level (MV3: a woken worker must find them).
  * No callback here throws, and nothing is written to the console: the log holds users' tool
@@ -11,13 +11,14 @@
  */
 import { LOG_RETENTION_DAYS_DEFAULT, PORT_NAME, STORAGE_KEYS } from '../shared/constants';
 import { isHookMessage, type EngineMessage } from '../shared/protocol';
-import { ApprovalManager, type Choice } from './approvals';
+import { ApprovalManager } from './approvals';
 import type { Badge } from './badge';
 import { Engine, RECONNECT, senderFrom } from './engine';
 import { dnrKillSwitch } from './killswitch';
 import { idbLogStore, type LogEvent } from './log';
+import { pageMessageListener } from './page-api';
 import { storagePinStore } from './pins';
-import { loadSettings, noManagedPolicy, storedKeySet, type LoadedSettings } from './settings';
+import { loadSettings, noManagedPolicy, settingsWriter, storedKeySet, type LoadedSettings, type Settings } from './settings';
 import { storedTabMemory } from './tab-memory';
 
 const ignore = (): void => undefined;
@@ -25,6 +26,8 @@ const ignore = (): void => undefined;
 // ---- settings, cached until they change ---------------------------------------------------------
 
 let settingsCache: Promise<LoadedSettings> | null = null;
+/** The log retention the log was last pruned with. */
+let retentionDays = LOG_RETENTION_DAYS_DEFAULT;
 /** Cached on success or on invalid settings; a storage read error is retried on the next call. */
 function settings(): Promise<LoadedSettings> {
   if (settingsCache !== null) return settingsCache;
@@ -34,6 +37,14 @@ function settings(): Promise<LoadedSettings> {
     if (!r.ok && r.transient === true && settingsCache === loading) settingsCache = null;
   }, ignore);
   return loading;
+}
+/** A page wrote settings: the next call decides with them (set before the page is answered). */
+function settingsWritten(s: Settings): void {
+  settingsCache = Promise.resolve({ ok: true, settings: structuredClone(s) });
+  if (s.logRetentionDays !== retentionDays) {
+    retentionDays = s.logRetentionDays;
+    log.prune(Date.now(), retentionDays).catch(ignore);
+  }
 }
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === 'local' && Object.hasOwn(changes, STORAGE_KEYS.settings)) settingsCache = null;
@@ -110,23 +121,33 @@ const approvals = new ApprovalManager({
 // ---- engine -------------------------------------------------------------------------------------
 
 const log = idbLogStore();
+const policy = noManagedPolicy;
+const pins = storagePinStore(chrome.storage.local);
+const grants = storedKeySet(chrome.storage.session, STORAGE_KEYS.grants);
+const killSwitch = dnrKillSwitch(chrome.declarativeNetRequest, chrome.storage.local);
 const engine = new Engine({
   settings,
-  policy: noManagedPolicy,
-  pins: storagePinStore(chrome.storage.local),
+  policy,
+  pins,
   log,
   approvals,
-  grants: storedKeySet(chrome.storage.session, STORAGE_KEYS.grants),
+  grants,
   liars: storedKeySet(chrome.storage.session, STORAGE_KEYS.lying),
   tabMemory: storedTabMemory(chrome.storage.session),
-  killSwitch: dnrKillSwitch(chrome.declarativeNetRequest, chrome.storage.local),
+  killSwitch,
   setBadge,
   now: () => Date.now(),
   ids: () => crypto.randomUUID(),
 });
 engineRef = engine;
 
-log.prune(Date.now(), LOG_RETENTION_DAYS_DEFAULT).catch(ignore);
+// Pruned with the stored retention (the default when the settings cannot be read).
+settings()
+  .then((r) => {
+    if (r.ok) retentionDays = r.settings.logRetentionDays;
+    return log.prune(Date.now(), retentionDays);
+  })
+  .catch(ignore);
 
 /** Test hooks (Task 15's e2e fixtures read them with `worker.evaluate`); absent from the production bundle. */
 const testHooks: { stallMs: number } | null = __TEST_HOOKS__ ? { stallMs: 0 } : null;
@@ -192,16 +213,7 @@ chrome.runtime.onConnect.addListener((port) => {
   }
 });
 
-// ---- popup and approval pages -------------------------------------------------------------------
-
-const CHOICES: readonly unknown[] = ['deny', 'allow-once', 'allow-site'] satisfies Choice[];
-
-/** Only this extension's own pages (popup, approval window) may ask; never a content script or page. */
-function fromExtensionPage(sender: chrome.runtime.MessageSender): boolean {
-  return sender.id === chrome.runtime.id && typeof sender.url === 'string' && sender.url.startsWith(chrome.runtime.getURL(''));
-}
-
-const isTabId = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0;
+// ---- extension pages (popup, approval window, dashboard) ---------------------------------------
 
 async function tabOrigin(tabId: number): Promise<string | undefined> {
   try {
@@ -212,39 +224,26 @@ async function tabOrigin(tabId: number): Promise<string | undefined> {
   }
 }
 
-chrome.runtime.onMessage.addListener((request: unknown, sender, sendResponse) => {
-  try {
-    if (!fromExtensionPage(sender) || typeof request !== 'object' || request === null) return false;
-    const r = request as Record<string, unknown>;
-    switch (r.kind) {
-      case 'status':
-        if (!isTabId(r.tabId)) return false;
-        engine.status(r.tabId).then(sendResponse, () => sendResponse(null));
-        return true;
-      case 'approval-get':
-        sendResponse(typeof r.id === 'string' ? approvals.get(r.id) : null);
-        return false;
-      case 'approval-answer':
-        sendResponse(typeof r.id === 'string' && CHOICES.includes(r.choice) ? approvals.answer(r.id, r.choice as Choice) : false);
-        return false;
-      case 'kill-switch': {
-        if (!isTabId(r.tabId) || typeof r.on !== 'boolean') return false;
-        const { tabId, on } = r;
-        tabOrigin(tabId)
-          .then((origin) => engine.setKillSwitch(tabId, on, origin))
-          .then(
-            () => sendResponse(undefined),
-            () => sendResponse(undefined),
-          );
-        return true;
-      }
-      default:
-        return false;
-    }
-  } catch {
-    return false;
-  }
-});
+// Every request goes through one door: only this extension's own pages, only valid requests.
+chrome.runtime.onMessage.addListener(
+  pageMessageListener(
+    {
+      engine,
+      approvals,
+      settings,
+      writer: settingsWriter(chrome.storage.local, policy),
+      policy,
+      pins,
+      killSwitch,
+      grants,
+      log,
+      tabOrigin,
+      onSettingsWritten: settingsWritten,
+      now: () => Date.now(),
+    },
+    { id: chrome.runtime.id, baseUrl: chrome.runtime.getURL('') },
+  ),
+);
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   try {

@@ -1,0 +1,359 @@
+/**
+ * The worker's side of the page API (src/shared/page-api.ts): who may ask (`fromExtensionPage`),
+ * the message listener, and one handler per request kind.
+ *
+ * Every handler is bounded (each list has a cap, the fail-open scan a read budget) and never
+ * rejects: a store that fails, or a handler that throws, answers its kind's failed form. Nothing
+ * here is on the call path: a failure answers the page and changes no decision. Writes that a
+ * lock covers are refused (`locked`), and a policy that cannot be read refuses them too.
+ */
+import { isPageRequest, MAX_GRANTS_LISTED, MAX_PINS_LISTED, MAX_SITES_LISTED, FAIL_OPEN_FLAG_COUNT, FAIL_OPEN_SCAN_MAX, RAW_SETTINGS_MAX_BYTES } from '../shared/page-api';
+import type { FailOpenSite, PageKind, PageRequest, PageResponses, SettingsGetAnswer, SiteSummary } from '../shared/page-api';
+import type { Locks } from '../shared/locks';
+import type { InactiveReason } from '../shared/types';
+import type { ApprovalManager } from './approvals';
+import { NOT_FAIL_OPEN_DETAILS, sameHost, type Engine } from './engine';
+import type { KillSwitch } from './killswitch';
+import { LOG_PAGE_MAX, type LogCursor, type LogEvent, type LogStore } from './log';
+import type { PinStore, PinView } from './pins';
+import type { KeySet, LoadedSettings, PolicySource, Settings, SettingsWriter } from './settings';
+
+export interface PageApiDeps {
+  engine: Pick<Engine, 'status' | 'setKillSwitch'>;
+  approvals: Pick<ApprovalManager, 'get' | 'answer'>;
+  /** The worker's cached settings (what calls are decided with). */
+  settings(): Promise<LoadedSettings>;
+  writer: SettingsWriter;
+  policy: PolicySource;
+  pins: PinStore;
+  killSwitch: KillSwitch;
+  grants: KeySet;
+  log: LogStore;
+  tabOrigin(tabId: number): Promise<string | undefined>;
+  /** Called with the stored settings after every successful write or reset, before the answer is sent. */
+  onSettingsWritten(s: Settings): void;
+  now(): number;
+}
+
+/** This extension, as `fromExtensionPage` checks a sender against it. */
+export interface ExtensionSelf {
+  id: string;
+  /** `chrome.runtime.getURL('')`: `chrome-extension://<id>/`. */
+  baseUrl: string;
+}
+
+/**
+ * Only this extension's own pages (popup, approval window, dashboard) may ask: the sender is this
+ * extension, its document is a page of this extension, and it is not a content script or a frame
+ * in a web page (a tab or frame whose URL is not one of this extension's pages is refused). A
+ * renderer can forge a message, not its sender.
+ */
+export function fromExtensionPage(sender: chrome.runtime.MessageSender | undefined, self: ExtensionSelf): boolean {
+  try {
+    if (sender === undefined || sender === null || sender.id !== self.id) return false;
+    const own = (u: unknown): boolean => typeof u === 'string' && u.startsWith(self.baseUrl);
+    if (!own(sender.url)) return false;
+    if (sender.origin !== undefined && `${sender.origin}/` !== self.baseUrl) return false;
+    if (typeof sender.frameId === 'number' && sender.frameId !== 0) return false;
+    const tab = sender.tab;
+    if (tab !== undefined) {
+      if (tab.url !== undefined && !own(tab.url)) return false;
+      if (tab.pendingUrl !== undefined && !own(tab.pendingUrl)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The `chrome.runtime.onMessage` listener. A request from anything but this extension's pages, or
+ * one that fails `isPageRequest`, gets no answer and has no effect (the same for both). Never throws.
+ */
+export function pageMessageListener(deps: PageApiDeps, self: ExtensionSelf) {
+  return (request: unknown, sender: chrome.runtime.MessageSender, sendResponse: (r?: unknown) => void): boolean => {
+    try {
+      if (!fromExtensionPage(sender, self) || !isPageRequest(request)) return false;
+      handlePageRequest(request, deps).then(
+        (r) => sendResponse(r),
+        () => sendResponse(undefined),
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  };
+}
+
+// ---- answers ------------------------------------------------------------------------------------
+
+const STORAGE = { ok: false, error: 'storage' } as const;
+
+/** What each kind answers when its handler fails. */
+const FAILED: { [K in PageKind]: () => PageResponses[K] } = {
+  status: () => null,
+  'approval-get': () => null,
+  'approval-answer': () => false,
+  'kill-switch': () => undefined,
+  'kill-switch-host': () => ({ ok: false, error: 'storage' }),
+  'settings-get': () => ({ ...STORAGE }),
+  'settings-write': () => ({ ...STORAGE }),
+  'settings-reset': () => ({ ...STORAGE }),
+  'sites-list': () => ({ ...STORAGE }),
+  'pins-list': () => ({ ...STORAGE }),
+  'pins-reset': () => ({ ok: false, removed: 0 }),
+  'grants-list': () => ({ ...STORAGE }),
+  'grants-revoke': () => ({ ok: false }),
+  'log-page': () => null,
+  'log-trace': () => ({ ...STORAGE }),
+  'fail-open-history': () => ({ ...STORAGE }),
+};
+
+type Handlers = { [K in PageKind]: (req: Extract<PageRequest, { kind: K }>, deps: PageApiDeps) => Promise<PageResponses[K]> };
+
+/** A host as the kill switch takes it: what `new URL` gives as a hostname, at most 253 characters, no port. */
+function isHost(h: string): boolean {
+  if (h.length === 0 || h.length > 253) return false;
+  try {
+    const u = new URL(`http://${h}/`);
+    return u.hostname === h && u.port === '' && u.username === '' && u.password === '';
+  } catch {
+    return false;
+  }
+}
+
+/** The locks, or null when the policy cannot be read. */
+async function locksOf(deps: PageApiDeps): Promise<Locks | null> {
+  try {
+    return await deps.policy.getLocks();
+  } catch {
+    return null;
+  }
+}
+
+const isLocked = (locks: Locks, host: string): boolean => locks.killSwitchHosts.some((l) => sameHost(l, host));
+
+/** The JSON text's UTF-8 size, without encoding a text that is short enough. */
+function jsonBytes(text: string): number {
+  return text.length * 3 <= RAW_SETTINGS_MAX_BYTES ? text.length : new TextEncoder().encode(text).length;
+}
+
+/** The stored value as plain JSON data (a fresh copy), or why it is left out. */
+function rawData(raw: unknown): { raw: unknown } | { rawOmitted: 'too-large' | 'not-json' } {
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(raw);
+  } catch {
+    return { rawOmitted: 'not-json' };
+  }
+  if (text === undefined) return { rawOmitted: 'not-json' };
+  if (jsonBytes(text) > RAW_SETTINGS_MAX_BYTES) return { rawOmitted: 'too-large' };
+  return { raw: JSON.parse(text) as unknown };
+}
+
+/** The host part of a site key (its port dropped). */
+function hostOfSite(site: string): string {
+  const m = /^(.*?)(:\d+)?$/.exec(site);
+  return m?.[1] ?? site;
+}
+
+/** Pins read to count them per site for `sites-list` (one storage entry, already read whole). */
+const SITES_PIN_SCAN = 50_000;
+
+const HANDLERS: Handlers = {
+  status: async (r, d) => d.engine.status(r.tabId),
+  'approval-get': async (r, d) => d.approvals.get(r.id),
+  'approval-answer': async (r, d) => d.approvals.answer(r.id, r.choice),
+  'kill-switch': async (r, d) => {
+    let locked: readonly string[] = [];
+    if (!r.on) {
+      // Turning off needs the locks; a policy that cannot be read refuses it.
+      const locks = await locksOf(d);
+      if (locks === null) return;
+      locked = locks.killSwitchHosts;
+    }
+    const origin = await d.tabOrigin(r.tabId);
+    await d.engine.setKillSwitch(r.tabId, r.on, origin, locked);
+  },
+  'kill-switch-host': async (r, d) => {
+    const host = r.host.toLowerCase();
+    if (!isHost(host)) return { ok: false, error: 'invalid' };
+    if (!r.on) {
+      const locks = await locksOf(d);
+      if (locks === null) return { ok: false, error: 'policy' };
+      if (isLocked(locks, host)) return { ok: false, error: 'locked' };
+    }
+    try {
+      await d.killSwitch.set(host, r.on);
+    } catch {
+      return { ok: false, error: 'storage' };
+    }
+    // A person's change, never throttled (spec §7: every kill-switch change is logged).
+    try {
+      await d.log.append({ t: d.now(), tabId: null, origin: null, type: 'kill-switch', site: host, on: r.on, person: true });
+    } catch {
+      // the switch is set; a log that cannot store it does not undo that
+    }
+    return { ok: true };
+  },
+  'settings-get': async (_r, d): Promise<SettingsGetAnswer> => {
+    const read = await d.writer.read();
+    if (!read.ok && read.error === 'storage') return { ok: false, error: 'storage' };
+    let locks: Locks;
+    let managed: Awaited<ReturnType<PolicySource['getManaged']>>;
+    try {
+      [locks, managed] = await Promise.all([d.policy.getLocks(), d.policy.getManaged()]);
+    } catch {
+      return { ok: false, error: 'policy' };
+    }
+    const managedRules = managed?.rules ?? [];
+    if (read.ok) return { ok: true, settings: read.settings, locks, managedRules };
+    if (read.error !== 'invalid') return { ok: false, error: 'storage' };
+    return { ok: false, error: 'invalid', errors: read.errors, rev: read.rev, ...rawData(read.raw), locks, managedRules };
+  },
+  'settings-write': async (r, d) => {
+    const result = await d.writer.write(r.baseRev, r.patch);
+    if (result.ok) written(d, result.settings);
+    return result;
+  },
+  'settings-reset': async (_r, d) => {
+    const result = await d.writer.reset();
+    if (result.ok) written(d, result.settings);
+    return result;
+  },
+  'sites-list': async (_r, d) => {
+    const locks = await locksOf(d);
+    if (locks === null) return { ok: false, error: 'policy' };
+    let pins: PinView[];
+    let hosts: string[];
+    try {
+      [pins, hosts] = await Promise.all([d.pins.list(undefined, SITES_PIN_SCAN), d.killSwitch.list()]);
+    } catch {
+      return { ok: false, error: 'storage' };
+    }
+    // Settings that cannot be read list no site actions (the dashboard says so from settings-get).
+    let actions: Settings['siteActions'] = [];
+    try {
+      const s = await d.settings();
+      if (s.ok) actions = s.settings.siteActions;
+    } catch {
+      // no site actions
+    }
+    const sites = new Map<string, SiteSummary>();
+    const entry = (site: string): SiteSummary => {
+      let e = sites.get(site);
+      if (e === undefined) {
+        const host = hostOfSite(site);
+        e = { site, host, killSwitch: false, killSwitchLocked: isLocked(locks, host), action: null, pins: 0, lastSeen: null };
+        sites.set(site, e);
+      }
+      return e;
+    };
+    for (const p of pins) {
+      const e = entry(p.site);
+      e.pins++;
+      e.lastSeen = Math.max(e.lastSeen ?? -Infinity, p.pinnedAt);
+    }
+    for (const a of actions) entry(a.site).action = a.action;
+    const on = new Set(hosts);
+    for (const e of sites.values()) e.killSwitch = on.has(e.host);
+    const covered = new Set([...sites.values()].map((e) => e.host));
+    for (const h of hosts) if (!covered.has(h)) entry(h).killSwitch = true;
+    const all = [...sites.values()].sort((a, b) => (a.site < b.site ? -1 : a.site > b.site ? 1 : 0));
+    const truncated = all.length > MAX_SITES_LISTED || pins.length >= SITES_PIN_SCAN;
+    return { ok: true, items: all.slice(0, MAX_SITES_LISTED), ...(truncated ? { truncated: true as const } : {}) };
+  },
+  'pins-list': async (r, d) => {
+    const items = await d.pins.list(r.site, MAX_PINS_LISTED + 1);
+    return { ok: true, items: items.slice(0, MAX_PINS_LISTED), ...(items.length > MAX_PINS_LISTED ? { truncated: true as const } : {}) };
+  },
+  'pins-reset': async (r, d) => ({ ok: true, removed: await d.pins.remove(r.site, r.tool) }),
+  'grants-list': async (_r, d) => {
+    const items = await d.grants.list(MAX_GRANTS_LISTED + 1);
+    return { ok: true, items: items.slice(0, MAX_GRANTS_LISTED), ...(items.length > MAX_GRANTS_LISTED ? { truncated: true as const } : {}) };
+  },
+  'grants-revoke': async (r, d) => {
+    await d.grants.remove(r.key);
+    return { ok: true };
+  },
+  'log-page': async (r, d) => d.log.page(r.query),
+  'log-trace': async (r, d) => ({ ok: true, items: await d.log.trace(r.tid, r.tabId) }),
+  'fail-open-history': async (r, d) => {
+    const events: LogEvent[] = [];
+    let before: LogCursor | null = null;
+    let scanned = 0;
+    let more = false;
+    // Bounded: at most FAIL_OPEN_SCAN_MAX records read in all, in pages of LOG_PAGE_MAX.
+    for (let pages = 0; pages < Math.ceil(FAIL_OPEN_SCAN_MAX / LOG_PAGE_MAX) * 2; pages++) {
+      const page = await d.log.page({ types: ['firewall_inactive'], since: r.since, pageSize: LOG_PAGE_MAX, ...(before === null ? {} : { before }) });
+      events.push(...page.events);
+      scanned += page.scanned;
+      before = page.next;
+      more = before !== null;
+      if (!more || events.length >= FAIL_OPEN_SCAN_MAX || scanned >= FAIL_OPEN_SCAN_MAX) break;
+    }
+    const items = failOpenSummary(events.slice(0, FAIL_OPEN_SCAN_MAX), d.now());
+    return { ok: true, items, ...(more ? { truncated: true as const } : {}) };
+  },
+};
+
+function written(d: PageApiDeps, s: Settings): void {
+  try {
+    d.onSettingsWritten(s);
+  } catch {
+    // the write is stored; the cache reloads from storage on its change event
+  }
+}
+
+/** Answers one request with its kind's response shape, or its failed form. Never rejects. */
+export async function handlePageRequest(req: PageRequest, deps: PageApiDeps): Promise<unknown> {
+  let kind: PageKind;
+  try {
+    if (!isPageRequest(req)) return undefined;
+    kind = req.kind;
+  } catch {
+    return undefined;
+  }
+  try {
+    const handler = HANDLERS[kind] as (r: PageRequest, d: PageApiDeps) => Promise<unknown>;
+    return await handler(req, deps);
+  } catch {
+    try {
+      return FAILED[kind]();
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+// ---- fail-open history --------------------------------------------------------------------------
+
+const DAY_MS = 86_400_000;
+
+/**
+ * `firewall_inactive` rows grouped by origin, most recent first, at most MAX_SITES_LISTED. Only real
+ * fail-opens count: an `engine-error` whose detail is in NOT_FAIL_OPEN_DETAILS (approval caps and
+ * rate, stale frame: calls were still blocked, or the grey heals) is left out, the rule
+ * `StatusView.failOpen` follows. Rows with no origin are left out. Flagged: FAIL_OPEN_FLAG_COUNT or
+ * more in the 24 hours up to `now`. Pure.
+ */
+export function failOpenSummary(events: LogEvent[], now: number): FailOpenSite[] {
+  const by = new Map<string, { count: number; last: number; recent: number; reasons: Set<InactiveReason> }>();
+  for (const e of events) {
+    if (e.type !== 'firewall_inactive' || typeof e.origin !== 'string' || typeof e.t !== 'number') continue;
+    if (e.reason === 'engine-error' && e.detail !== undefined && NOT_FAIL_OPEN_DETAILS.has(e.detail)) continue;
+    let s = by.get(e.origin);
+    if (s === undefined) {
+      s = { count: 0, last: -Infinity, recent: 0, reasons: new Set() };
+      by.set(e.origin, s);
+    }
+    s.count++;
+    s.last = Math.max(s.last, e.t);
+    if (e.t > now - DAY_MS && e.t <= now) s.recent++;
+    s.reasons.add(e.reason);
+  }
+  return [...by]
+    .map(([origin, s]) => ({ origin, count: s.count, last: s.last, reasons: [...s.reasons].sort(), flagged: s.recent >= FAIL_OPEN_FLAG_COUNT }))
+    .sort((a, b) => b.last - a.last || (a.origin < b.origin ? -1 : a.origin > b.origin ? 1 : 0))
+    .slice(0, MAX_SITES_LISTED);
+}

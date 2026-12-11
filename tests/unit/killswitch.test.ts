@@ -69,6 +69,20 @@ describe('dnrKillSwitch', () => {
     expect(await ks.isOn('example.test')).toBe(false);
   });
 
+  it('list gives the hosts whose switch is on, sorted', async () => {
+    const d = fakeDnr();
+    const s = fakeStorageArea();
+    const ks = dnrKillSwitch(d.dnr, s.area);
+    expect(await ks.list()).toEqual([]);
+    await ks.set('b.test', true);
+    await ks.set('A.test', true);
+    await ks.set('c.test', true);
+    await ks.set('c.test', false);
+    expect(await ks.list()).toEqual(['a.test', 'b.test']);
+    s.failWith = new Error('gone');
+    await expect(ks.list()).rejects.toThrow('gone');
+  });
+
   it('host names are compared without case', async () => {
     const d = fakeDnr();
     const s = fakeStorageArea();

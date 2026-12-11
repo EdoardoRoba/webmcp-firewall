@@ -10,7 +10,7 @@ import { LOG_RETENTION_DAYS_DEFAULT, STORAGE_KEYS } from '../shared/constants';
 import { ALL_UNLOCKED, lockedFields, lockedPatchFields, type Locks } from '../shared/locks';
 import type { PresetName } from '../shared/types';
 import { PRESETS } from './presets';
-import { validateRuleSet, type Rule, type RuleSet } from './rules';
+import { isSiteKey, legacySiteKey, plainSiteKey, validateRuleSet, type Rule, type RuleSet } from './rules';
 
 export type SiteAction = 'allow' | 'ask' | 'block';
 export interface SiteSetting {
@@ -71,6 +71,8 @@ function checkSiteActions(v: unknown): string | null {
     const extra = Object.keys(e).find((k) => !SITE_SETTING_KEYS.includes(k));
     if (extra !== undefined) return `${at}: unknown key "${extra.slice(0, 64)}"`;
     if (typeof e.site !== 'string' || e.site.length === 0 || e.site.length > MAX_SITE_CHARS) return `${at}.site: must be a site of 1 to ${MAX_SITE_CHARS} characters`;
+    // Only the form the engine looks up (`siteKey`): any other spelling would be stored and never match.
+    if (!isSiteKey(e.site)) return `${at}.site: must be a site key such as example.test or localhost:5180`;
     if (!SITE_ACTIONS.includes(e.action)) return `${at}.action: must be one of allow, ask, block`;
     if (seen.has(e.site)) return `${at}.site: listed twice`;
     seen.add(e.site);
@@ -149,86 +151,148 @@ export function validateSettingsPatch(x: unknown): { ok: true; value: SettingsPa
   return errors.length === 0 ? { ok: true, value: x as SettingsPatch } : { ok: false, errors };
 }
 
+/**
+ * `policy`: the locks could not be read (`getLocks` failed), so nothing lockable is written.
+ * `storage`: a storage read or write failed.
+ */
 export type WriteResult =
   | { ok: true; settings: Settings }
-  | { ok: false; error: 'conflict' | 'locked' | 'invalid' | 'storage'; errors?: string[]; current?: Settings };
+  | { ok: false; error: 'conflict' | 'locked' | 'invalid' | 'storage' | 'policy'; errors?: string[]; current?: Settings };
+
+/**
+ * The stored settings as a page sees them. `invalid`: the stored value fails validation (the engine
+ * fails open on it); `raw` is the stored value itself, for a person to save before a reset (data
+ * only: never interpreted), and `rev` its revision when that is readable (a write must name it).
+ */
+export type SettingsRead =
+  | { ok: true; settings: Settings }
+  | { ok: false; error: 'invalid'; errors: string[]; raw: unknown; rev: number | null }
+  | { ok: false; error: 'storage'; errors: string[] };
 
 export interface SettingsWriter {
   /**
-   * Applies `patch` on top of the stored settings if they are still at `baseRev`; the stored `rev`
-   * goes up by one. Refused: `locked` (errors: the locked fields), `invalid` (the patch, the merged
-   * result, or the stored value fails validation: only `reset` repairs a stored value), `conflict`
-   * (`current`: the stored settings), `storage` (a read, the policy or the write failed). Never rejects.
+   * Applies `patch` on top of the stored value if it is still at `baseRev`; the stored `rev` goes up
+   * by one. The patch is merged onto the stored object as it is and the merged whole is validated,
+   * so a patch that replaces an invalid field repairs the settings. Refused: `locked` (errors: the
+   * locked fields), `policy` (the locks could not be read), `invalid` (the patch, or the merged
+   * whole, fails validation; also a stored value that is not an object or has no readable rev:
+   * only `reset` repairs those), `conflict` (`current`: the stored settings, when valid),
+   * `storage` (a read or the write failed). Never rejects.
    */
   write(baseRev: number, patch: SettingsPatch): Promise<WriteResult>;
   /**
-   * Writes `DEFAULT_SETTINGS` with `rev` one past the stored one (0 when that cannot be read), also
-   * over a stored value that fails validation. Refused with `locked` while any lock is on. Never rejects.
+   * Writes `DEFAULT_SETTINGS` with `rev` one past the stored one (1 when the stored value has no
+   * readable rev, or its rev is the largest safe integer), also over a stored value that fails
+   * validation. Refused with `locked` while any lock is on, `policy` when the locks cannot be read,
+   * `storage` when the stored value cannot be read or written. Never rejects.
    */
   reset(): Promise<WriteResult>;
+  /** The stored settings, in order with writes and resets. Never rejects. */
+  read(): Promise<SettingsRead>;
+}
+
+/** Reads the raw stored settings value; rejects on a storage failure. */
+async function readRaw(area: chrome.storage.StorageArea): Promise<unknown> {
+  const got = (await area.get(STORAGE_KEYS.settings)) as Record<string, unknown>;
+  return got[STORAGE_KEYS.settings];
+}
+
+/** The stored value's revision: 0 when nothing is stored or it names none, null when it is unreadable. */
+function revOf(raw: unknown): number | null {
+  if (raw === undefined) return 0;
+  if (!isObj(raw)) return null;
+  if (raw.rev === undefined) return 0;
+  return isRev(raw.rev) ? raw.rev : null;
 }
 
 /**
- * The only writer of stored settings. Writes and resets run one at a time on one promise chain, so
- * the revision check and the write cannot interleave with another write from this worker.
+ * The only writer of stored settings. Writes, resets and reads run one at a time on one promise
+ * chain, so the revision check and the write cannot interleave with another write from this worker.
  */
 export function settingsWriter(area: chrome.storage.StorageArea, policy: PolicySource): SettingsWriter {
   let queue: Promise<unknown> = Promise.resolve();
-  const serial = (op: () => Promise<WriteResult>): Promise<WriteResult> => {
-    const next = queue.then(op).catch((e: unknown): WriteResult => ({ ok: false, error: 'storage', errors: [describe(e)] }));
+  const serial = <T>(op: () => Promise<T>, failed: (e: unknown) => T): Promise<T> => {
+    const next = queue.then(op).catch(failed);
     queue = next;
     return next;
   };
+  const storageFailure = (e: unknown): WriteResult => ({ ok: false, error: 'storage', errors: [describe(e)] });
   const locksOf = async (): Promise<Locks | WriteResult> => {
     try {
       return await policy.getLocks();
     } catch (e) {
-      return { ok: false, error: 'storage', errors: [`policy could not be read: ${describe(e)}`] };
+      return { ok: false, error: 'policy', errors: [`policy could not be read: ${describe(e)}`] };
     }
   };
   const isResult = (x: Locks | WriteResult): x is WriteResult => 'ok' in x;
-  const store = async (settings: Settings): Promise<WriteResult> => {
+  /** Stores `value` only if the loader's own parser accepts it: never store what the loader rejects. */
+  const store = async (value: Obj): Promise<WriteResult> => {
+    const parsed = parseSettings(value);
+    if (!parsed.ok) return { ok: false, error: 'invalid', errors: [parsed.error] };
     try {
-      await area.set({ [STORAGE_KEYS.settings]: settings });
+      await area.set({ [STORAGE_KEYS.settings]: parsed.settings });
     } catch (e) {
-      return { ok: false, error: 'storage', errors: [describe(e)] };
+      return storageFailure(e);
     }
-    return { ok: true, settings: structuredClone(settings) };
+    return { ok: true, settings: structuredClone(parsed.settings) };
   };
 
   return {
     write: (baseRev, patch) =>
-      serial(async () => {
-        const loaded = await loadSettings(area);
-        if (!loaded.ok) return { ok: false, error: loaded.transient ? 'storage' : 'invalid', errors: [loaded.error] };
+      serial(async (): Promise<WriteResult> => {
+        let raw: unknown;
+        try {
+          raw = await readRaw(area);
+        } catch (e) {
+          return storageFailure(e);
+        }
         const locks = await locksOf();
         if (isResult(locks)) return locks;
         const locked = isObj(patch) ? lockedPatchFields(patch, locks) : [];
         if (locked.length > 0) return { ok: false, error: 'locked', errors: locked };
         const valid = validateSettingsPatch(patch);
         if (!valid.ok) return { ok: false, error: 'invalid', errors: valid.errors };
-        const current = loaded.settings;
-        if (baseRev !== current.rev) return { ok: false, error: 'conflict', current };
-        // Checked again as a whole, with the loader's own parser: never store what the loader rejects.
-        const merged = parseSettings({ ...current, ...structuredClone(valid.value), rev: current.rev + 1 });
-        if (!merged.ok) return { ok: false, error: 'invalid', errors: [merged.error] };
-        return store(merged.settings);
-      }),
+        const rev = revOf(raw);
+        if (rev === null) return { ok: false, error: 'invalid', errors: [isObj(raw) ? 'rev: must be a whole number of 0 or more' : 'settings: must be an object'] };
+        if (baseRev !== rev) {
+          const current = parseSettings(raw);
+          return current.ok ? { ok: false, error: 'conflict', current: current.settings } : { ok: false, error: 'conflict' };
+        }
+        // The patch on top of the stored object as it is (not on top of the defaults): a field the
+        // patch replaces no longer has to be valid, every other one does.
+        const base: Obj = raw === undefined ? {} : (raw as Obj);
+        return store({ ...base, ...structuredClone(valid.value), rev: rev + 1 });
+      }, storageFailure),
     reset: () =>
-      serial(async () => {
+      serial(async (): Promise<WriteResult> => {
         const locks = await locksOf();
         if (isResult(locks)) return locks;
         const locked = lockedFields(locks);
         if (locked.length > 0) return { ok: false, error: 'locked', errors: locked };
-        let rev = 0;
+        let raw: unknown;
         try {
-          const raw = ((await area.get(STORAGE_KEYS.settings)) as Record<string, unknown>)[STORAGE_KEYS.settings];
-          if (isObj(raw) && isRev(raw.rev)) rev = raw.rev;
-        } catch {
-          // The rev cannot be read: start again from 0 (the write below reports a storage failure).
+          raw = await readRaw(area);
+        } catch (e) {
+          // Not known what is stored: writing over it could reuse a revision a page still holds.
+          return storageFailure(e);
         }
-        return store({ ...structuredClone(DEFAULT_SETTINGS), rev: rev + 1 });
-      }),
+        const rev = revOf(raw) ?? 0;
+        return store({ ...structuredClone(DEFAULT_SETTINGS), rev: rev < Number.MAX_SAFE_INTEGER ? rev + 1 : 1 });
+      }, storageFailure),
+    read: () =>
+      serial(
+        async (): Promise<SettingsRead> => {
+          let raw: unknown;
+          try {
+            raw = await readRaw(area);
+          } catch (e) {
+            return { ok: false, error: 'storage', errors: [`settings could not be read: ${describe(e)}`] };
+          }
+          const parsed = parseSettings(raw);
+          return parsed.ok ? parsed : { ok: false, error: 'invalid', errors: [parsed.error], raw, rev: revOf(raw) };
+        },
+        (e): SettingsRead => ({ ok: false, error: 'storage', errors: [describe(e)] }),
+      ),
   };
 }
 
@@ -247,16 +311,42 @@ export const noManagedPolicy: PolicySource = {
 export interface KeySet {
   has(k: string): Promise<boolean>;
   add(k: string): Promise<void>;
+  /** The keys, at most `limit` (default: all), in the order they were added. */
+  list(limit?: number): Promise<string[]>;
+  /** Removes `k` (and its pre-trailing-dot form, see `legacySiteToolKey`); a missing key is no error. */
+  remove(k: string): Promise<void>;
 }
 
 /** Most keys one set holds; past it `add` keeps the set as it is. */
 export const MAX_STORED_KEYS = 5000;
 
 /**
+ * The form a `${site}|${tool}` key had before `siteKey` dropped a trailing dot from the host
+ * (`example.test.|t` for `example.test|t`), or null when there was none. Hosts cannot hold `|`, so
+ * the site is everything before the first one.
+ */
+export function legacySiteToolKey(k: string): string | null {
+  const bar = k.indexOf('|');
+  if (bar <= 0) return null;
+  const legacy = legacySiteKey(k.slice(0, bar));
+  return legacy === null ? null : `${legacy}${k.slice(bar)}`;
+}
+
+/** `k` in today's form: the plain site key for a key stored under a dotted host. */
+function currentSiteToolKey(k: string): string {
+  const bar = k.indexOf('|');
+  if (bar <= 0) return k;
+  const plain = plainSiteKey(k.slice(0, bar));
+  return plain === null ? k : `${plain}${k.slice(bar)}`;
+}
+
+/**
  * A key set stored as one `{ [key]: true }` entry under `storageKey`. Used with
  * `chrome.storage.session` for proven liars (`STORAGE_KEYS.lying`) and session grants
  * (`STORAGE_KEYS.grants`), keyed `${site}|${tool}`: they survive reloads and worker restarts until the
  * browser session ends. A malformed entry reads as empty and is replaced by the next `add`.
+ * A key stored for a dotted host before `siteKey` dropped the dot (`example.test.|t`) still counts
+ * for the plain one (`has`), is listed in the plain form (`list`) and goes with it (`remove`).
  */
 export function storedKeySet(area: chrome.storage.StorageArea, storageKey: string, max = MAX_STORED_KEYS): KeySet {
   const read = async (): Promise<Record<string, true>> => {
@@ -264,21 +354,46 @@ export function storedKeySet(area: chrome.storage.StorageArea, storageKey: strin
     const v = got[storageKey];
     return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, true>) : {};
   };
-  // Read-modify-write of one entry: one at a time, so no add is lost.
+  // Read-modify-write of one entry: one at a time, so no add or remove is lost.
   let writes: Promise<unknown> = Promise.resolve();
+  const serial = (op: () => Promise<void>): Promise<void> => {
+    const next = writes.then(op);
+    writes = next.catch(() => undefined);
+    return next;
+  };
   return {
     async has(k) {
-      return Object.hasOwn(await read(), k);
+      const map = await read();
+      if (Object.hasOwn(map, k)) return true;
+      const legacy = legacySiteToolKey(k);
+      return legacy !== null && Object.hasOwn(map, legacy);
     },
     add(k) {
-      const next = writes.then(async () => {
+      return serial(async () => {
         const map = await read();
         if (Object.hasOwn(map, k) || Object.keys(map).length >= max) return;
         Object.defineProperty(map, k, { value: true, enumerable: true, writable: true, configurable: true });
         await area.set({ [storageKey]: map });
       });
-      writes = next.catch(() => undefined);
-      return next;
+    },
+    async list(limit = max) {
+      const n = Number.isSafeInteger(limit) && limit > 0 ? limit : 0;
+      const out = new Set<string>();
+      for (const k of Object.keys(await read())) {
+        if (out.size >= n) break;
+        out.add(currentSiteToolKey(k));
+      }
+      return [...out];
+    },
+    remove(k) {
+      return serial(async () => {
+        const map = await read();
+        const legacy = legacySiteToolKey(k);
+        const gone = [k, ...(legacy === null ? [] : [legacy])].filter((x) => Object.hasOwn(map, x));
+        if (gone.length === 0) return;
+        for (const x of gone) delete map[x];
+        await area.set({ [storageKey]: map });
+      });
     },
   };
 }

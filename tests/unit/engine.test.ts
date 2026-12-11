@@ -592,6 +592,37 @@ describe('Engine: site list (milestone 2)', () => {
     expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: 'your setting for this site', decidedBy: 'site-list' }]);
   });
 
+  it('a stand-in call is not allowed by the site\'s allow (like a session grant), but the site\'s block still blocks it', async () => {
+    const h = harness();
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, siteActions: [{ site: 'localhost:5180', action: 'allow' }] } };
+    void h.send(call('c1', 'never-registered', {}, { name: 'mystery' }));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect(h.approvals.get('a-1')).toMatchObject({ standIn: true, noGrant: true });
+    // The same site action does answer for the site's own registered tool.
+    await h.send(register({ ...TOOLS.transfer_funds, name: 'mystery2' }, { regId: 'r' }));
+    void h.send(call('c2', 'r', TRANSFER_ARGS, { name: 'mystery2' }));
+    await flush();
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'site-list' }]);
+
+    const b = harness();
+    b.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, siteActions: [{ site: 'localhost:5180', action: 'block' }] } };
+    void b.send(call('c3', 'never-registered', {}, { name: 'mystery' }));
+    await flush();
+    expect(b.verdicts('c3')).toEqual([{ outcome: 'block', reason: 'your setting for this site', decidedBy: 'site-list' }]);
+  });
+
+  it('a page served from the dotted host name is the same site: site action, grants and pins of example.test apply', async () => {
+    const DOT: Sender = { tabId: 8, frameId: 0, documentId: 'doc-dot', origin: 'http://localhost.:5180' };
+    const h = harness();
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, siteActions: [{ site: 'localhost:5180', action: 'block' }] } };
+    await h.send(register(TOOLS.get_balance, { regId: 'r', script: 'http://localhost.:5180/assets/bank.js' }), DOT);
+    void h.send(call('c1', 'r', {}, { name: 'get_balance' }), DOT);
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: 'your setting for this site', decidedBy: 'site-list' }]);
+    expect((await h.pins.list()).map((p) => p.site)).toEqual(['localhost:5180']);
+  });
+
   it('a setting for another site does nothing', async () => {
     const h = harness();
     h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, siteActions: [{ site: 'localhost:5181', action: 'block' }] } };
@@ -703,7 +734,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send(reconcile(['get_balance', 'x']));
     await h.deps.killSwitch.set('localhost', true);
     const s = await h.engine.status(7);
-    expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: ['x'], killSwitch: true, logDropped: 0, failOpen: null });
+    expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: ['x'], killSwitch: true, logDropped: 0, decoyHit: null, failOpen: null });
   });
 
   it('a tab with no tools is idle; one with tools is active and counts verdicts', async () => {
@@ -723,6 +754,18 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     expect(h.badges.at(-1)).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
     await h.engine.setKillSwitch(7, false);
     expect(await h.deps.killSwitch.isOn('localhost')).toBe(false);
+  });
+
+  it('setKillSwitch refuses to turn off a host policy keeps on (case and a trailing dot ignored), and says whether it set', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    expect(await h.engine.setKillSwitch(7, true, undefined, ['LOCALHOST.'])).toBe(true);
+    expect(await h.engine.setKillSwitch(7, false, undefined, ['LOCALHOST.'])).toBe(false);
+    expect(await h.deps.killSwitch.isOn('localhost')).toBe(true);
+    expect(await h.events('kill-switch')).toMatchObject([{ site: 'localhost', on: true }]);
+    expect(await h.engine.setKillSwitch(7, false, undefined, ['other.test'])).toBe(true);
+    expect(await h.deps.killSwitch.isOn('localhost')).toBe(false);
+    expect(await h.engine.setKillSwitch(99, true)).toBe(false);
   });
 
   it('E9: inactive from the relay greys the tab and logs a cleaned detail', async () => {
@@ -747,7 +790,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'register' });
     await h.send(reconcile(['get_balance', 'x']));
     h.engine.onTopNavigation(7, 'doc-2');
-    expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false, logDropped: 0, failOpen: null });
+    expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false, logDropped: 0, decoyHit: null, failOpen: null });
     expect(h.badges.at(-1)).toEqual([7, { text: '', color: '#b3261e', grey: false }]);
   });
 
@@ -810,6 +853,8 @@ describe('Engine: failures fail open, visibly (E1, E11)', () => {
       pins: {
         get: (s, t) => (broken ? Promise.reject(new Error('pin store corrupted')) : pins.get(s, t)),
         put: (s, t, p) => pins.put(s, t, p),
+        list: (s, n) => pins.list(s, n),
+        remove: (s, t) => pins.remove(s, t),
       },
     });
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
@@ -843,8 +888,8 @@ describe('Engine: failures fail open, visibly (E1, E11)', () => {
 
   it('E11: rejecting session stores never throw and grey the tab', async () => {
     const h = harness({
-      liars: { has: () => Promise.reject(new Error('gone')), add: () => Promise.reject(new Error('gone')) },
-      grants: { has: () => Promise.reject(new Error('gone')), add: () => Promise.reject(new Error('gone')) },
+      liars: { has: () => Promise.reject(new Error('gone')), add: () => Promise.reject(new Error('gone')), list: () => Promise.reject(new Error('gone')), remove: () => Promise.reject(new Error('gone')) },
+      grants: { has: () => Promise.reject(new Error('gone')), add: () => Promise.reject(new Error('gone')), list: () => Promise.reject(new Error('gone')), remove: () => Promise.reject(new Error('gone')) },
     });
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
     void h.send(call('c1', 'r', TRANSFER_ARGS));
@@ -1152,6 +1197,8 @@ describe('Engine: fix round 1', () => {
           throw new Error('sync');
         },
         put: async () => undefined,
+        list: async () => [],
+        remove: async () => 0,
       },
     });
     await early.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
@@ -2008,6 +2055,8 @@ describe('Engine: final review 1 (deep input never allows silently)', () => {
           throw new Error('sync');
         },
         put: async () => undefined,
+        list: async () => [],
+        remove: async () => 0,
       },
     });
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));

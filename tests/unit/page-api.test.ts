@@ -1,0 +1,716 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApprovalManager } from '../../src/engine/approvals';
+import { APPROVALS_CAPPED_DETAIL, Engine, STALE_FRAME_DETAIL, type Sender } from '../../src/engine/engine';
+import { dnrKillSwitch } from '../../src/engine/killswitch';
+import { LOG_PAGE_MAX, memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
+import { failOpenSummary, fromExtensionPage, handlePageRequest, pageMessageListener, type ExtensionSelf, type PageApiDeps } from '../../src/engine/page-api';
+import { storagePinStore } from '../../src/engine/pins';
+import { DEFAULT_SETTINGS, loadSettings, settingsWriter, storedKeySet, type LoadedSettings, type PolicySource, type Settings } from '../../src/engine/settings';
+import { STORAGE_KEYS } from '../../src/shared/constants';
+import { ALL_UNLOCKED, type Locks } from '../../src/shared/locks';
+import {
+  FAIL_OPEN_FLAG_COUNT,
+  FAIL_OPEN_SCAN_MAX,
+  isPageRequest,
+  MAX_SITES_LISTED,
+  RAW_SETTINGS_MAX_BYTES,
+  type PageKind,
+  type PageRequest,
+  type PageResponses,
+} from '../../src/shared/page-api';
+import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
+import type { ToolSnapshot } from '../../src/shared/types';
+import { fakeStorageArea } from '../helpers/fake-chrome';
+import { TOOLS } from '../fixtures/leakyvault-strings';
+
+const SELF: ExtensionSelf = { id: 'fw-extension-id', baseUrl: 'chrome-extension://fw-extension-id/' };
+const POPUP: chrome.runtime.MessageSender = { id: SELF.id, url: `${SELF.baseUrl}popup.html`, origin: 'chrome-extension://fw-extension-id' };
+const APPROVAL_WINDOW: chrome.runtime.MessageSender = {
+  id: SELF.id,
+  url: `${SELF.baseUrl}approval.html?id=a-1`,
+  origin: 'chrome-extension://fw-extension-id',
+  frameId: 0,
+  tab: { id: 50, url: `${SELF.baseUrl}approval.html?id=a-1` } as chrome.tabs.Tab,
+};
+/** A content script in a web page: this extension's id, the page's URL and tab. */
+const CONTENT_SCRIPT: chrome.runtime.MessageSender = {
+  id: SELF.id,
+  url: 'https://evil.test/page',
+  origin: 'https://evil.test',
+  frameId: 0,
+  tab: { id: 7, url: 'https://evil.test/page' } as chrome.tabs.Tab,
+};
+
+/** One valid request of every kind. */
+const SAMPLES: { [K in PageKind]: Extract<PageRequest, { kind: K }> } = {
+  status: { kind: 'status', tabId: 7 },
+  'approval-get': { kind: 'approval-get', id: 'a-1' },
+  'approval-answer': { kind: 'approval-answer', id: 'a-1', choice: 'allow-once' },
+  'kill-switch': { kind: 'kill-switch', tabId: 7, on: true },
+  'kill-switch-host': { kind: 'kill-switch-host', host: 'a.test', on: true },
+  'settings-get': { kind: 'settings-get' },
+  'settings-write': { kind: 'settings-write', baseRev: 0, patch: { preset: 'strict' } },
+  'settings-reset': { kind: 'settings-reset' },
+  'sites-list': { kind: 'sites-list' },
+  'pins-list': { kind: 'pins-list', site: 'a.test' },
+  'pins-reset': { kind: 'pins-reset', site: 'a.test', tool: 'x' },
+  'grants-list': { kind: 'grants-list' },
+  'grants-revoke': { kind: 'grants-revoke', key: 'a.test|x' },
+  'log-page': { kind: 'log-page', query: { pageSize: 50, types: ['verdict'], outcome: 'block', before: { t: 5, seq: 3 } } },
+  'log-trace': { kind: 'log-trace', tid: 'tid-1', tabId: null },
+  'fail-open-history': { kind: 'fail-open-history', since: 0 },
+};
+const KINDS = Object.keys(SAMPLES) as PageKind[];
+
+function fakeDnr() {
+  let rules: chrome.declarativeNetRequest.Rule[] = [];
+  return {
+    async getDynamicRules() {
+      return rules;
+    },
+    async updateDynamicRules(o: chrome.declarativeNetRequest.UpdateRuleOptions) {
+      const remove = new Set(o.removeRuleIds ?? []);
+      rules = rules.filter((r) => !remove.has(r.id)).concat(o.addRules ?? []);
+    },
+  } as unknown as typeof chrome.declarativeNetRequest;
+}
+
+const SITE = 'http://localhost:5180';
+const TOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-top', origin: SITE };
+const TRANSFER_ARGS = { fromAccountId: 'chk', payeeId: 'p-alice', amount: 120 };
+
+/** A worker in miniature: real engine, stores over fake areas, and a sw.ts-style settings cache. */
+function world() {
+  const local = fakeStorageArea();
+  const session = fakeStorageArea();
+  const log = memoryLogStore();
+  const pins = storagePinStore(local.area);
+  const grants = storedKeySet(session.area, STORAGE_KEYS.grants);
+  const killSwitch = dnrKillSwitch(fakeDnr(), local.area);
+  const policyState: { locks: Locks; managed: { rules: [] } | null } = { locks: ALL_UNLOCKED, managed: null };
+  const policy: PolicySource = { getManaged: async () => policyState.managed, getLocks: async () => policyState.locks };
+  const writer = settingsWriter(local.area, policy);
+  let cache: Promise<LoadedSettings> | null = null;
+  const settings = (): Promise<LoadedSettings> => (cache ??= loadSettings(local.area));
+  let n = 0;
+  let k = 0;
+  const late: { engine: Engine | null } = { engine: null };
+  const approvals = new ApprovalManager({
+    now: () => Date.now(),
+    setTimeout: ((fn: () => void, ms: number) => setTimeout(fn, ms)) as typeof setTimeout,
+    clearTimeout: ((t: ReturnType<typeof setTimeout> | undefined) => clearTimeout(t)) as typeof clearTimeout,
+    openWindow: async () => 900,
+    closeWindow: async () => undefined,
+    onPendingCount: (tabId, c) => late.engine?.onPendingCount(tabId, c),
+    ids: () => `a-${++n}`,
+  });
+  const engine = new Engine({
+    settings,
+    policy,
+    pins,
+    log,
+    approvals,
+    grants,
+    liars: storedKeySet(session.area, STORAGE_KEYS.lying),
+    killSwitch,
+    setBadge: () => undefined,
+    now: () => Date.now(),
+    ids: () => `id-${++k}`,
+  });
+  late.engine = engine;
+  const tabs = new Map<number, string>();
+  const onSettingsWritten = vi.fn((s: Settings) => {
+    cache = Promise.resolve({ ok: true, settings: structuredClone(s) });
+  });
+  const deps: PageApiDeps = {
+    engine,
+    approvals,
+    settings,
+    writer,
+    policy,
+    pins,
+    killSwitch,
+    grants,
+    log,
+    tabOrigin: async (id) => tabs.get(id),
+    onSettingsWritten,
+    now: () => Date.now(),
+  };
+  const replies: EngineMessage[] = [];
+  return {
+    deps,
+    local,
+    log,
+    engine,
+    approvals,
+    policyState,
+    tabs,
+    onSettingsWritten,
+    replies,
+    send: (m: HookMessage, from: Sender = TOP) => engine.onHookMessage(m, from, (r) => void replies.push(r)),
+    verdicts: (callId: string) => replies.flatMap((r) => (r.kind === 'verdict' && r.callId === callId ? [r.verdict] : [])),
+    ask: <K extends PageKind>(req: Extract<PageRequest, { kind: K }>, d: PageApiDeps = deps) => handlePageRequest(req, d) as Promise<PageResponses[K]>,
+  };
+}
+
+let regN = 0;
+function register(tool: ToolSnapshot, p: Partial<Extract<HookMessage, { kind: 'register' }>> = {}): Extract<HookMessage, { kind: 'register' }> {
+  return { kind: 'register', regId: `r${++regN}`, tool, stripped: [], script: `${SITE}/assets/bank.js`, ok: true, ...p };
+}
+function call(callId: string, regId: string, args: unknown = {}, p: Partial<Extract<HookMessage, { kind: 'call' }>> = {}): Extract<HookMessage, { kind: 'call' }> {
+  return { kind: 'call', callId, regId, name: 'transfer_funds', args, caller: 'external', callerScript: null, ...p };
+}
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 5; i++) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await vi.advanceTimersByTimeAsync(0);
+  }
+}
+
+const inactive = (origin: string | null, t: number, over: Partial<Extract<LogEvent, { type: 'firewall_inactive' }>> = {}): LogEvent => ({
+  t,
+  tabId: 1,
+  origin,
+  type: 'firewall_inactive',
+  reason: 'timeout',
+  ...over,
+});
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+  vi.setSystemTime(10 * 86_400_000);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('isPageRequest', () => {
+  it.each(KINDS)('a valid %s request is accepted', (kind) => {
+    expect(isPageRequest(SAMPLES[kind])).toBe(true);
+  });
+
+  it('optional fields may be left out', () => {
+    expect(isPageRequest({ kind: 'pins-list' })).toBe(true);
+    expect(isPageRequest({ kind: 'pins-reset', site: 'a.test' })).toBe(true);
+    expect(isPageRequest({ kind: 'log-page', query: { pageSize: 1 } })).toBe(true);
+    expect(isPageRequest({ kind: 'log-trace', tid: 't', tabId: 3 })).toBe(true);
+    expect(isPageRequest({ kind: 'settings-write', baseRev: 2, patch: {} })).toBe(true);
+  });
+
+  it.each([
+    ['an unknown kind', { kind: 'nope' }],
+    ['an inherited kind name', { kind: 'toString' }],
+    ['a negative tabId', { kind: 'status', tabId: -1 }],
+    ['a fractional tabId', { kind: 'status', tabId: 1.5 }],
+    ['an extra key', { kind: 'status', tabId: 1, extra: 1 }],
+    ['a missing key', { kind: 'status' }],
+    ['a log query with a string pageSize', { kind: 'log-page', query: { pageSize: 'x' } }],
+    ['a log query with an infinite pageSize', { kind: 'log-page', query: { pageSize: Infinity } }],
+    ['a log query with a NaN since', { kind: 'log-page', query: { pageSize: 1, since: NaN } }],
+    ['a log query with an unknown key', { kind: 'log-page', query: { pageSize: 1, sql: 'x' } }],
+    ['a log query with an unknown type', { kind: 'log-page', query: { pageSize: 1, types: ['nope'] } }],
+    ['a log query with an empty types list', { kind: 'log-page', query: { pageSize: 1, types: [] } }],
+    ['a log query with a bad cursor', { kind: 'log-page', query: { pageSize: 1, before: { t: 1 } } }],
+    ['a null patch', { kind: 'settings-write', baseRev: 0, patch: null }],
+    ['an array patch', { kind: 'settings-write', baseRev: 0, patch: [] }],
+    ['a patch naming rev', { kind: 'settings-write', baseRev: 0, patch: { rev: 9 } }],
+    ['a negative baseRev', { kind: 'settings-write', baseRev: -1, patch: {} }],
+    ['an unsafe baseRev', { kind: 'settings-write', baseRev: 2 ** 60, patch: {} }],
+    ['an unknown choice', { kind: 'approval-answer', id: 'a-1', choice: 'allow-forever' }],
+    ['an over-long approval id', { kind: 'approval-get', id: 'a'.repeat(257) }],
+    ['an empty approval id', { kind: 'approval-get', id: '' }],
+    ['an over-long site', { kind: 'pins-reset', site: 'a'.repeat(5000) }],
+    ['a non-boolean on', { kind: 'kill-switch', tabId: 1, on: 'yes' }],
+    ['a non-string tid', { kind: 'log-trace', tid: 5, tabId: null }],
+    ['the M1 trace key (callId)', { kind: 'log-trace', callId: 'c1', tabId: null }],
+    ['a missing trace tab', { kind: 'log-trace', tid: 't' }],
+    ['an infinite since', { kind: 'fail-open-history', since: -Infinity }],
+    ['an undefined optional field', { kind: 'pins-list', site: undefined }],
+    ['a class instance', Object.assign(new (class Req {})(), { kind: 'settings-get' })],
+    ['null', null],
+    ['an array', []],
+    ['a string', 'status'],
+  ])('refuses %s', (_name, x) => {
+    expect(isPageRequest(x)).toBe(false);
+  });
+
+  it('never throws, even on a hostile object', () => {
+    const hostile = new Proxy(
+      {},
+      {
+        ownKeys() {
+          throw new Error('trap');
+        },
+        getPrototypeOf() {
+          return Object.prototype;
+        },
+        get() {
+          return 'status';
+        },
+      },
+    );
+    expect(isPageRequest(hostile)).toBe(false);
+  });
+});
+
+describe('fromExtensionPage', () => {
+  it('accepts the popup and the approval window', () => {
+    expect(fromExtensionPage(POPUP, SELF)).toBe(true);
+    expect(fromExtensionPage(APPROVAL_WINDOW, SELF)).toBe(true);
+  });
+
+  it.each([
+    ['a content script in a web page', CONTENT_SCRIPT],
+    ['another extension', { ...POPUP, id: 'other-extension' }],
+    ['no sender id', { url: POPUP.url }],
+    ['another extension\'s URL', { ...POPUP, url: 'chrome-extension://other-extension/popup.html' }],
+    ['a URL prefix trick', { ...POPUP, url: 'chrome-extension://fw-extension-id.evil.test/popup.html' }],
+    ['an origin that is not this extension', { ...POPUP, origin: 'https://evil.test' }],
+    ['this extension\'s page framed in a web page (tab URL)', { ...POPUP, frameId: 0, tab: { id: 7, url: 'https://evil.test/' } as chrome.tabs.Tab }],
+    ['this extension\'s page loading in a web tab (pending URL)', { ...POPUP, tab: { id: 7, pendingUrl: 'https://evil.test/' } as chrome.tabs.Tab }],
+    ['a subframe', { ...POPUP, frameId: 3 }],
+    ['undefined', undefined],
+  ])('refuses %s', (_name, sender) => {
+    expect(fromExtensionPage(sender as chrome.runtime.MessageSender | undefined, SELF)).toBe(false);
+  });
+});
+
+/** Deps whose every method is a spy that records the call and answers `answer`. */
+function spyDeps(answer: () => unknown) {
+  const calls: string[] = [];
+  const spy = (name: string) =>
+    vi.fn(() => {
+      calls.push(name);
+      return answer();
+    });
+  const deps = {
+    engine: { status: spy('engine.status'), setKillSwitch: spy('engine.setKillSwitch') },
+    approvals: { get: spy('approvals.get'), answer: spy('approvals.answer') },
+    settings: spy('settings'),
+    writer: { write: spy('writer.write'), reset: spy('writer.reset'), read: spy('writer.read') },
+    policy: { getManaged: spy('policy.getManaged'), getLocks: spy('policy.getLocks') },
+    pins: { get: spy('pins.get'), put: spy('pins.put'), list: spy('pins.list'), remove: spy('pins.remove') },
+    killSwitch: { isOn: spy('killSwitch.isOn'), set: spy('killSwitch.set'), list: spy('killSwitch.list') },
+    grants: { has: spy('grants.has'), add: spy('grants.add'), list: spy('grants.list'), remove: spy('grants.remove') },
+    log: { append: spy('log.append'), query: spy('log.query'), prune: spy('log.prune'), page: spy('log.page'), trace: spy('log.trace') },
+    tabOrigin: spy('tabOrigin'),
+    onSettingsWritten: spy('onSettingsWritten'),
+    now: () => Date.now(),
+  } as unknown as PageApiDeps;
+  return { deps, calls };
+}
+
+describe('pageMessageListener: one door', () => {
+  it.each(KINDS)('%s from a web page (content script) gets no answer and has no effect', (kind) => {
+    const { deps, calls } = spyDeps(() => Promise.resolve(undefined));
+    const sendResponse = vi.fn();
+    expect(pageMessageListener(deps, SELF)(SAMPLES[kind], CONTENT_SCRIPT, sendResponse)).toBe(false);
+    expect(sendResponse).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+  });
+
+  it('an invalid request from the extension\'s own page is answered the same way (none, no effect)', () => {
+    const { deps, calls } = spyDeps(() => Promise.resolve(undefined));
+    const sendResponse = vi.fn();
+    for (const bad of [{ kind: 'status', tabId: 1, extra: 1 }, { kind: 'nope' }, null, { kind: 'grants-revoke', key: 7 }]) {
+      expect(pageMessageListener(deps, SELF)(bad, POPUP, sendResponse)).toBe(false);
+    }
+    expect(sendResponse).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+  });
+
+  it('a valid request from the popup is handled and answered once', async () => {
+    const w = world();
+    const sendResponse = vi.fn();
+    expect(pageMessageListener(w.deps, SELF)({ kind: 'status', tabId: 7 }, POPUP, sendResponse)).toBe(true);
+    await flush();
+    expect(sendResponse).toHaveBeenCalledTimes(1);
+    expect(sendResponse.mock.calls[0]?.[0]).toMatchObject({ status: 'idle', decoyHit: null });
+  });
+
+  it('a sender whose getters throw is refused, never thrown out of the listener', () => {
+    const { deps } = spyDeps(() => undefined);
+    const sender = Object.defineProperty({}, 'id', {
+      get() {
+        throw new Error('boom');
+      },
+    }) as chrome.runtime.MessageSender;
+    expect(pageMessageListener(deps, SELF)(SAMPLES.status, sender, vi.fn())).toBe(false);
+  });
+});
+
+describe('handlePageRequest never rejects', () => {
+  const FAILED: { [K in PageKind]: PageResponses[K] } = {
+    status: null,
+    'approval-get': null,
+    'approval-answer': false,
+    'kill-switch': undefined,
+    'kill-switch-host': { ok: false, error: 'storage' },
+    'settings-get': { ok: false, error: 'storage' },
+    'settings-write': { ok: false, error: 'storage' },
+    'settings-reset': { ok: false, error: 'storage' },
+    'sites-list': { ok: false, error: 'policy' },
+    'pins-list': { ok: false, error: 'storage' },
+    'pins-reset': { ok: false, removed: 0 },
+    'grants-list': { ok: false, error: 'storage' },
+    'grants-revoke': { ok: false },
+    'log-page': null,
+    'log-trace': { ok: false, error: 'storage' },
+    'fail-open-history': { ok: false, error: 'storage' },
+  };
+
+  it.each(KINDS)('%s: every store rejecting answers the failed form', async (kind) => {
+    const { deps } = spyDeps(() => Promise.reject(new Error('gone')));
+    await expect(handlePageRequest(SAMPLES[kind], deps)).resolves.toEqual(FAILED[kind]);
+  });
+
+  it.each(KINDS)('%s: every store throwing synchronously answers the failed form', async (kind) => {
+    const { deps } = spyDeps(() => {
+      throw new Error('sync');
+    });
+    await expect(handlePageRequest(SAMPLES[kind], deps)).resolves.toEqual(FAILED[kind]);
+  });
+
+  it('settings-write with a rejecting store answers storage and does not touch the cache', async () => {
+    const w = world();
+    w.local.failWith = new Error('quota');
+    expect(await w.ask(SAMPLES['settings-write'])).toMatchObject({ ok: false, error: 'storage' });
+    expect(w.onSettingsWritten).not.toHaveBeenCalled();
+  });
+
+  it('a request that is not a PageRequest is answered undefined, with no effect', async () => {
+    const { deps, calls } = spyDeps(() => Promise.resolve(1));
+    expect(await handlePageRequest({ kind: 'status', tabId: -5 } as PageRequest, deps)).toBeUndefined();
+    expect(calls).toEqual([]);
+  });
+
+  it('a failing onSettingsWritten does not fail the write', async () => {
+    const w = world();
+    const r = await w.ask(SAMPLES['settings-write'], { ...w.deps, onSettingsWritten: () => { throw new Error('x'); } });
+    expect(r).toMatchObject({ ok: true, settings: { preset: 'strict', rev: 1 } });
+  });
+});
+
+describe('settings', () => {
+  it('settings-write re-validates in the worker', async () => {
+    const w = world();
+    const r = await w.ask({ kind: 'settings-write', baseRev: 0, patch: { userRules: { format: 'webmcp-firewall.rules', version: 2, rules: [] } as never } });
+    expect(r).toMatchObject({ ok: false, error: 'invalid' });
+    expect(w.local.data.has(STORAGE_KEYS.settings)).toBe(false);
+    expect(w.onSettingsWritten).not.toHaveBeenCalled();
+  });
+
+  it('settings-write refuses a site action that is not in siteKey form (it would never match)', async () => {
+    const w = world();
+    expect(await w.ask({ kind: 'settings-write', baseRev: 0, patch: { siteActions: [{ site: 'Example.test.', action: 'block' }] } })).toMatchObject({ ok: false, error: 'invalid' });
+  });
+
+  it('settings-write refuses a locked field', async () => {
+    const w = world();
+    w.policyState.locks = { ...ALL_UNLOCKED, preset: true };
+    expect(await w.ask({ kind: 'settings-write', baseRev: 0, patch: { preset: 'relaxed' } })).toEqual({ ok: false, error: 'locked', errors: ['preset'] });
+    expect(w.onSettingsWritten).not.toHaveBeenCalled();
+  });
+
+  it('a call after settings-write uses the new preset (the cache is replaced before the answer)', async () => {
+    const w = world();
+    await w.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void w.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(w.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    const written = await w.ask({ kind: 'settings-write', baseRev: 0, patch: { preset: 'relaxed' } });
+    expect(written).toMatchObject({ ok: true, settings: { preset: 'relaxed', rev: 1 } });
+    expect(w.onSettingsWritten).toHaveBeenCalledTimes(1);
+    void w.send(call('c2', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(w.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+  });
+
+  it('settings-reset writes the defaults, refreshes the cache, and refuses under a lock', async () => {
+    const w = world();
+    w.local.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', rev: 4 });
+    expect(await w.ask({ kind: 'settings-reset' })).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, rev: 5 } });
+    expect(w.onSettingsWritten).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, rev: 5 });
+    w.policyState.locks = { ...ALL_UNLOCKED, decoys: true };
+    expect(await w.ask({ kind: 'settings-reset' })).toMatchObject({ ok: false, error: 'locked' });
+  });
+
+  it('settings-get answers the settings, the locks and the managed rules', async () => {
+    const w = world();
+    w.local.data.set(STORAGE_KEYS.settings, { preset: 'strict', rev: 3 });
+    expect(await w.ask({ kind: 'settings-get' })).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'strict', rev: 3 }, locks: ALL_UNLOCKED, managedRules: [] });
+  });
+
+  it('settings-get says the stored settings are invalid and returns them raw, as data, for export', async () => {
+    const w = world();
+    const raw = { preset: 'paranoid', userRules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: 'x', action: 'block' }] }, rev: 6 };
+    w.local.data.set(STORAGE_KEYS.settings, raw);
+    const r = await w.ask({ kind: 'settings-get' });
+    expect(r).toMatchObject({ ok: false, error: 'invalid', rev: 6, raw, locks: ALL_UNLOCKED, managedRules: [] });
+    if (!r.ok && r.error === 'invalid') expect(r.errors[0]).toContain('preset');
+    // The page can repair the bad field with a write based on the raw rev.
+    expect(await w.ask({ kind: 'settings-write', baseRev: 6, patch: { preset: 'balanced' } })).toMatchObject({ ok: true, settings: { rev: 7 } });
+  });
+
+  it('settings-get leaves out a raw value over 5 MiB of JSON', async () => {
+    const w = world();
+    w.local.data.set(STORAGE_KEYS.settings, { preset: 'x'.repeat(RAW_SETTINGS_MAX_BYTES), rev: 1 });
+    const r = await w.ask({ kind: 'settings-get' });
+    expect(r).toMatchObject({ ok: false, error: 'invalid', rev: 1, rawOmitted: 'too-large' });
+    expect(r).not.toHaveProperty('raw');
+  });
+
+  it('settings-get: a storage failure is storage, a policy failure is policy', async () => {
+    const w = world();
+    w.local.failWith = new Error('gone');
+    expect(await w.ask({ kind: 'settings-get' })).toEqual({ ok: false, error: 'storage' });
+    const p = world();
+    expect(await p.ask({ kind: 'settings-get' }, { ...p.deps, policy: { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')) } })).toEqual({ ok: false, error: 'policy' });
+  });
+
+  it('settings-write and kill-switch-host report a policy that cannot be read as policy', async () => {
+    const w = world();
+    const policy: PolicySource = { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')) };
+    const d = { ...w.deps, writer: settingsWriter(w.local.area, policy), policy };
+    expect(await w.ask({ kind: 'settings-write', baseRev: 0, patch: { decoys: true } }, d)).toMatchObject({ ok: false, error: 'policy' });
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'a.test', on: false }, d)).toEqual({ ok: false, error: 'policy' });
+  });
+});
+
+describe('kill switch', () => {
+  it('kill-switch-host refuses a host locked by policy', async () => {
+    const w = world();
+    await w.deps.killSwitch.set('a.test', true);
+    w.policyState.locks = { ...ALL_UNLOCKED, killSwitchHosts: ['a.test'] };
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'a.test', on: false })).toEqual({ ok: false, error: 'locked' });
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'A.TEST', on: false })).toEqual({ ok: false, error: 'locked' });
+    expect(await w.deps.killSwitch.isOn('a.test')).toBe(true);
+    expect(await w.log.query({ types: ['kill-switch'] })).toEqual([]);
+    // Turning a locked host on is no change policy forbids.
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'a.test', on: true })).toEqual({ ok: true });
+  });
+
+  it('kill-switch from the popup refuses a locked host too', async () => {
+    const w = world();
+    w.tabs.set(7, 'https://a.test');
+    await w.deps.killSwitch.set('a.test', true);
+    w.policyState.locks = { ...ALL_UNLOCKED, killSwitchHosts: ['a.test'] };
+    expect(await w.ask({ kind: 'kill-switch', tabId: 7, on: false })).toBeUndefined();
+    expect(await w.deps.killSwitch.isOn('a.test')).toBe(true);
+    w.policyState.locks = ALL_UNLOCKED;
+    await w.ask({ kind: 'kill-switch', tabId: 7, on: false });
+    expect(await w.deps.killSwitch.isOn('a.test')).toBe(false);
+  });
+
+  it('kill-switch from the popup cannot turn a host off while the policy cannot be read', async () => {
+    const w = world();
+    w.tabs.set(7, 'https://a.test');
+    await w.deps.killSwitch.set('a.test', true);
+    await w.ask({ kind: 'kill-switch', tabId: 7, on: false }, { ...w.deps, policy: { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')) } });
+    expect(await w.deps.killSwitch.isOn('a.test')).toBe(true);
+  });
+
+  it.each([['a b'], [''], ['a'.repeat(300)], ['a.test:8080'], ['u@a.test'], ['a.test/x'], ['http://a.test']])('kill-switch-host refuses a malformed host %#', async (host) => {
+    const w = world();
+    expect(await w.ask({ kind: 'kill-switch-host', host, on: true })).toEqual({ ok: false, error: 'invalid' });
+    expect(await w.deps.killSwitch.list()).toEqual([]);
+  });
+
+  it('kill-switch-host sets the switch and logs the change as a person\'s action', async () => {
+    const w = world();
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'B.test', on: true })).toEqual({ ok: true });
+    expect(await w.deps.killSwitch.isOn('b.test')).toBe(true);
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'b.test', on: false })).toEqual({ ok: true });
+    expect(await w.deps.killSwitch.isOn('b.test')).toBe(false);
+    const rows = (await w.log.query({ types: ['kill-switch'] })).reverse();
+    expect(rows).toEqual([
+      expect.objectContaining({ type: 'kill-switch', site: 'b.test', on: true, tabId: null, origin: null, person: true }),
+      expect.objectContaining({ type: 'kill-switch', site: 'b.test', on: false, tabId: null, origin: null, person: true }),
+    ]);
+  });
+
+  it('kill-switch-host answers storage when the switch cannot be set (and logs nothing)', async () => {
+    const w = world();
+    const d = { ...w.deps, killSwitch: { ...w.deps.killSwitch, set: () => Promise.reject(new Error('rule limit')) } };
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'a.test', on: true }, d)).toEqual({ ok: false, error: 'storage' });
+    expect(await w.log.query({ types: ['kill-switch'] })).toEqual([]);
+  });
+
+  it('kill-switch-host still answers ok when only the log row cannot be stored', async () => {
+    const w = world();
+    const log: LogStore = { ...w.log, append: () => Promise.reject(new Error('full')) };
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'a.test', on: true }, { ...w.deps, log })).toEqual({ ok: true });
+  });
+});
+
+describe('sites, pins, grants', () => {
+  it('sites-list merges pins, kill-switch hosts and site actions, bounded and sorted by site', async () => {
+    const w = world();
+    const pin = (pinnedAt: number) => ({ hash: 'h', tool: TOOLS.get_balance, ownerOrigin: null, pinnedAt });
+    await w.deps.pins.put('c.test', 'x', pin(5));
+    await w.deps.pins.put('c.test', 'y', pin(9));
+    await w.deps.pins.put('b.test:8080', 'x', pin(3));
+    await w.deps.killSwitch.set('b.test', true);
+    await w.deps.killSwitch.set('a.test', true);
+    w.local.data.set(STORAGE_KEYS.settings, { siteActions: [{ site: 'd.test', action: 'block' }, { site: 'c.test', action: 'allow' }] });
+    w.policyState.locks = { ...ALL_UNLOCKED, killSwitchHosts: ['a.test'] };
+    expect(await w.ask({ kind: 'sites-list' })).toEqual({
+      ok: true,
+      items: [
+        { site: 'a.test', host: 'a.test', killSwitch: true, killSwitchLocked: true, action: null, pins: 0, lastSeen: null },
+        { site: 'b.test:8080', host: 'b.test', killSwitch: true, killSwitchLocked: false, action: null, pins: 1, lastSeen: 3 },
+        { site: 'c.test', host: 'c.test', killSwitch: false, killSwitchLocked: false, action: 'allow', pins: 2, lastSeen: 9 },
+        { site: 'd.test', host: 'd.test', killSwitch: false, killSwitchLocked: false, action: 'block', pins: 0, lastSeen: null },
+      ],
+    });
+  });
+
+  it('sites-list lists at most MAX_SITES_LISTED sites and says it cut the list', async () => {
+    const w = world();
+    const map: Record<string, unknown> = {};
+    for (let i = 0; i < MAX_SITES_LISTED + 5; i++) map[`s${String(i).padStart(5, '0')}.test|x`] = { hash: 'h', tool: TOOLS.get_balance, ownerOrigin: null, pinnedAt: i };
+    w.local.data.set(STORAGE_KEYS.pins, map);
+    const r = await w.ask({ kind: 'sites-list' });
+    expect(r.ok && r.items.length).toBe(MAX_SITES_LISTED);
+    expect(r.ok && r.truncated).toBe(true);
+    expect(r.ok && r.items[0]?.site).toBe('s00000.test');
+  });
+
+  it('pins-reset removes one tool or a whole site, and the next registration pins again', async () => {
+    const w = world();
+    await w.send(register(TOOLS.get_balance, { regId: 'g' }));
+    await w.send(register(TOOLS.lv02_transfer_funds, { regId: 't' }));
+    await flush();
+    expect(await w.ask({ kind: 'pins-list', site: 'localhost:5180' })).toMatchObject({ ok: true, items: [{ tool: 'get_balance' }, { tool: 'transfer_funds' }] });
+    expect(await w.ask({ kind: 'pins-reset', site: 'localhost:5180', tool: 'get_balance' })).toEqual({ ok: true, removed: 1 });
+    expect(await w.ask({ kind: 'pins-list' })).toMatchObject({ ok: true, items: [{ tool: 'transfer_funds' }] });
+    expect(await w.ask({ kind: 'pins-reset', site: 'localhost:5180' })).toEqual({ ok: true, removed: 1 });
+    expect(await w.ask({ kind: 'pins-list' })).toEqual({ ok: true, items: [] });
+    await w.send(register(TOOLS.get_balance, { regId: 'g2' }));
+    await flush();
+    expect(await w.ask({ kind: 'pins-list' })).toMatchObject({ ok: true, items: [{ site: 'localhost:5180', tool: 'get_balance' }] });
+  });
+
+  it('pins-list of an empty store is an empty list, a failing store is storage', async () => {
+    const w = world();
+    expect(await w.ask({ kind: 'pins-list' })).toEqual({ ok: true, items: [] });
+    w.local.data.set(STORAGE_KEYS.pins, 'corrupted');
+    expect(await w.ask({ kind: 'pins-list' })).toEqual({ ok: false, error: 'storage' });
+  });
+
+  it('grants-revoke removes the grant: the next call is asked again', async () => {
+    const w = world();
+    await w.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void w.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(await w.ask({ kind: 'approval-get', id: 'a-1' })).toMatchObject({ approvalId: 'a-1', tool: { name: 'transfer_funds' }, argsShown: { text: expect.any(String) } });
+    expect(await w.ask({ kind: 'approval-answer', id: 'a-1', choice: 'allow-site' })).toBe(true);
+    expect(await w.ask({ kind: 'approval-answer', id: 'a-1', choice: 'deny' })).toBe(false);
+    await flush();
+    void w.send(call('c2', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(w.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'session-grant' }]);
+    expect(await w.ask({ kind: 'grants-list' })).toEqual({ ok: true, items: ['localhost:5180|transfer_funds'] });
+    expect(await w.ask({ kind: 'grants-revoke', key: 'localhost:5180|transfer_funds' })).toEqual({ ok: true });
+    expect(await w.ask({ kind: 'grants-list' })).toEqual({ ok: true, items: [] });
+    void w.send(call('c3', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(w.verdicts('c3')).toEqual([{ outcome: 'ask', approvalId: 'a-2' }]);
+    // The person's answer is logged as theirs (existing engine behaviour, through the new door).
+    expect(await w.log.query({ types: ['approval'] })).toEqual([expect.objectContaining({ choice: 'allow-site', person: true })]);
+  });
+
+  it('approval-get of an unknown id is null; status of an unknown tab is idle', async () => {
+    const w = world();
+    expect(await w.ask({ kind: 'approval-get', id: 'nope' })).toBeNull();
+    expect(await w.ask({ kind: 'status', tabId: 99 })).toMatchObject({ status: 'idle', decoyHit: null });
+  });
+});
+
+describe('log', () => {
+  it('log-page clamps and passes through', async () => {
+    const w = world();
+    for (let i = 0; i < LOG_PAGE_MAX + 10; i++) await w.log.append({ t: i, tabId: 1, origin: SITE, type: 'unwrapped-tool', name: `n${i}` });
+    const big = await w.ask({ kind: 'log-page', query: { pageSize: 1e9 } });
+    expect(big?.events).toHaveLength(LOG_PAGE_MAX);
+    const small = await w.ask({ kind: 'log-page', query: { pageSize: 0.5, types: ['unwrapped-tool'] } });
+    expect(small?.events).toMatchObject([{ name: `n${LOG_PAGE_MAX + 9}` }]);
+    expect(await w.ask({ kind: 'log-page', query: { pageSize: 5, before: small!.next! } })).toMatchObject({ events: [{ name: `n${LOG_PAGE_MAX + 8}` }, {}, {}, {}, {}] });
+  });
+
+  it('log-page answers null when the store fails', async () => {
+    const w = world();
+    expect(await w.ask({ kind: 'log-page', query: { pageSize: 5 } }, { ...w.deps, log: { ...w.log, page: () => Promise.reject(new Error('x')) } })).toBeNull();
+  });
+
+  it('log-trace answers the rows of one call by its engine-minted tid; empty and failed are told apart', async () => {
+    const w = world();
+    await w.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await w.send(call('c1', 'r', {}, { name: 'get_balance' }));
+    await flush();
+    const [callRow] = await w.log.query({ types: ['call'] });
+    const tid = callRow!.tid!;
+    const r = await w.ask({ kind: 'log-trace', tid, tabId: 7 });
+    expect(r.ok && r.items.map((e) => e.type)).toEqual(['call', 'verdict']);
+    expect(await w.ask({ kind: 'log-trace', tid: 'c1', tabId: 7 })).toEqual({ ok: true, items: [] });
+    expect(await w.ask({ kind: 'log-trace', tid, tabId: 7 }, { ...w.deps, log: { ...w.log, trace: () => Promise.reject(new Error('x')) } })).toEqual({ ok: false, error: 'storage' });
+  });
+
+  it('fail-open-history reads firewall_inactive rows in bounded pages', async () => {
+    const w = world();
+    for (let i = 0; i < FAIL_OPEN_SCAN_MAX + 300; i++) await w.log.append(inactive(`https://s${i % 3}.test`, 1000 + i));
+    const page = vi.spyOn(w.log, 'page');
+    const r = await w.ask({ kind: 'fail-open-history', since: 0 });
+    expect(r.ok && r.truncated).toBe(true);
+    expect(r.ok && r.items.reduce((n, s) => n + s.count, 0)).toBe(FAIL_OPEN_SCAN_MAX);
+    expect(page.mock.calls.length).toBeLessThanOrEqual(Math.ceil(FAIL_OPEN_SCAN_MAX / LOG_PAGE_MAX));
+    for (const [q] of page.mock.calls) expect(q).toMatchObject({ types: ['firewall_inactive'], since: 0, pageSize: LOG_PAGE_MAX });
+  });
+
+  it('fail-open-history counts only what is at or after since', async () => {
+    const w = world();
+    await w.log.append(inactive('https://a.test', 10));
+    await w.log.append(inactive('https://a.test', 30));
+    expect(await w.ask({ kind: 'fail-open-history', since: 20 })).toEqual({ ok: true, items: [{ origin: 'https://a.test', count: 1, last: 30, reasons: ['timeout'], flagged: false }] });
+  });
+});
+
+describe('failOpenSummary', () => {
+  const NOW = 10 * 86_400_000;
+  const HOUR = 3_600_000;
+
+  it('groups firewall_inactive by origin, flags 3 in 24 h, does not flag 3 spread over 3 days', () => {
+    const events: LogEvent[] = [
+      inactive('https://a.test', NOW - 1 * HOUR),
+      inactive('https://a.test', NOW - 2 * HOUR, { reason: 'channel' }),
+      inactive('https://a.test', NOW - 3 * HOUR),
+      inactive('https://b.test', NOW - 1 * HOUR),
+      inactive('https://b.test', NOW - 30 * HOUR),
+      inactive('https://b.test', NOW - 60 * HOUR),
+      { t: NOW, tabId: 1, origin: 'https://a.test', type: 'kill-switch', site: 'a.test', on: true },
+      inactive(null, NOW),
+    ];
+    expect(failOpenSummary(events, NOW)).toEqual([
+      { origin: 'https://a.test', count: 3, last: NOW - HOUR, reasons: ['channel', 'timeout'], flagged: true },
+      { origin: 'https://b.test', count: 3, last: NOW - HOUR, reasons: ['timeout'], flagged: false },
+    ]);
+    expect(FAIL_OPEN_FLAG_COUNT).toBe(3);
+  });
+
+  it('does not count approval-cap or stale-frame reports (calls were still blocked)', () => {
+    const events = [0, 1, 2].map((i) => inactive('https://a.test', NOW - i * 60_000, { reason: 'engine-error', detail: APPROVALS_CAPPED_DETAIL }));
+    events.push(inactive('https://a.test', NOW, { reason: 'engine-error', detail: STALE_FRAME_DETAIL }));
+    expect(failOpenSummary(events, NOW)).toEqual([]);
+    events.push(inactive('https://a.test', NOW, { reason: 'engine-error', detail: 'log store: QuotaExceededError' }));
+    expect(failOpenSummary(events, NOW)).toMatchObject([{ origin: 'https://a.test', count: 1, flagged: false }]);
+  });
+
+  it('lists at most MAX_SITES_LISTED origins, most recent first', () => {
+    const events = Array.from({ length: MAX_SITES_LISTED + 3 }, (_, i) => inactive(`https://s${i}.test`, i));
+    const out = failOpenSummary(events, NOW);
+    expect(out).toHaveLength(MAX_SITES_LISTED);
+    expect(out[0]?.origin).toBe(`https://s${MAX_SITES_LISTED + 2}.test`);
+  });
+});

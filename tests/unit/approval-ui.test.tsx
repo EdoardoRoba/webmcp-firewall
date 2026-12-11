@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { approvalArgs, type ApprovalRequest } from '../../src/engine/approvals';
 import { Approval, CLICK_GUARD_MS } from '../../src/ui/approval/Approval';
 import type { FirewallApi } from '../../src/ui/shared/api';
+import { fakeApi as baseFakeApi } from '../helpers/fake-api';
 import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, argsText, NOT_RESPONDING } from '../../src/ui/shared/text';
 
 const T0 = 1_000_000;
@@ -29,12 +30,10 @@ function request(over: Partial<ApprovalRequest> = {}): ApprovalRequest {
 
 function fakeApi(...given: [ApprovalRequest | null | undefined | Error] | []) {
   const req = given.length > 0 ? given[0] : request();
-  return {
-    status: vi.fn(),
+  return baseFakeApi({
     approvalGet: vi.fn(() => (req instanceof Error ? Promise.reject(req) : Promise.resolve(req))),
     approvalAnswer: vi.fn(() => Promise.resolve(true)),
-    killSwitch: vi.fn(),
-  } satisfies FirewallApi;
+  }) satisfies FirewallApi;
 }
 
 let root: HTMLElement;

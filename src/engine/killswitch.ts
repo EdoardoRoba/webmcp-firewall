@@ -17,6 +17,8 @@ export function killSwitchRule(host: string, id: number): chrome.declarativeNetR
 export interface KillSwitch {
   isOn(host: string): Promise<boolean>;
   set(host: string, on: boolean): Promise<void>;
+  /** The hosts whose switch is on, sorted. */
+  list(): Promise<string[]>;
 }
 
 type HostIds = Record<string, number>;
@@ -40,6 +42,9 @@ export function dnrKillSwitch(dnr: typeof chrome.declarativeNetRequest, area: ch
   return {
     async isOn(host) {
       return Object.hasOwn(await read(), host.toLowerCase());
+    },
+    async list() {
+      return Object.keys(await read()).sort();
     },
     set(host, on) {
       const h = host.toLowerCase();
