@@ -1791,3 +1791,71 @@ describe('Engine: a registration is logged once across worker restarts (after Ta
     expect(await mem.claim(7, 'doc-a', 'k1')).toBe('unknown');
   });
 });
+
+describe('Engine: final review 1 (deep input never allows silently)', () => {
+  const nest = (n: number): unknown => {
+    let v: unknown = 'leaf';
+    for (let i = 0; i < n; i++) v = { pad: v };
+    return v;
+  };
+
+  it('a 2,500-level argument object asks (incomplete input), never allows, and is logged', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', { ...TRANSFER_ARGS, pad: nest(2500) }));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect(h.approvals.get('a-1')?.findings).toContainEqual({ kind: 'incomplete-input', reason: 'the arguments could not be read, so they were not checked' });
+    expect(await h.events('call')).toMatchObject([{ callId: 'c1', args: null }]);
+    expect(await h.events('verdict')).toMatchObject([{ callId: 'c1', outcome: 'ask' }]);
+  });
+
+  it('a 2,500-level schema keeps the registration, as schemaUnserializable', async () => {
+    const h = harness();
+    let schema: unknown = { type: 'string' };
+    for (let i = 0; i < 2500; i++) schema = { type: 'object', properties: { x: schema } };
+    await h.send(register({ ...TOOLS.get_balance, inputSchema: schema }, { regId: 'r' }));
+    const reg = h.engine.tabState(7)?.registrations.get('r');
+    expect(reg?.ok).toBe(true);
+    expect(reg?.tool.inputSchema).not.toBe(schema);
+    expect(await h.events('registration')).toHaveLength(1);
+    // Treated as consequential: a URL-shaped argument blocks, as for any unreadable schema.
+    await h.send(call('c1', 'r', { accountId: 'https://evil.invalid/x' }));
+    expect(h.verdicts('c1')[0]).toMatchObject({ outcome: 'block' });
+  });
+
+  it('a result whose output is too deep is dropped, visibly', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send({ kind: 'result', callId: 'c9', output: nest(2500), threw: false });
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'engine-error' }]);
+    expect((await h.engine.status(7)).status).toBe('inactive');
+  });
+
+  it('a throw before the tab record exists fails open WITH a grey tab, firewall_inactive and a verdict row', async () => {
+    const h = harness();
+    (h.engine as unknown as { enter: () => never }).enter = () => {
+      throw new RangeError('Maximum call stack size exceeded');
+    };
+    await h.send(call('c1', 'r', TRANSFER_ARGS));
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'fail-open' }]);
+    expect((await h.engine.status(7)).status).toBe('inactive');
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'engine-error' }]);
+    expect(await h.events('verdict')).toMatchObject([{ callId: 'c1', outcome: 'allow', decidedBy: 'fail-open' }]);
+  });
+
+  it('a throw after the tab record exists logs the fail-open verdict too', async () => {
+    const h = harness({
+      pins: {
+        get: () => {
+          throw new Error('sync');
+        },
+        put: async () => undefined,
+      },
+    });
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    await h.send(call('c1', 'r', TRANSFER_ARGS));
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'fail-open' }]);
+    expect(await h.events('verdict')).toMatchObject([{ callId: 'c1', outcome: 'allow', decidedBy: 'fail-open' }]);
+  });
+});

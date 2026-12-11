@@ -8,7 +8,12 @@
  * Only a failure of the whole decision (or of unreadable settings) allows a call because of the
  * failure; a failing step never discards the findings of the others, and nothing a page sends can
  * turn a block the engine worked out into an allow (an exception after an outcome was computed
- * keeps that outcome; see `onHookMessage`).
+ * keeps that outcome; see `onHookMessage`). Every such fail-open greys the tab and logs
+ * `firewall_inactive` and the allow verdict, even when it happens before the message reached its
+ * tab record. Hook data is size-checked before the engine copies it (`ownCopy`): arguments,
+ * schemas or annotations nested deeper than MAX_INPUT_DEPTH or larger than MAX_INPUT_NODES are
+ * replaced by null and flagged unserialisable, so such a call asks and such a tool is
+ * consequential; they are never a way to make the engine fail open.
  *
  * Worker lifecycle (E13): all state here is in memory and dies with the service worker. On every
  * reconnect (and on a bfcache restore) the relay replays, in order, the frame's inactive reports,
@@ -43,7 +48,7 @@
  * greyed and `firewall_inactive` (engine-error, stale-frame) logged once, and the port is closed
  * (`RECONNECT`), so a live frame's relay reconnects with a fresh epoch and replays.
  */
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON } from '../shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON } from '../shared/constants';
 import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
@@ -344,6 +349,68 @@ export function senderFrom(s: chrome.runtime.MessageSender | undefined, extensio
   }
 }
 
+/** firewall_inactive detail for a message the engine could not copy (too deep, too large or unclonable). */
+export const UNREADABLE_INPUT_DETAIL = 'input too deep, too large or unreadable; dropped';
+/** Verdict reason logged when the engine itself failed before deciding. */
+const FAIL_OPEN_REASON = 'the firewall failed before deciding';
+
+/**
+ * True if `v` is nested at most MAX_INPUT_DEPTH levels (the outermost object is level 1) and has at
+ * most MAX_INPUT_NODES values. Iterative: it cannot overflow the stack, whatever `v` is.
+ */
+export function withinInputLimits(v: unknown): boolean {
+  const stack: [unknown, number][] = [[v, 0]];
+  let nodes = 0;
+  while (stack.length > 0) {
+    const [x, depth] = stack.pop()!;
+    if (++nodes > MAX_INPUT_NODES) return false;
+    if (typeof x !== 'object' || x === null) continue;
+    if (depth >= MAX_INPUT_DEPTH) return false;
+    const values: unknown[] = Array.isArray(x) ? x : Object.values(x);
+    if (nodes + stack.length + values.length > MAX_INPUT_NODES) return false;
+    for (const c of values) stack.push([c, depth + 1]);
+  }
+  return true;
+}
+
+/**
+ * The engine's own copy of a hook message (E2), or null when it must be dropped. Arguments,
+ * schemas or annotations past the input limits, or that cannot be cloned, are replaced by null
+ * with their unserialisable flag, as the hook does (a call then asks, a tool is consequential); a
+ * form submit that cannot be cloned is kept as truncated. Any other message whose payload is past
+ * the limits or cannot be cloned gives null.
+ */
+function ownCopy(m: HookMessage): HookMessage | null {
+  let msg: HookMessage = m;
+  if (m.kind === 'call' && !withinInputLimits(m.args)) msg = { ...m, args: null, argsUnserializable: true };
+  else if (m.kind === 'register') {
+    const schemaOk = withinInputLimits(m.tool.inputSchema);
+    const annotationsOk = withinInputLimits(m.tool.annotations);
+    if (!schemaOk || !annotationsOk) {
+      msg = {
+        ...m,
+        tool: { ...m.tool, inputSchema: schemaOk ? m.tool.inputSchema : null, annotations: annotationsOk ? m.tool.annotations : null },
+        ...(schemaOk ? {} : { schemaUnserializable: true }),
+      };
+    }
+  } else if (m.kind === 'result' && !withinInputLimits(m.output)) return null;
+  try {
+    return structuredClone(msg);
+  } catch {
+    // Degraded copies below carry strings, booleans and string arrays only.
+  }
+  switch (m.kind) {
+    case 'call':
+      return structuredClone({ ...m, args: null, argsUnserializable: true });
+    case 'register':
+      return structuredClone({ ...m, tool: { ...m.tool, inputSchema: null, annotations: null }, schemaUnserializable: true });
+    case 'form-submit':
+      return structuredClone({ ...m, fieldNames: [], truncated: true });
+    default:
+      return null;
+  }
+}
+
 function hostOf(origin: string | null): string | null {
   if (origin === null || isOpaque(origin)) return null;
   try {
@@ -462,11 +529,13 @@ export class Engine {
     let rec: TabRecord | null = null;
     try {
       // Engine-owned snapshot (E2): nothing stored or analysed below is shared with anyone else.
-      const msg = structuredClone(m);
-      const entered = this.enter(msg, from);
+      // Values past MAX_INPUT_DEPTH / MAX_INPUT_NODES are never cloned or inspected (final review 1).
+      const msg = ownCopy(m);
+      const entered = this.enter(msg ?? m, from);
       if (entered === 'stale') return RECONNECT;
       rec = entered;
       if (rec === null) return;
+      if (msg === null) return this.markInactive(from.tabId, rec, from.origin, 'engine-error', `${m.kind}: ${UNREADABLE_INPUT_DETAIL}`);
       switch (msg.kind) {
         case 'register':
           return await this.onRegister(msg, from, rec);
@@ -489,10 +558,15 @@ export class Engine {
       }
     } catch (e) {
       try {
+        // Final review 1: every fail-open is visible, even one before the tab record was entered.
+        rec ??= this.recordOf(from.tabId);
         if (rec) this.markInactive(from.tabId, rec, from.origin, 'engine-error', `${m.kind}: ${describe(e)}`);
         if ((m.kind === 'call' || m.kind === 'form-submit') && !answered) {
           let verdict: FinalVerdict;
-          if (progress.outcome === undefined) verdict = { outcome: 'allow', decidedBy: 'fail-open' };
+          if (progress.outcome === undefined) {
+            verdict = { outcome: 'allow', decidedBy: 'fail-open' };
+            if (rec) this.logFailOpen(m, from, rec);
+          }
           else if (progress.outcome === 'allow') verdict = { outcome: 'allow', decidedBy: progress.decidedBy ?? 'fail-open' };
           else if (progress.outcome === 'block') verdict = { outcome: 'block', reason: progress.reason ?? APPROVAL_FAILED_REASON, decidedBy: progress.decidedBy ?? 'preset' };
           else verdict = { outcome: 'block', reason: APPROVAL_FAILED_REASON, decidedBy: progress.decidedBy ?? 'preset' };
@@ -504,6 +578,38 @@ export class Engine {
       } catch {
         // nothing more to do
       }
+    }
+  }
+
+  /** The tab's record, created if absent; null for a removed tab. */
+  private recordOf(tabId: number): TabRecord | null {
+    if (this.removedTabs.has(tabId)) return null;
+    let rec = this.tabs.get(tabId);
+    if (!rec) {
+      rec = newRecord();
+      this.tabs.set(tabId, rec);
+    }
+    return rec;
+  }
+
+  /** The verdict row of a call or form submit the catch-all let through (fail-open). Never throws. */
+  private logFailOpen(m: CallMsg | FormMsg, from: Sender, rec: TabRecord): void {
+    try {
+      rec.state.counts.allowed++;
+      let caller: CallerKind;
+      if (m.kind === 'form-submit') caller = m.agentInvoked ? 'external' : 'page-first-party';
+      else {
+        try {
+          caller = this.callerOf(m, from, rec);
+        } catch {
+          caller = m.caller === 'external' ? 'external' : 'page-third-party';
+        }
+      }
+      const tool = m.kind === 'call' ? m.name : m.toolName;
+      this.logDecision(from.tabId, rec, from.origin, { type: 'verdict', callId: m.callId, outcome: 'allow', findings: [], decidedBy: 'fail-open', reason: FAIL_OPEN_REASON }, tool, caller);
+      this.badge(from.tabId);
+    } catch {
+      // nothing more to do
     }
   }
 

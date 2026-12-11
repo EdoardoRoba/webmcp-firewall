@@ -94,3 +94,25 @@ test('worker restart keeps protection: a third-party look-alike stays blocked an
   expect((await engine.status(greyTab)).failOpen?.reason).toBe('timeout');
   await expect.poll(() => engine.badge(fixtureUrl('tools.html'))).toBe('!');
 });
+
+test('a third-party script calling a consequential tool with 1,000- to 3,000-deep arguments is never allowed silently', async ({ context, engine, approvals }) => {
+  // Before the fix, 1,000 to 2,000 levels ran unchecked with no grey tab and no log row (the
+  // worker's own copy overflowed); 3,000 already overflowed the hook's copy.
+  const page = await context.newPage();
+  await page.goto(fixtureUrl('deep-call.html'));
+  await page.evaluate(() => (window as unknown as { fixture: { registered: Promise<unknown> } }).fixture.registered);
+  for (const depth of [1000, 1500, 3000]) {
+    const result = page.evaluate((d) => (window as unknown as { deepCall: (d: number) => Promise<unknown> }).deepCall(d), depth);
+    // Either an approval window (denied here) or a block; never an unchecked run.
+    const asked = await approvals.next(5000).catch(() => null);
+    if (asked !== null) await approvals.answer(asked, 'deny');
+    expect(String(await result)).toContain('Blocked by WebMCP Firewall');
+  }
+  expect(await page.evaluate(() => (window as unknown as { fixture: { ran: string[] } }).fixture.ran)).toEqual([]);
+  const calls = (await engine.log(['call'])).filter((e) => e.type === 'call' && e.tool === 'transfer_test');
+  expect(calls).toHaveLength(3);
+  for (const c of calls) expect(c.type === 'call' && [c.caller, c.args]).toEqual(['page-third-party', null]);
+  const verdicts = await engine.log(['verdict']);
+  expect(verdicts.length).toBeGreaterThanOrEqual(3);
+  expect(verdicts.every((v) => v.type === 'verdict' && v.outcome !== 'allow')).toBe(true);
+});
