@@ -1,0 +1,22 @@
+/** The hook lets a call through if the engine has not answered within this time (reset by each heartbeat). */
+export const FAIL_OPEN_MS = 3000;
+/** The engine sends a `pending` heartbeat this often while a call is undecided. */
+export const HEARTBEAT_MS = 1000;
+/** A grey-case approval nobody answers is denied after this time. */
+export const APPROVAL_TIMEOUT_MS = 120_000;
+/** Blocked calls return this prefix followed by the reason. */
+export const BLOCK_PREFIX = 'Blocked by WebMCP Firewall: ';
+/** The single reason text for an unanswered approval (engine timeout and hook cap). */
+export const TIMEOUT_REASON = 'no answer in 2 minutes';
+export const LOG_RETENTION_DAYS_DEFAULT = 30;
+/** Name of the runtime port between the relay and the engine. */
+export const PORT_NAME = 'webmcp-firewall';
+export const STORAGE_KEYS = {
+  settings: 'settings.v1',
+  pins: 'pins.v1',
+  killSwitch: 'killswitch.v1',
+  /** chrome.storage.session */
+  lying: 'lying.v1',
+  /** chrome.storage.session */
+  grants: 'grants.v1',
+} as const;
