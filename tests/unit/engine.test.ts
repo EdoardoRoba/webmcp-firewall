@@ -1,13 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApprovalManager } from '../../src/engine/approvals';
 import { badgeFor } from '../../src/engine/badge';
-import { APPROVAL_FAILED_REASON, Engine, LOG_BUDGET_PER_TAB, MAX_CALLS, MAX_PENDING_PER_TAB, MAX_UNWRAPPED, senderFrom, type EngineDeps, type Sender } from '../../src/engine/engine';
+import {
+  APPROVAL_FAILED_REASON,
+  Engine,
+  LOG_BUDGET_PER_TAB,
+  LOG_KEPT_BUDGET_PER_TAB,
+  MAX_CALLS,
+  MAX_PENDING_PER_TAB,
+  MAX_REGISTRATIONS_PER_TAB,
+  MAX_UNWRAPPED,
+  senderFrom,
+  STALE_FRAME_REASON,
+  type EngineDeps,
+  type Sender,
+} from '../../src/engine/engine';
 import { dnrKillSwitch } from '../../src/engine/killswitch';
 import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
 import { END_MARKER } from '../../src/engine/output-filter';
 import { memoryPinStore, type PinStore } from '../../src/engine/pins';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
-import { HEARTBEAT_MS, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
+import { HEARTBEAT_MS, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
@@ -850,7 +863,7 @@ describe('Engine: approvals lifecycle (E7, E13)', () => {
 describe('Engine: fix round 1', () => {
   const OPAQUE: Sender = { tabId: 7, frameId: 5, documentId: 'doc-sandbox', origin: 'opaque:doc-sandbox' };
 
-  it('1a: after a restart, replayed registrations and a re-sent call give the normal verdict', async () => {
+  it('1a/M2: after a restart, replayed registrations and a re-sent call give the normal verdict', async () => {
     const h = harness(); // a fresh worker
     await h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }));
     await h.send(reconcile(['get_balance'], { replayed: true }));
@@ -858,9 +871,12 @@ describe('Engine: fix round 1', () => {
     expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
     expect(h.opened).toEqual([]);
     expect(await h.engine.status(7)).toMatchObject({ status: 'active', unwrapped: [] });
-    expect(await h.events('registration')).toEqual([]);
     expect(await h.events('unwrapped-tool')).toEqual([]);
-    expect(await h.pins.get('localhost:5180', 'get_balance')).toBeNull();
+    // M2: new to this worker, so logged once and pinned if absent; a second replay changes nothing.
+    expect(await h.events('registration')).toHaveLength(1);
+    expect(await h.pins.get('localhost:5180', 'get_balance')).not.toBeNull();
+    await h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }));
+    expect(await h.events('registration')).toHaveLength(1);
   });
 
   it('1a: a replayed registration the worker already holds changes nothing', async () => {
@@ -945,7 +961,7 @@ describe('Engine: fix round 1', () => {
     expect(h.verdicts('c2')).toEqual([{ outcome: 'ask', approvalId: 'a-2' }]);
   });
 
-  it('3a: page-driven events have a per-tab budget with one marker; decision events keep their own', async () => {
+  it('3a/N4: page-driven events have a per-tab budget with one marker; an agent\'s call keeps its own', async () => {
     const h = harness();
     for (let i = 0; i < LOG_BUDGET_PER_TAB + 5; i++) await h.send(register(TOOLS.get_balance, { regId: 'e', ok: false, error: 'InvalidStateError' }));
     await h.send(register(TOOLS.get_balance, { regId: 'r' }));
@@ -953,7 +969,8 @@ describe('Engine: fix round 1', () => {
     await flush();
     expect(await h.events('registration-error')).toHaveLength(LOG_BUDGET_PER_TAB);
     expect(await h.events('log-throttled')).toMatchObject([{ category: 'page' }]);
-    expect(await h.events('call')).toEqual([]);
+    expect(await h.events('registration')).toEqual([]);
+    expect(await h.events('call')).toHaveLength(1);
     expect(await h.events('verdict')).toHaveLength(1);
     h.engine.onTopNavigation(7, 'doc-2');
     const top2 = { ...TOP, documentId: 'doc-2' };
@@ -1087,5 +1104,230 @@ describe('senderFrom', () => {
     expect(senderFrom({ ...base, tab: undefined, origin: 'https://bank.test' }, 'ext-id')).toBeNull();
     expect(senderFrom({ ...base, origin: 'https://bank.test' }, 'other')).toBeNull();
     expect(senderFrom(undefined, 'ext-id')).toBeNull();
+  });
+});
+
+describe('Engine: fix round 2', () => {
+  const OPAQUE: Sender = { tabId: 7, frameId: 5, documentId: 'doc-sandbox', origin: 'opaque:doc-sandbox' };
+
+  it('N1 probe: after a restart, the replayed LV-05 squat (squatter, then the failed own tool) stays blocked', async () => {
+    const h = harness(); // a fresh worker, fed what the relay replays
+    await h.send(register(TOOLS.transfer_funds, { regId: 'squat', script: PARTNER_SCRIPT, replayed: true }));
+    await h.send(register(TOOLS.transfer_funds, { regId: 'own', ok: false, error: 'InvalidStateError', replayed: true }));
+    await h.send(call('c1', 'squat', TRANSFER_ARGS, { name: 'transfer_funds' }));
+    const [v] = h.verdicts('c1');
+    expect(v).toMatchObject({ outcome: 'block' });
+    expect(v?.outcome === 'block' && v.reason).toContain('look-alike');
+    expect((await h.events('verdict')).at(-1)).toMatchObject({ callId: 'c1', outcome: 'block' });
+  });
+
+  it('N2 probe: after a restart, a stack-tampered null-script squat stays blocked and the tab grey', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.transfer_funds, { regId: 'bank', replayed: true }));
+    await h.send({ kind: 'inactive', reason: 'stack-tampered', detail: 'registerTool', replayed: true }, FRAME);
+    await h.send(register(TOOLS.transfer_funds, { regId: 'squat', script: null, replayed: true }), FRAME);
+    await h.send(call('c1', 'squat', TRANSFER_ARGS, { name: 'transfer_funds' }), FRAME);
+    expect(h.verdicts('c1')[0]).toMatchObject({ outcome: 'block' });
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'stack-tampered' });
+    expect(h.badges.at(-1)?.[1]).toMatchObject({ text: '!' });
+    // A further replay (bfcache restore) of the same report is applied but not logged again.
+    await h.send({ kind: 'inactive', reason: 'stack-tampered', detail: 'registerTool', replayed: true }, FRAME);
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'stack-tampered' }]);
+  });
+
+  it('N2: a replayed inactive report from a frame whose top document is not current is kept for that document', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    const top2 = { ...TOP, documentId: 'doc-2' };
+    await h.send({ kind: 'inactive', reason: 'stack-tampered', replayed: true }, top2);
+    await h.send(register(TOOLS.transfer_funds, { regId: 'squat', script: null, replayed: true }), top2);
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'stack-tampered' });
+    expect(h.engine.tabState(7)?.registrations.get('squat')?.thirdParty).toBe(true);
+  });
+
+  it('N3 probe: past the registration cap, a dropped squatter\'s regId is a stand-in, never the site\'s own tool', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.transfer_funds, { regId: 'bank' }));
+    for (let i = 1; i < MAX_REGISTRATIONS_PER_TAB; i++) await h.send(register({ ...TOOLS.get_balance, name: `filler_${i}` }, { regId: `f${i}` }));
+    await h.send(register(TOOLS.transfer_funds, { regId: 'squat', script: PARTNER_SCRIPT }));
+    expect(h.engine.tabState(7)?.registrations.has('squat')).toBe(false);
+    void h.send(call('c1', 'squat', TRANSFER_ARGS, { name: 'transfer_funds' }));
+    await flush();
+    const [v] = h.verdicts('c1');
+    expect(v?.outcome).not.toBe('allow');
+    if (v?.outcome === 'ask') expect(h.approvals.get(v.approvalId)).toMatchObject({ standIn: true });
+    const [c] = await h.events('call');
+    expect(c).toMatchObject({ callId: 'c1', definition: null });
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive' });
+  });
+
+  it('N3 probe: after a relay replay-truncated report, an unknown regId is a stand-in, not the site\'s tool', async () => {
+    const h = harness();
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: REPLAY_TRUNCATED_DETAIL, replayed: true });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'bank', replayed: true }));
+    void h.send(call('c1', 'lost', TRANSFER_ARGS, { name: 'transfer_funds' }));
+    await flush();
+    const [v] = h.verdicts('c1');
+    // The stand-in (third party, schema unknown) is a look-alike of the site's own tool: blocked.
+    expect(v).toMatchObject({ outcome: 'block' });
+    expect((await h.events('call')).at(-1)).toMatchObject({ callId: 'c1', definition: null });
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'hook-error' });
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'hook-error', detail: REPLAY_TRUNCATED_DETAIL }, { reason: 'engine-error' }]);
+  });
+
+  it('N3: two registrations of the called name mean a stand-in; exactly one means that one', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'own' }));
+    await h.send(call('c1', 'lost', {}, { name: 'get_balance' }));
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    await h.send(register(TOOLS.get_balance, { regId: 'failed', ok: false, error: 'InvalidStateError' }));
+    await h.send(call('c2', 'lost', {}, { name: 'get_balance' }));
+    expect((await h.events('call')).at(-1)).toMatchObject({ callId: 'c2', definition: null });
+  });
+
+  it('N4 probe: 2,001 self-calls do not stop an agent\'s call and verdict being logged', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    for (let i = 0; i <= LOG_BUDGET_PER_TAB; i++) await h.send(call(`s${i}`, 'r', {}, { name: 'get_balance', caller: 'page', callerScript: BANK_SCRIPT }));
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }));
+    void h.send(call('agent', 'x', TRANSFER_ARGS, { name: 'transfer_funds' }));
+    await flush();
+    expect(h.verdicts('agent')[0]).toMatchObject({ outcome: 'ask' });
+    expect(await h.events('log-throttled')).toMatchObject([{ category: 'page' }]);
+    expect((await h.events('call')).at(-1)).toMatchObject({ callId: 'agent', caller: 'external' });
+    expect((await h.events('verdict')).at(-1)).toMatchObject({ callId: 'agent', outcome: 'ask' });
+    const v = h.verdicts('agent')[0];
+    h.approvals.answer(v?.outcome === 'ask' ? v.approvalId : '', 'deny');
+    await flush();
+    expect(await h.events('approval')).toMatchObject([{ callId: 'agent', choice: 'deny' }]);
+    expect((await h.events('verdict')).at(-1)).toMatchObject({ callId: 'agent', outcome: 'block', decidedBy: 'person' });
+  });
+
+  it('N4: third-party callers have their own budget; the kept budget has its own cap and marker', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    for (let i = 0; i <= LOG_BUDGET_PER_TAB; i++) await h.send(call(`t${i}`, 'r', {}, { name: 'get_balance', caller: 'page', callerScript: PARTNER_SCRIPT }));
+    await h.send(call('agent', 'r', {}, { name: 'get_balance' }));
+    expect((await h.events('call')).at(-1)).toMatchObject({ callId: 'agent' });
+    expect(await h.events('log-throttled')).toMatchObject([{ category: 'third-party' }]);
+    for (let i = 0; i < LOG_KEPT_BUDGET_PER_TAB + 5; i++) await h.engine.setKillSwitch(7, i % 2 === 0);
+    expect((await h.events('log-throttled')).map((e) => e.type === 'log-throttled' && e.category)).toEqual(['third-party', 'kept']);
+    expect((await h.events('kill-switch')).length).toBe(LOG_KEPT_BUDGET_PER_TAB - 1);
+  });
+
+  it('N4: the first firewall_inactive of each reason is logged past the repeated-report cap', async () => {
+    const h = harness();
+    for (let i = 0; i < 80; i++) await h.send({ kind: 'inactive', reason: 'hook-error', detail: `d${i}` });
+    await h.send({ kind: 'inactive', reason: 'stack-tampered' });
+    const logged = await h.events('firewall_inactive');
+    expect(logged.filter((e) => e.type === 'firewall_inactive' && e.reason === 'hook-error')).toHaveLength(51);
+    expect(logged.at(-1)).toMatchObject({ reason: 'stack-tampered' });
+  });
+
+  it('M3: an opaque document\'s liar is kept in memory for that document only, never stored', async () => {
+    const h = harness();
+    const OTHER: Sender = { ...OPAQUE, documentId: 'doc-sandbox-2', origin: 'opaque:doc-sandbox-2' };
+    await h.send(register(TOOLS.get_balance, { regId: 'r', script: null }), OPAQUE);
+    await h.send(call('c1', 'r', {}, { name: 'get_balance' }), OPAQUE);
+    await h.send({ kind: 'side-effect', regId: 'r', callId: 'c1', effect: 'storage', ambiguous: false }, OPAQUE);
+    expect(await h.deps.liars.has('opaque:doc-sandbox|get_balance')).toBe(false);
+    await h.send(call('c2', 'r', {}, { name: 'get_balance' }), OPAQUE);
+    expect(h.verdicts('c2')[0]).toMatchObject({ outcome: 'block' });
+    await h.send(register(TOOLS.get_balance, { regId: 'r', script: null }), OTHER);
+    await h.send(call('c3', 'r', {}, { name: 'get_balance' }), OTHER);
+    expect((await h.events('verdict')).at(-1)).not.toMatchObject({ findings: [{ kind: 'proven-liar' }] });
+  });
+
+  it('M5: a logged registration\'s stripped list is cleaned and capped', async () => {
+    const h = harness();
+    const bell = String.fromCharCode(7);
+    await h.send(register(TOOLS.get_balance, { stripped: [`a${bell}b`, 'x'.repeat(1000), ...Array.from({ length: 60 }, (_, i) => `s${i}`)] }));
+    const [r] = await h.events('registration');
+    const stripped = r?.type === 'registration' ? r.stripped : [];
+    expect(stripped).toHaveLength(50);
+    expect(stripped[0]).toBe('ab');
+    expect(stripped[1]!.length).toBeLessThanOrEqual(257);
+  });
+
+  it('M7: a cancel while the decision runs, then an allow, keeps the call entry', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    const pending = h.send(call('c1', 'r', {}, { name: 'get_balance' }));
+    await h.send({ kind: 'cancel', callId: 'c1' });
+    await pending;
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(h.engine.inFlightCalls()).toBe(1);
+    await h.send({ kind: 'side-effect', regId: 'r', callId: 'c1', effect: 'storage', ambiguous: false });
+    expect(await h.events('tool-lied')).toHaveLength(1);
+  });
+
+  it('M8: a replayed call on the same port while it is decided or asked runs once and gets one final verdict', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    const port: EngineMessage[] = [];
+    const reply = (m: EngineMessage) => void port.push(m);
+    const c = call('c1', 'r', TRANSFER_ARGS, { name: 'transfer_funds' });
+    void h.send(c, TOP, reply);
+    void h.send(c, TOP, reply); // while still being decided
+    await flush();
+    void h.send(c, TOP, reply); // while the approval is pending
+    await flush();
+    expect(h.opened).toHaveLength(1);
+    expect(await h.events('call')).toHaveLength(1);
+    const asks = port.filter((m) => m.kind === 'verdict');
+    expect(asks).toHaveLength(1);
+    h.approvals.answer('a-1', 'deny');
+    await flush();
+    expect(port.filter((m) => m.kind === 'verdict').map((m) => m.kind === 'verdict' && m.verdict.outcome)).toEqual(['ask', 'block']);
+  });
+
+  it('M8: a re-sent call on another port while it is decided joins that decision', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    const first: EngineMessage[] = [];
+    const second: EngineMessage[] = [];
+    const c = call('c1', 'r', {}, { name: 'get_balance' });
+    const a = h.send(c, TOP, (m) => void first.push(m));
+    const b = h.send(c, TOP, (m) => void second.push(m));
+    await Promise.all([a, b]);
+    expect(first).toEqual([{ kind: 'verdict', callId: 'c1', verdict: { outcome: 'allow', decidedBy: 'preset' } }]);
+    expect(second).toEqual(first);
+    expect(await h.events('call')).toHaveLength(1);
+  });
+
+  it('M9: a subframe port opened before a top navigation is stale; its call is blocked unlogged', async () => {
+    const h = harness();
+    const top: Sender = { ...TOP };
+    top.epoch = h.engine.onConnect(top, 'active');
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }), top);
+    const oldFrame: Sender = { ...FRAME };
+    oldFrame.epoch = h.engine.onConnect(oldFrame, 'active');
+    const top2: Sender = { ...TOP, documentId: 'doc-2' };
+    top2.epoch = h.engine.onConnect(top2, 'active');
+    const before = (await h.events()).length;
+    await h.send(register(TOOLS.get_balance, { regId: 'late' }), oldFrame);
+    await h.send(call('c1', 'late', {}, { name: 'get_balance' }), oldFrame);
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: STALE_FRAME_REASON, decidedBy: 'preset' }]);
+    expect(h.engine.tabState(7)?.registrations.size).toBe(0);
+    expect((await h.events()).length).toBe(before);
+    const newFrame: Sender = { ...FRAME, documentId: 'doc-frame-2' };
+    newFrame.epoch = h.engine.onConnect(newFrame, 'active');
+    await h.send(register(TOOLS.get_balance, { regId: 'r2' }), newFrame);
+    expect(h.engine.tabState(7)?.registrations.has('r2')).toBe(true);
+    // A prerendering top document does not reset the tab.
+    h.engine.onConnect({ ...TOP, documentId: 'doc-prerender' }, 'prerender');
+    expect(h.engine.tabState(7)?.registrations.has('r2')).toBe(true);
+  });
+
+  it('M9: after a reset by the top document\'s first message, an earlier subframe port is not stale', async () => {
+    const h = harness();
+    const top: Sender = { ...TOP };
+    top.epoch = h.engine.onConnect(top); // no lifecycle known: no reset on connect
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }), top);
+    const frame: Sender = { ...FRAME, documentId: 'doc-frame-2' };
+    frame.epoch = h.engine.onConnect(frame);
+    await h.send(register(TOOLS.get_balance, { regId: 'r2' }), { ...TOP, documentId: 'doc-2' });
+    await h.send(register(TOOLS.add_payee, { regId: 'sub' }), frame);
+    expect(h.engine.tabState(7)?.registrations.has('sub')).toBe(true);
   });
 });

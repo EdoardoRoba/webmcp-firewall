@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MAX_OUTSTANDING, MAX_REPLAY_REGISTRATIONS, REPLAY_TRUNCATED_DETAIL, startRelay } from '../../src/relay/isolated';
+import { MAX_OUTSTANDING, MAX_REPLAY_FAILED, MAX_REPLAY_INACTIVE, MAX_REPLAY_REGISTRATIONS, REPLAY_TRUNCATED_DETAIL, startRelay } from '../../src/relay/isolated';
 import { openHookSide, type Channel } from '../../src/shared/channel';
 import { PORT_NAME } from '../../src/shared/constants';
 import type { HookMessage } from '../../src/shared/protocol';
@@ -112,15 +112,66 @@ describe('relay', () => {
     ]);
   });
 
-  it('unregister and a failed register leave the replay; a re-register replaces it', () => {
+  it('unregister leaves the replay; failed registrations replay in arrival order; a re-register moves to the end', () => {
     const { hook, port } = setup();
     hook.send(reg('r-1'));
     hook.send(reg('r-2'));
     hook.send(reg('r-3', false));
+    hook.send(reg('r-4'));
     hook.send({ kind: 'unregister', regId: 'r-1' });
     hook.send(reg('r-2'));
     port().disconnect();
-    expect((port().posted as { regId?: string }[]).map((m) => m.regId)).toEqual(['r-2']);
+    const regs = port().posted as { regId?: string; ok?: boolean; replayed?: boolean }[];
+    expect(regs.map((m) => [m.regId, m.ok, m.replayed])).toEqual([
+      ['r-3', false, true],
+      ['r-4', true, true],
+      ['r-2', true, true],
+    ]);
+  });
+
+  it('LV-05 probe: the failed registration of a squatted name is replayed after the squatter', () => {
+    const { hook, port } = setup();
+    hook.send(reg('squat'));
+    hook.send(reg('own', false));
+    port().disconnect();
+    expect((port().posted as { regId?: string; ok?: boolean }[]).map((m) => [m.regId, m.ok])).toEqual([
+      ['squat', true],
+      ['own', false],
+    ]);
+  });
+
+  it('failed registrations are capped apart, so they cannot evict live ones', () => {
+    const { hook, port } = setup();
+    hook.send(reg('live'));
+    for (let i = 0; i < MAX_REPLAY_FAILED + 2; i++) hook.send(reg(`f-${i}`, false));
+    port().disconnect();
+    const posted = port().posted as { kind: string; regId?: string; ok?: boolean; detail?: string }[];
+    const regs = posted.filter((m) => m.kind === 'register');
+    expect(regs.filter((m) => m.ok)).toHaveLength(1);
+    expect(regs.filter((m) => !m.ok)).toHaveLength(MAX_REPLAY_FAILED);
+    expect(regs.find((m) => !m.ok)!.regId).toBe('f-2');
+    expect(posted[0]).toEqual({ kind: 'inactive', reason: 'hook-error', detail: REPLAY_TRUNCATED_DETAIL, replayed: true });
+  });
+
+  it('inactive reports replay first, deduplicated by reason and detail, and capped', () => {
+    const { hook, port } = setup();
+    hook.send(reg('r-1'));
+    hook.send({ kind: 'inactive', reason: 'stack-tampered' });
+    hook.send({ kind: 'inactive', reason: 'stack-tampered' });
+    for (let i = 0; i < MAX_REPLAY_INACTIVE + 5; i++) hook.send({ kind: 'inactive', reason: 'hook-error', detail: `d-${i}` });
+    port().disconnect();
+    const posted = port().posted as { kind: string; reason?: string; replayed?: boolean }[];
+    const inactive = posted.filter((m) => m.kind === 'inactive');
+    expect(inactive).toHaveLength(MAX_REPLAY_INACTIVE);
+    expect(inactive[0]).toEqual({ kind: 'inactive', reason: 'stack-tampered', replayed: true });
+    expect(posted.findIndex((m) => m.kind === 'register')).toBe(MAX_REPLAY_INACTIVE);
+  });
+
+  it('a "replayed" field from the hook is dropped on forward', () => {
+    const { hook, port } = setup();
+    hook.send({ ...(reg('r-1') as object), replayed: true });
+    hook.send({ kind: 'inactive', reason: 'stack-tampered', replayed: true });
+    expect(port().posted).toEqual([reg('r-1'), { kind: 'inactive', reason: 'stack-tampered' }]);
   });
 
   it('replayed registrations are capped; the oldest is dropped and the replay says it is incomplete', () => {
@@ -131,7 +182,7 @@ describe('relay', () => {
     const regs = posted.filter((m) => m.kind === 'register');
     expect(regs).toHaveLength(MAX_REPLAY_REGISTRATIONS);
     expect(regs[0]!.regId).toBe('r-3');
-    expect(posted.at(-1)).toEqual({ kind: 'inactive', reason: 'hook-error', detail: REPLAY_TRUNCATED_DETAIL });
+    expect(posted[0]).toEqual({ kind: 'inactive', reason: 'hook-error', detail: REPLAY_TRUNCATED_DETAIL, replayed: true });
   });
 
   it('a bfcache restore (pageshow persisted) replays on the open port; a plain pageshow does not', () => {

@@ -142,6 +142,7 @@ chrome.runtime.onConnect.addListener((port) => {
     // Opaque frames (sandboxed, data:) are accepted with an `opaque:<documentId>` origin.
     const from = senderFrom(port.sender, chrome.runtime.id);
     if (from === null) return;
+    from.epoch = engine.onConnect(from, port.sender?.documentLifecycle);
     let connected = true;
     const reply = (m: EngineMessage): boolean => {
       if (!connected) return false;

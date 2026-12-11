@@ -77,7 +77,7 @@ export type HookMessage =
       replayed?: boolean;
     }
   /** Sent by the hook, or by the relay itself when the hook never connected (reason 'channel'). */
-  | { kind: 'inactive'; reason: InactiveReason; detail?: string };
+  | { kind: 'inactive'; reason: InactiveReason; detail?: string; replayed?: boolean };
 
 /** worker → hook. */
 export type EngineMessage =
@@ -164,7 +164,7 @@ export function isHookMessage(x: unknown): x is HookMessage {
         isOptBool(x.replayed)
       );
     case 'inactive':
-      return INACTIVE_REASONS.includes(x.reason) && isOptStr(x.detail);
+      return INACTIVE_REASONS.includes(x.reason) && isOptStr(x.detail) && isOptBool(x.replayed);
     default:
       return false;
   }

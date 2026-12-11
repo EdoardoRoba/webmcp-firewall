@@ -1,4 +1,4 @@
-import { PORT_NAME } from '../shared/constants';
+import { PORT_NAME, REPLAY_TRUNCATED_DETAIL } from '../shared/constants';
 import { openRelaySide } from '../shared/channel';
 import { isEngineMessage, isHookMessage, type EngineMessage, type HookMessage } from '../shared/protocol';
 
@@ -23,8 +23,11 @@ type Port = chrome.runtime.Port;
 export const MAX_OUTSTANDING = 500;
 /** Most live registrations kept for replay; the oldest is dropped beyond this (and the replay says so). */
 export const MAX_REPLAY_REGISTRATIONS = 1000;
-/** Sent after a replay that lost registrations past MAX_REPLAY_REGISTRATIONS. */
-export const REPLAY_TRUNCATED_DETAIL = 'replay-truncated';
+/** Most failed registrations kept for replay (separately, so failures cannot evict live ones). */
+export const MAX_REPLAY_FAILED = 200;
+/** Most distinct `inactive` reports (reason + detail) kept for replay. */
+export const MAX_REPLAY_INACTIVE = 20;
+export { REPLAY_TRUNCATED_DETAIL };
 /** Delay before reconnect attempt n (1-based) within one failure run; the first is immediate. */
 const RECONNECT_DELAYS_MS = [0, 250, 1000];
 /** This many disconnects within FAILURE_WINDOW_MS, with no port message in between, stop the relay. */
@@ -39,9 +42,16 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
    * Replay state (a restarted worker, or a bfcache restore, knows nothing of this frame): the live
    * registrations (last `register` per regId) and the last `reconcile`.
    */
-  const registrations = new Map<string, Extract<HookMessage, { kind: 'register' }>>();
+  type Register = Extract<HookMessage, { kind: 'register' }>;
+  type Inactive = Extract<HookMessage, { kind: 'inactive' }>;
+  /** regId → [arrival order, message]; live and failed ones apart, merged back in arrival order on replay. */
+  const registrations = new Map<string, [number, Register]>();
+  const failedRegistrations = new Map<string, [number, Register]>();
+  let registerSeq = 0;
   let registrationsDropped = false;
   let lastReconcile: Extract<HookMessage, { kind: 'reconcile' }> | null = null;
+  /** `${reason}|${detail}` → the frame's inactive reports (a restarted worker must grey the tab again). */
+  const inactiveReports = new Map<string, Inactive>();
   let port: Port | null = null;
   let hookReady = false;
   let reported = false;
@@ -124,26 +134,50 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
     }
   }
 
-  /** In this order: the registrations, the last reconcile, then the outstanding calls. */
+  /**
+   * In this order: the inactive reports (a stack-tampered report must precede the registrations it
+   * concerns), a `replay-truncated` report if registrations were dropped, the registrations (live
+   * and failed, in arrival order), the last reconcile, then the outstanding calls.
+   */
   function replay(): void {
-    for (const m of registrations.values()) post({ ...m, replayed: true });
-    if (registrationsDropped) post({ kind: 'inactive', reason: 'hook-error', detail: REPLAY_TRUNCATED_DETAIL });
+    for (const m of inactiveReports.values()) post({ ...m, replayed: true });
+    if (registrationsDropped) post({ kind: 'inactive', reason: 'hook-error', detail: REPLAY_TRUNCATED_DETAIL, replayed: true });
+    const regs = [...registrations.values(), ...failedRegistrations.values()].sort((a, b) => a[0] - b[0]);
+    for (const [, m] of regs) post({ ...m, replayed: true });
     if (lastReconcile !== null) post({ ...lastReconcile, replayed: true });
     for (const m of outstanding.values()) post(m);
+  }
+
+  function keep(map: Map<string, [number, Register]>, m: Register, cap: number): void {
+    map.set(m.regId, [++registerSeq, m]);
+    if (map.size > cap) {
+      const oldest = map.keys().next();
+      if (!oldest.done) map.delete(oldest.value);
+      registrationsDropped = true;
+    }
   }
 
   function remember(m: HookMessage): void {
     if (m.kind === 'register') {
       registrations.delete(m.regId);
-      if (!m.ok) return;
-      registrations.set(m.regId, m); // re-added as the newest
-      if (registrations.size > MAX_REPLAY_REGISTRATIONS) {
-        const oldest = registrations.keys().next();
-        if (!oldest.done) registrations.delete(oldest.value);
-        registrationsDropped = true;
-      }
+      failedRegistrations.delete(m.regId);
+      // Failed ones count too: a site's own tool that lost its name to a squatter (LV-05).
+      if (m.ok) keep(registrations, m, MAX_REPLAY_REGISTRATIONS);
+      else keep(failedRegistrations, m, MAX_REPLAY_FAILED);
     } else if (m.kind === 'unregister') registrations.delete(m.regId);
     else if (m.kind === 'reconcile') lastReconcile = m;
+    else if (m.kind === 'inactive') {
+      const key = `${m.reason}|${m.detail ?? ''}`;
+      if (!inactiveReports.has(key) && inactiveReports.size < MAX_REPLAY_INACTIVE) inactiveReports.set(key, m);
+    }
+  }
+
+  /** Only the relay marks a message as replayed: a `replayed` field from the hook is dropped. */
+  function unmarked(m: HookMessage): HookMessage {
+    if (!('replayed' in m)) return m;
+    const copy = { ...m } as HookMessage & { replayed?: boolean };
+    delete copy.replayed;
+    return copy;
   }
 
   /** Spike item 9: a worker restart loses in-flight calls, so they are kept until answered. */
@@ -180,8 +214,9 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
         return;
       }
       if (!isHookMessage(msg)) return;
-      track(msg);
-      post(msg);
+      const m = unmarked(msg);
+      track(m);
+      post(m);
     } catch {
       // never throw out of an event handler
     }
@@ -193,7 +228,9 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
       if (hookReady || reported) return;
       reported = true;
       channel.closeHandshake();
-      post({ kind: 'inactive', reason: 'channel' });
+      const m: HookMessage = { kind: 'inactive', reason: 'channel' };
+      remember(m);
+      post(m);
     } catch {
       // never throw out of an event handler
     }

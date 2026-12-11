@@ -62,10 +62,18 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
   /** An earlier unwrapped-tool alert is now explained (the registration arrived, or the tool went). */
   | { type: 'unwrapped-tool-resolved'; name: string }
   /** The tab's log budget for this category ran out; its later events are dropped until the next top navigation. */
-  | { type: 'log-throttled'; category: 'page' | 'decision' }
+  | { type: 'log-throttled'; category: LogCategory }
   /** ambiguous: true means logged as a candidate only, no liar marked. */
   | { type: 'tool-lied'; name: string; effect: string; ambiguous: boolean }
 );
+
+/**
+ * A tab's log budgets per top navigation: what the page's own scripts drive, what third-party
+ * scripts drive, what an agent (external caller) drives, and the events that are never dropped
+ * for the others' sake (person decisions, tool-lied, first firewall_inactive per reason, kill
+ * switch, throttle markers), which have their own, smaller cap.
+ */
+export type LogCategory = 'page' | 'third-party' | 'external' | 'kept';
 
 export interface LogQuery {
   /** Only events with `t >= since`. */
@@ -182,7 +190,15 @@ function timeRange(since: number | undefined, until: number | undefined): IDBKey
 }
 
 /** `maxEvents`: the count cap (oldest events, by `t`, are dropped first). */
-export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_EVENTS): LogStore {
+/** Events an IndexedDB log may hold past its cap before one trim brings it back to the cap (M4). */
+export const LOG_TRIM_SLACK = 1000;
+
+/**
+ * Trims with slack: the store is counted once, then the count is kept by hand; only past
+ * `maxEvents + slack` is it trimmed (oldest first) back to `maxEvents`, so appends at the cap do
+ * not each cost a count and a delete.
+ */
+export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_EVENTS, slack = LOG_TRIM_SLACK): LogStore {
   /** Events in the store as last counted plus appends since; null until the first count. */
   let known: number | null = null;
   let dbPromise: Promise<IDBDatabase> | null = null;
@@ -218,7 +234,7 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
       // Await both together so neither rejection is left unhandled.
       const [seq] = await Promise.all([request(t.objectStore(STORE).add(record)), done(t)]);
       if (known !== null) known++;
-      if (known === null || known > maxEvents) await trim();
+      if (known === null || known > maxEvents + slack) await trim();
       return seq as number;
     },
     async query(q) {

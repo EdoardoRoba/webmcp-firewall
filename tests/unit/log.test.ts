@@ -35,7 +35,7 @@ function call(t: number, tabId = 1, origin = 'http://localhost:5180'): LogEvent 
 }
 
 describe.each([
-  ['idbLogStore', (max?: number): LogStore => idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, max)],
+  ['idbLogStore', (max?: number): LogStore => idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, max, 0)],
   ['memoryLogStore', (max?: number): LogStore => memoryLogStore(max)],
 ])('%s', (_name, make) => {
   it('keeps at most maxEvents events, dropping the oldest first', async () => {
@@ -207,5 +207,16 @@ describe('capForLog', () => {
     expect(cut.bytes).toBe(JSON.stringify(obj).length);
     expect(cut.head).toBe(JSON.stringify(obj).slice(0, LOG_FIELD_HEAD_CHARS));
     expect(capForLog('x'.repeat(LOG_FIELD_MAX_BYTES))).toBe('x'.repeat(LOG_FIELD_MAX_BYTES));
+  });
+});
+
+describe('idbLogStore trim slack (M4)', () => {
+  it('holds up to max + slack events, then trims the oldest back to max', async () => {
+    const store = idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, 5, 3);
+    for (let t = 1; t <= 8; t++) await store.append(call(NOW - 100 + t));
+    expect(await store.query({})).toHaveLength(8);
+    await store.append(call(NOW - 100 + 9));
+    const kept = await store.query({});
+    expect(kept.map((e) => e.t)).toEqual([9, 8, 7, 6, 5].map((t) => NOW - 100 + t));
   });
 });

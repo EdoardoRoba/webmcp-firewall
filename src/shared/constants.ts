@@ -22,3 +22,5 @@ export const STORAGE_KEYS = {
   /** chrome.storage.session */
   grants: 'grants.v1',
 } as const;
+/** `inactive.detail` the relay sends when its replay lost registrations past its caps. */
+export const REPLAY_TRUNCATED_DETAIL = 'replay-truncated';
