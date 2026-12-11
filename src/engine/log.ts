@@ -68,7 +68,9 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
   | { type: 'unwrapped-tool-resolved'; name: string }
   /**
    * The tab's log budget for this category ran out; its later events are dropped (decisions: see
-   * `verdict-compact`) until the next top navigation. `dropped`: decisions not logged so far.
+   * `verdict-compact`) until the next top navigation. `dropped`: decisions not logged so far
+   * when the marker was written (so 1 on the compact marker, written with the first dropped
+   * decision); the live count is `StatusView.logDropped`.
    */
   | { type: 'log-throttled'; category: LogCategory; dropped?: number }
   /** ambiguous: true means logged as a candidate only, no liar marked. */
@@ -87,7 +89,9 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
  *   logged as a `verdict-compact` (no arguments, outputs or findings), up to 5,000 per tab.
  *
  * Never throttled: approval events (`approval-requested`, `approval`), verdicts decided by a person
- * or a timeout, kill-switch changes (both bounded by the pending-approval cap and human speed),
+ * or a timeout, kill-switch changes. Approval events are bounded per tab and top navigation: at
+ * most MAX_APPROVAL_WINDOWS_PER_TAB windows, of which at most MAX_CANCELLED_APPROVALS_PER_TAB
+ * cancelled; past either, asks become blocks with no window (logged as decisions),
  * the first `firewall_inactive` of each reason, and the `log-throttled` markers (one per category).
  *
  * What a page can still make the log lose (residual, owner's list): past its budgets, its own

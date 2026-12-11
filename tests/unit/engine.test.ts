@@ -3,6 +3,9 @@ import { ApprovalManager } from '../../src/engine/approvals';
 import { badgeFor } from '../../src/engine/badge';
 import {
   APPROVAL_FAILED_REASON,
+  APPROVALS_CANCELLED_DETAIL,
+  APPROVALS_CANCELLED_REASON,
+  APPROVALS_CAPPED_REASON,
   Engine,
   LOG_BUDGET_PER_TAB,
   LOG_COMPACT_PER_TAB,
@@ -22,7 +25,7 @@ import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/l
 import { END_MARKER } from '../../src/engine/output-filter';
 import { memoryPinStore, type PinStore } from '../../src/engine/pins';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
-import { HEARTBEAT_MS, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
+import { HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
@@ -1467,5 +1470,88 @@ describe('Engine: fix round 3 (log budgets a page cannot exhaust)', () => {
     h.settings.value = { ok: true, settings: structuredClone(DEFAULT_SETTINGS) };
     await h.send(c);
     expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'allow', decidedBy: 'preset' });
+  });
+});
+
+describe('Engine: fix round 4 (approval caps, stale heal)', () => {
+  async function askOnce(h: Harness, callId: string, from: Sender = TOP): Promise<Verdict | undefined> {
+    void h.send(call(callId, 'x', TRANSFER_ARGS, { name: 'transfer_funds' }), from);
+    await flush();
+    return h.verdicts(callId)[0];
+  }
+
+  it('probe: a 3,000-iteration ask→cancel loop opens at most 10 windows; later asks block, logged', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }));
+    for (let i = 0; i < 3000; i++) {
+      void h.send(call(`c${i}`, 'x', TRANSFER_ARGS, { name: 'transfer_funds' }));
+      if (i % 100 === 0) await flush();
+      else await Promise.resolve();
+      await h.send({ kind: 'cancel', callId: `c${i}` });
+    }
+    await flush();
+    expect(h.opened).toHaveLength(MAX_CANCELLED_APPROVALS_PER_TAB);
+    expect(await h.events('approval')).toMatchObject(Array(MAX_CANCELLED_APPROVALS_PER_TAB).fill({ choice: 'cancelled' }));
+    expect((await h.events('approval-requested')).length).toBeLessThanOrEqual(MAX_CANCELLED_APPROVALS_PER_TAB);
+    expect((await h.events('approval')).length).toBeLessThanOrEqual(MAX_CANCELLED_APPROVALS_PER_TAB);
+    const v = await askOnce(h, 'after');
+    expect(v).toMatchObject({ outcome: 'block', reason: APPROVALS_CANCELLED_REASON });
+    const logged = [...(await h.events('verdict')), ...(await h.events('verdict-compact'))];
+    expect(logged.some((e) => (e.type === 'verdict' || e.type === 'verdict-compact') && e.callId === 'after' && e.outcome === 'block')).toBe(true);
+    const inactive = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === APPROVALS_CANCELLED_DETAIL);
+    expect(inactive).toHaveLength(1);
+    expect((await h.engine.status(7)).status).toBe('inactive');
+    // A top navigation resets the counters.
+    h.engine.onTopNavigation(7, 'doc-2');
+    const top2 = { ...TOP, documentId: 'doc-2' };
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }), top2);
+    expect(await askOnce(h, 'fresh', top2)).toMatchObject({ outcome: 'ask' });
+  }, 60_000);
+
+  it('at most 30 approval windows per tab, answered ones included; 5 answered approvals are unaffected', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }));
+    for (let i = 0; i < 5; i++) {
+      const v = await askOnce(h, `n${i}`);
+      expect(v?.outcome).toBe('ask');
+      h.approvals.answer(v?.outcome === 'ask' ? v.approvalId : '', 'deny');
+      await flush();
+      expect(h.verdicts(`n${i}`).at(-1)).toMatchObject({ outcome: 'block', decidedBy: 'person' });
+    }
+    expect((await h.engine.status(7)).status).not.toBe('inactive');
+    for (let i = 5; i < MAX_APPROVAL_WINDOWS_PER_TAB; i++) {
+      const v = await askOnce(h, `n${i}`);
+      h.approvals.answer(v?.outcome === 'ask' ? v.approvalId : '', 'deny');
+      await flush();
+    }
+    expect(h.opened).toHaveLength(MAX_APPROVAL_WINDOWS_PER_TAB);
+    expect(await askOnce(h, 'over')).toMatchObject({ outcome: 'block', reason: APPROVALS_CAPPED_REASON });
+    expect(h.opened).toHaveLength(MAX_APPROVAL_WINDOWS_PER_TAB);
+    expect(await h.events('approval')).toHaveLength(MAX_APPROVAL_WINDOWS_PER_TAB);
+  });
+
+  it('the stale-frame grey clears when the frame comes back live, unless another reason greyed the tab', async () => {
+    const setup = async () => {
+      const h = harness();
+      const top: Sender = { ...TOP };
+      top.epoch = h.engine.onConnect(top, 'active');
+      const frame: Sender = { ...FRAME };
+      frame.epoch = h.engine.onConnect(frame, 'active');
+      const top2: Sender = { ...TOP, documentId: 'doc-2' };
+      top2.epoch = h.engine.onConnect(top2, 'active');
+      await h.send(register(TOOLS.get_balance, { regId: 'r' }), frame);
+      expect((await h.engine.status(7)).status).toBe('inactive');
+      const healed: Sender = { ...FRAME };
+      healed.epoch = h.engine.onConnect(healed, 'active');
+      return { h, healed };
+    };
+    const a = await setup();
+    await a.h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }), a.healed);
+    expect((await a.h.engine.status(7)).status).toBe('active');
+    expect(a.h.badges.at(-1)?.[1].text).not.toBe('!');
+    const b = await setup();
+    await b.h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, { ...TOP, documentId: 'doc-2' });
+    await b.h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }), b.healed);
+    expect((await b.h.engine.status(7)).status).toBe('inactive');
   });
 });
