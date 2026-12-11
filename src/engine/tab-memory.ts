@@ -9,13 +9,18 @@
  *   document clears them first (a top navigation, also one the worker slept through).
  * - `times`: when the tab's recent approval windows opened (the per-minute rate survives both a
  *   navigation and a restart).
+ * - `kept`: when the tab's recent page-caused kept log rows were logged (the per-tab hourly ceiling,
+ *   KEPT_ROWS_PER_TAB_PER_HOUR; survives a navigation and a restart).
+ *
+ * One more entry, under `${STORAGE_KEYS.tabMemory}:sites`, holds the per-site kept-row times
+ * (site → kind → time, at most MAX_KEPT_SITES sites).
  *
  * Every entry is bounded; the whole entry is dropped on tab removal. Never rejects: a store that
  * cannot be read or written, or is full, answers `unknown`, and the caller then prefers not to log a
  * replay again. Claims made together are batched per tab: one read and at most one write, and a
  * failed write answers `unknown` to every claim of its batch.
  */
-import { STORAGE_KEYS } from '../shared/constants';
+import { KEPT_ROWS_PER_TAB_PER_HOUR, MAX_KEPT_SITES, STORAGE_KEYS } from '../shared/constants';
 
 export type Claim = 'new' | 'seen' | 'unknown';
 
@@ -29,14 +34,49 @@ export interface TabMemory {
   setTimes(tabId: number, times: number[]): Promise<void>;
   /** Every tab's stored approval-window times (on worker start). */
   allTimes(): Promise<Map<number, number[]>>;
+  /** Replaces the tab's page-caused kept-row times. */
+  setKeptTimes(tabId: number, times: number[]): Promise<void>;
+  /** Replaces the per-site kept-row times (least recently kept first). */
+  setKeptSites(sites: KeptSites): Promise<void>;
+  /** What an earlier worker stored: every tab's kept-row times and the per-site times (on worker start). */
+  keptState(): Promise<{ tabs: Map<number, number[]>; sites: KeptSites }>;
   /** Forgets the tab entirely (tab removal). */
   dropTab(tabId: number): Promise<void>;
+}
+
+/** Site → kind (`inactive|<reason>`, `throttled|<category>`) → when its last kept row was logged. */
+export type KeptSites = [string, Record<string, number>][];
+
+/** Kinds kept per site: the inactive reasons and the log categories, with room to spare. */
+const MAX_KINDS_PER_SITE = 32;
+const MAX_SITE_CHARS = 300;
+
+function timesOf(v: unknown, max: number): number[] {
+  return Array.isArray(v) ? v.filter((t): t is number => typeof t === 'number' && Number.isFinite(t)).slice(-max) : [];
+}
+
+/** Stored per-site times, checked: plain strings and finite numbers only, within the caps. */
+function sitesOf(v: unknown): KeptSites {
+  if (!Array.isArray(v)) return [];
+  const out: KeptSites = [];
+  for (const item of v.slice(-MAX_KEPT_SITES)) {
+    if (!Array.isArray(item) || typeof item[0] !== 'string' || item[0].length > MAX_SITE_CHARS) continue;
+    const kinds = item[1];
+    if (typeof kinds !== 'object' || kinds === null || Array.isArray(kinds)) continue;
+    const clean: Record<string, number> = Object.create(null) as Record<string, number>;
+    for (const [k, t] of Object.entries(kinds as Record<string, unknown>).slice(0, MAX_KINDS_PER_SITE)) {
+      if (typeof t === 'number' && Number.isFinite(t)) clean[k] = t;
+    }
+    out.push([item[0], clean]);
+  }
+  return out;
 }
 
 interface Entry {
   top: string | null;
   keys: Record<string, true>;
   times: number[];
+  kept: number[];
 }
 
 /** A claim waiting for its tab's next flush. */
@@ -57,13 +97,15 @@ function entryOf(v: unknown): Entry {
   const o = typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Partial<Entry>) : {};
   const keys = typeof o.keys === 'object' && o.keys !== null && !Array.isArray(o.keys) ? o.keys : {};
   const times = Array.isArray(o.times) ? o.times.filter((t): t is number => typeof t === 'number' && Number.isFinite(t)) : [];
-  return { top: typeof o.top === 'string' ? o.top : null, keys, times };
+  return { top: typeof o.top === 'string' ? o.top : null, keys, times, kept: timesOf(o.kept, KEPT_ROWS_PER_TAB_PER_HOUR) };
 }
 
 /** The entry with its keys cleared if `top` names another top document. */
 function under(e: Entry, top: string | null): Entry {
-  return top === null || e.top === top ? e : { top, keys: {}, times: e.times };
+  return top === null || e.top === top ? e : { top, keys: {}, times: e.times, kept: e.kept };
 }
+
+const SITES_KEY = `${PREFIX}sites`;
 
 export function storedTabMemory(area: chrome.storage.StorageArea, maxKeys = MAX_TAB_MEMORY_KEYS): TabMemory {
   const keyOf = (tabId: number) => `${PREFIX}${tabId}`;
@@ -123,6 +165,29 @@ export function storedTabMemory(area: chrome.storage.StorageArea, maxKeys = MAX_
         const e = await read(tabId);
         await area.set({ [keyOf(tabId)]: { ...e, times: times.slice(-MAX_TAB_MEMORY_TIMES) } });
       }).catch(() => undefined),
+    setKeptTimes: (tabId, times) =>
+      serial(async () => {
+        const e = await read(tabId);
+        await area.set({ [keyOf(tabId)]: { ...e, kept: times.slice(-KEPT_ROWS_PER_TAB_PER_HOUR) } });
+      }).catch(() => undefined),
+    setKeptSites: (sites) => serial(() => area.set({ [SITES_KEY]: sites.slice(-MAX_KEPT_SITES) })).catch(() => undefined),
+    keptState: async () => {
+      const tabs = new Map<number, number[]>();
+      let sites: KeptSites = [];
+      try {
+        const all = (await area.get(null)) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(all)) {
+          if (k === SITES_KEY) sites = sitesOf(v);
+          else if (k.startsWith(PREFIX)) {
+            const tabId = Number(k.slice(PREFIX.length));
+            if (Number.isInteger(tabId)) tabs.set(tabId, entryOf(v).kept);
+          }
+        }
+      } catch {
+        // nothing restored: the ceilings start empty
+      }
+      return { tabs, sites };
+    },
     allTimes: async () => {
       const out = new Map<number, number[]>();
       try {
@@ -144,7 +209,8 @@ export function storedTabMemory(area: chrome.storage.StorageArea, maxKeys = MAX_
 /** For tests and callers without storage: the same contract, in memory. */
 export function memoryTabMemory(maxKeys = MAX_TAB_MEMORY_KEYS): TabMemory {
   const tabs = new Map<number, Entry>();
-  const get = (tabId: number): Entry => tabs.get(tabId) ?? { top: null, keys: {}, times: [] };
+  const get = (tabId: number): Entry => tabs.get(tabId) ?? { top: null, keys: {}, times: [], kept: [] };
+  let sites: KeptSites = [];
   return {
     async claim(tabId, top, key) {
       const e = under(get(tabId), top);
@@ -161,6 +227,17 @@ export function memoryTabMemory(maxKeys = MAX_TAB_MEMORY_KEYS): TabMemory {
     },
     async allTimes() {
       return new Map([...tabs].map(([id, e]) => [id, [...e.times]]));
+    },
+    async setKeptTimes(tabId, times) {
+      const e = get(tabId);
+      e.kept = times.slice(-KEPT_ROWS_PER_TAB_PER_HOUR);
+      tabs.set(tabId, e);
+    },
+    async setKeptSites(s) {
+      sites = structuredClone(s.slice(-MAX_KEPT_SITES));
+    },
+    async keptState() {
+      return { tabs: new Map([...tabs].map(([id, e]) => [id, [...e.kept]])), sites: structuredClone(sites) };
     },
     async dropTab(tabId) {
       tabs.delete(tabId);

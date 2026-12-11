@@ -43,3 +43,15 @@ export const MAX_INPUT_NODES = 100_000;
  * the oldest of them go first past it. A person's own actions (`person`) are not counted here.
  */
 export const LOG_MAX_PAGE_WARNINGS = 2000;
+/**
+ * Page-caused kept rows (see LOG_MAX_PAGE_WARNINGS) a tab may log in any KEPT_WINDOW_MS, across
+ * navigations and worker restarts; past it they are ordinary page-budget rows. With the per-site
+ * rule (one kept `firewall_inactive` per reason and one `log-throttled` per category per site and
+ * window), one tab needs at least 2000 / 120 hours (about 16.7 h) to replace the whole kept class.
+ */
+export const KEPT_ROWS_PER_TAB_PER_HOUR = 120;
+export const KEPT_WINDOW_MS = 3_600_000;
+/** Sites remembered for the per-site kept rule; the least recently kept go first. */
+export const MAX_KEPT_SITES = 500;
+/** Of LOG_MAX_EVENTS, a person's own actions (`person`) kept at most; the oldest of them go first past it. */
+export const LOG_MAX_PERSON_EVENTS = 10_000;

@@ -59,15 +59,20 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   page's own scripts, third-party scripts and outside callers get 2,000 events each and tool-lie
   reports 500; past their budget, asks and blocks of third-party scripts and outside callers are
   kept as up to 5,000 short records. After that, decisions are only counted, and the popup shows
-  them as dropped log entries. Approval requests, your answers, decisions made by you or by the
-  approval timeout, and kill-switch changes are always logged. Your own actions (an answer to an
-  approval window, a decision you made, a kill-switch change) are kept apart from what a page can
-  cause: they go only after the retention period, or when the log is full and holds nothing else
-  (oldest first). Warnings a page can cause (the first "firewall inactive" report of each kind and
-  the "log throttled" markers, per page load; approval requests, and approvals and decisions that
-  nobody answered) are kept separately, up to 2,000 of them; past that the oldest go. A page that
-  keeps opening approval windows nobody answers can push out the oldest of these warnings, never
-  your own decisions.
+  them as dropped log entries.
+- **Your own decisions in the log.** Your answers to approval windows, decisions you made and
+  kill-switch changes are always logged and kept apart from everything a page can cause. Up to
+  10,000 of them are kept; past that, or after 30 days, the oldest go. Nothing a page does can push
+  them out.
+- **Warnings a page can cause.** Fail-open reports ("firewall inactive"), "log throttled" markers,
+  approval requests, and approvals and decisions nobody answered are kept separately from ordinary
+  events, up to 2,000 of them, the oldest going first. Only the first fail-open report of each kind
+  per site per hour, and the first "log throttled" marker of each kind per site per hour, are kept
+  this way, and a tab gets at most 120 such kept warnings an hour, however often it reloads or
+  changes site (a restart of the extension does not reset this). Past these limits the same
+  warnings are still logged, as ordinary events that a busy page can push out. So a reloading page
+  can push out older ordinary events, but it needs more than 16 hours on its own to push out the
+  kept warnings, including the first record of its own fail-open.
 - **A hostile page can make the firewall fail open.** If the engine does not answer within 3 seconds
   (for example because the page keeps it or its own main thread busy), or goes silent while an
   approval window is open, the call runs unchecked. Each such fail-open turns the icon grey with "!"

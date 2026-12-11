@@ -16,7 +16,7 @@ import {
   type LogStore,
   type ScanStore,
 } from '../../src/engine/log';
-import { LOG_MAX_EVENTS, LOG_MAX_PAGE_WARNINGS } from '../../src/shared/constants';
+import { LOG_MAX_EVENTS, LOG_MAX_PAGE_WARNINGS, LOG_MAX_PERSON_EVENTS } from '../../src/shared/constants';
 
 const DAY = 86_400_000;
 const NOW = 1_800_000_000_000;
@@ -327,12 +327,30 @@ describe('memoryLogStore at full size (final review 2)', () => {
 });
 
 /** `slack`: the idb store's (0 when not given); the memory store has none. */
-type MakeStore = (max?: number, maxKept?: number, slack?: number) => LogStore;
+type MakeStore = (max?: number, maxKept?: number, slack?: number, maxPerson?: number) => LogStore;
 
 describe.each<[string, MakeStore, number]>([
-  ['idbLogStore', (max, maxKept, slack = 0) => idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, max, slack, maxKept), LOG_TRIM_SLACK],
-  ['memoryLogStore', (max, maxKept) => memoryLogStore(max, maxKept), 0],
+  ['idbLogStore', (max, maxKept, slack = 0, maxPerson) => idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, max, slack, maxKept, maxPerson), LOG_TRIM_SLACK],
+  ['memoryLogStore', (max, maxKept, _slack, maxPerson) => memoryLogStore(max, maxKept, maxPerson), 0],
 ])('%s: person class (Task 6)', (_name, make, defaultSlack) => {
+  it('past LOG_MAX_PERSON_EVENTS person events, the oldest person events go and nothing else', async () => {
+    const store = make(100, 10, 0, 5);
+    for (let i = 0; i < 3; i++) await store.append(call(NOW - 200 + i));
+    for (let i = 0; i < 2; i++) await store.append(warning(NOW - 150 + i));
+    for (let i = 0; i < 8; i++) await store.append(personApproval(NOW - 100 + i));
+    expect((await store.query({ types: ['approval'] })).map((e) => e.t)).toEqual([7, 6, 5, 4, 3].map((i) => NOW - 100 + i));
+    expect(await store.query({ types: ['call'] })).toHaveLength(3);
+    expect(await store.query({ types: ['firewall_inactive'] })).toHaveLength(2);
+  });
+
+  it('the default person cap is LOG_MAX_PERSON_EVENTS', async () => {
+    const store = make(undefined, undefined, 0);
+    for (let i = 0; i <= LOG_MAX_PERSON_EVENTS; i++) await store.append(personApproval(NOW - 20_000 + i));
+    const left = await store.query({ types: ['approval'] });
+    expect(left).toHaveLength(LOG_MAX_PERSON_EVENTS);
+    expect(left.at(-1)?.t).toBe(NOW - 20_000 + 1);
+  }, 60_000);
+
   it('page warnings cannot push out person decisions', async () => {
     const store = make(undefined, undefined, LOG_TRIM_SLACK);
     for (let i = 0; i < 100; i++) await store.append(personApproval(NOW - 100_000 + i));
@@ -344,10 +362,6 @@ describe.each<[string, MakeStore, number]>([
     // the newest warnings are the ones left
     expect(warnings[0]!.t).toBe(NOW - 50_000 + 19_999);
   }, 60_000);
-
-  it('the kept cap is LOG_MAX_PAGE_WARNINGS', () => {
-    expect(LOG_MAX_PAGE_WARNINGS).toBe(2000);
-  });
 
   it('person events still go by age', async () => {
     const store = make(20, 5);
@@ -535,6 +549,34 @@ describe('idbLogStore upgrade from v2: the person class (Task 6)', () => {
     expect((await store.query({ types: ['firewall_inactive'] })).length).toBeLessThanOrEqual(LOG_MAX_PAGE_WARNINGS + LOG_TRIM_SLACK);
   }, 60_000);
 
+  it('a failed update leaves that record kept; the rest are moved and the upgrade commits', async () => {
+    const name = `webmcp-firewall-log-test-${++dbCounter}`;
+    const kept = (t: number, choice: string) => ({ ...base(t, 4), type: 'approval', approvalId: `a-${t}`, callId: `c-${t}`, choice, keep: true, kt: t });
+    (await rawOldDatabase(name, 2, [kept(NOW - 3, 'deny'), kept(NOW - 2, 'deny'), kept(NOW - 1, 'deny')])).close();
+    const real = IDBCursor.prototype.update;
+    let first = true;
+    const update = vi.spyOn(IDBCursor.prototype, 'update').mockImplementation(function (this: IDBCursor, value: unknown) {
+      if (first) {
+        first = false;
+        throw new DOMException('injected', 'DataError');
+      }
+      return real.call(this, value);
+    });
+    try {
+      const store = idbLogStore(name);
+      const rows = await store.query({ types: ['approval'] });
+      expect(rows.map((e) => [e.t, e.person === true, e.keep === true])).toEqual([
+        [NOW - 1, true, false],
+        [NOW - 2, true, false],
+        [NOW - 3, false, true],
+      ]);
+      await store.append(call(NOW));
+      expect(await store.query({ types: ['call'] })).toHaveLength(1);
+    } finally {
+      update.mockRestore();
+    }
+  });
+
   it('the moved rows are in the person index, the others stay in the kept index', async () => {
     const name = `webmcp-firewall-log-test-${++dbCounter}`;
     const kept = (t: number, body: object) => ({ ...base(t, 4), ...body, keep: true, kt: t });
@@ -561,6 +603,63 @@ describe('idbLogStore upgrade from v2: the person class (Task 6)', () => {
     expect(pt).toHaveLength(1);
     expect(kt).toHaveLength(2);
   });
+});
+
+describe('idbLogStore trims are bounded (Task 6 fix round 1)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** Trims started: each counts the events store once. */
+  function countTrims() {
+    const real = IDBObjectStore.prototype.count;
+    let n = 0;
+    vi.spyOn(IDBObjectStore.prototype, 'count').mockImplementation(function (this: IDBObjectStore, ...args) {
+      if (this.name === 'events') n++;
+      return real.apply(this, args);
+    });
+    return () => n;
+  }
+
+  it('one trim at a time: appends finishing while a trim runs do not queue more', async () => {
+    const store = idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, 50, 10, 20, 20);
+    const trims = countTrims();
+    await Promise.all(Array.from({ length: 400 }, (_, i) => store.append(call(NOW - 1000 + i))));
+    // Every 10 appends past the cap at most, plus the first count and one follow-up.
+    expect(trims()).toBeLessThanOrEqual(400 / 10 + 2);
+    await store.append(call(NOW));
+    expect((await store.query({})).length).toBeLessThanOrEqual(50 + 10);
+  });
+
+  it('10,000 old person rows, then 3,000 appends past the cap: few trims, bounded cursor steps', async () => {
+    const name = `webmcp-firewall-log-test-${++dbCounter}`;
+    await idbLogStore(name).query({});
+    // Fill the store to LOG_MAX_EVENTS directly: the oldest 10,000 rows are a person's.
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(name);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const t = db.transaction('events', 'readwrite');
+      const s = t.objectStore('events');
+      for (let i = 0; i < LOG_MAX_PERSON_EVENTS; i++) s.add({ ...personApproval(NOW - 100_000 + i), pt: NOW - 100_000 + i });
+      for (let i = LOG_MAX_PERSON_EVENTS; i < LOG_MAX_EVENTS; i++) s.add(call(NOW - 100_000 + i));
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+    });
+    db.close();
+    const store = idbLogStore(name);
+    const trims = countTrims();
+    const steps = vi.spyOn(IDBCursor.prototype, 'continue');
+    for (let i = 0; i < 3000; i++) await store.append(call(NOW + i));
+    const maxTrims = Math.ceil(3000 / (LOG_TRIM_SLACK + 1)) + 1;
+    expect(trims()).toBeLessThanOrEqual(maxTrims);
+    // A trim steps over at most the person and kept classes (each at most its cap + slack) plus what it deletes.
+    const perTrim = LOG_MAX_PERSON_EVENTS + LOG_MAX_PAGE_WARNINGS + 3 * LOG_TRIM_SLACK;
+    expect(steps.mock.calls.length).toBeLessThanOrEqual(maxTrims * perTrim);
+    expect(await store.query({ types: ['approval'] })).toHaveLength(LOG_MAX_PERSON_EVENTS);
+  }, 120_000);
 });
 
 describe('idbLogStore upgrade failures', () => {

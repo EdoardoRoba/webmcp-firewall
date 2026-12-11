@@ -18,7 +18,7 @@
  * Size (final review 2, Task 6): the store keeps at most LOG_MAX_EVENTS events, in three disjoint
  * classes (see LogEvent): a person's own actions (`person`), page-caused events kept apart from the
  * rest (`keep`) and everything else (unmarked). Past LOG_MAX_PAGE_WARNINGS kept events the oldest
- * kept events go; past LOG_MAX_EVENTS the oldest unmarked events go first, then the oldest kept
+ * kept events go, and past LOG_MAX_PERSON_EVENTS person events the oldest person events; past LOG_MAX_EVENTS the oldest unmarked events go first, then the oldest kept
  * ones, and person events only when nothing else is left (oldest first). No page-caused event is
  * in the person class, so a page cannot push a person's decisions out. Retention by age (`prune`)
  * applies to all three.
@@ -37,7 +37,7 @@
  * retried on every append. A blocked open that completes later is adopted at once. The engine
  * treats each rejection as fail-open (calls go on) and counts the row as dropped.
  */
-import { LOG_MAX_EVENTS, LOG_MAX_PAGE_WARNINGS } from '../shared/constants';
+import { LOG_MAX_EVENTS, LOG_MAX_PAGE_WARNINGS, LOG_MAX_PERSON_EVENTS } from '../shared/constants';
 import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot } from '../shared/types';
 import { siteKey } from './rules';
 
@@ -71,8 +71,8 @@ export function capForLog<T>(v: T): T | TruncatedField {
 
 /**
  * `person`: a person's own action (an answered approval: deny, allow once, allow for the site; a
- * verdict a person decided; a kill-switch change). Trimmed only by age, or past LOG_MAX_EVENTS
- * when nothing else is left (see the file header). Nothing a page can cause carries it.
+ * verdict a person decided; a kill-switch change). Trimmed by age, past LOG_MAX_PERSON_EVENTS of
+ * them (oldest first), or past LOG_MAX_EVENTS when nothing else is left (see the file header). Nothing a page can cause carries it.
  * `keep`: a never-throttled event a page can cause (the first `firewall_inactive` of each reason,
  * `log-throttled` markers, `approval-requested`, approvals and verdicts nobody answered (timeout,
  * cancelled), `decoy-hit`): kept apart from unmarked events, at most LOG_MAX_PAGE_WARNINGS of them.
@@ -151,8 +151,8 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
  * 5,000 compact forged external or third-party ask/block decisions on one tab, later non-person
  * decisions (an agent's included) are only counted (`StatusView.logDropped`, the compact marker),
  * as are allowed external calls past the budget. A person's approvals and decisions are always
- * logged; a full store drops them last, only past LOG_MAX_EVENTS with nothing else left or after
- * the retention period (LOG_RETENTION_DAYS_DEFAULT days by default). Page-caused kept events
+ * logged; a full store drops them last, only past LOG_MAX_EVENTS with nothing else left, past
+ * LOG_MAX_PERSON_EVENTS of them, or after the retention period (LOG_RETENTION_DAYS_DEFAULT days by default). Page-caused kept events
  * (unanswered approvals among them) keep at most LOG_MAX_PAGE_WARNINGS, the oldest going first.
  */
 export type LogCategory = 'page' | 'third-party' | 'external' | 'tool-lied' | 'compact';
@@ -489,6 +489,7 @@ function movePersonRecords(store: IDBObjectStore): void {
     } catch {
       // an unexpected shape: left as it is
     }
+    // A record left behind (a failed update, an odd shape) simply stays in the kept class.
     try {
       cursor.continue();
     } catch {
@@ -634,17 +635,52 @@ function toRecord(e: LogEvent): LogEvent {
 }
 
 /**
- * Trims with slack: the store is counted once, then the counts (all events, kept events) are kept
- * by hand; only past `maxEvents + slack` events or `maxKept + slack` kept events is it trimmed back
- * (see the file header), so appends at the cap do not each cost a count and a delete. A trim skips
- * the kept events (bounded by `maxKept + slack`) and the person events older than the oldest
- * unmarked ones while it looks for unmarked ones.
+ * Trims with slack: the store is counted once, then the counts (all, kept and person events) are
+ * kept by hand; only past `maxEvents + slack` events, `maxKept + slack` kept or `maxPerson + slack`
+ * person events is it trimmed back to the caps in one pass (see the file header), so appends at
+ * the cap do not each cost a count and a delete. One trim runs at a time: appends that finish
+ * while it runs join it, and at most one more follows if the counts are still over. A trim's walk
+ * for unmarked events steps over the kept and person events (each at most its cap + slack) older
+ * than the unmarked events it deletes. (Fix round 1 measured the alternative, an index over
+ * unmarked events only: filling it for up to 50,000 existing records would rewrite them all inside
+ * the v3 upgrade, so the walk stays on `t`.)
  */
-export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_EVENTS, slack = LOG_TRIM_SLACK, maxKept = LOG_MAX_PAGE_WARNINGS): LogStore {
+export function idbLogStore(
+  dbName = 'webmcp-firewall-log',
+  maxEvents = LOG_MAX_EVENTS,
+  slack = LOG_TRIM_SLACK,
+  maxKept = LOG_MAX_PAGE_WARNINGS,
+  maxPerson = LOG_MAX_PERSON_EVENTS,
+): LogStore {
   /** Events in the store as last counted plus appends since; null until the first count. */
   let known: number | null = null;
   /** Kept events, likewise. */
   let knownKept = 0;
+  /** Person events, likewise. */
+  let knownPerson = 0;
+  /** The trim under way, if any; `again`: an append finished over the caps while it ran. */
+  let trimming: Promise<void> | null = null;
+  let again = false;
+  /** Appends counted by hand since the running trim was started (added to its counts). */
+  let appendedSince = { all: 0, kept: 0, person: 0 };
+  const over = (): boolean => known === null || known > maxEvents + slack || knownKept > maxKept + slack || knownPerson > maxPerson + slack;
+  /** Starts a trim, or joins the one under way (asking for one follow-up). */
+  const trimOnce = (): Promise<void> => {
+    if (trimming !== null) {
+      again = true;
+      return trimming;
+    }
+    appendedSince = { all: 0, kept: 0, person: 0 };
+    const run = trim().finally(() => {
+      trimming = null;
+      if (again) {
+        again = false;
+        if (over()) trimOnce().catch(() => undefined);
+      }
+    });
+    trimming = run;
+    return run;
+  };
   const connect = connection(dbName);
   const tx = (mode: IDBTransactionMode): Promise<IDBTransaction> => connect(STORE, mode);
 
@@ -652,14 +688,21 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
     async append(e) {
       const record: Stored = toRecord(e);
       const keep = record.keep === true;
-      if (record.person === true) record.pt = record.t;
+      const person = record.person === true;
+      if (person) record.pt = record.t;
       else if (keep) record.kt = record.t;
       const t = await tx('readwrite');
       // Await both together so neither rejection is left unhandled.
       const [seq] = await Promise.all([request(t.objectStore(STORE).add(record)), done(t)]);
       if (known !== null) known++;
       if (keep) knownKept++;
-      if (known === null || known > maxEvents + slack || knownKept > maxKept + slack) await trim();
+      if (person) knownPerson++;
+      if (trimming !== null) {
+        appendedSince.all++;
+        if (keep) appendedSince.kept++;
+        if (person) appendedSince.person++;
+      }
+      if (over()) await trimOnce();
       return seq as number;
     },
     async query(q) {
@@ -687,7 +730,7 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
       });
       await Promise.all([walked, done(t)]);
       if (known !== null) known = Math.max(0, known - deleted);
-      await trim();
+      await trimOnce();
       return deleted;
     },
     async page(q) {
@@ -741,8 +784,9 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
   };
 
   /**
-   * Counts the store, then drops the oldest kept events beyond `maxKept` and the oldest events
-   * beyond `maxEvents`: unmarked first, then kept, then person events.
+   * Counts the store, then drops the oldest kept events beyond `maxKept`, the oldest person events
+   * beyond `maxPerson`, and the oldest events beyond `maxEvents`: unmarked first, then kept, then
+   * person events. Afterwards the counts are the store's plus the appends that finished meanwhile.
    */
   async function trim(): Promise<void> {
     const t = await tx('readwrite');
@@ -752,6 +796,7 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
     const person = store.index(PERSON_INDEX);
     let total = 0;
     let keptCount = 0;
+    let personCount = 0;
     /** Deletes up to `n` events from the oldest in `index`, those `pick` accepts; returns how many. */
     const dropOldest = (index: IDBIndex, n: number, pick: (v: Stored) => boolean): Promise<number> => {
       let left = n;
@@ -767,30 +812,37 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
         'next',
       ).then(() => n - left);
     };
-    const trimmed = Promise.all([request(store.count()), request(kept.count())])
-      .then(async ([n, k]) => {
+    const trimmed = Promise.all([request(store.count()), request(kept.count()), request(person.count())])
+      .then(async ([n, k, p]) => {
         total = n;
         keptCount = k;
+        personCount = p;
         const keptOver = await dropOldest(kept, keptCount - maxKept, () => true);
         total -= keptOver;
         keptCount -= keptOver;
+        const personOver = await dropOldest(person, personCount - maxPerson, () => true);
+        total -= personOver;
+        personCount -= personOver;
         const unmarked = await dropOldest(byTime, total - maxEvents, (v) => v.kt === undefined && v.pt === undefined);
         total -= unmarked;
         const keptLast = await dropOldest(kept, total - maxEvents, () => true);
         total -= keptLast;
         keptCount -= keptLast;
-        total -= await dropOldest(person, total - maxEvents, () => true);
+        const personLast = await dropOldest(person, total - maxEvents, () => true);
+        total -= personLast;
+        personCount -= personLast;
       })
       .finally(() => {
-        known = total;
-        knownKept = keptCount;
+        known = total + appendedSince.all;
+        knownKept = keptCount + appendedSince.kept;
+        knownPerson = personCount + appendedSince.person;
       });
     await Promise.all([trimmed, done(t)]);
   }
 }
 
 /** The same trimming as idbLogStore, without slack: three lists (unmarked, kept, person), each oldest first. */
-export function memoryLogStore(maxEvents = LOG_MAX_EVENTS, maxKept = LOG_MAX_PAGE_WARNINGS): LogStore {
+export function memoryLogStore(maxEvents = LOG_MAX_EVENTS, maxKept = LOG_MAX_PAGE_WARNINGS, maxPerson = LOG_MAX_PERSON_EVENTS): LogStore {
   const unmarked: LogEvent[] = [];
   const kept: LogEvent[] = [];
   const person: LogEvent[] = [];
@@ -811,6 +863,7 @@ export function memoryLogStore(maxEvents = LOG_MAX_EVENTS, maxKept = LOG_MAX_PAG
   };
   const trim = (): void => {
     if (kept.length > maxKept) kept.splice(0, kept.length - maxKept);
+    if (person.length > maxPerson) person.splice(0, person.length - maxPerson);
     let over = unmarked.length + kept.length + person.length - maxEvents;
     for (const list of [unmarked, kept, person]) {
       if (over <= 0) return;

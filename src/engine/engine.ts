@@ -43,15 +43,18 @@
  * verdicts, kill-switch changes, markers and the first `firewall_inactive` per reason are never
  * throttled. A person's own actions (answered approvals, person verdicts, kill-switch changes) are
  * marked `person`, the rest `keep` (a page can cause them: windows nobody answers), so a page
- * cannot push a person's decisions out of a full log store (Task 6). What a page can still make
- * the log lose is listed with LogCategory in log.ts.
+ * cannot push a person's decisions out of a full log store (Task 6). Page-caused rows are kept
+ * only within bounds that no navigation or worker restart resets (fix round 1): one kept
+ * `firewall_inactive` per reason and one `log-throttled` per category per site and hour, and
+ * KEPT_ROWS_PER_TAB_PER_HOUR kept rows per tab; past them they are ordinary page-budget rows.
+ * What a page can still make the log lose is listed with LogCategory in log.ts.
  *
  * Stale frames (M9): after an active top document's connect resets the tab, earlier subframe
  * ports and other top documents' ports are stale. Their messages are not applied: the tab is
  * greyed and `firewall_inactive` (engine-error, stale-frame) logged once, and the port is closed
  * (`RECONNECT`), so a live frame's relay reconnects with a fresh epoch and replays.
  */
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON } from '../shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON } from '../shared/constants';
 import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
@@ -69,7 +72,7 @@ import { siteKey, type Rule } from './rules';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SiteAction } from './settings';
 import { isReadOnlyClaim, UNKNOWN_SCHEMA } from './shapes';
 import { isThirdParty } from './site';
-import { memoryTabMemory, type TabMemory } from './tab-memory';
+import { memoryTabMemory, type KeptSites, type TabMemory } from './tab-memory';
 import { TabState, type Registration } from './tab-state';
 
 export interface EngineDeps {
@@ -644,11 +647,21 @@ export class Engine {
   private restoreLateDecisions = 0;
   /** Tabs whose approval times changed before the restore settled: written when it does. */
   private readonly timesUnsaved = new Set<number>();
+  /**
+   * When each tab's recent page-caused kept rows were logged (at most KEPT_ROWS_PER_TAB_PER_HOUR
+   * per tab, within KEPT_WINDOW_MS). Not reset by a navigation; cleared on tab removal.
+   */
+  private readonly keptTimes = new Map<number, number[]>();
+  /** Site → kind → when its last kept row was logged; at most MAX_KEPT_SITES, least recently kept first. */
+  private readonly keptSites = new Map<string, Record<string, number>>();
+  /** Kept-row state changed before the restore settled: written when it does. */
+  private readonly keptUnsaved = new Set<number>();
+  private keptSitesUnsaved = false;
 
   constructor(deps: EngineDeps) {
     this.deps = deps;
     this.memory = deps.tabMemory ?? memoryTabMemory();
-    this.restored = this.memory
+    const approvalTimes = this.memory
       .allTimes()
       .then((all) => {
         for (const [tabId, times] of all) {
@@ -656,7 +669,13 @@ export class Engine {
           this.approvalTimes.set(tabId, [...times, ...(this.approvalTimes.get(tabId) ?? [])]);
         }
       })
-      .catch(() => undefined)
+      .catch(() => undefined);
+    const kept = this.memory
+      .keptState()
+      .then(({ tabs, sites }) => this.mergeKept(tabs, sites))
+      .catch(() => undefined);
+    this.restored = Promise.all([approvalTimes, kept])
+      .then(() => undefined)
       .finally(() => {
         this.restoreSettled = true;
         // Times recorded while the restore was late are written only now, merged with the stored
@@ -665,7 +684,69 @@ export class Engine {
           if (!this.removedTabs.has(tabId)) void this.memory.setTimes(tabId, [...(this.approvalTimes.get(tabId) ?? [])]);
         }
         this.timesUnsaved.clear();
+        for (const tabId of this.keptUnsaved) if (!this.removedTabs.has(tabId)) this.saveKeptTimes(tabId);
+        this.keptUnsaved.clear();
+        if (this.keptSitesUnsaved) this.saveKeptSites();
+        this.keptSitesUnsaved = false;
       });
+  }
+
+  /** An earlier worker's kept-row state, merged with what this one recorded meanwhile. */
+  private mergeKept(tabs: Map<number, number[]>, sites: KeptSites): void {
+    for (const [tabId, times] of tabs) {
+      if (this.removedTabs.has(tabId)) continue;
+      const merged = [...times, ...(this.keptTimes.get(tabId) ?? [])].sort((a, b) => a - b).slice(-KEPT_ROWS_PER_TAB_PER_HOUR);
+      this.keptTimes.set(tabId, merged);
+    }
+    const mine = new Map(this.keptSites);
+    this.keptSites.clear();
+    for (const [site, kinds] of sites) this.keptSites.set(site, { ...kinds });
+    for (const [site, kinds] of mine) {
+      const merged = { ...(this.keptSites.get(site) ?? {}) };
+      for (const [k, t] of Object.entries(kinds)) merged[k] = Math.max(merged[k] ?? -Infinity, t);
+      this.keptSites.delete(site);
+      this.keptSites.set(site, merged);
+    }
+    while (this.keptSites.size > MAX_KEPT_SITES) this.keptSites.delete(this.keptSites.keys().next().value as string);
+  }
+
+  private saveKeptTimes(tabId: number): void {
+    if (!this.restoreSettled) return void this.keptUnsaved.add(tabId);
+    void this.memory.setKeptTimes(tabId, [...(this.keptTimes.get(tabId) ?? [])]);
+  }
+
+  private saveKeptSites(): void {
+    if (!this.restoreSettled) return void (this.keptSitesUnsaved = true);
+    void this.memory.setKeptSites([...this.keptSites].map(([site, kinds]) => [site, { ...kinds }]));
+  }
+
+  /**
+   * Whether a page-caused never-throttled row may be kept-class (fix round 1), and if so, records
+   * it: the tab has logged fewer than KEPT_ROWS_PER_TAB_PER_HOUR kept rows in the last
+   * KEPT_WINDOW_MS, and a `firewall_inactive` (per reason) or `log-throttled` (per category) is
+   * the first of its kind for the tab's top site in that window.
+   */
+  private claimKept(tabId: number, rec: TabRecord, origin: string | null, body: LogBody): boolean {
+    const now = this.deps.now();
+    const kind = body.type === 'firewall_inactive' ? `inactive|${body.reason}` : body.type === 'log-throttled' ? `throttled|${body.category}` : null;
+    const site = siteKey(rec.topOrigin ?? origin ?? 'null').slice(0, 300);
+    if (kind !== null) {
+      const last = this.keptSites.get(site)?.[kind];
+      if (last !== undefined && now - last < KEPT_WINDOW_MS) return false;
+    }
+    const times = (this.keptTimes.get(tabId) ?? []).filter((t) => now - t < KEPT_WINDOW_MS);
+    this.keptTimes.set(tabId, times);
+    if (times.length >= KEPT_ROWS_PER_TAB_PER_HOUR) return false;
+    times.push(now);
+    this.saveKeptTimes(tabId);
+    if (kind !== null) {
+      const kinds = { ...(this.keptSites.get(site) ?? {}), [kind]: now };
+      this.keptSites.delete(site);
+      this.keptSites.set(site, kinds);
+      if (this.keptSites.size > MAX_KEPT_SITES) this.keptSites.delete(this.keptSites.keys().next().value as string);
+      this.saveKeptSites();
+    }
+    return true;
   }
 
   /**
@@ -900,6 +981,8 @@ export class Engine {
     this.tabs.delete(tabId);
     this.approvalTimes.delete(tabId);
     this.timesUnsaved.delete(tabId);
+    this.keptTimes.delete(tabId);
+    this.keptUnsaved.delete(tabId);
     void this.memory.dropTab(tabId);
     this.approvalRateLogged.delete(tabId);
     this.stashed.delete(tabId);
@@ -1878,16 +1961,31 @@ export class Engine {
    * `log-throttled` marker. Returns whether the event was logged.
    */
   private log(tabId: number, rec: TabRecord, origin: string | null, body: LogBody, budget: Budget | 'always' | 'person' = 'page'): boolean {
-    if (budget === 'always' || budget === 'person') {
-      this.append(tabId, rec, origin, body, budget === 'person' ? 'person' : 'keep');
+    if (budget === 'person') {
+      this.append(tabId, rec, origin, body, 'person');
       return true;
     }
+    if (budget === 'always') return this.logPageCaused(tabId, rec, origin, body);
     const used = ++rec.logBudget[budget];
     if (used <= LIMITS[budget]) {
       this.append(tabId, rec, origin, body);
       return true;
     }
-    if (used === LIMITS[budget] + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: budget }, 'keep');
+    if (used === LIMITS[budget] + 1) this.logPageCaused(tabId, rec, origin, { type: 'log-throttled', category: budget });
+    return false;
+  }
+
+  /**
+   * A page-caused never-throttled row: kept-class within `claimKept`'s bounds; else an ordinary
+   * page-budget row, counted as dropped when that budget refuses it. Returns whether it was logged.
+   */
+  private logPageCaused(tabId: number, rec: TabRecord, origin: string | null, body: LogBody): boolean {
+    if (this.claimKept(tabId, rec, origin, body)) {
+      this.append(tabId, rec, origin, body, 'keep');
+      return true;
+    }
+    if (this.log(tabId, rec, origin, body, 'page')) return true;
+    rec.logDropped++;
     return false;
   }
 
@@ -1913,7 +2011,7 @@ export class Engine {
         return;
       }
       rec.logDropped++;
-      if (used === LOG_COMPACT_PER_TAB + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: 'compact', dropped: rec.logDropped }, 'keep');
+      if (used === LOG_COMPACT_PER_TAB + 1) this.logPageCaused(tabId, rec, origin, { type: 'log-throttled', category: 'compact', dropped: rec.logDropped });
       return;
     }
     rec.logDropped++;

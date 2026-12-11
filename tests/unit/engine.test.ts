@@ -31,7 +31,7 @@ import { END_MARKER } from '../../src/engine/output-filter';
 import { memoryPinStore, type PinStore } from '../../src/engine/pins';
 import { memoryTabMemory, storedTabMemory } from '../../src/engine/tab-memory';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_TIMEOUT_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_TIMEOUT_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
@@ -2013,6 +2013,95 @@ describe('Engine: final review 1 (deep input never allows silently)', () => {
     await h.send(call('c1', 'r', TRANSFER_ARGS));
     expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'fail-open' }]);
     expect(await h.events('verdict')).toMatchObject([{ callId: 'c1', outcome: 'allow', decidedBy: 'fail-open' }]);
+  });
+});
+
+describe('Engine: page-caused kept rows are bounded per site and per tab (Task 6 fix round 1)', () => {
+  const MIN = 60_000;
+  /** A top navigation of tab `tabId` to a new document of `origin`; returns its sender. */
+  function load(h: Harness, n: number, origin = SITE, tabId = 7): Sender {
+    const top: Sender = { tabId, frameId: 0, documentId: `doc-${tabId}-${n}`, origin };
+    top.epoch = h.engine.onConnect(top, 'active');
+    return top;
+  }
+  const keptOf = async (h: Harness, tabId: number) => (await h.events()).filter((e) => e.tabId === tabId && e.keep === true);
+
+  it('a tab reloading 1,000 times with a hook error each load keeps one kept row per site and reason an hour; another tab\'s earlier row survives', async () => {
+    const h = harness();
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 0, 'http://other.test', 8));
+    for (let i = 1; i <= 1000; i++) {
+      await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, i));
+      await vi.advanceTimersByTimeAsync(3000);
+    }
+    // 1,000 loads in 50 minutes: one kept row; every other report is an ordinary (page-budget) row.
+    expect(await keptOf(h, 7)).toHaveLength(1);
+    expect((await h.events('firewall_inactive')).filter((e) => e.tabId === 7)).toHaveLength(1000);
+    expect(await keptOf(h, 8)).toMatchObject([{ type: 'firewall_inactive', reason: 'hook-error', keep: true }]);
+  });
+
+  it('a tab hopping across sites keeps at most KEPT_ROWS_PER_TAB_PER_HOUR kept rows an hour, whatever navigates', async () => {
+    const h = harness();
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 0, 'http://other.test', 8));
+    for (let i = 1; i <= 1000; i++) {
+      await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, i, `http://s${i}.attacker.test`));
+      await vi.advanceTimersByTimeAsync(3000);
+    }
+    expect(await keptOf(h, 7)).toHaveLength(KEPT_ROWS_PER_TAB_PER_HOUR);
+    expect((await h.events('firewall_inactive')).filter((e) => e.tabId === 7)).toHaveLength(1000);
+    expect(await keptOf(h, 8)).toHaveLength(1);
+  });
+
+  it('the hourly window rolls: a real fail-open\'s first row is kept, a repeat within the hour is not, a report an hour later is', async () => {
+    const h = harness();
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 1));
+    await vi.advanceTimersByTimeAsync(59 * MIN);
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 2));
+    await vi.advanceTimersByTimeAsync(MIN);
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 3));
+    expect((await h.events('firewall_inactive')).map((e) => e.keep === true)).toEqual([true, false, true]);
+  });
+
+  it('the ceiling counts approval rows too, and is not reset by navigation', async () => {
+    const h = harness();
+    // A window nobody answers, ended by the next load (a timeout): approval-requested,
+    // approval(timeout), verdict(timeout). 15 windows a minute, under the approval rate cap.
+    for (let i = 0; i < 60; i++) {
+      const top = load(h, i, `http://s${i}.attacker.test`);
+      await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }), top);
+      void h.send(call(`c${i}`, 'r', TRANSFER_ARGS), top);
+      await flush();
+      await vi.advanceTimersByTimeAsync(4000);
+    }
+    load(h, 60, 'http://s60.attacker.test');
+    await flush();
+    const kept = await keptOf(h, 7);
+    expect(kept).toHaveLength(KEPT_ROWS_PER_TAB_PER_HOUR);
+    // Past the ceiling the rows are still logged, unmarked.
+    expect((await h.events('approval-requested')).length).toBeGreaterThan(kept.filter((e) => e.type === 'approval-requested').length);
+  });
+
+  it('the site map and the per-tab ceiling survive a worker restart', async () => {
+    const session = fakeStorageArea();
+    const shared = { tabMemory: storedTabMemory(session.area), log: memoryLogStore(), pins: memoryPinStore() };
+    const first = harness(shared);
+    await first.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(first, 0, 'http://bank.test', 8));
+    for (let i = 1; i <= KEPT_ROWS_PER_TAB_PER_HOUR; i++) await first.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(first, i, `http://s${i}.attacker.test`));
+    await flush();
+    expect(await keptOf(first, 7)).toHaveLength(KEPT_ROWS_PER_TAB_PER_HOUR);
+    const h = harness(shared);
+    await flush();
+    // The same site and reason within the hour, from another tab: not kept.
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 0, 'http://bank.test', 9));
+    // Tab 7 is at its ceiling: a new site's first report is not kept either.
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 500, 'http://fresh.attacker.test'));
+    expect(await keptOf(h, 9)).toHaveLength(0);
+    expect(await keptOf(h, 7)).toHaveLength(KEPT_ROWS_PER_TAB_PER_HOUR);
+    // An hour later both are kept again.
+    await vi.advanceTimersByTimeAsync(60 * MIN);
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 1, 'http://bank.test', 9));
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 501, 'http://fresh2.attacker.test'));
+    expect(await keptOf(h, 9)).toHaveLength(1);
+    expect(await keptOf(h, 7)).toHaveLength(KEPT_ROWS_PER_TAB_PER_HOUR + 1);
   });
 });
 
