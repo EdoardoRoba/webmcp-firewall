@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { lineDiff } from '../../src/ui/shared/diff';
-import { ARG_MAX_NODES, argsText, cut, findingText, inactiveText, visible, visibleInline } from '../../src/ui/shared/text';
+import { ARG_HEAD_CHARS, ARG_MAX_NODES, ARG_STRING_CHARS, ARG_TAIL_CHARS, ARGS_MAX_CHARS, argsText, cut, findingText, inactiveText, visible, visibleInline } from '../../src/ui/shared/text';
 
 describe('inactiveText', () => {
   it('keeps the brief\'s status line for a timeout', () => {
@@ -78,6 +78,10 @@ describe('calls-evicted detail', () => {
 });
 
 describe('cut and argsText', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('cuts with a visible marker', () => {
     expect(cut('abcdef', 3)).toBe('abc… (cut)');
     expect(cut('abc', 3)).toBe('abc');
@@ -142,6 +146,39 @@ describe('cut and argsText', () => {
     const r = argsText(big);
     expect(r.incomplete).toBe(true);
     expect(r.text.length).toBeLessThan(20_100);
+  });
+
+  it('character ceiling reports the fields it hid', () => {
+    const fields = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`f${String(i).padStart(2, '0')}`, String.fromCharCode(97 + i).repeat(1900)]));
+    const { text, incomplete } = argsText(fields);
+    expect(incomplete).toBe(true);
+    // A field "got a line" if its key was written before the ceiling stopped output.
+    const hidden = Object.keys(fields).filter((k) => !text.includes(`"${k}"`)).length;
+    expect(hidden).toBeGreaterThan(0);
+    expect(text).toContain('… (cut)');
+    expect(text.endsWith(`\n… ${hidden} more fields not shown`)).toBe(true);
+    expect(text.length).toBeLessThan(ARGS_MAX_CHARS + 100);
+  });
+
+  it('head and tail cut on code points without splitting pairs', () => {
+    const emoji = '\u{1F600}';
+    const s = emoji.repeat(2_500_000);
+    expect(s.length).toBe(5_000_000);
+    const { text, incomplete } = argsText(s);
+    expect(incomplete).toBe(true);
+    // Past EXACT_COUNT_UNITS the middle is counted as "about N" UTF-16 units, without a scan.
+    const middleUnits = s.length - 2 * ARG_HEAD_CHARS - 2 * ARG_TAIL_CHARS;
+    expect(text).toBe(`"${emoji.repeat(ARG_HEAD_CHARS)}" … (about ${middleUnits} characters not shown) … "${emoji.repeat(ARG_TAIL_CHARS)}"`);
+    expect(text).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/);
+  });
+
+  it('long string cut does not copy the whole string into an array', () => {
+    const from = vi.spyOn(Array, 'from');
+    argsText({ memo: '\u{1F600}'.repeat(2_500_000), to: 'p-alice' });
+    for (const call of from.mock.calls) {
+      const first = call[0] as unknown;
+      if (typeof first === 'string') expect(first.length).toBeLessThanOrEqual(ARG_STRING_CHARS * 4);
+    }
   });
 
   it('never throws on values JSON cannot print', () => {

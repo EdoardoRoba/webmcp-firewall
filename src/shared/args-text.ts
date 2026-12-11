@@ -36,7 +36,7 @@ export const ARG_TAIL_CHARS = 300;
 export const ARG_KEY_CHARS = 100;
 export const ARG_MAX_DEPTH = 8;
 export const ARG_MAX_NODES = 500;
-/** Hard ceiling on the whole text (the `<pre>` scrolls below it). */
+/** Hard ceiling on the whole text (the `<pre>` scrolls below it), before the cut mark and the "more fields" count. */
 export const ARGS_MAX_CHARS = 20_000;
 export const ARGS_INCOMPLETE = 'This call has more input than can be shown. Deny if unsure.';
 /** Shown in place of arguments the renderer could not walk. */
@@ -118,13 +118,15 @@ function keyText(k: string, cutFlag: { cut: boolean }): string {
  * Arguments pretty-printed for a `<pre>`, JSON-like, in the caller's order. Each string is cut on
  * its own, head and tail kept, so one padded string cannot push other fields out of view. Keys are
  * shown up to ARG_MAX_NODES values, ARG_MAX_DEPTH levels and ARGS_MAX_CHARS characters of text in
- * all: past the node cap the rest is counted as "more fields not shown", past the character cap the
- * text is cut, so many or long keys can still hide later fields. Any cut sets `incomplete` (the page
- * then warns). Invisible characters are made visible. Never throws.
+ * all: past the node cap the rest is counted as "more fields not shown"; past the character cap the
+ * text is cut and the top-level fields that got no line are counted the same way (nested ones are
+ * not). Any cut sets `incomplete` (the page then warns). Invisible characters are made visible.
+ * Never throws.
  */
 export function argsText(args: unknown): ArgsText {
   if (args === undefined) return { text: '(no arguments)', incomplete: false };
   let nodes = 0;
+  /** Fields that got no line (see the loop in `walk`). */
   let skipped = 0;
   let length = 0;
   let over = false;
@@ -161,12 +163,13 @@ export function argsText(args: unknown): ArgsText {
     emit(`${open}\n`);
     const inner = `${indent}  `;
     for (let i = 0; i < size; i++) {
-      if (over) break;
-      if (nodes >= ARG_MAX_NODES) {
-        skipped += size - i;
+      if (!over && nodes < ARG_MAX_NODES) emit(inner);
+      if (over || nodes >= ARG_MAX_NODES) {
+        // Fields i.. get no line: counted past the node cap at any level, past the character cap
+        // at the top level only.
+        if (!over || depth === 0) skipped += size - i;
         break;
       }
-      emit(inner);
       if (keys) emit(`${keyText(keys[i]!, cutFlag)}: `);
       walk(isArray ? (v as unknown[])[i] : (v as Record<string, unknown>)[keys![i]!], depth + 1, inner);
       emit(i < size - 1 ? ',\n' : '\n');
@@ -180,6 +183,7 @@ export function argsText(args: unknown): ArgsText {
   } catch {
     return { text: ARGS_NOT_SHOWN, incomplete: true };
   }
-  if (skipped > 0) emit(`\n… ${skipped} more fields not shown`);
+  // Written past the character ceiling too (a few dozen characters), so the count is never cut.
+  if (skipped > 0) out.push(`\n… ${skipped} more fields not shown`);
   return { text: visible(out.join('')), incomplete: skipped > 0 || over || cutFlag.cut };
 }

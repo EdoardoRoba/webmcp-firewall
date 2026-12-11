@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canonicalJson } from '../../src/shared/canonical';
+import { canonicalJson, MAX_CANONICAL_NODES } from '../../src/shared/canonical';
 import { STORAGE_KEYS } from '../../src/shared/constants';
 import type { ToolSnapshot } from '../../src/shared/types';
 import {
@@ -13,6 +13,7 @@ import {
   type PinnedDef,
 } from '../../src/engine/pins';
 import { fakeStorageArea } from '../helpers/fake-chrome';
+import { countReads } from '../helpers/work';
 
 const OWNER = 'http://localhost:5180';
 
@@ -205,10 +206,11 @@ describe('pinHash on hostile definitions', () => {
   }
   const def = (inputSchema: unknown, description = 'Deep tool.'): ToolSnapshot => ({ name: 'deep', title: '', description, inputSchema, annotations: null });
 
-  it('a schema nested 5000 levels deep resolves to a hash, fast', async () => {
-    const t0 = performance.now();
-    await expect(pinHash(def(deepSchema(5000)), OWNER_ORIGIN)).resolves.toMatch(/^[0-9a-f]{64}$/);
-    expect(performance.now() - t0).toBeLessThan(500);
+  it('a schema nested 5000 levels deep resolves to a hash, with bounded reads', async () => {
+    // Canonicalised to PIN_MAX_DEPTH: the reads do not grow with the 5000 levels.
+    const schema = countReads(deepSchema(5000), 4 * PIN_MAX_DEPTH);
+    await expect(pinHash(def(schema.value), OWNER_ORIGIN)).resolves.toMatch(/^[0-9a-f]{64}$/);
+    expect(schema.exceeded()).toBe(false);
   });
 
   it('a cyclic schema resolves to a hash', async () => {
@@ -246,35 +248,37 @@ describe('pinHash on hostile definitions', () => {
 });
 
 describe('pinHash on shared-reference definitions', () => {
-  it('a 40-level DAG schema resolves to a stable hash, fast', async () => {
+  it('a 40-level DAG schema resolves to a stable hash, with bounded reads', async () => {
     const dag = (): unknown => {
       let d: unknown = { type: 'string' };
       for (let i = 0; i < 40; i++) d = [d, d];
       return d;
     };
     const def = (): ToolSnapshot => ({ name: 'dag', title: '', description: 'DAG tool.', inputSchema: { type: 'object', anyOf: dag() }, annotations: null });
-    const t0 = performance.now();
-    const a = await pinHash(def(), 'http://localhost:5180/a.js');
-    expect(performance.now() - t0).toBeLessThan(500);
+    // 2^40 paths: the canonical node budget bounds the walk.
+    const counted = countReads(def(), 4 * MAX_CANONICAL_NODES);
+    const a = await pinHash(counted.value, 'http://localhost:5180/a.js');
+    expect(counted.exceeded()).toBe(false);
     expect(a).toMatch(/^[0-9a-f]{64}$/);
     expect(await pinHash(def(), 'http://localhost:5180/a.js')).toBe(a);
   });
 });
 
 describe('pinHash on a very wide definition', () => {
-  it('a schema with 1M properties resolves to a stable hash, fast', async () => {
+  it('a schema with 4x the canonical node budget in properties resolves to a stable hash without reading its values', async () => {
     const properties: Record<string, unknown> = {};
-    for (let i = 0; i < 1_000_000; i++) properties[`p${i}`] = { type: 'string' };
+    for (let i = 0; i < 4 * MAX_CANONICAL_NODES; i++) properties[`p${i}`] = { type: 'string' };
     const def: ToolSnapshot = { name: 'wide', title: '', description: 'Wide tool.', inputSchema: { type: 'object', properties }, annotations: null };
-    const t0 = performance.now();
-    const a = await pinHash(def, null);
-    expect(performance.now() - t0).toBeLessThan(500);
+    // More keys than the node budget: the object is marked over-cap without reading its values.
+    const counted = countReads(def, 1000);
+    const a = await pinHash(counted.value, null);
+    expect(counted.exceeded()).toBe(false);
     expect(await pinHash(def, null)).toBe(a);
   });
 });
 
 describe('pinHash on a deep chain of wide arrays', () => {
-  it('a 200-deep chain of 10k arrays resolves, fast', async () => {
+  it('a 200-deep chain of 10k arrays resolves, with bounded reads', async () => {
     let a: unknown[] = new Array<unknown>(10_000).fill(0);
     for (let i = 0; i < 200; i++) {
       const next = new Array<unknown>(10_001).fill(0);
@@ -282,8 +286,9 @@ describe('pinHash on a deep chain of wide arrays', () => {
       a = next;
     }
     const def: ToolSnapshot = { name: 'chain', title: '', description: 'Chain tool.', inputSchema: { type: 'object', anyOf: a }, annotations: null };
-    const t0 = performance.now();
-    await expect(pinHash(def, null)).resolves.toMatch(/^[0-9a-f]{64}$/);
-    expect(performance.now() - t0).toBeLessThan(500);
+    // About 2M entries in all: the canonical node budget bounds the walk.
+    const counted = countReads(def, 4 * MAX_CANONICAL_NODES);
+    await expect(pinHash(counted.value, null)).resolves.toMatch(/^[0-9a-f]{64}$/);
+    expect(counted.exceeded()).toBe(false);
   });
 });

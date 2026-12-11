@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Fixture bfcache</title>
+  </head>
+  <body>
+    <h1>Fixture bfcache</h1>
+    <script>
+      // Every pageshow, in order: a restore from the back/forward cache records persisted === true.
+      window.pageshows = [];
+      window.addEventListener('pageshow', (e) => window.pageshows.push(e.persisted));
+    </script>
+    <script src="tools.js"></script>
+  </body>
+</html>

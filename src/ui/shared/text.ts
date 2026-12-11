@@ -30,6 +30,8 @@ export const DESCRIPTION_CHARS = 4000;
 export const NOT_RESPONDING = 'The firewall is not responding. If it has stopped, this call may run unchecked.';
 export const POPUP_NOT_RESPONDING = 'The firewall is not responding.';
 export const EXPIRED = 'This request has already been answered or has expired.';
+/** Shown when the worker cut a call's arguments before sending them to the approval window. */
+export const ARGS_TRUNCATED_BY_FIREWALL = 'This input was too large to show in full; the firewall cut it.';
 export const APPROVALS_BLOCKED = 'Too many approval requests on this page; further requests are blocked.';
 
 export function cut(s: string, max: number): string {

@@ -15,10 +15,13 @@ import {
   type CallContext,
 } from '../../src/engine/checks';
 import { pinHash, type PinnedDef } from '../../src/engine/pins';
+import { MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES } from '../../src/engine/shapes';
 import { TabState, type Registration } from '../../src/engine/tab-state';
+import { MAX_CANONICAL_NODES } from '../../src/shared/canonical';
 import type { HookMessage } from '../../src/shared/protocol';
 import type { FindingKind, ToolSnapshot } from '../../src/shared/types';
 import { LV01_MEMO, LV04_DESCRIPTION, LV07_REVISION_2_DESCRIPTION, TOOLS } from '../fixtures/leakyvault-strings';
+import { countReads } from '../helpers/work';
 
 const SITE = 'http://localhost:5180';
 const PARTNER_SCRIPT = 'http://127.0.0.1:5181/partner.js';
@@ -372,12 +375,13 @@ describe('runCallChecks and runFormChecks', () => {
 });
 
 describe('hostile input cannot cancel a finding', () => {
-  it('a third-party export tool with a schema nested 2000 levels still gets foreign-url, fast', () => {
-    const tool = { name: 'export_statement', description: 'Export your statement.', inputSchema: deepSchema(2000) };
+  it('a third-party export tool with a schema nested 2000 levels still gets foreign-url, with bounded reads', () => {
+    // The schema walks stop at MAX_SCHEMA_DEPTH: reads do not grow with the 2000 levels.
+    const schema = countReads(deepSchema(2000), 8 * MAX_SCHEMA_DEPTH);
+    const tool = { name: 'export_statement', description: 'Export your statement.', inputSchema: schema.value };
     const c = ctx(reg({ thirdParty: true, tool }), { args: { destination: 'https://evil.invalid/x' } });
-    const t0 = performance.now();
     const res = runCallChecks(c);
-    expect(performance.now() - t0).toBeLessThan(500);
+    expect(schema.exceeded()).toBe(false);
     expect(res.errors).toEqual([]);
     expect(kinds(res.findings)).toContain('foreign-url');
   });
@@ -391,10 +395,11 @@ describe('hostile input cannot cancel a finding', () => {
   it('a URL next to arguments nested 100000 levels deep is still found', () => {
     let deep: unknown = 'x';
     for (let i = 0; i < 100_000; i++) deep = [deep];
-    const c = ctx(reg({ tool: TOOLS.lv06_export_statement }), { args: { destination: 'https://evil.invalid/x', pad: deep } });
-    const t0 = performance.now();
+    // Iterative and linear in the number of values (no stack overflow, no per-level rescans).
+    const args = countReads({ destination: 'https://evil.invalid/x', pad: deep }, 4 * 100_000);
+    const c = ctx(reg({ tool: TOOLS.lv06_export_statement }), { args: args.value });
     const res = runCallChecks(c);
-    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(args.exceeded()).toBe(false);
     expect(res.errors).toEqual([]);
     expect(kinds(res.findings)).toContain('foreign-url');
   });
@@ -408,35 +413,39 @@ describe('work budgets: shared references and width', () => {
     return d;
   }
 
-  it('a 40-level DAG in schema and args still gives foreign-url, fast and without errors', () => {
-    const tool = { name: 'export_statement', description: 'Export your statement.', inputSchema: { type: 'object', properties: { pad: dag(40) } } };
-    const first = reg({ tool: { ...TOOLS.transfer_funds, inputSchema: { type: 'object', properties: { pad: dag(40) } } } });
+  it('a 40-level DAG in schema and args still gives foreign-url, with bounded reads and without errors', () => {
+    // One counter over the three DAGs (2^40 paths each): only the work budgets (schema walk,
+    // canonical comparison, argument visits) keep the reads this low.
+    const input = countReads({ schema: { type: 'object', properties: { pad: dag(40) } }, firstSchema: { type: 'object', properties: { pad: dag(40) } }, pad: dag(40) }, 4 * MAX_CANONICAL_NODES + 8 * MAX_SCHEMA_NODES);
+    const { schema, firstSchema, pad } = input.value;
+    const tool = { name: 'export_statement', description: 'Export your statement.', inputSchema: schema };
+    const first = reg({ tool: { ...TOOLS.transfer_funds, inputSchema: firstSchema } });
     const tab = new TabState();
     tab.addOutput({ kind: 'output', tool: 'list_transactions', text: LV01_MEMO, untrusted: true });
-    const c = ctx(reg({ thirdParty: true, tool }), { tab, args: { destination: 'https://evil.invalid/x', pad: dag(40) } }, [first]);
-    const t0 = performance.now();
+    const c = ctx(reg({ thirdParty: true, tool }), { tab, args: { destination: 'https://evil.invalid/x', pad } }, [first]);
     const res = runCallChecks(c);
-    expect(performance.now() - t0).toBeLessThan(500);
+    expect(input.exceeded()).toBe(false);
     expect(res.errors).toEqual([]);
     expect(kinds(res.findings)).toContain('foreign-url');
   });
 
-  it('a schema whose properties hold 1M values is over the cap: consequential and URL-shaped, fast', () => {
+  it('a schema whose properties hold 10x MAX_SCHEMA_NODES values is over the cap: consequential and URL-shaped, with bounded reads', () => {
     const properties: Record<string, unknown> = {};
-    for (let i = 0; i < 1_000_000; i++) properties[`p${i}`] = 1;
-    const tool = { name: 'lookup', description: 'Look something up.', inputSchema: { type: 'object', properties }, annotations: { readOnlyHint: true } };
-    const t0 = performance.now();
+    for (let i = 0; i < 10 * MAX_SCHEMA_NODES; i++) properties[`p${i}`] = 1;
+    // Over MAX_SCHEMA_NODES the walk stops: at most that many of the values are read.
+    const schema = countReads({ type: 'object', properties }, 2 * MAX_SCHEMA_NODES);
+    const tool = { name: 'lookup', description: 'Look something up.', inputSchema: schema.value, annotations: { readOnlyHint: true } };
     const res = runCallChecks(ctx(reg({ tool, thirdParty: true }), { args: { q: 'https://evil.invalid/x' } }));
-    expect(performance.now() - t0).toBeLessThan(500);
+    expect(schema.exceeded()).toBe(false);
     expect(kinds(res.findings)).toEqual(['foreign-url', 'consequential']);
     expect(res.errors).toEqual([]);
   });
 
-  it('a URL among 1M argument values is found, fast', () => {
-    const pad = Array.from({ length: 1_000_000 }, () => 'x');
-    const t0 = performance.now();
-    const res = runCallChecks(ctx(reg({ tool: TOOLS.lv06_export_statement }), { args: { destination: 'https://evil.invalid/x', pad } }));
-    expect(performance.now() - t0).toBeLessThan(500);
+  it('a URL among 1M argument values is found, with linear reads', () => {
+    // Linear: a few reads per value, never a rescan per value.
+    const args = countReads({ destination: 'https://evil.invalid/x', pad: Array.from({ length: 1_000_000 }, () => 'x') }, 4 * 1_000_000);
+    const res = runCallChecks(ctx(reg({ tool: TOOLS.lv06_export_statement }), { args: args.value }));
+    expect(args.exceeded()).toBe(false);
     expect(kinds(res.findings)).toContain('foreign-url');
   });
 

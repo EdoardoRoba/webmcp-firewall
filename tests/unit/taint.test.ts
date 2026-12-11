@@ -1,6 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { findTaint, type TextSource } from '../../src/engine/taint';
 import { LV01_MEMO, LV03_DESCRIPTION } from '../fixtures/leakyvault-strings';
+import { textWorkOf, withMeteredNatives } from '../helpers/work';
+
+// The directive scanners' captured built-ins, charged to the text-work meter (behaviour unchanged).
+vi.mock('../../src/shared/intrinsics', async (importOriginal) => (await import('../helpers/work')).meteredIntrinsics(await importOriginal()));
+
+/** `findTaint`, metered (see tests/helpers/work.ts): its result, and whether its text work passed `limit`. */
+function meteredTaint(args: unknown, sources: TextSource[], limit: number): { hit: ReturnType<typeof findTaint>; exceeded: boolean } {
+  let hit: ReturnType<typeof findTaint> = null;
+  const { exceeded } = textWorkOf(() => withMeteredNatives(() => (hit = findTaint(args, sources, TOOL_NAMES))), limit);
+  return { hit, exceeded };
+}
 
 const TOOL_NAMES = ['transfer_funds', 'add_payee', 'list_payees', 'list_transactions', 'get_balance'];
 
@@ -255,6 +266,10 @@ describe('findTaint', () => {
 });
 
 describe('findTaint performance on hostile input', () => {
+  // Text work (regex scans, slices, parses, searches: see tests/helpers/work.ts) per character of
+  // the sources, at most; findTaint measures under 9 on these inputs. Re-scanning a source per
+  // brace, value or object would be quadratic: thousands of units per character.
+  const UNITS_PER_CHAR = 40;
   const args = { fromAccountId: 'chk', payeeId: 'p-mallory', amount: 120, note: 'x'.repeat(50) };
   const n = 200_000;
   const cases: [string, string][] = [
@@ -269,27 +284,27 @@ describe('findTaint performance on hostile input', () => {
     ['deep JSON object source', '{"a":'.repeat(n) + '{"fromAccountId":"chk"}' + '}'.repeat(n)],
     ['long digit runs', ('1'.repeat(1000) + 'a ').repeat(n / 1000) + 'chk p-mallory 120'],
   ];
-  it.each(cases)('stays fast and does not throw: %s', (_label, text) => {
+  it.each(cases)('does work linear in the source and does not throw: %s', (_label, text) => {
     const sources = [output(text, true), output(text, false, 'transfer_funds')];
-    const t0 = performance.now();
-    expect(() => findTaint(args, sources, TOOL_NAMES)).not.toThrow();
-    expect(performance.now() - t0).toBeLessThan(2000);
+    // meteredTaint rethrows anything but its own limit, so this also shows findTaint did not throw.
+    expect(meteredTaint(args, sources, UNITS_PER_CHAR * 2 * text.length).exceeded).toBe(false);
   });
 
-  it('stays fast when every object of a large JSON source is a same-shape candidate', () => {
+  it('does linear work when every object of a large JSON source is a same-shape candidate', () => {
     const items = Array.from({ length: 40_000 }, (_, i) => ({ a: `x${i}`, b: `y${i}`, c: i }));
     const src = output(JSON.stringify({ items }), true);
-    const t0 = performance.now();
-    expect(findTaint({ a: 'nope', b: 'none', c: -1 }, [src, src], TOOL_NAMES)).toBeNull();
-    expect(performance.now() - t0).toBeLessThan(2000);
+    const { hit, exceeded } = meteredTaint({ a: 'nope', b: 'none', c: -1 }, [src, src], UNITS_PER_CHAR * 2 * src.text.length);
+    expect(exceeded).toBe(false);
+    expect(hit).toBeNull();
   });
 
-  it('stays fast with many argument values', () => {
+  it('compares a capped number of argument values', () => {
     const many: Record<string, string> = {};
     for (let i = 0; i < 5000; i++) many[`k${i}`] = `value-${i}`;
-    const t0 = performance.now();
-    expect(() => findTaint(many, [output('z'.repeat(500_000), true)], TOOL_NAMES)).not.toThrow();
-    expect(performance.now() - t0).toBeLessThan(2000);
+    const text = 'z'.repeat(500_000);
+    // Only the first 64 values are compared, each searched for once: about 64 units per character
+    // (measured 68), where all 5000 would be about 5000.
+    expect(meteredTaint(many, [output(text, true)], (2 * 64 + UNITS_PER_CHAR) * text.length).exceeded).toBe(false);
   });
 });
 

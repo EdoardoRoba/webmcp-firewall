@@ -4,7 +4,9 @@ import { PRESETS } from '../../src/engine/presets';
 import type { Rule } from '../../src/engine/rules';
 import type { Registration } from '../../src/engine/tab-state';
 import type { Finding, ToolSnapshot } from '../../src/shared/types';
+import { MAX_CANONICAL_DEPTH, MAX_CANONICAL_NODES } from '../../src/shared/canonical';
 import { TOOLS } from '../fixtures/leakyvault-strings';
+import { countReads } from '../helpers/work';
 
 const SITE = 'localhost:5180';
 
@@ -216,10 +218,11 @@ describe('decide: hostile input', () => {
   }
 
   it('args nested 3000 levels under an eq rule cannot turn a taint block into an allow', () => {
-    const args = { payeeId: nested(3000, 'p-x'), amount: 10 };
-    const t0 = performance.now();
-    const d = decide(input({ findings: [TAINT], userRules: [rule({ tool: '*', when: { payeeId: { eq: 'p-x' } }, action: 'allow' })], args }));
-    expect(performance.now() - t0).toBeLessThan(500);
+    // Bounded by the canonical depth cap, not by the 3000 levels: a walk to the bottom reads each level.
+    const bound = 8 * MAX_CANONICAL_DEPTH;
+    const args = countReads({ payeeId: nested(3000, 'p-x'), amount: 10 }, bound);
+    const d = decide(input({ findings: [TAINT], userRules: [rule({ tool: '*', when: { payeeId: { eq: 'p-x' } }, action: 'allow' })], args: args.value }));
+    expect(args.exceeded()).toBe(false);
     expect(d).toMatchObject({ outcome: 'block', decidedBy: 'preset', reason: TAINT.reason });
   });
 
@@ -259,12 +262,13 @@ describe('decide: hostile input', () => {
 });
 
 describe('decide: shared-reference arguments', () => {
-  it('a 40-level DAG under an eq rule cannot turn a taint block into an allow, fast', () => {
+  it('a 40-level DAG under an eq rule cannot turn a taint block into an allow, within the node budget', () => {
     let d: unknown = 'p-x';
     for (let i = 0; i < 40; i++) d = [d, d];
-    const t0 = performance.now();
-    const res = decide(input({ findings: [TAINT], userRules: [rule({ when: { payeeId: { eq: 'p-x' } }, action: 'allow' })], args: { payeeId: d } }));
-    expect(performance.now() - t0).toBeLessThan(500);
+    // 2^40 paths: only the canonical node budget keeps the comparison small.
+    const args = countReads({ payeeId: d }, 4 * MAX_CANONICAL_NODES);
+    const res = decide(input({ findings: [TAINT], userRules: [rule({ when: { payeeId: { eq: 'p-x' } }, action: 'allow' })], args: args.value }));
+    expect(args.exceeded()).toBe(false);
     expect(res).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
   });
 });

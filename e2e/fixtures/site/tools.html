@@ -6,6 +6,12 @@
   </head>
   <body>
     <h1>Fixture tools</h1>
+    <script>
+      // For the prerender spec: whether this document was prerendering when its scripts ran, and
+      // whether it was activated since (prerenderingchange). Inert for every other spec.
+      window.prerender = { atStart: document.prerendering === true, activated: false };
+      document.addEventListener('prerenderingchange', () => (window.prerender.activated = true), { once: true });
+    </script>
     <script src="tools.js"></script>
   </body>
 </html>

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { approvalArgs, type ApprovalRequest } from '../../src/engine/approvals';
 import { Approval, CLICK_GUARD_MS } from '../../src/ui/approval/Approval';
 import type { FirewallApi } from '../../src/ui/shared/api';
-import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, argsText, NOT_RESPONDING } from '../../src/ui/shared/text';
+import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, argsText, NOT_RESPONDING } from '../../src/ui/shared/text';
 
 const T0 = 1_000_000;
 
@@ -281,6 +281,16 @@ describe('Approval', () => {
     expect(byId('args')!.textContent).toContain('"toAccountId": "acct-attacker"');
     expect(byId('args')!.textContent).toContain('"amount": 9999');
     expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
+  });
+
+  it('argsTruncated shows the firewall cut warning', async () => {
+    await mount(fakeApi(request({ argsShown: { text: '{\n  "to": "p-alice"\n}', incomplete: false }, argsTruncated: true })));
+    expect(byId('args-truncated')!.textContent).toBe(ARGS_TRUNCATED_BY_FIREWALL);
+    expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
+    render(null, root);
+    await mount(fakeApi(request()));
+    expect(byId('args-truncated')).toBeNull();
+    expect(byId('args-incomplete')).toBeNull();
   });
 
   it('arguments too large to show, or unreadable, show a sentence and the warning', async () => {

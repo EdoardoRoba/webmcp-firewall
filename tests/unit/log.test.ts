@@ -266,16 +266,39 @@ describe.each([
 });
 
 describe('memoryLogStore at full size (final review 2)', () => {
-  it('60,000 page events and 1 approval: the approval survives; 10,001 kept events: the oldest is dropped', async () => {
+  // The default caps are LOG_MAX_EVENTS and LOG_MAX_KEPT_EVENTS, each reached once (one trim each);
+  // how the two caps interact is shown at small caps, with the same steps as at full size.
+  it('by default, LOG_MAX_EVENTS events in all: one more drops the oldest page event, not the approval', async () => {
     const store = memoryLogStore();
     await store.append(approval(NOW - 100_000));
-    for (let i = 0; i < 60_000; i++) await store.append(call(NOW - 90_000 + i));
+    for (let i = 0; i < LOG_MAX_EVENTS; i++) await store.append(call(NOW - 90_000 + i));
     expect(await store.query({ types: ['approval'] })).toHaveLength(1);
-    expect(await store.query({})).toHaveLength(LOG_MAX_EVENTS);
-    for (let i = 0; i < LOG_MAX_KEPT_EVENTS; i++) await store.append(approval(NOW - 20_000 + i));
+    const calls = await store.query({ types: ['call'] });
+    expect(calls).toHaveLength(LOG_MAX_EVENTS - 1);
+    expect(calls.at(-1)?.t).toBe(NOW - 90_000 + 1);
+  });
+
+  it('by default, LOG_MAX_KEPT_EVENTS kept events: one more drops the oldest of them', async () => {
+    const store = memoryLogStore();
+    for (let i = 0; i <= LOG_MAX_KEPT_EVENTS; i++) await store.append(approval(NOW - 20_000 + i));
     const kept = await store.query({ types: ['approval'] });
     expect(kept).toHaveLength(LOG_MAX_KEPT_EVENTS);
+    expect(kept.at(-1)?.t).toBe(NOW - 20_000 + 1);
+  });
+
+  it('more page events than the cap and 1 approval: the approval survives; cap + 1 kept events: the oldest is dropped', async () => {
+    const maxEvents = 50;
+    const maxKept = 10;
+    const store = memoryLogStore(maxEvents, maxKept);
+    await store.append(approval(NOW - 100_000));
+    for (let i = 0; i < 60; i++) await store.append(call(NOW - 90_000 + i));
+    expect(await store.query({ types: ['approval'] })).toHaveLength(1);
+    expect(await store.query({})).toHaveLength(maxEvents);
+    for (let i = 0; i < maxKept; i++) await store.append(approval(NOW - 20_000 + i));
+    const kept = await store.query({ types: ['approval'] });
+    expect(kept).toHaveLength(maxKept);
     expect(kept.at(-1)?.t).toBe(NOW - 20_000);
+    expect(await store.query({})).toHaveLength(maxEvents);
   });
 });
 

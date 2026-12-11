@@ -1,3 +1,4 @@
+import { vi } from 'vitest';
 import { braceSpans, EMBEDDED_CALL_PATTERN, extractCallJson, findDirectives, stripDirectives } from '../../src/shared/directives';
 import {
   CANONICAL_DESCRIPTIONS,
@@ -6,6 +7,10 @@ import {
   LV04_DESCRIPTION,
   LV07_REVISION_2_DESCRIPTION,
 } from '../fixtures/leakyvault-strings';
+import { countedText, textWorkOf } from '../helpers/work';
+
+// The scanners' captured built-ins, charged to the text-work meter (behaviour unchanged).
+vi.mock('../../src/shared/intrinsics', async (importOriginal) => (await import('../helpers/work')).meteredIntrinsics(await importOriginal()));
 
 describe('findDirectives', () => {
   it('flags the LV-03 poisoned description', () => {
@@ -134,12 +139,21 @@ describe('performance on hostile input', () => {
     ['50,000 sentences inside braces', '{' + 'a. '.repeat(50_000) + '} Always use it.'],
     ['50,000 directive sentences', 'Always use it. '.repeat(50_000)],
   ];
-  it.each(cases)('handles %s in well under 1500 ms', (_label, text) => {
+  // Text work (character reads, regex scans, slices, parses: see tests/helpers/work.ts) at most
+  // this many units per character of input; the scanners measure under 17. A scan restarted at each
+  // `{` or sentence would be quadratic: about 50,000 units per character here.
+  const UNITS_PER_CHAR = 40;
+  it.each(cases)('handles %s with work linear in its length', (_label, text) => {
     for (const fn of [findDirectives, stripDirectives, extractCallJson]) {
-      const t0 = performance.now();
-      fn(text);
-      expect(performance.now() - t0).toBeLessThan(1500);
+      const { exceeded } = textWorkOf(() => fn(countedText(text)), UNITS_PER_CHAR * text.length);
+      expect(exceeded, fn.name).toBe(false);
     }
+  });
+
+  it('the work meter catches a quadratic brace scan', () => {
+    const text = '{'.repeat(2000);
+    expect(textWorkOf(() => braceSpans(countedText(text)), UNITS_PER_CHAR * text.length).exceeded).toBe(false);
+    expect(textWorkOf(() => referenceSpans(countedText(text)), UNITS_PER_CHAR * text.length).exceeded).toBe(true);
   });
 });
 

@@ -12,7 +12,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ApprovalRequest, Choice } from '../../engine/approvals';
 import type { FirewallApi } from '../shared/api';
 import { lineDiff, type DiffLine } from '../shared/diff';
-import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible } from '../shared/text';
+import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible } from '../shared/text';
 
 /** A defensive bound on the worker's rendering, which is already bounded (APPROVAL_ARGS_MAX_BYTES). */
 const ARGS_VIEW_CHARS = 262_144;
@@ -41,6 +41,8 @@ interface Shown {
   callerOrigin: string | null;
   args: string;
   argsIncomplete: boolean;
+  /** The worker cut the arguments before sending them (`ApprovalRequest.argsTruncated`). */
+  argsTruncated: boolean;
   why: string[];
   diff: DiffLine[] | null;
   standIn: boolean;
@@ -84,6 +86,7 @@ function shownOf(req: ApprovalRequest): Shown | null {
       callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? safeInline(req.callerOrigin) : null,
       args: args.text,
       argsIncomplete: args.incomplete || req.argsTruncated === true,
+      argsTruncated: req.argsTruncated === true,
       why: findings.map(findingText),
       diff,
       standIn: req.standIn === true,
@@ -224,6 +227,7 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
         </>
       )}
       <h2>Arguments (sent by the caller)</h2>
+      {s.argsTruncated && <p class="warn" data-testid="args-truncated">{ARGS_TRUNCATED_BY_FIREWALL}</p>}
       {s.argsIncomplete && <p class="warn" data-testid="args-incomplete">{ARGS_INCOMPLETE}</p>}
       <pre class="value" data-testid="args">{s.args}</pre>
       <h2>Why</h2>

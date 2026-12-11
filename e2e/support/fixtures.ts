@@ -90,6 +90,8 @@ interface ExtensionFixtures {
 }
 
 interface Launched extends ExtensionFixtures {
+  /** Option (`test.use({ bfcache: true })`): launch with the back/forward cache enabled. */
+  bfcache: boolean;
   launched: ExtensionFixtures;
   approvals: Approvals;
   engine: Engine;
@@ -201,10 +203,9 @@ function engineFor(context: BrowserContext, extensionId: string): Engine {
 
 /** Each test gets a fresh profile with the extension loaded. */
 export const test = base.extend<Launched>({
-  // Playwright requires an object pattern for fixture dependencies, even when there are none.
-  // eslint-disable-next-line no-empty-pattern
-  launched: async ({}, use) => {
-    const launched = await launchWithExtension(EXT_DIR);
+  bfcache: [false, { option: true }],
+  launched: async ({ bfcache }, use) => {
+    const launched = await launchWithExtension(EXT_DIR, { bfcache });
     await use(launched);
     await launched.context.close();
   },
