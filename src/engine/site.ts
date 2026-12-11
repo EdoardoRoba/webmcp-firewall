@@ -22,9 +22,9 @@ export function registrableDomain(url: string): string | null {
 /**
  * Whether a script comes from a different site than the document it registered a tool in. Code with
  * no separate URL (inline, eval'd, bundled: `scriptUrl` null) counts as first party, and so does a
- * script or document URL with no registrable domain. That includes `blob:` script URLs: a blob made
- * by any page script carries the page origin, like inline code. Other extensions calling tools are
- * caught by caller detection, not here.
+ * script or document URL with no registrable domain. That includes `blob:` script URLs (a blob made
+ * by any page script carries the page origin, like inline code) and `chrome-extension:` script URLs.
+ * Other extensions acting as callers are handled by caller detection, not by this check.
  */
 export function isThirdParty(scriptUrl: string | null, documentOrigin: string): boolean {
   if (scriptUrl === null) return false;

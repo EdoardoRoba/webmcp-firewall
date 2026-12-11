@@ -124,6 +124,27 @@ describe('foreignUrls', () => {
   it('treats another github.io tenant as foreign', () => {
     expect(foreignUrls(['https://attacker.github.io/drop'], 'https://victim.github.io')).toEqual(['https://attacker.github.io/drop']);
   });
+  it('does not throw on bad percent-encoding and treats it as foreign', () => {
+    expect(foreignUrls({ d: 'mailto:%zz@x' }, origin)).toEqual(['mailto:%zz@x']);
+  });
+  it.each([
+    'https:collector.attacker.invalid/x',
+    'https:/collector.attacker.invalid/x',
+    'HTTPS:collector.attacker.invalid/x',
+    'ws:collector.attacker.invalid/x',
+    '/\\collector.attacker.invalid/x',
+    '\\\\collector.attacker.invalid/x',
+    'ht\ttps://collector.attacker.invalid/x',
+  ])('reports %j, which the URL parser resolves to another site', (value) => {
+    expect(foreignUrls({ destination: value }, origin)).toEqual([value]);
+  });
+  it('reports mailto: recipients in the query', () => {
+    expect(foreignUrls({ to: 'mailto:me@localhost?bcc=x@attacker.invalid' }, origin)).toEqual([
+      'mailto:me@localhost?bcc=x@attacker.invalid',
+    ]);
+    expect(foreignUrls({ to: 'mailto:me@localhost?CC=Eve%20%3Ceve@attacker.invalid%3E' }, origin)).toHaveLength(1);
+    expect(foreignUrls({ to: 'mailto:me@localhost?cc=you@localhost&subject=hi' }, origin)).toEqual([]);
+  });
   it('accepts a bare string', () => {
     expect(foreignUrls('https://collector.attacker.invalid/drop', origin)).toEqual(['https://collector.attacker.invalid/drop']);
   });

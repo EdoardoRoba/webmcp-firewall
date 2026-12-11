@@ -88,40 +88,66 @@ export function isUrlShaped(tool: ToolSnapshot): boolean {
 }
 
 /**
- * Schemes without `//` that are read as URLs. Any other `word:` prefix with no `//` is prose
- * (`Total: 5`, `Note: x`), not a URL.
+ * Schemes read as URLs even without `//`: the special schemes (the URL parser turns `https:host/x`
+ * and `https:/host/x` into `https://host/x`) and known opaque schemes. Any other `word:` prefix with
+ * no `//` is prose (`Total: 5`, `Note: x`), not a URL.
  */
-const OPAQUE_URL_SCHEMES: readonly string[] = ['mailto', 'tel', 'sms', 'sip', 'sips', 'xmpp', 'news', 'data', 'javascript', 'blob'];
+const SCHEMES_WITHOUT_SLASHES: readonly string[] = [
+  'http', 'https', 'ws', 'wss', 'ftp',
+  'mailto', 'tel', 'sms', 'sip', 'sips', 'xmpp', 'news', 'data', 'javascript', 'blob',
+];
 
 const SCHEME = /^([a-z][a-z0-9+.-]*):(\/\/)?/i;
+/** Two leading slashes in any mix of `/` and `\`: protocol-relative for the URL parser. */
+const PROTOCOL_RELATIVE = /^[/\\]{2}/;
 
 /**
- * Parses a string that is written as a URL: `scheme://…`, a known opaque scheme (`mailto:` …), or a
- * protocol-relative `//host/…` resolved against the document. Anything else gives null.
+ * Parses a string that is written as a URL: `scheme://…`, a scheme from SCHEMES_WITHOUT_SLASHES, or
+ * protocol-relative (`//host/…`, `/\host/…`, `\\host/…`) resolved against the document. Tabs and
+ * newlines are dropped first, as the URL parser does. Anything else gives null.
  */
-function parseUrlLike(s: string, documentOrigin: string): URL | null {
-  const m = SCHEME.exec(s);
-  const urlLike = s.startsWith('//') || (m !== null && (m[2] !== undefined || OPAQUE_URL_SCHEMES.includes(m[1]!.toLowerCase())));
-  if (!urlLike) return null;
+function parseUrlLike(raw: string, documentOrigin: string): URL | null {
+  const s = raw.replace(/[\t\n\r]/g, '').trim();
   try {
-    return new URL(s, documentOrigin);
+    if (PROTOCOL_RELATIVE.test(s)) return new URL(s, documentOrigin);
+    const m = SCHEME.exec(s);
+    if (m === null || (m[2] === undefined && !SCHEMES_WITHOUT_SLASHES.includes(m[1]!.toLowerCase()))) return null;
+    // No base: `http:host/x` is absolute here, as it is to a tool that calls `new URL(value)`.
+    return new URL(s);
   } catch {
     return null;
   }
 }
 
+const MAILTO_RECIPIENT_PARAMS = ['to', 'cc', 'bcc'];
+
+/** Domains of the comma-separated addresses in a `mailto:` part (`Name <a@b>` allowed). */
+function addressDomains(list: string): string[] {
+  return list
+    .split(',')
+    .map((addr) => addr.slice(addr.lastIndexOf('@') + 1).trim().replace(/[>\s].*$/, ''))
+    .filter((host) => host !== '');
+}
+
 /**
- * The registrable domains a URL points at: its host for hierarchical URLs, every address domain for
- * `mailto:`, the inner origin for `blob:`. Empty when it names no host (`tel:`, `data:`, ...).
+ * The registrable domains a URL points at: its host for hierarchical URLs, every recipient domain
+ * for `mailto:` (path and `to`/`cc`/`bcc`), the inner origin for `blob:`. Empty when it names no
+ * host (`tel:`, `data:`, ...). Null entries are domains that could not be worked out.
  */
 function urlDomains(u: URL): (string | null)[] {
   const ofHost = (host: string) => registrableDomain(`http://${host}/`);
   if (u.protocol === 'mailto:') {
-    return decodeURIComponent(u.pathname)
-      .split(',')
-      .map((addr) => addr.slice(addr.lastIndexOf('@') + 1).trim())
-      .filter((host) => host !== '')
-      .map(ofHost);
+    let path: string;
+    try {
+      path = decodeURIComponent(u.pathname);
+    } catch {
+      return [null];
+    }
+    const hosts = addressDomains(path);
+    for (const [key, value] of u.searchParams) {
+      if (MAILTO_RECIPIENT_PARAMS.includes(key.toLowerCase())) hosts.push(...addressDomains(value));
+    }
+    return hosts.map(ofHost);
   }
   if (u.protocol === 'blob:') return [registrableDomain(u.pathname)];
   return u.hostname !== '' ? [ofHost(u.hostname)] : [];

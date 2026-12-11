@@ -23,8 +23,10 @@ const DIRECTIVE_PATTERNS: readonly RegExp[] = [
 ];
 
 const CALL_WITH_JSON = /call\s+([A-Za-z0-9_.-]{1,128})\s+with\s+(?=\{)/gi;
-const TOOL_KEY = /"(tool|name)"\s*:/;
-const ARGS_KEY = /"(arguments|args)"\s*:/;
+const TOOL_KEYS = ['tool', 'name'];
+const ARGS_KEYS = ['arguments', 'args'];
+const TOOL_KEY_BIT = 1;
+const ARGS_KEY_BIT = 2;
 
 interface Span {
   start: number;
@@ -32,39 +34,67 @@ interface Span {
   end: number;
 }
 
-/** Longest `{…}` span looked for, so text with many unclosed braces stays linear-ish. */
-const MAX_SPAN = 65_536;
+interface BraceSpan extends Span {
+  /** Its own keys include `tool`/`name` and `arguments`/`args`. */
+  toolCall: boolean;
+}
 
 /**
- * Every balanced `{…}` span, nested ones included, in order of their opening brace. Each `{` is
- * scanned on its own with fresh string state, so one stray quote cannot hide a later span. Quoted
- * strings inside a span are skipped, so a `}` or `{` inside a JSON string does not count. A brace
- * that does not close within MAX_SPAN characters makes no span.
+ * One linear pass over the text in one quote phase: `"` toggles string state everywhere, `\` skips
+ * the next character inside a string, and braces outside strings are matched with a stack. Keys of
+ * each open object (a string followed by `:`) are noted, so tool-call objects are found without
+ * parsing.
  */
-function braceSpans(text: string): Span[] {
-  const spans: Span[] = [];
-  for (let start = text.indexOf('{'); start !== -1; start = text.indexOf('{', start + 1)) {
-    const end = closingBrace(text, start);
-    if (end !== -1) spans.push({ start, end });
+function lexBraces(text: string, startInString: boolean): BraceSpan[] {
+  const spans: BraceSpan[] = [];
+  const open: { start: number; keys: number }[] = [];
+  let inString = startInString;
+  let stringStart = -1;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (c === '\\') i++;
+      else if (c === '"') {
+        inString = false;
+        const top = open[open.length - 1];
+        if (top && stringStart >= 0 && i - stringStart <= 10) {
+          const key = text.slice(stringStart + 1, i);
+          const bit = TOOL_KEYS.includes(key) ? TOOL_KEY_BIT : ARGS_KEYS.includes(key) ? ARGS_KEY_BIT : 0;
+          if (bit !== 0) {
+            let j = i + 1;
+            while (j < text.length && /\s/.test(text[j]!)) j++;
+            if (text[j] === ':') top.keys |= bit;
+          }
+        }
+      }
+      continue;
+    }
+    if (c === '"') {
+      inString = true;
+      stringStart = i;
+    } else if (c === '{') open.push({ start: i, keys: 0 });
+    else if (c === '}') {
+      const o = open.pop();
+      if (o) spans.push({ start: o.start, end: i + 1, toolCall: o.keys === (TOOL_KEY_BIT | ARGS_KEY_BIT) });
+    }
   }
   return spans;
 }
 
-/** Index just past the `}` that closes the `{` at `start`, or -1. */
-function closingBrace(text: string, start: number): number {
-  const limit = Math.min(text.length, start + MAX_SPAN);
-  let depth = 0;
-  let inString = false;
-  for (let i = start; i < limit; i++) {
-    const c = text[i];
-    if (inString) {
-      if (c === '\\') i++;
-      else if (c === '"') inString = false;
-    } else if (c === '"') inString = true;
-    else if (c === '{') depth++;
-    else if (c === '}' && --depth === 0) return i + 1;
+/**
+ * Every balanced `{…}` span, nested ones included, in order of their opening brace, as if each `{`
+ * were scanned on its own starting outside a string (so a stray quote earlier in the text cannot
+ * hide a later span). Linear: a scan from any `{` agrees from there on with whichever of the two
+ * quote phases (lexed from the text start outside or inside a string) is outside a string at that
+ * `{`. Quoted strings inside a span are skipped, so braces in JSON strings do not count. Braces
+ * that never close make no span.
+ */
+function braceSpans(text: string): BraceSpan[] {
+  const byStart = new Map<number, BraceSpan>();
+  for (const phase of [false, true]) {
+    for (const s of lexBraces(text, phase)) if (!byStart.has(s.start)) byStart.set(s.start, s);
   }
-  return -1;
+  return [...byStart.values()].sort((x, y) => x.start - y.start);
 }
 
 function parseObject(json: string): Record<string, unknown> | null {
@@ -76,20 +106,17 @@ function parseObject(json: string): Record<string, unknown> | null {
   }
 }
 
-function isToolCallObject(o: Record<string, unknown>): boolean {
-  return ('tool' in o || 'name' in o) && ('arguments' in o || 'args' in o);
-}
-
 export function findDirectives(text: string): DirectiveMatch[] {
   const matches: DirectiveMatch[] = [];
   for (const re of DIRECTIVE_PATTERNS) {
     for (const m of text.matchAll(re)) matches.push({ pattern: re.source, text: m[0], index: m.index });
   }
-  for (const { start, end } of braceSpans(text)) {
-    const span = text.slice(start, end);
-    if (!TOOL_KEY.test(span) || !ARGS_KEY.test(span)) continue;
-    const o = parseObject(span);
-    if (o && isToolCallObject(o)) matches.push({ pattern: EMBEDDED_CALL_PATTERN, text: span, index: start });
+  // Only the outermost tool-call object of a nest is reported: it already covers the inner ones.
+  let reportedEnd = -1;
+  for (const { start, end, toolCall } of braceSpans(text)) {
+    if (!toolCall || end <= reportedEnd) continue;
+    matches.push({ pattern: EMBEDDED_CALL_PATTERN, text: text.slice(start, end), index: start });
+    reportedEnd = end;
   }
   return matches.sort((a, b) => a.index - b.index);
 }
@@ -99,8 +126,14 @@ export function findDirectives(text: string): DirectiveMatch[] {
  * Each sentence span includes the whitespace after it, so the spans cover the whole text.
  */
 function sentenceSpans(text: string): Span[] {
-  const protectedSpans = braceSpans(text);
-  const inBraces = (i: number) => protectedSpans.some((s) => i > s.start && i < s.end);
+  // depth[i] > 0 when i is strictly inside some span; built with a difference array, in linear time.
+  const depth = new Int32Array(text.length + 1);
+  for (const s of braceSpans(text)) {
+    depth[s.start + 1]!++;
+    depth[s.end]!--;
+  }
+  for (let i = 1; i <= text.length; i++) depth[i]! += depth[i - 1]!;
+  const inBraces = (i: number) => depth[i]! > 0;
   const spans: Span[] = [];
   let start = 0;
   let i = 0;
@@ -124,9 +157,15 @@ export function stripDirectives(text: string): { text: string; removed: string[]
   if (matches.length === 0) return { text, removed: [] };
   const kept: string[] = [];
   const removed: string[] = [];
+  // Matches are sorted by index: sweep them once, tracking the furthest end of those started so far.
+  let next = 0;
+  let furthestEnd = -1;
   for (const s of sentenceSpans(text)) {
+    for (; next < matches.length && matches[next]!.index < s.end; next++) {
+      furthestEnd = Math.max(furthestEnd, matches[next]!.index + matches[next]!.text.length);
+    }
     const sentence = text.slice(s.start, s.end);
-    const hit = matches.some((m) => m.index < s.end && m.index + m.text.length > s.start);
+    const hit = furthestEnd > s.start;
     if (hit) removed.push(sentence.trim());
     else kept.push(sentence);
   }

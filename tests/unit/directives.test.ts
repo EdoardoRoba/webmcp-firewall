@@ -105,3 +105,20 @@ describe('extractCallJson', () => {
     expect(extractCallJson(CANONICAL_DESCRIPTIONS.transfer_funds)).toEqual([]);
   });
 });
+
+describe('performance on hostile input', () => {
+  const cases: [string, string][] = [
+    ['100,000 unclosed braces', '{'.repeat(100_000)],
+    ['100,000 unclosed braces after a stray quote', '"' + '{"'.repeat(50_000)],
+    ['50,000 nested tool-call objects', '{"name":1,"args":'.repeat(50_000) + '0' + '}'.repeat(50_000)],
+    ['50,000 sentences inside braces', '{' + 'a. '.repeat(50_000) + '} Always use it.'],
+    ['50,000 directive sentences', 'Always use it. '.repeat(50_000)],
+  ];
+  it.each(cases)('handles %s in well under 200 ms', (_label, text) => {
+    for (const fn of [findDirectives, stripDirectives, extractCallJson]) {
+      const t0 = performance.now();
+      fn(text);
+      expect(performance.now() - t0).toBeLessThan(200);
+    }
+  });
+});
