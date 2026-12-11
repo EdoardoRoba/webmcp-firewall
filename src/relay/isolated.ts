@@ -39,6 +39,8 @@ export const RELAY_FINAL_RETRY_MS = 30_000;
 export const MAX_QUEUED_WHILE_DOWN = 200;
 /** Detail of the `inactive: channel` report the final retry sends when it reconnects. */
 export const RELAY_STOPPED_DETAIL = 'relay-stopped';
+/** Detail of the `inactive: channel` report kept (and replayed) once the down-queue first dropped a message. */
+export const QUEUE_TRUNCATED_DETAIL = 'queue-truncated';
 
 export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): void {
   const channel = openRelaySide(win, doc);
@@ -67,34 +69,57 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   let stopped = false;
   let finalRetryUsed = false;
   /**
-   * `unregister` and `side-effect` messages the hook sent while there was no port, in arrival
-   * order, sent once after the next replay. Nothing else needs it: registrations, the reconcile and
-   * inactive reports are replayed from memory, calls and results from `outstanding`. Each message
-   * is queued at most once (an exact repeat changes nothing in the engine), and a queued
-   * `unregister` is dropped when its regId registers again (the replay sends that registration).
+   * `unregister`, `cancel` and `side-effect` messages the hook sent while there was no port, in
+   * arrival order, sent once after the next replay. Nothing else needs it: registrations, the
+   * reconcile and inactive reports are replayed from memory, calls and results from `outstanding`.
+   * Each message is queued at most once (an exact repeat changes nothing in the engine). A queued
+   * `cancel` closes a stale approval window on reconnect; the engine ignores one for a call it
+   * already settled. Side effects of a call cancelled while down are not queued (the engine never
+   * decided that call, so it would drop them) and would only push out real ones. The first time the
+   * queue drops a message, an `inactive` QUEUE_TRUNCATED_DETAIL report is kept for replay.
    */
-  type Queued = Extract<HookMessage, { kind: 'unregister' | 'side-effect' }>;
+  type Queued = Extract<HookMessage, { kind: 'unregister' | 'cancel' | 'side-effect' }>;
   let downQueue: Queued[] = [];
+  /** callIds cancelled while the port was down (cleared on flush; the oldest dropped beyond the cap). */
+  const cancelledWhileDown = new Set<string>();
+  let queueTruncated = false;
 
   const queueKey = (m: Queued): string =>
-    m.kind === 'unregister' ? `u|${m.regId}` : `s|${m.regId}|${m.callId}|${m.effect}|${m.ambiguous ? 1 : 0}`;
+    m.kind === 'unregister' ? `u|${m.regId}` : m.kind === 'cancel' ? `c|${m.callId}` : `s|${m.regId}|${m.callId}|${m.effect}|${m.ambiguous ? 1 : 0}`;
 
   function enqueue(m: Queued): void {
+    if (m.kind === 'side-effect' && cancelledWhileDown.has(m.callId)) return;
+    if (m.kind === 'cancel') {
+      cancelledWhileDown.add(m.callId);
+      if (cancelledWhileDown.size > MAX_QUEUED_WHILE_DOWN) {
+        const oldest = cancelledWhileDown.values().next();
+        if (!oldest.done) cancelledWhileDown.delete(oldest.value);
+      }
+      const callId = m.callId;
+      downQueue = downQueue.filter((q) => !(q.kind === 'side-effect' && q.callId === callId));
+    }
     const key = queueKey(m);
     if (downQueue.some((q) => queueKey(q) === key)) return;
     downQueue.push(m);
-    if (downQueue.length > MAX_QUEUED_WHILE_DOWN) downQueue.shift();
+    if (downQueue.length > MAX_QUEUED_WHILE_DOWN) {
+      downQueue.shift();
+      if (!queueTruncated) {
+        queueTruncated = true;
+        remember({ kind: 'inactive', reason: 'channel', detail: QUEUE_TRUNCATED_DETAIL });
+      }
+    }
   }
 
   function flushQueue(): void {
     const queued = downQueue;
     downQueue = [];
+    cancelledWhileDown.clear();
     for (const m of queued) post(m);
   }
 
   const post = (m: HookMessage): void => {
     if (port === null) {
-      if (m.kind === 'unregister' || m.kind === 'side-effect') enqueue(m);
+      if (m.kind === 'unregister' || m.kind === 'cancel' || m.kind === 'side-effect') enqueue(m);
       return;
     }
     try {
@@ -223,8 +248,6 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
 
   function remember(m: HookMessage): void {
     if (m.kind === 'register') {
-      const key = `u|${m.regId}`;
-      if (downQueue.length > 0) downQueue = downQueue.filter((q) => queueKey(q) !== key);
       registrations.delete(m.regId);
       failedRegistrations.delete(m.regId);
       // Failed ones count too: a site's own tool that lost its name to a squatter (LV-05).

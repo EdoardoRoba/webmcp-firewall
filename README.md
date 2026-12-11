@@ -86,8 +86,10 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   person (unless a check or a block rule blocks it), even when the tool was allowed for the site
   earlier or an allow rule matches it. Such a tool is treated as consequential.
 - **A background worker that keeps crashing.** After 5 disconnects within 10 seconds, a frame's relay
-  stops reconnecting. Calls in that frame then run unchecked after 3 seconds, and the icon may not
-  turn grey because nothing is left to report it.
+  stops reconnecting. Calls in that frame then run unchecked after 3 seconds. It tries once more
+  30 seconds later; if that works, the icon turns grey to show that calls ran unchecked meanwhile.
+  If that last try fails, or the relay stops a second time, it stays stopped: calls in that frame
+  keep running unchecked, and the icon may not turn grey because nothing is left to report it.
 - **Look-alike names.** A third-party tool whose name extends one of the site's own tool names (for
   example `get_balance_v2` next to `get_balance`) is blocked as a look-alike only when either tool
   is consequential-shaped. Two read-only tools are treated as an ordinary third-party tool.

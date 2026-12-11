@@ -205,8 +205,20 @@ describe('lineDiff', () => {
 });
 
 describe('relay-stopped detail', () => {
-  it('explains channel relay-stopped', () => {
-    expect(inactiveText('channel', 'relay-stopped').explain).toBe('The firewall lost contact with this page and has reconnected.');
-    expect(inactiveText('channel', 'relay-stopped', { failOpen: true }).explain).toBe('The firewall lost contact with this page and has reconnected.');
+  it('explains channel relay-stopped without reading as an all-clear', () => {
+    for (const opts of [{}, { failOpen: true }]) {
+      const t = inactiveText('channel', 'relay-stopped', opts).explain;
+      expect(t).toBe('The firewall lost contact with part of this page for a while. Tool calls there in that time ran without its checks, and may still.');
+      expect(t).toContain('ran without its checks');
+      expect(t).not.toContain('reconnected');
+    }
+  });
+
+  it('explains channel queue-truncated', () => {
+    for (const opts of [{}, { failOpen: true }]) {
+      const t = inactiveText('channel', 'queue-truncated', opts).explain;
+      expect(t).toBe('The firewall lost some reports from this page while it was out of contact. Tool calls there may not have been fully checked.');
+      expect(t).toContain('may not have been fully checked');
+    }
   });
 });

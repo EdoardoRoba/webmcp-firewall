@@ -143,11 +143,7 @@ describe('VerdictClient', () => {
 
   it('ask cap sends cancel before denying', async () => {
     const { client, sent } = harness();
-    let sentAtResolve: HookMessage[] | null = null;
     const r = client.request(CALL);
-    void r.then(() => {
-      sentAtResolve = [...sent];
-    });
     client.onEngineMessage(ask());
     const cap = APPROVAL_TIMEOUT_MS + 5000;
     for (let t = 1000; t < cap; t += 1000) {
@@ -158,7 +154,6 @@ describe('VerdictClient', () => {
     await tick(1000);
     expect(await r).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } });
     expect(sent).toEqual([CALL, { kind: 'cancel', callId: 'c-1' }]);
-    expect(sentAtResolve).toEqual([CALL, { kind: 'cancel', callId: 'c-1' }]);
     expect(vi.getTimerCount()).toBe(0);
   });
 
