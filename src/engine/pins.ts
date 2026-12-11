@@ -6,7 +6,7 @@
  * Store calls never throw synchronously: a storage failure is a rejected promise, which the engine
  * turns into fail-open.
  */
-import { canonicalJson } from '../shared/canonical';
+import { markedCanonicalJson } from '../shared/canonical';
 import { STORAGE_KEYS } from '../shared/constants';
 import type { ToolSnapshot } from '../shared/types';
 
@@ -36,15 +36,29 @@ export function toOrigin(owner: string | null): string | null {
   }
 }
 
-/** SHA-256 hex of the canonical JSON of the definition and the owner script's origin. */
+/** Pin hashing canonicalises the definition to this many nested arrays/objects (the definition object included). */
+export const PIN_MAX_DEPTH = 256;
+
+/**
+ * SHA-256 hex of the canonical JSON of the definition (name, description, inputSchema, annotations)
+ * and the owner script's origin. Never rejects on hostile input: the text is `markedCanonicalJson`
+ * with PIN_MAX_DEPTH, so within the cap it is exactly `canonicalJson` of the definition, and a part
+ * nested past the cap or cyclic is replaced by a raw marker (`#over-cap#`, `#cycle#`, `#not-json#`)
+ * that cannot occur in real JSON. The hash is therefore deterministic, and still changes when any
+ * part within the cap changes (name, description, annotations, owner origin, the schema down to
+ * the cap); only changes below the cap go unnoticed.
+ */
 export async function pinHash(tool: ToolSnapshot, ownerOrigin: string | null): Promise<string> {
-  const text = canonicalJson({
-    name: tool.name,
-    description: tool.description,
-    inputSchema: tool.inputSchema,
-    annotations: tool.annotations,
-    ownerOrigin: toOrigin(ownerOrigin),
-  });
+  const { text } = markedCanonicalJson(
+    {
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      annotations: tool.annotations,
+      ownerOrigin: toOrigin(ownerOrigin),
+    },
+    PIN_MAX_DEPTH,
+  );
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }

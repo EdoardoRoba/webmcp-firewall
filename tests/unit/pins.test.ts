@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { canonicalJson } from '../../src/shared/canonical';
 import { STORAGE_KEYS } from '../../src/shared/constants';
 import type { ToolSnapshot } from '../../src/shared/types';
 import {
+  PIN_MAX_DEPTH,
   PIN_STORE_CORRUPTED,
   memoryPinStore,
   pinHash,
@@ -191,5 +193,54 @@ describe('storagePinStore', () => {
     const p = { ...(await pinned()), ownerOrigin: 'http://localhost:5180/assets/index-a.js' };
     await store.put('s.test', 'a', p);
     expect((await store.get('s.test', 'a'))!.ownerOrigin).toBe(OWNER);
+  });
+});
+
+describe('pinHash on hostile definitions', () => {
+  const OWNER_ORIGIN = 'http://localhost:5180/assets/bank.js';
+  function deepSchema(levels: number, leafType = 'string'): Record<string, unknown> {
+    let node: Record<string, unknown> = { type: leafType };
+    for (let i = 0; i < levels; i++) node = { type: 'object', properties: { d: node } };
+    return node;
+  }
+  const def = (inputSchema: unknown, description = 'Deep tool.'): ToolSnapshot => ({ name: 'deep', title: '', description, inputSchema, annotations: null });
+
+  it('a schema nested 5000 levels deep resolves to a hash, fast', async () => {
+    const t0 = performance.now();
+    await expect(pinHash(def(deepSchema(5000)), OWNER_ORIGIN)).resolves.toMatch(/^[0-9a-f]{64}$/);
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
+
+  it('a cyclic schema resolves to a hash', async () => {
+    const schema: Record<string, unknown> = { type: 'object' };
+    schema.self = schema;
+    await expect(pinHash(def(schema), OWNER_ORIGIN)).resolves.toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('the same deep schema gives the same hash', async () => {
+    expect(await pinHash(def(deepSchema(5000)), OWNER_ORIGIN)).toBe(await pinHash(def(deepSchema(5000)), OWNER_ORIGIN));
+  });
+
+  it('deep schemas that differ within the cap give different hashes', async () => {
+    const a = deepSchema(5000);
+    const b = deepSchema(5000);
+    (b.properties as Record<string, unknown>).extra = { type: 'number' };
+    expect(await pinHash(def(a), OWNER_ORIGIN)).not.toBe(await pinHash(def(b), OWNER_ORIGIN));
+  });
+
+  it('a deep schema still hashes its name, description and owner', async () => {
+    const s = deepSchema(5000);
+    const base = await pinHash(def(s), OWNER_ORIGIN);
+    expect(await pinHash(def(s, 'Other.'), OWNER_ORIGIN)).not.toBe(base);
+    expect(await pinHash(def(s), 'http://127.0.0.1:5181/p.js')).not.toBe(base);
+  });
+
+  it('within the cap the hash is unchanged from plain canonical JSON', async () => {
+    // Each schema level is two nested objects (the level and its `properties`).
+    const t = def(deepSchema(PIN_MAX_DEPTH / 2 - 10));
+    const text = canonicalJson({ name: t.name, description: t.description, inputSchema: t.inputSchema, annotations: t.annotations, ownerOrigin: 'http://localhost:5180' });
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    const expected = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    expect(await pinHash(t, OWNER_ORIGIN)).toBe(expected);
   });
 });
