@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { P } from '../../src/hook/pristine';
 import { BLOCK_PREFIX, FAIL_OPEN_MS } from '../../src/shared/constants';
+import type { HookMessage } from '../../src/shared/protocol';
 import { LV03_DESCRIPTION } from '../fixtures/leakyvault-strings';
 import { allowAll, blockAll, flush, ofKind, setupHook, silent } from '../helpers/hook-harness';
 
@@ -18,14 +19,16 @@ describe('registration', () => {
   it('registration is synchronous and unchanged in timing', async () => {
     const h = setupHook();
     const first = h.mc.registerTool(tool('get_balance', () => '1'));
-    // native ran before the patched call returned, and its promise came back unchanged
+    // native ran before the patched call returned; the page holds a promise derived from native's
     expect(h.nativeCalls).toEqual(['registerTool']);
-    expect(first).toBe(h.registerResults[0]);
+    expect(first).not.toBe(h.registerResults[0]);
     await expect(first).resolves.toBeUndefined();
 
     const dup = h.mc.registerTool(tool('get_balance', () => '2'));
-    expect(dup).toBe(h.registerResults[1]);
-    await expect(dup).rejects.toMatchObject({ name: 'InvalidStateError' });
+    const nativeReason = await h.registerResults[1]!.catch((e: unknown) => e);
+    // the same rejection reason object as native's
+    expect(await dup.catch((e: unknown) => e)).toBe(nativeReason);
+    expect(nativeReason).toMatchObject({ name: 'InvalidStateError' });
     await flush();
     const regs = ofKind(h.sent, 'register');
     expect(regs.map((r) => [r.ok, r.error])).toEqual([
@@ -114,8 +117,7 @@ describe('registration', () => {
   });
 
   it('a rejection the page never handles stays unhandled, and is still reported', async () => {
-    // jsdom has no window `unhandledrejection` events, so the hook's late observer reports it here;
-    // the event path (the hook never attaching) is checked in Chrome.
+    // The page holds the derived promise: left unhandled, it raises the unhandled rejection.
     const h = setupHook();
     await h.mc.registerTool(tool('dup', () => 'x'));
     const runner = process.listeners('unhandledRejection');
@@ -160,6 +162,60 @@ describe('registration', () => {
     }
     expect(seen).toEqual([]);
     expect(ofKind(h.sent, 'register')[1]).toMatchObject({ ok: false, error: 'InvalidStateError' });
+  });
+
+  it('register reaches the engine before a call made right after awaiting it', async () => {
+    const h = setupHook(allowAll);
+    await h.mc.registerTool(tool('get_x', () => '1'));
+    await h.mc.executeTool('get_x', {});
+    const kinds = h.sent.map((m) => m.kind).filter((k) => k === 'register' || k === 'call');
+    expect(kinds).toEqual(['register', 'call']);
+  });
+
+  it('an agent call before the registration promise settled sends register first, same regId', async () => {
+    const h = setupHook(allowAll);
+    void h.mc.registerTool(tool('get_x', () => '1'));
+    const stored = h.tools.get('get_x')!;
+    // the browser runs execute at once, before the native promise's handlers ran
+    await Reflect.apply(stored.execute, stored.def, [{}, {}]);
+    await flush();
+    const relevant = h.sent.filter((m) => m.kind === 'register' || m.kind === 'call');
+    expect(relevant.map((m) => m.kind)).toEqual(['register', 'call']);
+    const [reg, call] = relevant as [Extract<HookMessage, { kind: 'register' }>, Extract<HookMessage, { kind: 'call' }>];
+    expect(reg.ok).toBe(true);
+    expect(call.regId).toBe(reg.regId);
+  });
+
+  it('a rejection reason that is a Proxy runs no page code and is logged as Error', async () => {
+    const h = setupHook();
+    // jsdom implements DOMException's brand check in JS (it runs hasOwnProperty, so it traps);
+    // Chrome's native getter does not. Only traps reached from anything else count.
+    let trapped = 0;
+    const note = () => {
+      if (!(new Error().stack ?? '').includes('jsdom/lib')) trapped++;
+    };
+    const reason = new Proxy(new Error('x'), {
+      get(t, k, r) {
+        note();
+        return Reflect.get(t, k, r);
+      },
+      getOwnPropertyDescriptor(t, k) {
+        note();
+        return Reflect.getOwnPropertyDescriptor(t, k);
+      },
+      getPrototypeOf(t) {
+        note();
+        return Reflect.getPrototypeOf(t);
+      },
+    });
+    h.control.rejectNextRegister = reason;
+    const p = h.mc.registerTool(tool('t', () => 'x'));
+    // wrapped in an array: resolving a promise with the Proxy itself would look up its `then`
+    const [got] = (await p.catch((e: unknown) => [e])) as [unknown];
+    expect(got).toBe(reason);
+    await flush();
+    expect(trapped).toBe(0);
+    expect(ofKind(h.sent, 'register')[0]).toMatchObject({ ok: false, error: 'Error' });
   });
 
   it('abort signal reports unregister', async () => {
@@ -270,7 +326,7 @@ describe('execute wrapper', () => {
     const h = setupHook(allowAll);
     const page = vi.fn(() => 'balance 10');
     await h.mc.registerTool(tool('get_balance', page));
-    await expect(h.mc.executeTool('get_balance', {})).resolves.toBe('filtered:balance 10');
+    await expect(h.mc.executeTool((await h.mc.getTools())[0]!, {})).resolves.toBe('filtered:balance 10');
     expect(page).toHaveBeenCalledTimes(1);
     const [call] = ofKind(h.sent, 'call');
     expect(call).toMatchObject({ kind: 'call', args: {}, caller: 'page' });
@@ -439,10 +495,18 @@ describe('caller', () => {
   it('executeTool from page script marks the call as page caller with its script', async () => {
     const h = setupHook(allowAll);
     await h.mc.registerTool(tool('get_balance', () => '1'));
-    await h.mc.executeTool('get_balance', {});
+    await h.mc.executeTool((await h.mc.getTools())[0]!, {});
     const [call] = ofKind(h.sent, 'call');
     expect(call!.caller).toBe('page');
     expect(call!.callerScript).toContain('hook-register.test');
+  });
+
+  it('executeTool with a string name creates no entry (native refuses strings)', async () => {
+    const h = setupHook(allowAll);
+    await h.mc.registerTool(tool('get_balance', () => '1'));
+    // the fake accepts strings; Chrome does not, so the hook never treats them as page calls
+    await h.mc.executeTool('get_balance', {});
+    expect(ofKind(h.sent, 'call')[0]).toMatchObject({ caller: 'external' });
   });
 
   it('executeTool with a tool object from getTools is a page caller', async () => {
@@ -473,12 +537,71 @@ describe('caller', () => {
     expect(ofKind(h.sent, 'call')[0]).toMatchObject({ caller: 'external', callerScript: null });
   });
 
+  it("a registration from another extension's MAIN-world script is flagged scriptForeignExtension", async () => {
+    const h = setupHook(allowAll);
+    const fromOtherExtension = new Function('mc', 'def', 'return mc.registerTool(def);\n//# sourceURL=chrome-extension://otherextension/main.js') as (
+      mc: unknown,
+      def: unknown,
+    ) => Promise<unknown>;
+    await fromOtherExtension(h.mc, tool('ext_tool', () => '1'));
+    await h.mc.registerTool(tool('site_tool', () => '1'));
+    const [ext, site] = ofKind(h.sent, 'register');
+    expect(ext).toMatchObject({ script: 'chrome-extension://otherextension/main.js', scriptForeignExtension: true });
+    expect(site!.scriptForeignExtension).toBeUndefined();
+  });
+
+  it('with a Tool interface, only genuine views (brand-checked getters) make page calls', async () => {
+    // Chrome's views are Tool platform objects; a class with private fields brand-checks the same way.
+    class Tool {
+      #name: string;
+      #window: Window;
+      constructor(name: string) {
+        this.#name = name;
+        this.#window = window;
+      }
+      get name() {
+        return this.#name;
+      }
+      get window() {
+        return this.#window;
+      }
+    }
+    Object.defineProperty(window, 'Tool', { value: Tool, configurable: true, writable: true });
+    try {
+      const h = setupHook(allowAll);
+      await h.mc.registerTool(tool('transfer_funds', () => 'done'));
+      // a look-alike: the fake accepts it (Chrome refuses it), the hook makes no entry
+      await h.mc.executeTool({ name: 'transfer_funds', description: '', window }, {});
+      await h.mc.executeTool(new Tool('transfer_funds') as never, {});
+      expect(ofKind(h.sent, 'call').map((c) => c.caller)).toEqual(['external', 'page']);
+    } finally {
+      delete (window as unknown as Record<string, unknown>).Tool;
+    }
+  });
+
   it('a call the browser makes on its own is external', async () => {
     const h = setupHook(allowAll);
     await h.mc.registerTool(tool('get_balance', () => '1'));
     const stored = h.tools.get('get_balance')!;
     await Reflect.apply(stored.execute, stored.def, [{}, {}]);
     expect(ofKind(h.sent, 'call')[0]).toMatchObject({ caller: 'external', callerScript: null });
+  });
+
+  it('a refused executeTool leaves no entry: a later external call is external', async () => {
+    const h = setupHook(allowAll);
+    // native refuses: no such tool yet (Chrome also refuses a non-view object)
+    await expect(h.mc.executeTool({ name: 'transfer_funds', description: '', window }, {})).rejects.toMatchObject({ name: 'NotFoundError' });
+    await h.mc.registerTool(tool('transfer_funds', () => 'done'));
+    const stored = h.tools.get('transfer_funds')!;
+    await Reflect.apply(stored.execute, stored.def, [{}, {}]);
+    expect(ofKind(h.sent, 'call')[0]).toMatchObject({ caller: 'external', callerScript: null });
+  });
+
+  it('executeTool hands the page a derived promise with the same value', async () => {
+    const h = setupHook(allowAll);
+    const value = { balance: 1 };
+    await h.mc.registerTool(tool('obj', () => value));
+    await expect(h.mc.executeTool('obj', {})).resolves.toBe(value);
   });
 
   it('an unreadable tool view is treated as external', async () => {

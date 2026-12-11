@@ -13,6 +13,8 @@ export type HookMessage =
       error?: string;
       /** True: the page's inputSchema could not be copied, so `tool.inputSchema` is null. */
       schemaUnserializable?: boolean;
+      /** True: `script` is another extension's MAIN-world script; the engine treats it as third party. */
+      scriptForeignExtension?: boolean;
     }
   | { kind: 'unregister'; regId: string }
   /** The engine resolves 'page' to page-first-party / page-third-party. */
@@ -96,7 +98,8 @@ export function isHookMessage(x: unknown): x is HookMessage {
         isStrOrNull(x.script) &&
         isBool(x.ok) &&
         isOptStr(x.error) &&
-        isOptBool(x.schemaUnserializable)
+        isOptBool(x.schemaUnserializable) &&
+        isOptBool(x.scriptForeignExtension)
       );
     case 'unregister':
       return isStr(x.regId);

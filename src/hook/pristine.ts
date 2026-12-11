@@ -86,9 +86,6 @@ const abortedGetter = typeof AbortSignal === 'function' ? getterOf(AbortSignal.p
 const signalAddListenerFn = typeof AbortSignal === 'function' ? AbortSignal.prototype.addEventListener : addEventListenerFn;
 const documentUrlGetter = getterOf(Document.prototype, 'URL');
 const domExceptionNameGetter = getterOf(DOMException.prototype, 'name');
-const hasRejectionEvent = typeof PromiseRejectionEvent === 'function';
-const rejectionPromiseGetter = hasRejectionEvent ? getterOf(PromiseRejectionEvent.prototype, 'promise') : null;
-const rejectionReasonGetter = hasRejectionEvent ? getterOf(PromiseRejectionEvent.prototype, 'reason') : null;
 
 /*
  * Promise.prototype.then looks up `constructor` and then Symbol.species to
@@ -97,8 +94,6 @@ const rejectionReasonGetter = hasRejectionEvent ? getterOf(PromiseRejectionEvent
  */
 const speciesHolder = bare({ [speciesSymbol]: PromiseCtor });
 const pinnedConstructor = bare({ value: speciesHolder, writable: false, enumerable: false, configurable: false });
-/** As pinnedConstructor, but removable: for promises the page also holds (see thenQuiet). */
-const transientConstructor = bare({ value: speciesHolder, writable: false, enumerable: false, configurable: true });
 
 type Listener = (e: Event) => void;
 
@@ -118,19 +113,6 @@ export const P = bare({
   promiseThen: <T>(p: Promise<T>, onFulfilled?: (v: T) => unknown, onRejected?: (e: unknown) => unknown): Promise<unknown> => {
     defineProperty(p, 'constructor', pinnedConstructor);
     return apply(promiseThenFn, p, [onFulfilled, onRejected]);
-  },
-  /**
-   * promiseThen for a native promise the page also holds (the one a native method returned to the
-   * page): the pinned `constructor` is removed again once `then` returned, so the page sees the
-   * promise unchanged. Callbacks are attached to `p` itself and run whatever the page patches later.
-   */
-  thenQuiet: <T>(p: Promise<T>, onFulfilled?: (v: T) => unknown, onRejected?: (e: unknown) => unknown): void => {
-    if (!defineProperty(p, 'constructor', transientConstructor)) return;
-    try {
-      apply(promiseThenFn, p, [onFulfilled, onRejected]);
-    } finally {
-      deleteProperty(p, 'constructor');
-    }
   },
   /** True for a promise made by this realm's native Promise (not a page thenable or subclass instance). */
   isNativePromise: (x: unknown): x is Promise<unknown> =>
@@ -165,27 +147,14 @@ export const P = bare({
   },
   defineProperty: (o: object, key: string, desc: PropertyDescriptor): boolean => defineProperty(o, key, bare(desc)),
   deleteProperty: (o: object, key: string): boolean => deleteProperty(o, key),
+  /** Object.create with that prototype. */
+  create: (proto: object | null): object => objectCreate(proto) as object,
   keys: (o: object): string[] => objectKeys(o),
   isArray: (x: unknown): boolean => isArray(x),
   getPrototypeOf: (o: object): object | null => getPrototypeOf(o),
-  /** PromiseRejectionEvent.prototype.promise getter (undefined where the event type is absent). */
-  rejectionPromise: (e: Event): unknown => (rejectionPromiseGetter === null ? undefined : rejectionPromiseGetter(e)),
-  rejectionReason: (e: Event): unknown => (rejectionReasonGetter === null ? undefined : rejectionReasonGetter(e)),
   /** DOMException.prototype.name getter; throws on a non-DOMException. */
   domExceptionName: (e: unknown): unknown => domExceptionNameGetter(e),
-  /** The first data property `name` on `e` or its prototypes (a few levels); getters are not run. */
-  errorName: (e: unknown): unknown => {
-    let o: unknown = e;
-    for (let depth = 0; depth < 8 && typeof o === 'object' && o !== null; depth++) {
-      const d = getOwnDescriptor(o, 'name');
-      if (d !== undefined) {
-        setPrototypeOf(d, null);
-        return d.get === undefined && d.set === undefined ? d.value : undefined;
-      }
-      o = getPrototypeOf(o);
-    }
-    return undefined;
-  },
+
   apply: <R>(fn: (...a: never[]) => R, self: unknown, args: readonly unknown[]): R => apply(fn as (...a: unknown[]) => R, self, args),
 });
 

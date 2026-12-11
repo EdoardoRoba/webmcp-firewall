@@ -46,12 +46,15 @@ export interface FakeInstall {
   nativeCalls: string[];
   /** Every promise native registerTool returned, in order. */
   registerResults: Promise<undefined>[];
+  /** Set `rejectNextRegister` to make the next registerTool reject with that value. */
+  control: { rejectNextRegister: unknown };
 }
 
 export function installFakeModelContext(win: Window & typeof globalThis = window): FakeInstall {
   const tools = new Map<string, StoredTool>();
   const nativeCalls: string[] = [];
   const registerResults: Promise<undefined>[] = [];
+  const control: FakeInstall['control'] = { rejectNextRegister: undefined };
   const changed = (target: EventTarget) => queueMicrotask(() => target.dispatchEvent(new Event('toolchange')));
 
   class ModelContext extends EventTarget {
@@ -63,6 +66,11 @@ export function installFakeModelContext(win: Window & typeof globalThis = window
     }
 
     private register(def: unknown, opts?: { signal?: AbortSignal }): Promise<undefined> {
+      if (control.rejectNextRegister !== undefined) {
+        const reason = control.rejectNextRegister;
+        control.rejectNextRegister = undefined;
+        return rejected(reason);
+      }
       if (typeof def !== 'object' || def === null) return rejected(new TypeError('definition required'));
       const d = def as Record<string, unknown>;
       const name = d.name;
@@ -104,5 +112,5 @@ export function installFakeModelContext(win: Window & typeof globalThis = window
   const mc = new ModelContext();
   (win as unknown as { ModelContext: unknown }).ModelContext = ModelContext;
   Object.defineProperty(win.document, 'modelContext', { value: mc, configurable: true });
-  return { ModelContext: ModelContext as unknown as FakeInstall['ModelContext'], mc, tools, nativeCalls, registerResults };
+  return { ModelContext: ModelContext as unknown as FakeInstall['ModelContext'], mc, tools, nativeCalls, registerResults, control };
 }

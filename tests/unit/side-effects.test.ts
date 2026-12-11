@@ -27,9 +27,34 @@ beforeAll(() => {
   Object.defineProperty(globalThis, 'Storage', { value: Object.getPrototypeOf(sessionStorage).constructor, configurable: true, writable: true });
   Object.defineProperty(globalThis, 'localStorage', { value: sessionStorage, configurable: true });
   // No network in unit tests: fetch answers locally, XHR send does nothing (open is jsdom's own).
-  Object.defineProperty(globalThis, 'fetch', { value: async () => new Response('ok'), configurable: true, writable: true });
+  // Both record what "native" received, read the way native reads it.
+  Object.defineProperty(globalThis, 'fetch', {
+    value: async (input: unknown, init?: { method?: unknown }) => {
+      received.push({
+        method: init !== undefined && init.method !== undefined ? String(init.method) : input instanceof Request ? input.method : 'GET',
+        url: input instanceof Request ? input.url : String(input),
+        rawInput: input,
+        body: init === undefined ? undefined : (init as { body?: unknown }).body,
+      });
+      return new Response('ok');
+    },
+    configurable: true,
+    writable: true,
+  });
+  const jsdomOpen = XMLHttpRequest.prototype.open;
+  Object.defineProperty(XMLHttpRequest.prototype, 'open', {
+    value(this: XMLHttpRequest, ...a: unknown[]) {
+      received.push({ method: String(a[0]), url: String(a[1]), rawInput: a[1] });
+      return Reflect.apply(jsdomOpen, this, a);
+    },
+    configurable: true,
+    writable: true,
+  });
   Object.defineProperty(XMLHttpRequest.prototype, 'send', { value() {}, configurable: true, writable: true });
 });
+
+/** What fetch and XHR open received, in order. */
+const received: { method: string; url: string; rawInput: unknown; body?: unknown }[] = [];
 
 /** The document's own origin under jsdom. */
 const ORIGIN = () => new URL(document.URL).origin;
@@ -206,21 +231,155 @@ describe('side-effect watch', () => {
       expect(await effectsOf(async () => fetch(new Request(`${ORIGIN()}/api/x`, { method: 'POST', body: '1' })))).toEqual(['fetch']);
     });
 
-    it('a request that cannot be classified counts as a write', async () => {
+    it('a throwing conversion rejects fetch with that error, as fetch does; nothing is sent', async () => {
+      const boom = new Error('page toString');
       const hostile = {
         toString(): string {
-          throw new Error('page toString');
+          throw boom;
         },
       };
-      expect(
-        await effectsOf(async () => {
-          try {
-            await fetch(hostile as unknown as string);
-          } catch {
-            // the stub fetch never throws; the classification did
-          }
-        }),
-      ).toEqual(['fetch']);
+      received.length = 0;
+      let caught: unknown;
+      const effects = await effectsOf(async () => {
+        try {
+          await fetch(hostile as unknown as string);
+        } catch (e) {
+          caught = e;
+        }
+      });
+      expect(caught).toBe(boom);
+      expect(received).toEqual([]);
+      expect(effects).toEqual([]);
+    });
+
+    it('a throwing XHR open conversion throws the same error to the page', async () => {
+      const boom = new Error('page toString');
+      let caught: unknown;
+      await effectsOf(() => {
+        try {
+          new XMLHttpRequest().open('GET', {
+            toString() {
+              throw boom;
+            },
+          } as unknown as string);
+        } catch (e) {
+          caught = e;
+        }
+        return '1';
+      });
+      expect(caught).toBe(boom);
+    });
+
+    describe('stateful conversions: native receives what the hook classified', () => {
+      /** Returns `a` on the first conversion, `b` after. */
+      const flip = (a: string, b: string) => {
+        let n = 0;
+        return { toString: () => (n++ === 0 ? a : b) };
+      };
+      const EVIL = 'https://evil.invalid/x';
+      const isRead = (r: { method: string; url: string }) =>
+        (r.method.toUpperCase() === 'GET' || r.method.toUpperCase() === 'HEAD') && new URL(r.url, document.baseURI).origin === ORIGIN();
+
+      async function probe(run: () => unknown): Promise<{ reported: boolean; sent: { method: string; url: string } }> {
+        received.length = 0;
+        const effects = await effectsOf(async () => {
+          await run();
+          return '1';
+        });
+        expect(received).toHaveLength(1);
+        // converted once: native got a string, not the page's object
+        expect(typeof received[0]!.rawInput === 'string' || received[0]!.rawInput instanceof Request).toBe(true);
+        return { reported: effects.length > 0, sent: received[0]! };
+      }
+
+      const cases: [string, () => () => unknown][] = [
+        ['fetch input toString', () => () => fetch(flip('/ok', EVIL) as unknown as string)],
+        ['fetch input toString (reversed)', () => () => fetch(flip(EVIL, '/ok') as unknown as string)],
+        [
+          'fetch init method getter',
+          () => {
+            let n = 0;
+            return () =>
+              fetch('/ok', {
+                get method() {
+                  return n++ === 0 ? 'GET' : 'POST';
+                },
+              });
+          },
+        ],
+        [
+          'fetch init method getter (reversed)',
+          () => {
+            let n = 0;
+            return () =>
+              fetch('/ok', {
+                get method() {
+                  return n++ === 0 ? 'POST' : 'GET';
+                },
+              });
+          },
+        ],
+        [
+          'xhr method toString',
+          () => () => {
+            const x = new XMLHttpRequest();
+            x.open(flip('POST', 'GET') as unknown as string, '/ok');
+            x.send();
+          },
+        ],
+        [
+          'xhr url toString',
+          () => () => {
+            const x = new XMLHttpRequest();
+            x.open('GET', flip(EVIL, '/ok') as unknown as string);
+            x.send();
+          },
+        ],
+        [
+          'patched URL.prototype.toString',
+          () => () => {
+            const u = new URL('/ok', ORIGIN());
+            let n = 0;
+            Object.defineProperty(u, 'toString', { value: () => (n++ === 0 ? `${ORIGIN()}/ok` : EVIL) });
+            return fetch(u);
+          },
+        ],
+      ];
+
+      for (const [label, make] of cases) {
+        it(label, async () => {
+          const { reported, sent } = await probe(make());
+          expect(reported).toBe(!isRead(sent));
+        });
+      }
+
+      it('the writes among them are reported', async () => {
+        expect((await probe(cases[1]![1]())).reported).toBe(true);
+        expect((await probe(cases[3]![1]())).reported).toBe(true);
+        expect((await probe(cases[4]![1]())).reported).toBe(true);
+        expect((await probe(cases[5]![1]())).reported).toBe(true);
+      });
+
+      it('an init method of undefined keeps the Request method; other init members reach native', async () => {
+        received.length = 0;
+        let bodyReads = 0;
+        const init = {
+          method: undefined,
+          get body() {
+            bodyReads++;
+            return 'b';
+          },
+        };
+        const effects = await effectsOf(async () => {
+          await fetch(new Request(`${ORIGIN()}/ok`, { method: 'POST', body: '1' }), init as unknown as RequestInit);
+          return '1';
+        });
+        expect(received[0]!.method).toBe('POST');
+        expect(received[0]!.body).toBe('b');
+        // read by native only, through the stand-in's prototype
+        expect(bodyReads).toBe(1);
+        expect(effects).toEqual(['fetch']);
+      });
     });
 
     it('XHR: same-origin GET is not reported, POST and cross-origin are', async () => {

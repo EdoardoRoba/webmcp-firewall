@@ -1,5 +1,5 @@
-import { captureStack, hasOwnFrame, stackTampered } from './attribution';
-import { P, bare, dict } from './pristine';
+import { captureChecked, hasOwnFrame } from './attribution';
+import { P, bare, dict, newPromise } from './pristine';
 
 /*
  * Side-effect watch (spec §5): a tool that claims readOnlyHint must not write. While at least one
@@ -20,9 +20,20 @@ import { P, bare, dict } from './pristine';
  * Best effort: a page can reach unwrapped copies of these APIs (e.g. from a frame realm whose own
  * hook watches its own calls), or replace the wrappers before calling.
  *
+ * Each page value the classification reads is converted once, and native gets that converted
+ * value: a stateful toString or `method` getter cannot show the hook one request and native
+ * another. XHR open: method and URL become strings (a throwing conversion throws the same error,
+ * as native would); other arguments are passed as they are. fetch, while a read-only call is in
+ * flight (otherwise untouched): an input that is neither a string nor a genuine Request becomes
+ * its string; an init object is replaced by a stand-in whose own `method` is the value read once
+ * (as a string) and whose prototype is the page's init, so native still reads every other member
+ * from the page's init, once (its getters then see the stand-in as `this`). Copying every member
+ * instead would need the full, growing RequestInit member list. A throwing conversion gives a
+ * rejected promise, as fetch does.
+ *
  * Wraps at injection with Proxy (name, length and native toString kept) and keeps each property's
  * attributes, so pages that wrap fetch themselves still can. Always calls through, with the original
- * `this` and arguments; a failure in the check is swallowed. Built-ins used at call time are
+ * `this`; a failure in the check is swallowed. Built-ins used at call time are
  * captured at installation, before any page script.
  */
 
@@ -121,27 +132,46 @@ export function installSideEffectWatch(
     return target === documentOrigin();
   };
 
-  const fetchIsRead = (args: unknown[]): boolean => {
-    const input = args.length > 0 ? args[0] : undefined;
-    const init = args.length > 1 ? args[1] : undefined;
+  /**
+   * fetch's arguments with each value the check reads converted once, and that request's method
+   * and URL; throws what the conversion threw.
+   */
+  const normalizeFetch = (args: unknown[]): { args: unknown[]; method: string; url: string } => {
+    const n = args.length;
+    const input = n > 0 ? args[0] : undefined;
+    const init = n > 1 ? args[1] : undefined;
     let method = 'GET';
-    let url: string;
-    let isRequest = false;
-    if (requestMethod !== null && requestUrl !== null && typeof input === 'object' && input !== null) {
+    let url: string | null = null;
+    let passInput: unknown = input;
+    if (typeof input === 'string') url = input;
+    else if (requestMethod !== null && requestUrl !== null && typeof input === 'object' && input !== null) {
       try {
         method = requestMethod(input) as string;
         url = requestUrl(input) as string;
-        isRequest = true;
       } catch {
         // not a Request: converted to a string below, as fetch does
+        method = 'GET';
+        url = null;
       }
     }
-    if (!isRequest) url = P.toStringValue(input);
+    if (url === null) {
+      url = P.toStringValue(input);
+      passInput = url;
+    }
+    let passInit: unknown = init;
     if ((typeof init === 'object' || typeof init === 'function') && init !== null) {
       const m = (init as { method?: unknown }).method;
+      const stand = P.create(init as object) as Record<string, unknown>;
       if (m !== undefined) method = P.toStringValue(m);
+      // undefined stays undefined (the Request's method), still as an own value: read once
+      P.defineProperty(stand, 'method', { value: m === undefined ? undefined : method, writable: true, enumerable: true, configurable: true });
+      passInit = stand;
     }
-    return isSameOriginRead(method, url!);
+    const out: unknown[] = [];
+    out[0] = passInput;
+    if (n > 1) out[1] = passInit;
+    for (let i = 2; i < n; i++) out[i] = args[i];
+    return { args: out, method, url };
   };
 
   const xhrIsRead = (xhr: unknown): boolean => {
@@ -155,8 +185,7 @@ export function installSideEffectWatch(
   const check = (effect: Effect, isRead: (() => boolean) | null): void => {
     if (count === 0) return;
     try {
-      const stack = captureStack();
-      const tampered = stackTampered(stack);
+      const { stack, tampered } = captureChecked();
       if (!tampered && !hasOwnFrame(stack, READ_ONLY_FRAME)) return;
       if (isRead !== null) {
         let read = false;
@@ -204,20 +233,35 @@ export function installSideEffectWatch(
   wrap(storage, 'clear', always('storage'));
   wrap(win.Navigator === undefined ? undefined : win.Navigator.prototype, 'sendBeacon', always('beacon'));
   wrap(win, 'fetch', (target, thisArg, args) => {
-    check('fetch', () => fetchIsRead(args));
-    return P.apply(target, thisArg, args);
+    if (count === 0) return P.apply(target, thisArg, args);
+    let req: { args: unknown[]; method: string; url: string };
+    try {
+      req = normalizeFetch(args);
+    } catch (err) {
+      // as fetch: the conversion error rejects the returned promise
+      const d = newPromise<unknown>();
+      d.reject(err);
+      return d.promise;
+    }
+    check('fetch', () => isSameOriginRead(req.method, req.url));
+    return P.apply(target, thisArg, req.args);
   });
   const xhr = win.XMLHttpRequest === undefined ? undefined : win.XMLHttpRequest.prototype;
   wrap(xhr, 'open', (target, thisArg, args) => {
-    const result = P.apply(target, thisArg, args);
-    // Recorded after a successful open, as XHR itself does; unreadable arguments make it a write.
+    const n = args.length;
+    // Fewer than two arguments: native throws its TypeError, nothing to record.
+    if (n < 2) return P.apply(target, thisArg, args);
+    // Converted once, in argument order as native does; a throw reaches the page unchanged.
+    const method = P.toStringValue(args[0]);
+    const url = P.toStringValue(args[1]);
+    const pass: unknown[] = [];
+    pass[0] = method;
+    pass[1] = url;
+    for (let i = 2; i < n; i++) pass[i] = args[i];
+    const result = P.apply(target, thisArg, pass);
+    // Recorded after a successful open, as XHR itself does.
     if (typeof thisArg === 'object' && thisArg !== null) {
-      let t: { method: string; url: string } | null = null;
-      try {
-        t = { method: P.toStringValue(args.length > 0 ? args[0] : undefined), url: P.toStringValue(args.length > 1 ? args[1] : undefined) };
-      } catch {
-        t = null;
-      }
+      const t = { method, url };
       try {
         P.apply(weakSet as Fn, xhrTargets, [thisArg, t]);
       } catch {

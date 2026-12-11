@@ -32,6 +32,20 @@ function readStack(e: Error): unknown {
 
 /** The V8 stack at this point, formatted by V8 itself: a page's Error.prepareStackTrace is not used. */
 export function captureStack(): string {
+  return capture().stack;
+}
+
+/**
+ * A capture plus whether it can be trusted: false when the page froze Error.stackTraceLimit
+ * below STACK_LIMIT (the capture is cut short) or when the capture lacks the hook's own frame.
+ */
+export function captureChecked(): { stack: string; tampered: boolean } {
+  const c = capture();
+  return { stack: c.stack, tampered: c.limited || stackTampered(c.stack) };
+}
+
+/** `limited`: the limit in force during the capture was not a data value of at least STACK_LIMIT. */
+function capture(): { stack: string; limited: boolean } {
   const saved = P.getOwnDescriptor(ErrorCtor, 'stackTraceLimit');
   let raised: boolean;
   if (saved !== undefined && saved.get === undefined && saved.set === undefined && saved.writable === true) {
@@ -39,6 +53,14 @@ export function captureStack(): string {
   } else {
     raised = P.defineProperty(ErrorCtor, 'stackTraceLimit', { value: STACK_LIMIT, writable: true, enumerable: true, configurable: true });
   }
+  const inForce = P.getOwnDescriptor(ErrorCtor, 'stackTraceLimit');
+  const limited = !(
+    inForce !== undefined &&
+    inForce.get === undefined &&
+    inForce.set === undefined &&
+    typeof inForce.value === 'number' &&
+    inForce.value >= STACK_LIMIT
+  );
   capturing = true;
   try {
     const e = new ErrorCtor();
@@ -46,7 +68,7 @@ export function captureStack(): string {
     P.defineProperty(e, 'name', { value: 'Error', writable: true, enumerable: false, configurable: true });
     P.defineProperty(e, 'message', { value: '', writable: true, enumerable: false, configurable: true });
     const stack = readStack(e);
-    return typeof stack === 'string' ? stack : '';
+    return { stack: typeof stack === 'string' ? stack : '', limited };
   } finally {
     capturing = false;
     if (raised) {
