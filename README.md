@@ -40,6 +40,51 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   only when the page reaches it through `contentWindow` / `contentDocument`. Indexed access
   (`window[0]`, `frames[0]`) cannot be intercepted. A tool registered that way is still listed by
   the browser, and the firewall reports it as a tool it never saw registered.
+- **Frames patched through their parent.** A same-origin frame realm that the firewall patches from
+  its parent (through `contentWindow` / `contentDocument`, for example an `srcdoc` frame right after
+  insertion) gets the registration and form-guard patches on its prototypes only. The firewall never
+  reads that realm's `document.modelContext`: doing so in a frame's initial empty document makes
+  Chrome 158 kill the renderer ("bad IPC message, reason 346"), with or without this extension. Such
+  a realm has no instance pins, and forms in its open declarative shadow roots are found by the
+  DOMContentLoaded scan only, not after later tool changes.
+- **A copied declarative form.** A tool registered behind the hook (through `window[n]`) that copies
+  the exact name and description of a guarded `<form toolname>` on the same page is counted as that
+  form: no unwrapped-tool alert is raised, and its calls run unchecked.
+- **Approval limits per tab.** At most 10 approval windows wait at once per tab, 30 open per page
+  load and 20 in any minute (across reloads), and at most 10 may be abandoned by the page per page
+  load. Past any of these, calls that would ask are blocked without a window. Past the per-load,
+  per-minute and abandoned limits the icon also turns grey; past the 10 waiting windows it keeps
+  showing their count.
+- **Audit log limits.** The log keeps at most 50,000 events, for 30 days. Per tab and page load, the
+  page's own scripts, third-party scripts and outside callers get 2,000 events each and tool-lie
+  reports 500; past their budget, asks and blocks of third-party scripts and outside callers are
+  kept as up to 5,000 short records. After that, decisions are only counted, and the popup shows
+  them as dropped log entries. Approvals, and decisions made by a person or by the approval timeout,
+  are always logged and are kept first when the log is full (up to 10,000 of them).
+- **A hostile page can make the firewall fail open.** If the engine does not answer within 3 seconds
+  (for example because the page keeps it or its own main thread busy), or goes silent while an
+  approval window is open, the call runs unchecked. Each such fail-open turns the icon grey with "!"
+  and is logged (except in the crashing-worker case below).
+- **Who called or registered a tool is read from the JavaScript stack.** A script on the page can
+  make its code look first-party, for example with `eval` and a `//# sourceURL` naming the site's
+  own script, or with a `blob:` URL. First-party calls are only logged, and a disguised third-party
+  registration also escapes the look-alike checks.
+- **Sandboxed pages and frames.** A document with an opaque origin is treated as its own site: its
+  tools always get third-party checks, nothing is pinned or remembered for it, and site rules
+  written for its real host do not apply. The kill switch does apply to the page's host.
+- **Tool output.** Only text output is filtered (spotlight or strip), and text over 2,000,000
+  characters is passed on unchanged. Taint checks read the first 65,536 characters of the last 50
+  outputs on the tab (outputs of calls the page's own scripts made are not read), non-text output as
+  its JSON text.
+- **Very deep input.** Arguments or schemas nested deeper than 256 levels, or with more than 100,000
+  values, are not inspected. Such a call from an agent or a third-party script asks for approval
+  (unless another check blocks it), and such a tool is treated as consequential.
+- **A background worker that keeps crashing.** After 5 disconnects within 10 seconds, a frame's relay
+  stops reconnecting. Calls in that frame then run unchecked after 3 seconds, and the icon may not
+  turn grey because nothing is left to report it.
+- **Stack trace hook.** The firewall makes `Error.prepareStackTrace` a fixed property of `Error`. A
+  page script that redefines it with `Object.defineProperty` gets an error; plain assignment still
+  works.
 
 ## Commands
 
