@@ -25,7 +25,9 @@ firewall detects that, warns you, and offers a per-site kill switch.
 | `npm run browser:install` | Install the Chrome for Testing build used by e2e |
 | `npm run e2e:native` | Build for tests and run the Playwright e2e suite with native WebMCP |
 
-Node 22 or newer is required.
+Node 22.12 or newer is required. `@puppeteer/browsers` needs it, and so does the `overrides` entry in
+`package.json`, which lifts `css-what` to 8.1 (a security fix) under `@preact/preset-vite`; that
+version is ESM-only and is loaded through `require(esm)`.
 
 ## Secret scanning
 
