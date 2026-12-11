@@ -1234,12 +1234,12 @@ export class Engine {
     if (outcome === 'ask' && this.recentApprovals(p.tabId).length >= APPROVAL_WINDOWS_PER_TAB_PER_MINUTE) {
       outcome = 'block';
       reason = APPROVALS_RATE_REASON;
+      // Always grey (a navigation within the minute gave a fresh record); log once a minute.
       const now = this.deps.now();
       const last = this.approvalRateLogged.get(p.tabId);
-      if (last === undefined || now - last >= APPROVAL_RATE_WINDOW_MS) {
-        this.approvalRateLogged.set(p.tabId, now);
-        this.markInactive(p.tabId, rec, p.origin, 'engine-error', APPROVALS_RATE_DETAIL);
-      }
+      const logIt = last === undefined || now - last >= APPROVAL_RATE_WINDOW_MS;
+      if (logIt) this.approvalRateLogged.set(p.tabId, now);
+      this.markInactive(p.tabId, rec, p.origin, 'engine-error', APPROVALS_RATE_DETAIL, logIt);
     }
     // Fix round 4: an ask→cancel loop (or asks at machine speed) must not open windows or fill
     // the never-throttled approval log; past the caps, asks block with no window.

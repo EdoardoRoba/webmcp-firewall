@@ -1652,6 +1652,21 @@ describe('Engine: fix round 5 (approval rate across navigations, stale heal keyi
     expect(await askFrom(h, 'p23', later)).toMatchObject({ outcome: 'ask' });
   });
 
+  it('after a navigation within the logged minute, a rate block still greys the new page; the log row stays once a minute (final review 8)', async () => {
+    const h = harness();
+    for (let nav = 0; nav < 2; nav++) {
+      const top = await page(h, nav);
+      for (let i = 0; i < 10; i++) await askFrom(h, `p${nav}-${i}`, top);
+    }
+    const top = await page(h, 2);
+    expect(await askFrom(h, 'p21', top)).toMatchObject({ outcome: 'block', reason: APPROVALS_RATE_REASON });
+    const next = await page(h, 3);
+    expect((await h.engine.status(7)).status).not.toBe('inactive');
+    expect(await askFrom(h, 'p22', next)).toMatchObject({ outcome: 'block', reason: APPROVALS_RATE_REASON });
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', detail: 'approvals-rate' });
+    expect((await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === 'approvals-rate')).toHaveLength(1);
+  });
+
   it('tab removal clears the rate counter', async () => {
     const h = harness();
     for (let nav = 0; nav < 2; nav++) {
