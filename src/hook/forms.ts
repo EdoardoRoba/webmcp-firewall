@@ -47,11 +47,23 @@ import type { ClientResult, VerdictClient } from './verdict-client';
  *     so it is that root's first listener;
  *   - open declarative roots (parser, setHTMLUnsafe, parseHTMLUnsafe): found by a bounded scan of
  *     the document and its open roots at DOMContentLoaded and after each `toolchange` (debounced).
- *     Such a root may already carry page listeners that run before the guard's.
+ *     Such a root may already carry page listeners that run before the guard's. Timing gaps: an
+ *     open declarative root has no guard until DOMContentLoaded + SHADOW_SCAN_DELAY_MS, nor for
+ *     SHADOW_SCAN_DELAY_MS after the toolchange that follows its insertion. A submit the page's
+ *     own root listener already cancelled is left alone and reported (`inactive`, 'form-raced').
  * Not covered: closed declarative roots (no JS route to them except the custom element's own
- * ElementInternals), open declarative roots in which the page's own listener answers first, and
- * any root past the scan bound (MAX_SHADOW_SCAN elements). The engine still sees these forms as
- * native declarative tools in reconciliation.
+ * ElementInternals); roots created by cloneNode/importNode of a host whose root is clonable (no
+ * attachShadow call; open ones are picked up by the scan, closed ones never); roots attached from
+ * an unpatched realm's attachShadow (e.g. one reached through window[n]); open declarative roots in
+ * which the page's own listener answers first; any root past the scan bound (MAX_SHADOW_SCAN
+ * elements). Reconciliation separates the two kinds: `guardedFormToolNames` (from
+ * guardedFormToolNames() below) lists only forms in the document and in roots guarded at their
+ * creation, so a form tool anywhere else is native but neither seen nor guarded, and the engine
+ * reports it as unwrapped.
+ *
+ * Tool views carry no declarative marker (checked in Chrome 158: a form tool's view has the same
+ * name/description/title/window/origin/inputSchema/annotations getters as an imperative one,
+ * inputSchema built from the controls), so the hook lists guarded forms itself.
  *
  * Promise adoption (verified in Chrome 158): the browser adopts the promise given to respondWith
  * (and an execute's return value) without calling Promise.prototype.then, so a page that replaced
@@ -80,6 +92,12 @@ const MAX_ANCESTORS = 1024;
 const MIN_OPACITY = 0.05;
 /** Delay between answering a blocked submit and resetting the form. */
 const RESET_DELAY_MS = 0;
+/** At most this many roots guarded at creation are remembered for guardedFormToolNames (past it: truncated). */
+const MAX_REGISTERED_ROOTS = 10_000;
+/** At most this many toolnames are listed by guardedFormToolNames. */
+export const MAX_GUARDED_FORM_NAMES = 500;
+/** At most this many forms are looked at by guardedFormToolNames. */
+const MAX_GUARDED_FORM_SCAN = 50_000;
 /** At most this many elements are looked at per scan for open declarative shadow roots. */
 const MAX_SHADOW_SCAN = 50_000;
 /** Debounce for the shadow-root scan after toolchange bursts. */
@@ -297,16 +315,19 @@ function cut(s: string, max: number): string {
   return s.length > max ? P.slice(s, 0, max) : s;
 }
 
+/** Toolnames of connected forms the guard covers for sure (see the header), for the reconcile report. */
+export type GuardedFormNames = () => { names: string[]; truncated: boolean };
+
 /**
  * Adds the guard to `win` (call at document_start, before any page script, so it is the first
  * window capture listener for `submit`). A window without declarative WebMCP (no
- * SubmitEvent.prototype.agentInvoked / respondWith) gets no guard.
+ * SubmitEvent.prototype.agentInvoked / respondWith) gets no guard, and null is returned.
  */
-export function installFormGuard(win: Window, deps: FormGuardDeps): void {
+export function installFormGuard(win: Window, deps: FormGuardDeps): GuardedFormNames | null {
   const submitEventProto = protoOf(win, 'SubmitEvent');
   const agentInvoked = getterIn(submitEventProto, 'agentInvoked');
   const respondWith = methodIn(submitEventProto, 'respondWith');
-  if (agentInvoked === null || respondWith === null) return;
+  if (agentInvoked === null || respondWith === null) return null;
   const eventProto = protoOf(win, 'Event');
   const formProto = protoOf(win, 'HTMLFormElement');
   const elementProto = protoOf(win, 'Element');
@@ -314,6 +335,14 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): void {
   const preventDefault = methodIn(eventProto, 'preventDefault');
   const stopImmediate = methodIn(eventProto, 'stopImmediatePropagation');
   const target = getterIn(eventProto, 'target');
+  const defaultPrevented = getterIn(eventProto, 'defaultPrevented');
+  const isConnected = getterIn(protoOf(win, 'Node'), 'isConnected');
+  const docQuery = methodIn(protoOf(win, 'Document'), 'querySelectorAll');
+  const fragmentQuery = methodIn(protoOf(win, 'DocumentFragment'), 'querySelectorAll');
+  const nodeListProto = protoOf(win, 'NodeList');
+  const nodeListLength = getterIn(nodeListProto, 'length');
+  const nodeListItem = methodIn(nodeListProto, 'item');
+  const shadowRootOfElement = getterIn(elementProto, 'shadowRoot');
   const submit = methodIn(formProto, 'submit');
   const reset = methodIn(formProto, 'reset');
   const elements = getterIn(formProto, 'elements');
@@ -333,9 +362,16 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): void {
     hasAttribute === null ||
     collectionLength === null ||
     collectionItem === null ||
-    addListener === null
+    addListener === null ||
+    defaultPrevented === null ||
+    isConnected === null ||
+    docQuery === null ||
+    fragmentQuery === null ||
+    nodeListLength === null ||
+    nodeListItem === null ||
+    shadowRootOfElement === null
   ) {
-    return;
+    return null;
   }
   natives(win); // captured now, before any page script
 
@@ -348,7 +384,8 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): void {
       // no channel: the submit fails open by its own path
     }
   };
-  const inactive = (reason: InactiveReason): void => send({ kind: 'inactive', reason });
+  const inactive = (reason: InactiveReason, detail?: string): void =>
+    send(detail === undefined ? { kind: 'inactive', reason } : { kind: 'inactive', reason, detail });
 
   /**
    * True only for an event the browser fired. `isTrusted` is a [LegacyUnforgeable] own accessor of
@@ -433,6 +470,12 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): void {
     } catch {
       return; // not ours to judge: the event goes on untouched
     }
+    // A page listener ran first (an open declarative root found late by the scan) and already
+    // handled the submit: leave it alone, never submit or reset, and say so.
+    if (defaultPrevented(e) === true) {
+      inactive('hook-error', 'form-raced');
+      return;
+    }
 
     const { promise, resolve } = newPromise<string>();
     let decided = false;
@@ -496,11 +539,10 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): void {
       P.apply(stopImmediate, e, []);
       P.apply(respondWith, e, [promise as never]);
     } catch {
-      // The browser refused the hold: the default is cancelled, so the submit happens as allowed,
-      // after this dispatch has returned.
+      // The browser refused the hold (e.g. the page already answered it). The form is not
+      // submitted from here: whatever answered keeps the call.
       decided = true;
-      inactive('hook-error');
-      P.queueMicrotask(allow);
+      inactive('hook-error', 'form-respondwith');
       return;
     }
 
@@ -521,16 +563,42 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): void {
     if (typeof root !== 'object' || root === null) return;
     P.apply(addListener, root, ['submit' as never, onSubmit as never, true as never]);
   };
-  wrapNative(elementProto, 'attachShadow', 'method', guardRoot);
-
-  const docQuery = methodIn(protoOf(win, 'Document'), 'querySelectorAll');
-  const fragmentQuery = methodIn(protoOf(win, 'DocumentFragment'), 'querySelectorAll');
-  const nodeListProto = protoOf(win, 'NodeList');
-  const nodeListLength = getterIn(nodeListProto, 'length');
-  const nodeListItem = methodIn(nodeListProto, 'item');
-  const shadowRootOfElement = getterIn(elementProto, 'shadowRoot');
-  if (docQuery === null || fragmentQuery === null || nodeListLength === null || nodeListItem === null || shadowRootOfElement === null) return;
+  /** Roots guarded at creation (first listener for sure), open or closed; bounded. */
+  const createdRoots: unknown[] = [];
+  let rootsOverflow = false;
+  wrapNative(elementProto, 'attachShadow', 'method', (root) => {
+    guardRoot(root);
+    if (createdRoots.length < MAX_REGISTERED_ROOTS) push(createdRoots, root);
+    else rootsOverflow = true;
+  });
   const doc = win.document;
+
+  const guardedFormToolNames: GuardedFormNames = () => {
+    const names: string[] = [];
+    const seen = dict<true>();
+    let truncated = rootsOverflow;
+    let budget = MAX_GUARDED_FORM_SCAN;
+    const scopes = createdRoots.length + 1;
+    for (let s = 0; s < scopes; s++) {
+      const list = s === 0 ? P.apply(docQuery, doc, ['form[toolname]' as never]) : P.apply(fragmentQuery, createdRoots[s - 1], ['form[toolname]' as never]);
+      const len = nodeListLength(list);
+      const count = typeof len === 'number' ? len : 0;
+      for (let i = 0; i < count; i++) {
+        if (budget-- <= 0) return { names, truncated: true };
+        const form = P.apply(nodeListItem, list, [i as never]);
+        if (isConnected(form) !== true) continue; // a detached root: its forms are no tools
+        const raw = P.apply(getAttribute, form, ['toolname' as never]);
+        if (typeof raw !== 'string') continue;
+        const name = cut(raw, MAX_NAME_CHARS);
+        if (seen[name] === true) continue;
+        if (names.length >= MAX_GUARDED_FORM_NAMES) return { names, truncated: true };
+        if (name.length !== raw.length) truncated = true;
+        seen[name] = true;
+        push(names, name);
+      }
+    }
+    return { names, truncated };
+  };
 
   /** Guards every open shadow root in the document (nested ones too), looking at most at MAX_SHADOW_SCAN elements. */
   const scanOpenRoots = (): void => {
@@ -570,4 +638,5 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): void {
   } catch {
     // no modelContext: DOMContentLoaded only
   }
+  return guardedFormToolNames;
 }

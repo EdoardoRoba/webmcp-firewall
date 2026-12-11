@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { formHiddenReason, installFormGuard, MAX_FIELD_NAMES, MAX_NAME_CHARS } from '../../src/hook/forms';
+import { formHiddenReason, installFormGuard, MAX_FIELD_NAMES, MAX_NAME_CHARS, type GuardedFormNames } from '../../src/hook/forms';
+import { P } from '../../src/hook/pristine';
 import { VerdictClient } from '../../src/hook/verdict-client';
 import { BLOCK_PREFIX, FAIL_OPEN_MS } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
@@ -44,6 +45,10 @@ interface Page {
   client: VerdictClient;
   /** Fires a trusted submit (jsdom's requestSubmit) whose native agentInvoked is `agent`. */
   agentSubmit(agent?: boolean): void;
+  /** What installFormGuard returned. */
+  guarded: GuardedFormNames | null;
+  /** Makes the stand-in respondWith throw, as Chrome does for an already answered event. */
+  control: { respondWithThrows: boolean };
   /** The same, for another form (e.g. one in a shadow root). */
   agentSubmitIn(form: HTMLFormElement): void;
   /** Page listeners that ran, by label. */
@@ -67,10 +72,12 @@ interface SetupOptions {
 function setup(engine: Engine, html = FORM, opts: SetupOptions = {}): Page {
   const win = realm(html);
   let agent = false;
+  const control = { respondWithThrows: false };
   const responded: Promise<unknown>[] = [];
   Object.defineProperty(win.SubmitEvent.prototype, 'agentInvoked', { get: () => agent, configurable: true });
   Object.defineProperty(win.SubmitEvent.prototype, 'respondWith', {
     value(p: Promise<unknown>) {
+      if (control.respondWithThrows) throw new DOMException('already responded', 'InvalidStateError');
       responded.push(p);
     },
     configurable: true,
@@ -112,7 +119,7 @@ function setup(engine: Engine, html = FORM, opts: SetupOptions = {}): Page {
   let n = 0;
   opts.before?.(win);
   const guardClient = opts.request ? ({ request: opts.request } as unknown as VerdictClient) : client;
-  installFormGuard(win as unknown as Window, { client: guardClient, send, ids: () => `form-${++n}` });
+  const guarded = installFormGuard(win as unknown as Window, { client: guardClient, send, ids: () => `form-${++n}` });
 
   const form = win.document.querySelector('form') as HTMLFormElement;
   const pageRan: string[] = [];
@@ -132,6 +139,8 @@ function setup(engine: Engine, html = FORM, opts: SetupOptions = {}): Page {
     sent,
     client,
     pageRan,
+    guarded,
+    control,
     agentSubmit(a = true) {
       agent = a;
       try {
@@ -450,6 +459,32 @@ describe('form guard', () => {
     vi.useRealTimers();
     await expect(p.responded[0]).resolves.toBe('');
   });
+  it('respondWith refused: the form is never submitted from that path, and it is reported', async () => {
+    const p = setup(allowForms);
+    p.control.respondWithThrows = true;
+    p.agentSubmit();
+    await flush();
+    expect(p.submits).toEqual([]);
+    expect(p.resets).toEqual([]);
+    expect(formMessages(p.sent)).toEqual([]);
+    expect(p.sent).toEqual([{ kind: 'inactive', reason: 'hook-error', detail: 'form-respondwith' }]);
+  });
+
+  it('blocked latch: an internal error after the block string was handed over never submits', async () => {
+    const p = setup(blockForms);
+    const spy = vi.spyOn(P, 'setTimeout').mockImplementation(() => {
+      throw new Error('timer refused');
+    });
+    try {
+      p.agentSubmit();
+      await expect(p.responded[0]).resolves.toBe(`${BLOCK_PREFIX}test block`);
+      await flush();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(p.submits).toEqual([]);
+    expect(p.sent.map((m) => m.kind)).toEqual(['form-submit', 'inactive', 'cancel']);
+  });
 });
 
 describe('form guard in shadow roots', () => {
@@ -488,8 +523,12 @@ describe('form guard in shadow roots', () => {
         outer.append(inner);
         const root = inner.attachShadow({ mode: 'open' });
         root.innerHTML = '<form toolname="nested_form"><input name="q"></form>';
-        // A page listener already on the root (it runs before the guard; it only keeps jsdom from navigating).
-        root.addEventListener('submit', (e) => e.preventDefault(), true);
+        // Keeps jsdom from navigating on the first (unguarded) submit, then goes away.
+        const once = (e: Event) => {
+          e.preventDefault();
+          root.removeEventListener('submit', once, true);
+        };
+        root.addEventListener('submit', once, true);
         early = { root, form: root.querySelector('form') as HTMLFormElement };
       },
     });
@@ -508,5 +547,42 @@ describe('form guard in shadow roots', () => {
     const s = shadowForm(p, 'open');
     s.host.style.display = 'none';
     expect(formHiddenReason(s.form, p.win as unknown as Window)).toBe('display-none');
+  });
+  it('raced: a page root listener that already cancelled the submit wins; no submit, no reset, reported', async () => {
+    let raced: HTMLFormElement | null = null;
+    const p = setup(blockForms, FORM, {
+      before: (win) => {
+        const host = win.document.createElement('div');
+        win.document.body.append(host);
+        const root = host.attachShadow({ mode: 'open' });
+        root.innerHTML = '<form toolname="raced_form"><input name="q"></form>';
+        root.addEventListener('submit', (e) => e.preventDefault(), true);
+        raced = root.querySelector('form') as HTMLFormElement;
+      },
+    });
+    p.win.dispatchEvent(new p.win.Event('DOMContentLoaded'));
+    await flush(100);
+    p.agentSubmitIn(raced!);
+    await flush();
+    expect(p.responded).toEqual([]);
+    expect(p.submits).toEqual([]);
+    expect(p.resets).toEqual([]);
+    expect(p.sent).toEqual([{ kind: 'inactive', reason: 'hook-error', detail: 'form-raced' }]);
+  });
+
+  it('guarded form toolnames: the document and roots guarded at creation, not scan-found or detached roots', () => {
+    const p = setup(blockForms, FORM, {
+      before: (win) => {
+        const host = win.document.createElement('div');
+        win.document.body.append(host);
+        host.attachShadow({ mode: 'open' }).innerHTML = '<form toolname="scan_found_form"></form>';
+      },
+    });
+    shadowForm(p, 'closed');
+    const detached = p.win.document.createElement('div').attachShadow({ mode: 'open' });
+    detached.innerHTML = '<form toolname="detached_form"></form>';
+    p.win.document.body.insertAdjacentHTML('beforeend', '<form toolname="send_payment"></form><form></form>');
+    p.win.dispatchEvent(new p.win.Event('DOMContentLoaded')); // the scan guards scan_found_form's root, but does not list it
+    expect(p.guarded!()).toEqual({ names: ['send_payment', 'shadow_form'], truncated: false });
   });
 });

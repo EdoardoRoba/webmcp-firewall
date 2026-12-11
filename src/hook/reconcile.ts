@@ -1,5 +1,6 @@
 import { push } from '../shared/intrinsics';
 import type { HookMessage } from '../shared/protocol';
+import type { GuardedFormNames } from './forms';
 import { P, getterIn, methodIn } from './pristine';
 
 /*
@@ -10,7 +11,9 @@ import { P, getterIn, methodIn } from './pristine';
  * of native getTools() entries whose `window` is this window (the LeakyVault listTools ownership
  * rule). The engine keys the list by the sender's documentId and compares per-tab counts by
  * (origin, name) (Task 13), so a frame realm registering on its parent raises no false alert.
- * Declarative form tools are listed by native too; the engine accounts for them.
+ * Declarative form tools are listed by native too. `guardedFormToolNames` lists the form tools
+ * whose submits the hook's guard covers for sure (see ./forms), so the engine can compute native
+ * minus seen registrations minus guarded forms; `ownToolCount` is the uncapped count of own tools.
  *
  * The page can dispatch forged `toolchange` events at will. That is harmless: the event only
  * schedules a report, and the report is always re-read from native getTools(). Bursts are debounced
@@ -39,7 +42,11 @@ function ownValue(o: object, key: string): unknown {
   return d === undefined ? undefined : d.value;
 }
 
-export function installReconciler(win: Window, send: (m: HookMessage) => boolean): void {
+/**
+ * `guardedForms` (from installFormGuard; null when this window has no guard) gives the toolnames of
+ * forms whose submits the guard covers for sure; it is read at report time.
+ */
+export function installReconciler(win: Window, send: (m: HookMessage) => boolean, guardedForms: GuardedFormNames | null = null): void {
   const MC = ownValue(win, 'ModelContext');
   if (typeof MC !== 'function') return;
   const getTools = methodIn(ownValue(MC as object, 'prototype') as object, 'getTools');
@@ -101,8 +108,19 @@ export function installReconciler(win: Window, send: (m: HookMessage) => boolean
       if (name.length > MAX_RECONCILE_NAME_CHARS) truncated = true;
       push(names, name.length > MAX_RECONCILE_NAME_CHARS ? P.slice(name, 0, MAX_RECONCILE_NAME_CHARS) : name);
     }
+    let guarded: string[] = [];
     try {
-      send({ kind: 'reconcile', ownToolNames: names, ownToolCount: count, truncated });
+      if (guardedForms !== null) {
+        const g = guardedForms();
+        guarded = g.names;
+        if (g.truncated) truncated = true;
+      }
+    } catch {
+      // none listed: the engine then treats every form tool as unguarded
+      guarded = [];
+    }
+    try {
+      send({ kind: 'reconcile', ownToolNames: names, ownToolCount: count, guardedFormToolNames: guarded, truncated });
     } catch {
       // no channel
     }

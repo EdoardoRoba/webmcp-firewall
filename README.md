@@ -21,10 +21,14 @@ firewall detects that, warns you, and offers a per-site kill switch.
   that submit does not run, so a form that relies on it (for example one that sends the data with
   `fetch` and calls `respondWith` itself) behaves differently while the firewall is active.
 - **Declarative forms in shadow DOM.** Forms in shadow roots made with `attachShadow` (open or
-  closed) are guarded. Open declarative shadow roots (`<template shadowrootmode="open">`) are found
-  by a scan when the page loads and when its tools change, so a page listener already on such a
-  root can answer first. Forms in closed declarative shadow roots cannot be reached from page script
-  and are not guarded; they still appear among the page's native tools.
+  closed) are guarded from the moment the root exists. Open declarative shadow roots
+  (`<template shadowrootmode="open">`) are found by a scan, so they have no guard until shortly
+  after the page has loaded (DOMContentLoaded plus 50 ms) and, for roots added later, until 50 ms
+  after the page's tools change; a page listener already on such a root can answer first. Not
+  guarded at all: closed declarative shadow roots, roots copied with `cloneNode`/`importNode` from
+  a host with a clonable root, and roots attached through the `attachShadow` of a frame realm the
+  firewall never reached (`window[n]`). The firewall reports form tools in those places as tools it
+  does not cover.
 - **Frames reached through `window[n]`.** A same-origin frame realm that gets no content script
   (a sandboxed frame without `allow-scripts`, or an `srcdoc` frame before it commits) is patched
   only when the page reaches it through `contentWindow` / `contentDocument`. Indexed access

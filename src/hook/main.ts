@@ -1,7 +1,7 @@
 import { openHookSide } from '../shared/channel';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
 import { installStackGuard } from './attribution';
-import { installFormGuard } from './forms';
+import { installFormGuard, type GuardedFormNames } from './forms';
 import { installFrameGetterWrap } from './frames';
 import { P } from './pristine';
 import { installReconciler } from './reconcile';
@@ -70,8 +70,11 @@ function start(): void {
     }
   };
   // The first window capture listener for `submit` (nothing above adds one).
-  guarded('forms', () => installFormGuard(window, { client, send, ids }));
-  guarded('reconcile', () => installReconciler(window, send));
+  let guardedForms: GuardedFormNames | null = null;
+  guarded('forms', () => {
+    guardedForms = installFormGuard(window, { client, send, ids });
+  });
+  guarded('reconcile', () => installReconciler(window, send, guardedForms));
   // A fresh same-origin realm reached through a wrapped getter gets the registration patches (so its
   // registerTool applied to this document's modelContext is gated) and the form guard; frames.ts
   // then wraps that realm's own frame getters with this same function, recursively. Not the

@@ -22,7 +22,11 @@ let window = realm();
  * A fresh jsdom window (the vitest global is not a real EventTarget), a fake ModelContext whose
  * native getTools returns `list()`, and the reconciler installed. `before` runs before installation.
  */
-function setup(list: () => unknown[], before: (w: Win) => void = () => undefined): { fake: FakeInstall; sent: HookMessage[] } {
+function setup(
+  list: () => unknown[],
+  before: (w: Win) => void = () => undefined,
+  guarded: (() => { names: string[]; truncated: boolean }) | null = null,
+): { fake: FakeInstall; sent: HookMessage[] } {
   window = realm();
   const fake = installFakeModelContext(window);
   (fake.ModelContext.prototype as unknown as { getTools: () => Promise<unknown[]> }).getTools = async () => list();
@@ -31,7 +35,7 @@ function setup(list: () => unknown[], before: (w: Win) => void = () => undefined
   installReconciler(window, (m) => {
     sent.push(JSON.parse(JSON.stringify(m)) as HookMessage);
     return true;
-  });
+  }, guarded);
   return { fake, sent };
 }
 
@@ -46,14 +50,14 @@ describe('reconciler', () => {
     ]);
     toolchange(fake.mc);
     await flush(100);
-    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'], ownToolCount: 1, truncated: false }]);
+    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'], ownToolCount: 1, guardedFormToolNames: [], truncated: false }]);
   });
 
   it('reports once at DOMContentLoaded', async () => {
     const { sent } = setup(() => [{ name: 'own_tool', description: 'd', window }]);
     window.document.dispatchEvent(new window.Event('DOMContentLoaded', { bubbles: true }));
     await flush(100);
-    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'], ownToolCount: 1, truncated: false }]);
+    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'], ownToolCount: 1, guardedFormToolNames: [], truncated: false }]);
   });
 
   it('a burst of (forged) toolchange events sends one report, re-read from native', async () => {
@@ -98,7 +102,7 @@ describe('reconciler', () => {
     const long = setup(() => [{ name: 'y'.repeat(129), description: 'd', window }]);
     toolchange(long.fake.mc);
     await flush(100);
-    expect(reconciles(long.sent)[0]).toEqual({ kind: 'reconcile', ownToolNames: ['y'.repeat(128)], ownToolCount: 1, truncated: true });
+    expect(reconciles(long.sent)[0]).toEqual({ kind: 'reconcile', ownToolNames: ['y'.repeat(128)], ownToolCount: 1, guardedFormToolNames: [], truncated: true });
   });
 
   it('getTools replaced by the page after installation is not used', async () => {
@@ -107,7 +111,7 @@ describe('reconciler', () => {
     (fake.mc as unknown as { getTools: () => Promise<unknown[]> }).getTools = async () => [];
     toolchange(fake.mc);
     await flush(100);
-    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'], ownToolCount: 1, truncated: false }]);
+    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'], ownToolCount: 1, guardedFormToolNames: [], truncated: false }]);
   });
 
   it('with a Tool interface, views are read through its captured getters; plain objects are ignored', async () => {
@@ -138,6 +142,19 @@ describe('reconciler', () => {
     Object.defineProperty(Tool.prototype, 'name', { get: () => 'patched', configurable: true });
     toolchange(fake.mc);
     await flush(100);
-    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'], ownToolCount: 1, truncated: false }]);
+    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'], ownToolCount: 1, guardedFormToolNames: [], truncated: false }]);
+  });
+  it('lists the guarded form toolnames at report time; their truncation sets truncated', async () => {
+    let guarded = { names: ['contact_form'], truncated: false };
+    const { fake, sent } = setup(() => [{ name: 'contact_form', description: 'd', window }], undefined, () => guarded);
+    toolchange(fake.mc);
+    await flush(100);
+    guarded = { names: ['contact_form', 'other_form'], truncated: true };
+    toolchange(fake.mc);
+    await flush(100);
+    expect(reconciles(sent)).toEqual([
+      { kind: 'reconcile', ownToolNames: ['contact_form'], ownToolCount: 1, guardedFormToolNames: ['contact_form'], truncated: false },
+      { kind: 'reconcile', ownToolNames: ['contact_form'], ownToolCount: 1, guardedFormToolNames: ['contact_form', 'other_form'], truncated: true },
+    ]);
   });
 });

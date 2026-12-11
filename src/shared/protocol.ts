@@ -55,10 +55,12 @@ export type HookMessage =
     }
   /**
    * One document's own native names; the engine keys it by the sender's documentId. The list is
-   * capped; `ownToolCount` is the uncapped number of own tools, `truncated` says whether the list
-   * misses tools or has cut names.
+   * capped; `ownToolCount` is the uncapped number of own tools. `guardedFormToolNames`: toolnames
+   * of connected forms the hook's submit guard covers for sure (the document and shadow roots it
+   * guarded at creation), so native minus seen registrations minus these is what runs unguarded.
+   * `truncated`: either list misses entries or has cut names.
    */
-  | { kind: 'reconcile'; ownToolNames: string[]; ownToolCount: number; truncated: boolean }
+  | { kind: 'reconcile'; ownToolNames: string[]; ownToolCount: number; guardedFormToolNames: string[]; truncated: boolean }
   /** Sent by the hook, or by the relay itself when the hook never connected (reason 'channel'). */
   | { kind: 'inactive'; reason: InactiveReason; detail?: string };
 
@@ -136,7 +138,7 @@ export function isHookMessage(x: unknown): x is HookMessage {
         isBool(x.truncated)
       );
     case 'reconcile':
-      return isStrArray(x.ownToolNames) && isCount(x.ownToolCount) && isBool(x.truncated);
+      return isStrArray(x.ownToolNames) && isCount(x.ownToolCount) && isStrArray(x.guardedFormToolNames) && isBool(x.truncated);
     case 'inactive':
       return INACTIVE_REASONS.includes(x.reason) && isOptStr(x.detail);
     default:
