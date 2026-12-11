@@ -174,11 +174,3 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
     setTimeout(checkHook, 0);
   }
 }
-
-if (typeof chrome !== 'undefined' && typeof chrome.runtime?.connect === 'function') {
-  try {
-    startRelay(window, document, chrome.runtime);
-  } catch {
-    // fail open: the hook gets no channel and lets calls through
-  }
-}

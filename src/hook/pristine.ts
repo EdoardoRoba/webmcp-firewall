@@ -13,13 +13,15 @@ const PromiseCtor = Promise;
 const objectCreate = Object.create;
 const setPrototypeOf = Reflect.setPrototypeOf;
 
-/** A new native promise plus its resolve function. Construction uses no patchable method. */
-export function newPromise<T>(): { promise: Promise<T>; resolve: (v: T) => void } {
+/** A new native promise plus its resolve and reject functions. Construction uses no patchable method. */
+export function newPromise<T>(): { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void } {
   let resolve!: (v: T) => void;
-  const promise = new PromiseCtor<T>((res) => {
+  let reject!: (e: unknown) => void;
+  const promise = new PromiseCtor<T>((res, rej) => {
     resolve = res;
+    reject = rej;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 /** A prototype-less dictionary: lookups never reach a (patchable) prototype chain. */
@@ -64,6 +66,12 @@ const dispatchEventFn = ET.dispatchEvent;
 const stopImmediatePropagationFn = Event.prototype.stopImmediatePropagation;
 const createElementFn = Document.prototype.createElement;
 const promiseThenFn = PromiseCtor.prototype.then;
+const promiseProto = PromiseCtor.prototype;
+const deleteProperty = Reflect.deleteProperty;
+const getPrototypeOf = Reflect.getPrototypeOf;
+const stringIndexOf = String.prototype.indexOf;
+const stringLastIndexOf = String.prototype.lastIndexOf;
+const stringSlice = String.prototype.slice;
 
 function getterOf(proto: object, name: string): (self: unknown) => unknown {
   const desc = getOwnDescriptor(proto, name);
@@ -73,6 +81,11 @@ function getterOf(proto: object, name: string): (self: unknown) => unknown {
 }
 const relatedTargetGetter = getterOf(MouseEvent.prototype, 'relatedTarget');
 const detailGetter = getterOf(CustomEvent.prototype, 'detail');
+const abortedGetter = typeof AbortSignal === 'function' ? getterOf(AbortSignal.prototype, 'aborted') : null;
+/** EventTarget.prototype.addEventListener in Chrome, resolved once through AbortSignal's own chain. */
+const signalAddListenerFn = typeof AbortSignal === 'function' ? AbortSignal.prototype.addEventListener : addEventListenerFn;
+const documentUrlGetter = getterOf(Document.prototype, 'URL');
+const domExceptionNameGetter = getterOf(DOMException.prototype, 'name');
 
 /*
  * Promise.prototype.then looks up `constructor` and then Symbol.species to
@@ -81,6 +94,8 @@ const detailGetter = getterOf(CustomEvent.prototype, 'detail');
  */
 const speciesHolder = bare({ [speciesSymbol]: PromiseCtor });
 const pinnedConstructor = bare({ value: speciesHolder, writable: false, enumerable: false, configurable: false });
+/** As pinnedConstructor, but removable: for promises the page also holds (see thenQuiet). */
+const transientConstructor = bare({ value: speciesHolder, writable: false, enumerable: false, configurable: true });
 
 type Listener = (e: Event) => void;
 
@@ -101,6 +116,22 @@ export const P = bare({
     defineProperty(p, 'constructor', pinnedConstructor);
     return apply(promiseThenFn, p, [onFulfilled, onRejected]);
   },
+  /**
+   * promiseThen for a native promise the page also holds (the one a native method returned to the
+   * page): the pinned `constructor` is removed again once `then` returned, so the page sees the
+   * promise unchanged. Callbacks are attached to `p` itself and run whatever the page patches later.
+   */
+  thenQuiet: <T>(p: Promise<T>, onFulfilled?: (v: T) => unknown, onRejected?: (e: unknown) => unknown): void => {
+    if (!defineProperty(p, 'constructor', transientConstructor)) return;
+    try {
+      apply(promiseThenFn, p, [onFulfilled, onRejected]);
+    } finally {
+      deleteProperty(p, 'constructor');
+    }
+  },
+  /** True for a promise made by this realm's native Promise (not a page thenable or subclass instance). */
+  isNativePromise: (x: unknown): x is Promise<unknown> =>
+    typeof x === 'object' && x !== null && getPrototypeOf(x) === promiseProto,
   createElement: (doc: Document, tag: string): HTMLElement => apply(createElementFn, doc, [tag]),
   ErrorCtor: Error,
   setTimeout: (fn: () => void, ms: number): ReturnType<typeof setTimeout> => setTimeoutFn(fn, ms),
@@ -113,6 +144,43 @@ export const P = bare({
   relatedTarget: (event: Event): unknown => relatedTargetGetter(event),
   /** CustomEvent.prototype.detail getter; throws on a non-CustomEvent. */
   detail: (event: Event): unknown => detailGetter(event),
+  /** AbortSignal.prototype.aborted getter; throws on a non-AbortSignal. */
+  aborted: (signal: unknown): boolean => (abortedGetter === null ? false : abortedGetter(signal) === true),
+  /** Adds a bubbling-phase 'abort' listener to an AbortSignal; throws on anything else. */
+  onAbort: (signal: unknown, fn: Listener): void => apply(signalAddListenerFn, signal, ['abort', fn, false]),
+  /** Document.prototype.URL getter. */
+  documentUrl: (doc: Document): string => documentUrlGetter(doc) as string,
+  indexOf: (s: string, search: string, from: number): number => apply(stringIndexOf, s, [search, from]),
+  lastIndexOf: (s: string, search: string, from: number): number => apply(stringLastIndexOf, s, [search, from]),
+  slice: (s: string, start: number, end: number): string => apply(stringSlice, s, [start, end]),
+  /** ToString, as WebIDL DOMString conversion does: throws on a symbol, calls an object's own conversion once. */
+  toStringValue: (x: unknown): string => `${x as string}`,
+  getOwnDescriptor: (o: object, key: string): PropertyDescriptor | undefined => {
+    const d = getOwnDescriptor(o, key);
+    if (d !== undefined) setPrototypeOf(d, null);
+    return d;
+  },
+  defineProperty: (o: object, key: string, desc: PropertyDescriptor): boolean => defineProperty(o, key, bare(desc)),
+  deleteProperty: (o: object, key: string): boolean => deleteProperty(o, key),
+  keys: (o: object): string[] => objectKeys(o),
+  isArray: (x: unknown): boolean => isArray(x),
+  getPrototypeOf: (o: object): object | null => getPrototypeOf(o),
+  /** DOMException.prototype.name getter; throws on a non-DOMException. */
+  domExceptionName: (e: unknown): unknown => domExceptionNameGetter(e),
+  /** The first data property `name` on `e` or its prototypes (a few levels); getters are not run. */
+  errorName: (e: unknown): unknown => {
+    let o: unknown = e;
+    for (let depth = 0; depth < 8 && typeof o === 'object' && o !== null; depth++) {
+      const d = getOwnDescriptor(o, 'name');
+      if (d !== undefined) {
+        setPrototypeOf(d, null);
+        return d.get === undefined && d.set === undefined ? d.value : undefined;
+      }
+      o = getPrototypeOf(o);
+    }
+    return undefined;
+  },
+  apply: <R>(fn: (...a: never[]) => R, self: unknown, args: readonly unknown[]): R => apply(fn as (...a: unknown[]) => R, self, args),
 });
 
 /**

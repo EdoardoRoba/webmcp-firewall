@@ -39,6 +39,8 @@ function track<T>(p: Promise<T>): { readonly value: T | undefined; readonly done
 }
 
 const tick = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+/** The client yields one macrotask (setTimeout 0) after FAIL_OPEN_MS; fake timers run it 1 ms later. */
+const YIELD = 1;
 const pending = (callId = 'c-1'): EngineMessage => ({ kind: 'pending', callId });
 const ask = (callId = 'c-1'): EngineMessage => ({ kind: 'verdict', callId, verdict: { outcome: 'ask', approvalId: 'a-1' } });
 
@@ -73,8 +75,35 @@ describe('VerdictClient', () => {
     await tick(FAIL_OPEN_MS - 1);
     expect(r.done).toBe(false);
     await tick(1);
+    expect(r.done).toBe(false);
+    await tick(YIELD);
     expect(r.value).toEqual({ kind: 'fail-open', reason: 'timeout' });
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a reply queued at 3000 ms wins over the fail-open timer', async () => {
+    const { client } = harness();
+    const r = track(client.request(CALL));
+    // Queued after the client's timer, for the same instant: it runs after the timer task.
+    setTimeout(() => client.onEngineMessage({ kind: 'verdict', callId: 'c-1', verdict: { outcome: 'block', reason: 'late', decidedBy: 'preset' } }), FAIL_OPEN_MS);
+    await tick(FAIL_OPEN_MS);
+    await tick(1);
+    expect(r.value).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: 'late', decidedBy: 'preset' } });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a heartbeat during the extra macrotask re-arms the full timer', async () => {
+    const { client } = harness();
+    const r = track(client.request(CALL));
+    setTimeout(() => client.onEngineMessage(pending()), FAIL_OPEN_MS);
+    await tick(FAIL_OPEN_MS);
+    expect(r.done).toBe(false);
+    await tick(FAIL_OPEN_MS - 1);
+    expect(r.done).toBe(false);
+    await tick(1);
+    expect(r.done).toBe(false);
+    await tick(YIELD);
+    expect(r.value).toEqual({ kind: 'fail-open', reason: 'timeout' });
   });
 
   it('pending heartbeats keep it waiting', async () => {
@@ -88,6 +117,8 @@ describe('VerdictClient', () => {
     await tick(FAIL_OPEN_MS - 1);
     expect(r.done).toBe(false);
     await tick(1);
+    expect(r.done).toBe(false);
+    await tick(YIELD);
     expect(r.value).toEqual({ kind: 'fail-open', reason: 'timeout' });
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -118,6 +149,8 @@ describe('VerdictClient', () => {
     await tick(FAIL_OPEN_MS - 1);
     expect(r.done).toBe(false);
     await tick(1);
+    expect(r.done).toBe(false);
+    await tick(YIELD);
     expect(r.value).toEqual({ kind: 'fail-open', reason: 'timeout' });
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -185,6 +218,8 @@ describe('VerdictClient', () => {
     await tick(FAIL_OPEN_MS - 1);
     expect(r.done).toBe(false);
     await tick(1);
+    expect(r.done).toBe(false);
+    await tick(YIELD);
     expect(r.value).toEqual({ kind: 'fail-open', reason: 'timeout' });
 
     const answered = harness();
@@ -259,7 +294,7 @@ describe('VerdictClient', () => {
     const one = track(client.request(CALL));
     await tick(2000);
     const two = track(client.request({ ...CALL, callId: 'c-2' }));
-    await tick(1000);
+    await tick(1000 + YIELD);
     expect(one.value).toEqual({ kind: 'fail-open', reason: 'timeout' });
     expect(two.done).toBe(false);
     client.onEngineMessage({ kind: 'verdict', callId: 'c-2', verdict: { outcome: 'allow', decidedBy: 'preset' } });
@@ -316,7 +351,7 @@ describe('VerdictClient with receiver-strict deps (Chrome timers)', () => {
 
     const silent = track(client.request({ ...CALL, callId: 'c-2' }));
     client.onEngineMessage(pending('c-2'));
-    await tick(FAIL_OPEN_MS);
+    await tick(FAIL_OPEN_MS + YIELD);
     expect(silent.value).toEqual({ kind: 'fail-open', reason: 'timeout' });
 
     const asked = track(client.request({ ...CALL, callId: 'c-3' }));

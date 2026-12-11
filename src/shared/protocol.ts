@@ -2,10 +2,30 @@ import type { DecidedBy, InactiveReason, ToolSnapshot, Verdict } from './types';
 
 /** hook → worker, via the relay. */
 export type HookMessage =
-  | { kind: 'register'; regId: string; tool: ToolSnapshot; stripped: string[]; script: string | null; ok: boolean; error?: string }
+  | {
+      kind: 'register';
+      regId: string;
+      /** As the page registered it: the description before directive stripping. */
+      tool: ToolSnapshot;
+      stripped: string[];
+      script: string | null;
+      ok: boolean;
+      error?: string;
+      /** True: the page's inputSchema could not be copied, so `tool.inputSchema` is null. */
+      schemaUnserializable?: boolean;
+    }
   | { kind: 'unregister'; regId: string }
   /** The engine resolves 'page' to page-first-party / page-third-party. */
-  | { kind: 'call'; callId: string; regId: string; args: unknown; caller: 'external' | 'page'; callerScript: string | null }
+  | {
+      kind: 'call';
+      callId: string;
+      regId: string;
+      args: unknown;
+      caller: 'external' | 'page';
+      callerScript: string | null;
+      /** True: the arguments could not be copied (cycle, throwing getter, BigInt...), so `args` is null; the engine asks. */
+      argsUnserializable?: boolean;
+    }
   | { kind: 'result'; callId: string; output: unknown; threw: boolean }
   /** The hook stopped waiting for this call (it failed open by timer); the engine can drop a pending approval. */
   | { kind: 'cancel'; callId: string }
@@ -48,6 +68,7 @@ const isBool = (x: unknown): x is boolean => typeof x === 'boolean';
 const isStrOrNull = (x: unknown): boolean => x === null || isStr(x);
 const isStrArray = (x: unknown): boolean => Array.isArray(x) && x.every(isStr);
 const isOptStr = (x: unknown): boolean => x === undefined || isStr(x);
+const isOptBool = (x: unknown): boolean => x === undefined || isBool(x);
 
 const EFFECTS: readonly unknown[] = ['storage', 'fetch', 'xhr', 'beacon'];
 const INACTIVE_REASONS: readonly unknown[] = ['timeout', 'channel', 'rules', 'hook-error'] satisfies InactiveReason[];
@@ -68,11 +89,25 @@ export function isHookMessage(x: unknown): x is HookMessage {
   if (!isObj(x)) return false;
   switch (x.kind) {
     case 'register':
-      return isStr(x.regId) && isToolSnapshot(x.tool) && isStrArray(x.stripped) && isStrOrNull(x.script) && isBool(x.ok) && isOptStr(x.error);
+      return (
+        isStr(x.regId) &&
+        isToolSnapshot(x.tool) &&
+        isStrArray(x.stripped) &&
+        isStrOrNull(x.script) &&
+        isBool(x.ok) &&
+        isOptStr(x.error) &&
+        isOptBool(x.schemaUnserializable)
+      );
     case 'unregister':
       return isStr(x.regId);
     case 'call':
-      return isStr(x.callId) && isStr(x.regId) && (x.caller === 'external' || x.caller === 'page') && isStrOrNull(x.callerScript);
+      return (
+        isStr(x.callId) &&
+        isStr(x.regId) &&
+        (x.caller === 'external' || x.caller === 'page') &&
+        isStrOrNull(x.callerScript) &&
+        isOptBool(x.argsUnserializable)
+      );
     case 'result':
       return isStr(x.callId) && isBool(x.threw);
     case 'cancel':

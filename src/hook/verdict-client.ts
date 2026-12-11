@@ -186,9 +186,16 @@ export class VerdictClient {
     }
   }
 
+  /**
+   * After FAIL_OPEN_MS the client yields one more macrotask before failing open, so an engine
+   * reply already queued behind a page that starved the main thread is processed first. A
+   * heartbeat in that gap re-arms the full timer.
+   */
   private armFailOpen(callId: string, wait: CallWait): void {
     if (wait.failOpen !== undefined) this.clearTimer(wait.failOpen);
-    wait.failOpen = this.setTimer(() => this.finishCall(callId, { kind: 'fail-open', reason: 'timeout' }), FAIL_OPEN_MS);
+    wait.failOpen = this.setTimer(() => {
+      wait.failOpen = this.setTimer(() => this.finishCall(callId, { kind: 'fail-open', reason: 'timeout' }), 0);
+    }, FAIL_OPEN_MS);
   }
 
   /** Resolves with a prototype-less result, so an Object.prototype.then cannot hijack it. */
