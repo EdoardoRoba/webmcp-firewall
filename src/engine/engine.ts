@@ -43,7 +43,7 @@
  * greyed and `firewall_inactive` (engine-error, stale-frame) logged once, and the port is closed
  * (`RECONNECT`), so a live frame's relay reconnects with a fresh epoch and replays.
  */
-import { HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON } from '../shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON } from '../shared/constants';
 import { findDirectives } from '../shared/directives';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
 import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot, Verdict } from '../shared/types';
@@ -160,6 +160,8 @@ export const APPROVALS_CAPPED_REASON = 'this page asked for approval too many ti
 /** `firewall_inactive` details (engine-error) when a tab's approval caps are reached. */
 export const APPROVALS_CANCELLED_DETAIL = 'approvals-cancelled';
 export const APPROVALS_CAPPED_DETAIL = 'approvals-capped';
+export const APPROVALS_RATE_REASON = 'too many approval requests from this tab; try again in a minute';
+export const APPROVALS_RATE_DETAIL = 'approvals-rate';
 export const DENIED_REASON = 'denied by the person using this browser';
 export const APPROVAL_FAILED_REASON = 'the firewall could not ask for approval';
 export const OPAQUE_PREFIX = 'opaque:';
@@ -397,6 +399,13 @@ export class Engine {
    * and the sends of re-sent copies that arrived on another port while the decision was running.
    */
   private readonly attached = new Map<string, { replies: Set<Reply>; joiners: Reply[] }>();
+  /**
+   * Fix round 5: when each tab's recent approval windows opened (at most
+   * APPROVAL_WINDOWS_PER_TAB_PER_MINUTE kept), and when its rate report was last logged. Kept
+   * outside the TabRecord, so a top navigation does not reset them; cleared on tab removal.
+   */
+  private readonly approvalTimes = new Map<number, number[]>();
+  private readonly approvalRateLogged = new Map<number, number>();
   /** Recently removed tabs (bounded): a late connect or message must not bring a record back. */
   private readonly removedTabs = new Set<number>();
   /** Trust-on-first-use pin writes, one at a time, so the first registration wins. */
@@ -568,6 +577,8 @@ export class Engine {
       if (!oldest.done) this.removedTabs.delete(oldest.value);
     }
     this.tabs.delete(tabId);
+    this.approvalTimes.delete(tabId);
+    this.approvalRateLogged.delete(tabId);
     this.stashed.delete(tabId);
     this.forgetCalls(tabId);
     this.cancelApprovals(tabId);
@@ -639,6 +650,15 @@ export class Engine {
     return rec;
   }
 
+  /** The tab's approval-window times within the last APPROVAL_RATE_WINDOW_MS (older ones dropped). */
+  private recentApprovals(tabId: number): number[] {
+    const now = this.deps.now();
+    const times = (this.approvalTimes.get(tabId) ?? []).filter((t) => now - t < APPROVAL_RATE_WINDOW_MS);
+    if (times.length > 0) this.approvalTimes.set(tabId, times);
+    else this.approvalTimes.delete(tabId);
+    return times;
+  }
+
   /**
    * Fix round 4: once every frame whose stale port was closed has come back live, the stale-frame
    * grey is cleared, unless anything else made the tab inactive.
@@ -647,6 +667,7 @@ export class Engine {
     if (rec.staleFrames.size > 0 || rec.otherInactive) return;
     if (rec.state.inactive?.reason === 'engine-error' && rec.state.inactive.detail === STALE_FRAME_DETAIL) {
       rec.state.inactive = null;
+      rec.staleSeen = false; // a further stale frame greys and logs again
       this.badge(tabId);
     }
   }
@@ -696,6 +717,7 @@ export class Engine {
   private onInactive(from: Sender, rec: TabRecord, reason: InactiveReason, detail: string | undefined, replayed: boolean): void {
     if (reason === 'stack-tampered' && rec.tamperedDocs.size < MAX_DOCS_PER_TAB) rec.tamperedDocs.add(from.documentId);
     if (detail === REPLAY_TRUNCATED_DETAIL) rec.registrationsIncomplete = true;
+    rec.otherInactive = true; // a hook report is never the healable stale-frame grey, whatever its detail
     this.markInactive(from.tabId, rec, from.origin, reason, detail, !(replayed && rec.inactiveLogged.has(reason)));
   }
 
@@ -1001,9 +1023,17 @@ export class Engine {
     }
     let outcome: Outcome = decision.outcome;
     let reason = decision.reason;
-    if (outcome === 'ask' && this.pendingFor(p.tabId) >= MAX_PENDING_PER_TAB) {
+    // Checked in this order, synchronously, before any window opens: the per-tab rate (fix round 5,
+    // survives navigation), the per-navigation caps (fix round 4), the pending cap.
+    if (outcome === 'ask' && this.recentApprovals(p.tabId).length >= APPROVAL_WINDOWS_PER_TAB_PER_MINUTE) {
       outcome = 'block';
-      reason = TOO_MANY_PENDING;
+      reason = APPROVALS_RATE_REASON;
+      const now = this.deps.now();
+      const last = this.approvalRateLogged.get(p.tabId);
+      if (last === undefined || now - last >= APPROVAL_RATE_WINDOW_MS) {
+        this.approvalRateLogged.set(p.tabId, now);
+        this.markInactive(p.tabId, rec, p.origin, 'engine-error', APPROVALS_RATE_DETAIL);
+      }
     }
     // Fix round 4: an ask→cancel loop (or asks at machine speed) must not open windows or fill
     // the never-throttled approval log; past the caps, asks block with no window.
@@ -1015,6 +1045,10 @@ export class Engine {
         rec.approvalsCapped = true;
         this.markInactive(p.tabId, rec, p.origin, 'engine-error', cancelled ? APPROVALS_CANCELLED_DETAIL : APPROVALS_CAPPED_DETAIL);
       }
+    }
+    if (outcome === 'ask' && this.pendingFor(p.tabId) >= MAX_PENDING_PER_TAB) {
+      outcome = 'block';
+      reason = TOO_MANY_PENDING;
     }
     if (outcome !== 'ask') {
       const verdict: FinalVerdict = outcome === 'allow' ? { outcome, decidedBy: decision.decidedBy } : { outcome, reason, decidedBy: decision.decidedBy };
@@ -1037,6 +1071,9 @@ export class Engine {
     });
     rec.state.counts.asked++;
     rec.approvalsOpened++;
+    const times = this.recentApprovals(p.tabId);
+    times.push(this.deps.now());
+    this.approvalTimes.set(p.tabId, times);
     this.log(p.tabId, rec, p.origin, { type: 'approval-requested', approvalId, callId: p.callId, tool: cleanText(p.reg.tool.name, NAME_CHARS) }, 'always');
     this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason }, p.reg.tool.name, p.caller);
     const w: Waiting = { approvalId, final: Promise.resolve(null as unknown as FinalVerdict), cancelled: false };
@@ -1330,7 +1367,7 @@ export class Engine {
    */
   private markInactive(tabId: number, rec: TabRecord, origin: string | null, reason: InactiveReason, detail?: string, log = true): void {
     const d = detail === undefined ? undefined : cleanText(detail);
-    if (d !== STALE_FRAME_DETAIL) rec.otherInactive = true;
+    if (!(reason === 'engine-error' && d === STALE_FRAME_DETAIL)) rec.otherInactive = true;
     if (rec.state.inactive === null) rec.state.inactive = d === undefined ? { reason } : { reason, detail: d };
     const first = !rec.inactiveLogged.has(reason);
     if (log && (first || rec.inactiveLogs < MAX_INACTIVE_LOGS_PER_TAB)) {

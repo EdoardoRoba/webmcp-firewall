@@ -6,6 +6,7 @@ import {
   APPROVALS_CANCELLED_DETAIL,
   APPROVALS_CANCELLED_REASON,
   APPROVALS_CAPPED_REASON,
+  APPROVALS_RATE_REASON,
   Engine,
   LOG_BUDGET_PER_TAB,
   LOG_COMPACT_PER_TAB,
@@ -25,7 +26,7 @@ import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/l
 import { END_MARKER } from '../../src/engine/output-filter';
 import { memoryPinStore, type PinStore } from '../../src/engine/pins';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
-import { HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
@@ -1520,6 +1521,7 @@ describe('Engine: fix round 4 (approval caps, stale heal)', () => {
     }
     expect((await h.engine.status(7)).status).not.toBe('inactive');
     for (let i = 5; i < MAX_APPROVAL_WINDOWS_PER_TAB; i++) {
+      if (i % 10 === 0) await vi.advanceTimersByTimeAsync(APPROVAL_RATE_WINDOW_MS); // stay under the per-minute rate
       const v = await askOnce(h, `n${i}`);
       h.approvals.answer(v?.outcome === 'ask' ? v.approvalId : '', 'deny');
       await flush();
@@ -1553,5 +1555,103 @@ describe('Engine: fix round 4 (approval caps, stale heal)', () => {
     await b.h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, { ...TOP, documentId: 'doc-2' });
     await b.h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }), b.healed);
     expect((await b.h.engine.status(7)).status).toBe('inactive');
+  });
+});
+
+describe('Engine: fix round 5 (approval rate across navigations, stale heal keying)', () => {
+  const askFrom = async (h: Harness, callId: string, from: Sender): Promise<Verdict | undefined> => {
+    void h.send(call(callId, 'x', TRANSFER_ARGS, { name: 'transfer_funds' }), from);
+    await flush();
+    return h.verdicts(callId)[0];
+  };
+  const page = async (h: Harness, n: number): Promise<Sender> => {
+    const top: Sender = { ...TOP, documentId: `doc-nav-${n}` };
+    h.engine.onTopNavigation(7, top.documentId);
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }), top);
+    return top;
+  };
+
+  it('probe: 10 pending, reload, 10 pending, reload: the 21st ask within the minute blocks with no window; recovers after 60 s', async () => {
+    const h = harness();
+    for (let nav = 0; nav < 2; nav++) {
+      const top = await page(h, nav);
+      for (let i = 0; i < 10; i++) expect(await askFrom(h, `p${nav}-${i}`, top)).toMatchObject({ outcome: 'ask' });
+    }
+    const top = await page(h, 2);
+    expect(h.opened).toHaveLength(APPROVAL_WINDOWS_PER_TAB_PER_MINUTE);
+    const v = await askFrom(h, 'p21', top);
+    expect(v).toMatchObject({ outcome: 'block', reason: APPROVALS_RATE_REASON, decidedBy: 'preset' });
+    expect(h.opened).toHaveLength(APPROVAL_WINDOWS_PER_TAB_PER_MINUTE);
+    expect(await askFrom(h, 'p22', top)).toMatchObject({ outcome: 'block', reason: APPROVALS_RATE_REASON });
+    expect((await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === 'approvals-rate')).toHaveLength(1);
+    expect((await h.engine.status(7)).status).toBe('inactive');
+    expect((await h.events('verdict')).some((e) => e.type === 'verdict' && e.callId === 'p21' && e.outcome === 'block')).toBe(true);
+    await vi.advanceTimersByTimeAsync(APPROVAL_RATE_WINDOW_MS);
+    const later = await page(h, 3);
+    expect(await askFrom(h, 'p23', later)).toMatchObject({ outcome: 'ask' });
+  });
+
+  it('tab removal clears the rate counter', async () => {
+    const h = harness();
+    for (let nav = 0; nav < 2; nav++) {
+      const top = await page(h, nav);
+      for (let i = 0; i < 10; i++) await askFrom(h, `p${nav}-${i}`, top);
+    }
+    h.engine.onTabRemoved(7);
+    // Tab ids are not reused, so check the counter itself through a fresh engine-visible tab id.
+    expect((h.engine as unknown as { approvalTimes: Map<number, number[]> }).approvalTimes.has(7)).toBe(false);
+  });
+
+  it('a normal session (5 answered approvals over a minute) is unaffected', async () => {
+    const h = harness();
+    const top = await page(h, 0);
+    for (let i = 0; i < 5; i++) {
+      const v = await askFrom(h, `n${i}`, top);
+      expect(v).toMatchObject({ outcome: 'ask' });
+      h.approvals.answer(v?.outcome === 'ask' ? v.approvalId : '', 'allow-once');
+      await flush();
+      await vi.advanceTimersByTimeAsync(12_000);
+    }
+    expect(h.opened).toHaveLength(5);
+    expect((await h.engine.status(7)).status).not.toBe('inactive');
+  });
+
+  async function staleThenHeal() {
+    const h = harness();
+    const top: Sender = { ...TOP };
+    top.epoch = h.engine.onConnect(top, 'active');
+    const frame: Sender = { ...FRAME };
+    frame.epoch = h.engine.onConnect(frame, 'active');
+    const late: Sender = { ...FRAME, frameId: 9, documentId: 'doc-frame-9' };
+    late.epoch = h.engine.onConnect(late, 'active');
+    const top2: Sender = { ...TOP, documentId: 'doc-2' };
+    top2.epoch = h.engine.onConnect(top2, 'active');
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }), frame);
+    const healed: Sender = { ...FRAME };
+    healed.epoch = h.engine.onConnect(healed, 'active');
+    return { h, top2, healed, late };
+  }
+  const staleLogs = async (h: Harness) => (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === STALE_FRAME_DETAIL).length;
+
+  it('2: a hook report whose detail is "stale-frame" is not healable', async () => {
+    const { h, top2, healed } = await staleThenHeal();
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: STALE_FRAME_DETAIL }, top2);
+    await h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }), healed);
+    expect((await h.engine.status(7)).status).toBe('inactive');
+    const b = await staleThenHeal();
+    await b.h.send({ kind: 'inactive', reason: 'engine-error', detail: STALE_FRAME_DETAIL }, b.top2);
+    await b.h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }), b.healed);
+    expect((await b.h.engine.status(7)).status).toBe('inactive');
+  });
+
+  it('3: after a heal, a further stale frame greys and logs once again', async () => {
+    const { h, healed, late } = await staleThenHeal();
+    await h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }), healed);
+    expect((await h.engine.status(7)).status).toBe('active');
+    expect(await staleLogs(h)).toBe(1);
+    // Another port opened before the same reset sends only now: stale on the same tab record.
+    expect(await h.send(register(TOOLS.get_balance, { regId: 'q' }), late)).toBe(RECONNECT);
+    expect((await h.engine.status(7)).status).toBe('inactive');
+    expect(await staleLogs(h)).toBe(2);
   });
 });
