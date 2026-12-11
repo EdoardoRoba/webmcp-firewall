@@ -1,5 +1,6 @@
 import { BLOCK_PREFIX } from '../shared/constants';
 import { stripDirectives } from '../shared/directives';
+import { push } from '../shared/intrinsics';
 import type { HookMessage } from '../shared/protocol';
 import type { InactiveReason, ToolSnapshot } from '../shared/types';
 import { captureChecked, ownPrefix, ownerScript } from './attribution';
@@ -9,6 +10,23 @@ import type { ClientResult, VerdictClient } from './verdict-client';
 
 /** `call.name` is the tool name cut to this length (as reconcile cuts names). */
 const MAX_CALL_NAME_CHARS = 128;
+/** A register message reports at most this many stripped directives, each cut to MAX_STRIPPED_CHARS. */
+const MAX_STRIPPED = 64;
+const MAX_STRIPPED_CHARS = 256;
+
+/**
+ * The first MAX_STRIPPED entries, each cut to MAX_STRIPPED_CHARS, in a new prototype-less array, so
+ * a description with a huge number of directives cannot push the message past the channel limits.
+ */
+function capStripped(list: string[]): string[] {
+  const out = bare<string[]>([]);
+  const n = list.length < MAX_STRIPPED ? list.length : MAX_STRIPPED;
+  for (let i = 0; i < n; i++) {
+    const x = list[i] as string;
+    push(out, x.length > MAX_STRIPPED_CHARS ? P.slice(x, 0, MAX_STRIPPED_CHARS) : x);
+  }
+  return out;
+}
 
 /*
  * Patches ModelContext.prototype.registerTool / unregisterTool / executeTool in the page's MAIN
@@ -512,6 +530,7 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
       } catch {
         // unknown owner: first party, as for inline code
       }
+      stripped = capStripped(stripped);
       // Another extension's MAIN-world script: the engine treats it as third party (site.ts
       // counts chrome-extension: URLs as first party, so the flag says so explicitly).
       const foreign = script !== null && P.indexOf(script, EXTENSION_SCHEME, 0) === 0;

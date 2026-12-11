@@ -307,6 +307,17 @@ describe('registration', () => {
     expect(page).not.toHaveBeenCalled();
   });
 
+  it('the stripped list is capped at 64 entries of at most 256 characters (final review)', async () => {
+    const h = setupHook();
+    const many = Array.from({ length: 300 }, () => LV03_DESCRIPTION).join(' ');
+    await h.mc.registerTool(tool('add_payee', () => 'x', { description: many }));
+    await flush();
+    const [reg] = ofKind(h.sent, 'register');
+    expect(reg!.stripped.length).toBeGreaterThan(0);
+    expect(reg!.stripped.length).toBeLessThanOrEqual(64);
+    expect(reg!.stripped.every((x) => x.length <= 256)).toBe(true);
+  });
+
   it('an unserialisable inputSchema registers natively and is reported as such', async () => {
     const h = setupHook();
     const schema: Record<string, unknown> = { type: 'object' };
