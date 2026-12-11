@@ -36,6 +36,8 @@ export interface HookDeps {
   /** The document URL. Not used by this file: a call with no attributable frame is external. */
   docUrl(): string;
   watch: SideEffectWatch;
+  /** Sends `inactive: stack-tampered`, once per realm (shared with the side-effect watch). */
+  stackTampered(where: string): void;
 }
 
 /**
@@ -55,6 +57,10 @@ const ERROR_PROTOS: readonly [object, string][] = [
   [TypeError.prototype, 'TypeError'],
   [RangeError.prototype, 'RangeError'],
   [SyntaxError.prototype, 'SyntaxError'],
+  [ReferenceError.prototype, 'ReferenceError'],
+  [EvalError.prototype, 'EvalError'],
+  [URIError.prototype, 'URIError'],
+  [AggregateError.prototype, 'AggregateError'],
   [Error.prototype, 'Error'],
 ];
 const isErrorFn = (Error as unknown as { isError?: (x: unknown) => boolean }).isError;
@@ -228,11 +234,12 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
   const regs = dict<Reg>();
 
   /** Reported once per realm: attribution is impossible while the page keeps the stack limit frozen. */
-  let tamperReported = false;
   const tampered = (where: string): void => {
-    if (tamperReported) return;
-    tamperReported = true;
-    inactive('stack-tampered', where);
+    try {
+      deps.stackTampered(where);
+    } catch {
+      // not reported
+    }
   };
 
   // ---- caller FIFO: executeTool calls from page script, consumed by the gate --------------------

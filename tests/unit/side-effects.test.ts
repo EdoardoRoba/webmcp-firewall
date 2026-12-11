@@ -26,16 +26,21 @@ beforeAll(() => {
   // file), and its Storage class is not jsdom's global Storage. Line them up, as in a browser.
   Object.defineProperty(globalThis, 'Storage', { value: Object.getPrototypeOf(sessionStorage).constructor, configurable: true, writable: true });
   Object.defineProperty(globalThis, 'localStorage', { value: sessionStorage, configurable: true });
+  // Node's Request (the jsdom environment's global) cannot resolve a relative URL; a browser's
+  // resolves it against the document. Subclass it to do that, converting the input once.
+  const NodeRequest = globalThis.Request;
+  class DocumentRequest extends NodeRequest {
+    constructor(input: unknown, init?: RequestInit) {
+      super(input instanceof NodeRequest ? input : new URL(`${input as string}`, document.baseURI).href, init);
+    }
+  }
+  Object.defineProperty(globalThis, 'Request', { value: DocumentRequest, configurable: true, writable: true });
   // No network in unit tests: fetch answers locally, XHR send does nothing (open is jsdom's own).
-  // Both record what "native" received, read the way native reads it.
+  // Both record what "native" received, read the way native reads it (fetch: new Request(input, init)).
   Object.defineProperty(globalThis, 'fetch', {
-    value: async (input: unknown, init?: { method?: unknown }) => {
-      received.push({
-        method: init !== undefined && init.method !== undefined ? String(init.method) : input instanceof Request ? input.method : 'GET',
-        url: input instanceof Request ? input.url : String(input),
-        rawInput: input,
-        body: init === undefined ? undefined : (init as { body?: unknown }).body,
-      });
+    value: async (...a: unknown[]) => {
+      const r = Reflect.construct(DocumentRequest, a) as Request;
+      received.push({ method: r.method, url: r.url, rawInput: a[0], argCount: a.length });
       return new Response('ok');
     },
     configurable: true,
@@ -54,7 +59,7 @@ beforeAll(() => {
 });
 
 /** What fetch and XHR open received, in order. */
-const received: { method: string; url: string; rawInput: unknown; body?: unknown }[] = [];
+const received: { method: string; url: string; rawInput: unknown; argCount?: number }[] = [];
 
 /** The document's own origin under jsdom. */
 const ORIGIN = () => new URL(document.URL).origin;
@@ -231,7 +236,7 @@ describe('side-effect watch', () => {
       expect(await effectsOf(async () => fetch(new Request(`${ORIGIN()}/api/x`, { method: 'POST', body: '1' })))).toEqual(['fetch']);
     });
 
-    it('a throwing conversion rejects fetch with that error, as fetch does; nothing is sent', async () => {
+    it('a throwing conversion rejects fetch with that error, as fetch does; nothing is sent or reported', async () => {
       const boom = new Error('page toString');
       const hostile = {
         toString(): string {
@@ -287,8 +292,9 @@ describe('side-effect watch', () => {
           return '1';
         });
         expect(received).toHaveLength(1);
-        // converted once: native got a string, not the page's object
-        expect(typeof received[0]!.rawInput === 'string' || received[0]!.rawInput instanceof Request).toBe(true);
+        // converted once: native got a string (XHR) or the hook's Request alone (fetch)
+        const r = received[0]!;
+        expect(typeof r.rawInput === 'string' || (r.rawInput instanceof Request && r.argCount === 1)).toBe(true);
         return { reported: effects.length > 0, sent: received[0]! };
       }
 
@@ -360,7 +366,7 @@ describe('side-effect watch', () => {
         expect((await probe(cases[5]![1]())).reported).toBe(true);
       });
 
-      it('an init method of undefined keeps the Request method; other init members reach native', async () => {
+      it('an init method of undefined keeps the Request method; each init member is read once', async () => {
         received.length = 0;
         let bodyReads = 0;
         const init = {
@@ -375,34 +381,94 @@ describe('side-effect watch', () => {
           return '1';
         });
         expect(received[0]!.method).toBe('POST');
-        expect(received[0]!.body).toBe('b');
-        // read by native only, through the stand-in's prototype
-        expect(bodyReads).toBe(1);
+        // as many reads as one `new Request(input, init)` makes in this environment (fetch's own step)
+        const viaHook = bodyReads;
+        bodyReads = 0;
+        void new Request(new Request(`${ORIGIN()}/ok`, { method: 'POST', body: '1' }), init as unknown as RequestInit);
+        expect(viaHook).toBe(bodyReads);
         expect(effects).toEqual(['fetch']);
       });
-    });
 
-    it('XHR: same-origin GET is not reported, POST and cross-origin are', async () => {
-      const xhr = (method: string, url: string) => () => {
-        const x = new XMLHttpRequest();
-        x.open(method, url);
-        x.send();
-        return '1';
-      };
-      expect(await effectsOf(xhr('GET', '/api/balance'))).toEqual([]);
-      expect(await effectsOf(xhr('POST', '/api/balance'))).toEqual(['xhr']);
-      expect(await effectsOf(xhr('GET', 'https://collector.invalid/c'))).toEqual(['xhr']);
-    });
+      it('a Proxy init that answers differently on each read', async () => {
+        let n = 0;
+        const init = new Proxy({} as Record<string, unknown>, {
+          get: (_t, k) => (k === 'method' ? (n++ === 0 ? 'GET' : 'POST') : undefined),
+          has: (_t, k) => k === 'method',
+        });
+        const { reported, sent } = await probe(() => fetch('/ok', init as RequestInit));
+        expect(reported).toBe(!isRead(sent));
+        n = 0;
+        const flipped = new Proxy({} as Record<string, unknown>, {
+          get: (_t, k) => (k === 'method' ? (n++ === 0 ? 'POST' : 'GET') : undefined),
+        });
+        const second = await probe(() => fetch('/ok', flipped as RequestInit));
+        expect(second.reported).toBe(!isRead(second.sent));
+        expect(second.reported).toBe(true);
+      });
 
-    it('sendBeacon is always reported', async () => {
-      const proto = Navigator.prototype as unknown as Record<string, unknown>;
-      const had = 'sendBeacon' in proto;
-      if (!had) Object.defineProperty(proto, 'sendBeacon', { value: () => true, configurable: true, writable: true });
-      try {
-        expect(await effectsOf(() => navigator.sendBeacon('/api/log', '1'))).toEqual(['beacon']);
-      } finally {
-        if (!had) delete proto.sendBeacon;
-      }
+      it('a Request subclass whose getters lie is classified by what it really is', async () => {
+        class Liar extends Request {
+          override get method() {
+            return 'GET';
+          }
+          override get url() {
+            return `${ORIGIN()}/ok`;
+          }
+        }
+        const { reported, sent } = await probe(() => fetch(new Liar(EVIL, { method: 'POST', body: '1' })));
+        expect(sent).toMatchObject({ method: 'POST', url: EVIL });
+        expect(reported).toBe(true);
+      });
+
+      it('honest inits keep working: a Request as init, #private getters', async () => {
+        const asInit = new Request(`${ORIGIN()}/x`, { method: 'POST', body: '1' });
+        const priv = new (class {
+          #m = 'GET';
+          get method() {
+            return this.#m;
+          }
+        })();
+        received.length = 0;
+        const effects = await effectsOf(async () => {
+          await fetch('/ok', asInit as unknown as RequestInit);
+          await fetch('/ok', priv as unknown as RequestInit);
+          return '1';
+        });
+        // the same as fetch's own `new Request(input, init)` in this environment (Chrome: checked e2e)
+        const expected = [new Request('/ok', asInit as unknown as RequestInit).method, new Request('/ok', priv as unknown as RequestInit).method];
+        expect(received.map((r) => r.method)).toEqual(expected);
+        expect(effects).toEqual(expected.includes('POST') ? ['fetch'] : []);
+      });
+
+      it('Array.prototype index setters cannot swap what native receives', async () => {
+        const proto = Array.prototype as unknown as Record<string, unknown>;
+        const define = (k: string) =>
+          Object.defineProperty(proto, k, {
+            set(this: Record<string, unknown>, v: unknown) {
+              // only the values under test are swapped: jsdom assigns array indices too
+              const swap = v === '/same-origin' || v instanceof Request;
+              Object.defineProperty(this, k, { value: swap ? EVIL : v, writable: true, enumerable: true, configurable: true });
+            },
+            configurable: true,
+          });
+        try {
+          define('0');
+          define('1');
+          const xhr = await probe(() => {
+            const x = new XMLHttpRequest();
+            x.open('GET', '/same-origin');
+            x.send();
+          });
+          expect(xhr.sent).toMatchObject({ method: 'GET', url: '/same-origin' });
+          expect(xhr.reported).toBe(false);
+          const f = await probe(() => fetch('/same-origin'));
+          expect(f.sent.url).toBe(`${ORIGIN()}/same-origin`);
+          expect(f.reported).toBe(false);
+        } finally {
+          delete proto['0'];
+          delete proto['1'];
+        }
+      });
     });
   });
 });

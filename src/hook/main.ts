@@ -40,10 +40,22 @@ function start(): void {
   const doc = document;
   const docUrl = (): string => P.documentUrl(doc);
 
-  const watch = installSideEffectWatch(window, (callId, regId, effect, ambiguous) => {
-    send({ kind: 'side-effect', regId, callId, effect, ambiguous });
-  });
-  installRegistrationPatches(window, { client, send, ids, docUrl, watch });
+  // Once per realm, from whichever sees the frozen stack limit first (registration, executeTool
+  // or the side-effect watch).
+  let tamperReported = false;
+  const stackTampered = (where: string): void => {
+    if (tamperReported) return;
+    tamperReported = true;
+    send({ kind: 'inactive', reason: 'stack-tampered', detail: where });
+  };
+  const watch = installSideEffectWatch(
+    window,
+    (callId, regId, effect, ambiguous) => {
+      send({ kind: 'side-effect', regId, callId, effect, ambiguous });
+    },
+    stackTampered,
+  );
+  installRegistrationPatches(window, { client, send, ids, docUrl, watch, stackTampered });
 }
 
 try {

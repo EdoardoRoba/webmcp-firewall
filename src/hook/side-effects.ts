@@ -14,8 +14,10 @@ import { P, bare, dict, newPromise } from './pristine';
  *
  * Only the execute of a read-only call runs inside the frame named READ_ONLY_FRAME (./register),
  * so writes from a concurrent tool that makes no read-only claim are never pinned on a read-only one.
- * If the page froze Error.stackTraceLimit (no genuine stack), a write is reported against every
- * read-only call in flight, as ambiguous.
+ * If the page froze Error.stackTraceLimit (no genuine stack), `inactive: stack-tampered` is sent
+ * (once per realm) and a write is reported against every read-only call in flight: unambiguous
+ * when there is one (only a hostile page freezes the limit, and it owns all its tools), ambiguous
+ * when there are several.
  *
  * Best effort: a page can reach unwrapped copies of these APIs (e.g. from a frame realm whose own
  * hook watches its own calls), or replace the wrappers before calling.
@@ -24,12 +26,10 @@ import { P, bare, dict, newPromise } from './pristine';
  * value: a stateful toString or `method` getter cannot show the hook one request and native
  * another. XHR open: method and URL become strings (a throwing conversion throws the same error,
  * as native would); other arguments are passed as they are. fetch, while a read-only call is in
- * flight (otherwise untouched): an input that is neither a string nor a genuine Request becomes
- * its string; an init object is replaced by a stand-in whose own `method` is the value read once
- * (as a string) and whose prototype is the page's init, so native still reads every other member
- * from the page's init, once (its getters then see the stand-in as `this`). Copying every member
- * instead would need the full, growing RequestInit member list. A throwing conversion gives a
- * rejected promise, as fetch does.
+ * flight (otherwise untouched): the hook builds `new Request(input, init)` with the captured
+ * constructor, as fetch itself does first, classifies that Request through the captured getters
+ * and passes it alone to native fetch. If the constructor throws, fetch returns a promise
+ * rejected with that error, as fetch does.
  *
  * Wraps at injection with Proxy (name, length and native toString kept) and keeps each property's
  * attributes, so pages that wrap fetch themselves still can. Always calls through, with the original
@@ -97,6 +97,8 @@ function upperOf(c: string): string {
 export function installSideEffectWatch(
   win: Window & typeof globalThis,
   report: (callId: string, regId: string, effect: Effect, ambiguous: boolean) => void,
+  /** Sends `inactive: stack-tampered`, once per realm (shared with ./register). */
+  stackTampered: (where: string) => void,
 ): SideEffectWatch {
   /** callId → regId of read-only calls in flight. */
   const inFlight = dict<string>();
@@ -112,6 +114,7 @@ export function installSideEffectWatch(
   const windowOrigin = getterOf(win, 'origin') ?? getterOf(win.Window === undefined ? undefined : win.Window.prototype, 'origin');
   const requestMethod = getterOf(win.Request === undefined ? undefined : win.Request.prototype, 'method');
   const requestUrl = getterOf(win.Request === undefined ? undefined : win.Request.prototype, 'url');
+  const RequestCtor = win.Request;
   const WeakMapCtor = win.WeakMap;
   const weakGet = WeakMapCtor.prototype.get;
   const weakSet = WeakMapCtor.prototype.set;
@@ -130,48 +133,6 @@ export function installSideEffectWatch(
     if (urlOrigin === null || baseUri === null) return false;
     const target = urlOrigin(new URLCtor(url, baseUri(doc) as string));
     return target === documentOrigin();
-  };
-
-  /**
-   * fetch's arguments with each value the check reads converted once, and that request's method
-   * and URL; throws what the conversion threw.
-   */
-  const normalizeFetch = (args: unknown[]): { args: unknown[]; method: string; url: string } => {
-    const n = args.length;
-    const input = n > 0 ? args[0] : undefined;
-    const init = n > 1 ? args[1] : undefined;
-    let method = 'GET';
-    let url: string | null = null;
-    let passInput: unknown = input;
-    if (typeof input === 'string') url = input;
-    else if (requestMethod !== null && requestUrl !== null && typeof input === 'object' && input !== null) {
-      try {
-        method = requestMethod(input) as string;
-        url = requestUrl(input) as string;
-      } catch {
-        // not a Request: converted to a string below, as fetch does
-        method = 'GET';
-        url = null;
-      }
-    }
-    if (url === null) {
-      url = P.toStringValue(input);
-      passInput = url;
-    }
-    let passInit: unknown = init;
-    if ((typeof init === 'object' || typeof init === 'function') && init !== null) {
-      const m = (init as { method?: unknown }).method;
-      const stand = P.create(init as object) as Record<string, unknown>;
-      if (m !== undefined) method = P.toStringValue(m);
-      // undefined stays undefined (the Request's method), still as an own value: read once
-      P.defineProperty(stand, 'method', { value: m === undefined ? undefined : method, writable: true, enumerable: true, configurable: true });
-      passInit = stand;
-    }
-    const out: unknown[] = [];
-    out[0] = passInput;
-    if (n > 1) out[1] = passInit;
-    for (let i = 2; i < n; i++) out[i] = args[i];
-    return { args: out, method, url };
   };
 
   const xhrIsRead = (xhr: unknown): boolean => {
@@ -198,7 +159,10 @@ export function installSideEffectWatch(
       }
       const ids = P.keys(inFlight);
       const n = ids.length;
-      const ambiguous = tampered || n > 1;
+      // A frozen limit is the page's doing: it owns every tool on the page, so with one read-only
+      // call in flight the write is that call's. With several, it cannot be pinned on one.
+      if (tampered) stackTampered('side-effect');
+      const ambiguous = n > 1;
       for (let i = 0; i < n; i++) {
         const callId = ids[i] as string;
         const regId = inFlight[callId];
@@ -233,18 +197,25 @@ export function installSideEffectWatch(
   wrap(storage, 'clear', always('storage'));
   wrap(win.Navigator === undefined ? undefined : win.Navigator.prototype, 'sendBeacon', always('beacon'));
   wrap(win, 'fetch', (target, thisArg, args) => {
-    if (count === 0) return P.apply(target, thisArg, args);
-    let req: { args: unknown[]; method: string; url: string };
+    // No read-only call in flight, or no input (native rejects it): the page's arguments as they are.
+    if (count === 0 || args.length === 0) return P.apply(target, thisArg, args);
+    if (RequestCtor === undefined || requestMethod === null || requestUrl === null) {
+      check('fetch', null);
+      return P.apply(target, thisArg, args);
+    }
+    // What fetch itself does first: one Request from the page's input and init. The platform
+    // converts every value once; that Request is classified and is what native fetch sends.
+    let req: Request;
     try {
-      req = normalizeFetch(args);
+      req = args.length > 1 ? new RequestCtor(args[0] as RequestInfo, args[1] as RequestInit) : new RequestCtor(args[0] as RequestInfo);
     } catch (err) {
-      // as fetch: the conversion error rejects the returned promise
+      // as fetch: the error rejects the returned promise, and nothing is sent
       const d = newPromise<unknown>();
       d.reject(err);
       return d.promise;
     }
-    check('fetch', () => isSameOriginRead(req.method, req.url));
-    return P.apply(target, thisArg, req.args);
+    check('fetch', () => isSameOriginRead(requestMethod(req) as string, requestUrl(req) as string));
+    return P.apply(target, thisArg, [req]);
   });
   const xhr = win.XMLHttpRequest === undefined ? undefined : win.XMLHttpRequest.prototype;
   wrap(xhr, 'open', (target, thisArg, args) => {
@@ -254,7 +225,8 @@ export function installSideEffectWatch(
     // Converted once, in argument order as native does; a throw reaches the page unchanged.
     const method = P.toStringValue(args[0]);
     const url = P.toStringValue(args[1]);
-    const pass: unknown[] = [];
+    // Prototype-less: an index setter on Array.prototype must not see or replace these values.
+    const pass = bare([] as unknown[]);
     pass[0] = method;
     pass[1] = url;
     for (let i = 2; i < n; i++) pass[i] = args[i];

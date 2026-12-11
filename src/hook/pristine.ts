@@ -147,8 +147,6 @@ export const P = bare({
   },
   defineProperty: (o: object, key: string, desc: PropertyDescriptor): boolean => defineProperty(o, key, bare(desc)),
   deleteProperty: (o: object, key: string): boolean => deleteProperty(o, key),
-  /** Object.create with that prototype. */
-  create: (proto: object | null): object => objectCreate(proto) as object,
   keys: (o: object): string[] => objectKeys(o),
   isArray: (x: unknown): boolean => isArray(x),
   getPrototypeOf: (o: object): object | null => getPrototypeOf(o),

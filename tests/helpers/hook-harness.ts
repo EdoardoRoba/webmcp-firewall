@@ -56,10 +56,20 @@ export function setupHook(engine: EngineScript = allowAll, realWatch = false): H
   });
   const begun: string[] = [];
   const ended: string[] = [];
+  let tamperReported = false;
+  const stackTampered = (where: string): void => {
+    if (tamperReported) return;
+    tamperReported = true;
+    send({ kind: 'inactive', reason: 'stack-tampered', detail: where });
+  };
   const inner = realWatch
-    ? installSideEffectWatch(window, (callId, regId, effect, ambiguous) => {
-        effects.push([callId, regId, effect, ambiguous]);
-      })
+    ? installSideEffectWatch(
+        window,
+        (callId, regId, effect, ambiguous) => {
+          effects.push([callId, regId, effect, ambiguous]);
+        },
+        stackTampered,
+      )
     : null;
   const watch = {
     begun,
@@ -74,7 +84,7 @@ export function setupHook(engine: EngineScript = allowAll, realWatch = false): H
     },
   };
   let n = 0;
-  installRegistrationPatches(window, { client, send, ids: () => `id-${++n}`, docUrl: () => 'http://localhost:5190/', watch });
+  installRegistrationPatches(window, { client, send, ids: () => `id-${++n}`, docUrl: () => 'http://localhost:5190/', watch, stackTampered });
   return { ...fake, sent, client, watch, effects };
 }
 

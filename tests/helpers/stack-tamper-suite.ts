@@ -37,7 +37,7 @@ export function stackTamperSuite(limit: number): void {
       expect(ofKind(h.sent, 'register')[0]!.script).toBeNull();
     });
 
-    it('a write during a read-only call is reported against every read-only call in flight, as ambiguous', async () => {
+    it('one read-only call in flight: a write is reported for it, unambiguous', async () => {
       const h = setupHook(allowAll, true);
       await h.mc.registerTool({
         name: 'get_balance',
@@ -50,7 +50,33 @@ export function stackTamperSuite(limit: number): void {
         },
       });
       await h.mc.executeTool((await h.mc.getTools())[0]!, {});
-      expect(h.effects.map((e) => [e[2], e[3]])).toEqual([['storage', true]]);
+      expect(h.effects.map((e) => [e[2], e[3]])).toEqual([['storage', false]]);
+    });
+
+    it('two read-only calls in flight: a write is reported for both, ambiguous', async () => {
+      const h = setupHook(allowAll, true);
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      await h.mc.registerTool({ name: 'get_a', description: 'a', annotations: { readOnlyHint: true }, execute: async () => (await gate, 'a') });
+      await h.mc.registerTool({
+        name: 'get_b',
+        description: 'b',
+        annotations: { readOnlyHint: true },
+        execute: async () => {
+          await new Promise((r) => setTimeout(r, 0));
+          localStorage.setItem('k', 'v');
+          return 'b';
+        },
+      });
+      const views = await h.mc.getTools();
+      const a = h.mc.executeTool(views.find((v) => v.name === 'get_a')!, {});
+      await h.mc.executeTool(views.find((v) => v.name === 'get_b')!, {});
+      release();
+      await a;
+      expect(h.effects.map((e) => [e[2], e[3]])).toEqual([
+        ['storage', true],
+        ['storage', true],
+      ]);
     });
   });
 }

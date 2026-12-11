@@ -218,6 +218,17 @@ describe('registration', () => {
     expect(ofKind(h.sent, 'register')[0]).toMatchObject({ ok: false, error: 'Error' });
   });
 
+  it('native error types are logged by their intrinsic name', async () => {
+    const h = setupHook();
+    const reasons = [new TypeError('t'), new RangeError('r'), new SyntaxError('s'), new ReferenceError('f'), new EvalError('e'), new URIError('u'), new AggregateError([], 'a'), new Error('x')];
+    for (const reason of reasons) {
+      h.control.rejectNextRegister = reason;
+      await h.mc.registerTool(tool(`t_${reason.name}`, () => 'x')).catch(() => undefined);
+    }
+    await flush();
+    expect(ofKind(h.sent, 'register').map((m) => m.error)).toEqual(['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError', 'Error']);
+  });
+
   it('abort signal reports unregister', async () => {
     const h = setupHook();
     const ac = new AbortController();
