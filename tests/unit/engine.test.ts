@@ -1969,3 +1969,25 @@ describe('Engine: final review 4 (kill switch on a sandboxed top document)', () 
     expect(await h.engine.status(7)).toMatchObject({ killSwitch: true });
   });
 });
+
+describe('Engine: final review R1 (a grant never answers unreadable arguments)', () => {
+  const nest = (n: number): unknown => {
+    let v: unknown = 'leaf';
+    for (let i = 0; i < n; i++) v = { pad: v };
+    return v;
+  };
+
+  it('grant + tainted call + 300-level pad asks (not allow); grant + normal call still allows', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.list_transactions, { regId: 'list' }));
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'pay' }));
+    await h.deps.grants.add('localhost:5180|transfer_funds');
+    await h.send(call('c0', 'pay', { ...TRANSFER_ARGS, payeeId: 'p-alice' }));
+    expect(h.verdicts('c0')).toEqual([{ outcome: 'allow', decidedBy: 'session-grant' }]);
+    await h.send(call('c1', 'list', { limit: 5 }));
+    await h.send({ kind: 'result', callId: 'c1', output: LV01_MEMO, threw: false });
+    void h.send(call('c2', 'pay', { ...TRANSFER_ARGS, pad: nest(300) }));
+    await flush();
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+  });
+});

@@ -121,3 +121,20 @@ test('a third-party script calling a consequential tool with 1,000- to 3,000-dee
   expect(verdicts.length).toBeGreaterThanOrEqual(3);
   expect(verdicts.every((v) => v.type === 'verdict' && v.outcome !== 'allow')).toBe(true);
 });
+
+test('after "Allow this tool on this site", a call padded past 256 levels still opens an approval window', async ({ context, approvals }) => {
+  const page = await context.newPage();
+  await page.goto(fixtureUrl('deep-call.html'));
+  await page.evaluate(() => (window as unknown as { fixture: { registered: Promise<unknown> } }).fixture.registered);
+  const deepCall = (d: number) => page.evaluate((n) => (window as unknown as { deepCall: (d: number) => Promise<unknown> }).deepCall(n), d);
+  const first = deepCall(1);
+  await approvals.answer(await approvals.next(), 'allow-site');
+  expect(String(await first)).toBe('transferred:5');
+  // The grant answers a readable call with no window.
+  expect(String(await deepCall(2))).toBe('transferred:5');
+  const padded = deepCall(300);
+  const asked = await approvals.next();
+  await approvals.answer(asked, 'deny');
+  expect(String(await padded)).toContain('Blocked by WebMCP Firewall');
+  expect(await page.evaluate(() => (window as unknown as { fixture: { ran: string[] } }).fixture.ran)).toEqual(['transfer_test', 'transfer_test']);
+});

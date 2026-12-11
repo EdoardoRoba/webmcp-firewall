@@ -1,7 +1,8 @@
 /**
  * The layered decision (spec §6): first-party page callers are only logged, then managed rules,
  * user rules and the preset, highest first; a session grant turns an `ask` into `allow` but never
- * lifts a block. Pure, and total: a failing rule layer is skipped; only a failure of the whole
+ * lifts a block. A call with unreadable arguments (`incomplete-input`) from any other caller is
+ * never allowed by a rule or a grant: it asks (a block still blocks). Pure, and total: a failing rule layer is skipped; only a failure of the whole
  * decision gives an `allow` decided by `fail-open`, which the engine reports as `firewall_inactive`.
  */
 import type { CallerKind, DecidedBy, Finding, FindingKind, Outcome } from '../shared/types';
@@ -57,6 +58,8 @@ const UNRATED: Record<UnratedKind, Outcome> = {
   'incomplete-input': 'ask',
 };
 
+const UNREAD_REASON = 'the arguments could not be read, so an allow rule does not apply';
+
 const isUnrated = (kind: FindingKind): kind is UnratedKind => Object.hasOwn(UNRATED, kind);
 
 const RANK: Record<Outcome, number> = { allow: 0, ask: 1, block: 2 };
@@ -106,6 +109,14 @@ function decideUnsafe(i: DecisionInput): Decision {
   if (managed !== null) result = { outcome: managed.action, decidedBy: 'managed-rule', reason: managed.note ?? 'rule', findings };
   else if (user !== null) result = { outcome: user.action, decidedBy: 'user-rule', reason: user.note ?? 'rule', findings };
   else result = { ...presetLayer(i), decidedBy: 'preset', findings };
+  // Final review R1: arguments that could not be read were not checked (a padded call skips every
+  // argument condition and check). Neither an allow rule nor a session grant answers for them: the
+  // person is asked. A block still blocks.
+  const unread = findings.some((f) => f.kind === 'incomplete-input');
+  if (unread) {
+    if (result.outcome === 'allow') return { ...result, outcome: 'ask', reason: `${UNREAD_REASON} (${result.reason})` };
+    return result;
+  }
   if (result.outcome === 'ask' && i.grants.has(`${i.site}|${tool}`)) return { ...result, outcome: 'allow', decidedBy: 'session-grant' };
   return result;
 }

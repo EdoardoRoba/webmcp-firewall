@@ -181,6 +181,33 @@ describe('decide: callers, rules and grants', () => {
   });
 });
 
+describe('decide: unreadable arguments (milestone 1 final review, R1)', () => {
+  const UNREAD: Finding = { kind: 'incomplete-input', reason: 'the arguments could not be read, so they were not checked' };
+  const GRANT = new Set([`${SITE}|transfer_funds`]);
+
+  it('a session grant does not answer an incomplete-input call: the person is asked', () => {
+    expect(decide(input({ findings: [UNREAD, CONSEQ], args: null, grants: GRANT }))).toMatchObject({ outcome: 'ask', decidedBy: 'preset' });
+  });
+
+  it('a session grant still answers a readable call', () => {
+    expect(decide(input({ findings: [CONSEQ], grants: GRANT })).outcome).toBe('allow');
+  });
+
+  it('an allow rule (user or managed) asks instead for an incomplete-input call; a block rule still blocks', () => {
+    const blockBig = rule({ action: 'block', when: { amount: { gt: 500 } } });
+    const allowAll = rule({ action: 'allow' });
+    // Padded arguments skip the conditional block rule; the unconditional allow must not take over.
+    expect(decide(input({ findings: [UNREAD], args: null, userRules: [blockBig, allowAll] }))).toMatchObject({ outcome: 'ask', decidedBy: 'user-rule' });
+    expect(decide(input({ findings: [UNREAD], args: null, managedRules: [allowAll] }))).toMatchObject({ outcome: 'ask', decidedBy: 'managed-rule' });
+    expect(decide(input({ findings: [UNREAD], args: null, userRules: [rule({ action: 'block' })] }))).toMatchObject({ outcome: 'block', decidedBy: 'user-rule' });
+    expect(decide(input({ findings: [], userRules: [allowAll] })).outcome).toBe('allow');
+  });
+
+  it('a first-party page call with unreadable arguments is still only logged', () => {
+    expect(decide(input({ findings: [UNREAD], args: null, caller: 'page-first-party' })).outcome).toBe('allow');
+  });
+});
+
 describe('decide: hostile input', () => {
   function nested(levels: number, leaf: unknown): unknown {
     let v = leaf;
