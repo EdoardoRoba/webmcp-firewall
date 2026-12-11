@@ -61,6 +61,7 @@ import { siteKey, type Rule } from './rules';
 import type { KeySet, LoadedSettings, PolicySource } from './settings';
 import { isReadOnlyClaim, UNKNOWN_SCHEMA } from './shapes';
 import { isThirdParty } from './site';
+import { memoryTabMemory, type TabMemory } from './tab-memory';
 import { TabState, type Registration } from './tab-state';
 
 export interface EngineDeps {
@@ -78,6 +79,11 @@ export interface EngineDeps {
    */
   liars: KeySet;
   killSwitch: KillSwitch;
+  /**
+   * What must survive a worker restart per tab (registrations and first inactive reasons already
+   * logged, approval-window times): chrome.storage.session in sw.ts; in memory when not given.
+   */
+  tabMemory?: TabMemory;
   setBadge(tabId: number | null, b: ReturnType<typeof badgeFor>): void;
   now(): number;
   ids(): string;
@@ -417,8 +423,22 @@ export class Engine {
   /** Trust-on-first-use pin writes, one at a time, so the first registration wins. */
   private pinQueue: Promise<unknown> = Promise.resolve();
 
+  private readonly memory: TabMemory;
+  /** The approval-window times of an earlier worker, merged in before any call is decided. */
+  private readonly restored: Promise<void>;
+
   constructor(deps: EngineDeps) {
     this.deps = deps;
+    this.memory = deps.tabMemory ?? memoryTabMemory();
+    this.restored = this.memory
+      .allTimes()
+      .then((all) => {
+        for (const [tabId, times] of all) {
+          if (this.removedTabs.has(tabId)) continue;
+          this.approvalTimes.set(tabId, [...times, ...(this.approvalTimes.get(tabId) ?? [])]);
+        }
+      })
+      .catch(() => undefined);
   }
 
   // ---- entry points -------------------------------------------------------------------------
@@ -588,6 +608,7 @@ export class Engine {
     }
     this.tabs.delete(tabId);
     this.approvalTimes.delete(tabId);
+    void this.memory.dropTab(tabId);
     this.approvalRateLogged.delete(tabId);
     this.stashed.delete(tabId);
     this.forgetCalls(tabId);
@@ -728,7 +749,16 @@ export class Engine {
     if (reason === 'stack-tampered' && rec.tamperedDocs.size < MAX_DOCS_PER_TAB) rec.tamperedDocs.add(from.documentId);
     if (detail === REPLAY_TRUNCATED_DETAIL) rec.registrationsIncomplete = true;
     rec.otherInactive = true; // a hook report is never the healable stale-frame grey, whatever its detail
-    this.markInactive(from.tabId, rec, from.origin, reason, detail, !(replayed && rec.inactiveLogged.has(reason)), true);
+    if (!replayed) return this.markInactive(from.tabId, rec, from.origin, reason, detail, true, true);
+    // A replayed report greys at once; it is logged only if no worker logged this reason yet.
+    this.markInactive(from.tabId, rec, from.origin, reason, detail, false, true);
+    if (rec.inactiveLogged.has(reason)) return;
+    rec.inactiveLogged.add(reason);
+    void this.memory.claim(from.tabId, rec.topDocumentId, `inactive|${reason}`).then((c) => {
+      if (c !== 'new' || this.tabs.get(from.tabId) !== rec) return;
+      const d = detail === undefined ? undefined : cleanText(detail);
+      this.log(from.tabId, rec, from.origin, d === undefined ? { type: 'firewall_inactive', reason } : { type: 'firewall_inactive', reason, detail: d }, 'always');
+    });
   }
 
   private async refreshKillSwitch(tabId: number, rec: TabRecord): Promise<void> {
@@ -796,7 +826,14 @@ export class Engine {
     }
     this.evaluateUnwrapped(from.tabId, rec);
     this.badge(from.tabId);
-    // M2: a replayed registration this worker did not hold is new to it: logged once, pinned if absent.
+    // One log row and one pin attempt per (document, regId) across worker restarts. A replay is
+    // logged only if no earlier worker logged it (M2: its live delivery was lost); when the store
+    // cannot tell, it is not logged again (the registration above is in place and checked anyway).
+    const key = `reg|${from.documentId}|${m.regId}`;
+    if (m.replayed === true) {
+      if ((await this.memory.claim(from.tabId, rec.topDocumentId, key)) !== 'new') return;
+      if (this.tabs.get(from.tabId) !== rec) return;
+    } else void this.memory.claim(from.tabId, rec.topDocumentId, key);
     if (!m.ok) {
       this.log(from.tabId, rec, from.origin, {
         type: 'registration-error',
@@ -912,6 +949,7 @@ export class Engine {
     );
     if (standIn) this.markInactive(from.tabId, rec, from.origin, 'engine-error', 'unknown-registration');
 
+    await this.restored;
     const settings = await this.loadSettings();
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller);
     const preset = PRESETS[settings.settings.preset];
@@ -946,6 +984,7 @@ export class Engine {
     const noGrant = isOpaque(from.origin);
     this.log(from.tabId, rec, from.origin, { type: 'form-submit', toolName: cleanText(m.toolName, NAME_CHARS), agentInvoked: m.agentInvoked }, budgetOf(caller));
 
+    await this.restored;
     const settings = await this.loadSettings();
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller);
     const preset = PRESETS[settings.settings.preset];
@@ -1084,6 +1123,7 @@ export class Engine {
     const times = this.recentApprovals(p.tabId);
     times.push(this.deps.now());
     this.approvalTimes.set(p.tabId, times);
+    void this.memory.setTimes(p.tabId, [...times]);
     this.log(p.tabId, rec, p.origin, { type: 'approval-requested', approvalId, callId: p.callId, tool: cleanText(p.reg.tool.name, NAME_CHARS) }, 'always');
     this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason }, p.reg.tool.name, p.caller);
     const w: Waiting = { approvalId, final: Promise.resolve(null as unknown as FinalVerdict), cancelled: false };
@@ -1386,7 +1426,8 @@ export class Engine {
     const first = !rec.inactiveLogged.has(reason);
     if (log && (first || rec.inactiveLogs < MAX_INACTIVE_LOGS_PER_TAB)) {
       rec.inactiveLogged.add(reason);
-      if (!first) rec.inactiveLogs++;
+      if (first) void this.memory.claim(tabId, rec.topDocumentId, `inactive|${reason}`);
+      else rec.inactiveLogs++;
       this.log(tabId, rec, origin, d === undefined ? { type: 'firewall_inactive', reason } : { type: 'firewall_inactive', reason, detail: d }, first ? 'always' : 'page');
     }
     if (this.tabs.get(tabId) === rec) this.badge(tabId);

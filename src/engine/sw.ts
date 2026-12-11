@@ -18,6 +18,7 @@ import { dnrKillSwitch } from './killswitch';
 import { idbLogStore, type LogEvent } from './log';
 import { storagePinStore } from './pins';
 import { loadSettings, noManagedPolicy, storedKeySet, type LoadedSettings } from './settings';
+import { storedTabMemory } from './tab-memory';
 
 const ignore = (): void => undefined;
 
@@ -117,6 +118,7 @@ const engine = new Engine({
   approvals,
   grants: storedKeySet(chrome.storage.session, STORAGE_KEYS.grants),
   liars: storedKeySet(chrome.storage.session, STORAGE_KEYS.lying),
+  tabMemory: storedTabMemory(chrome.storage.session),
   killSwitch: dnrKillSwitch(chrome.declarativeNetRequest, chrome.storage.local),
   setBadge,
   now: () => Date.now(),

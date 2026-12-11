@@ -83,10 +83,10 @@ test('worker restart keeps protection: a third-party look-alike stays blocked an
   expect(second.startsWith(BLOCK_PREFIX)).toBe(true);
   expect(second).toContain('look-alike');
   expect(await page.evaluate(() => (window as unknown as { squatRan: number[] }).squatRan)).toEqual([]);
-  // Built (engine.ts, M2): a replayed registration the new worker does not hold is logged as new,
-  // so each worker instance logs it once: one entry per instance, never two from one.
+  // One registration row per (document, regId) across worker restarts: the replay to the new
+  // worker is not logged again (engine.ts onRegister, tab-memory.ts).
   const squatRegs = await registrationsOf(engine, 'transferFunds');
-  expect(squatRegs).toHaveLength(2);
+  expect(squatRegs).toHaveLength(1);
   expect(new Set(squatRegs.map((e) => (e.type === 'registration' ? e.regId : ''))).size).toBe(1);
 
   // The grey tab's relay replayed its inactive report to the new worker.

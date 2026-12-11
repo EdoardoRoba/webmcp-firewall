@@ -21,6 +21,8 @@ export const STORAGE_KEYS = {
   lying: 'lying.v1',
   /** chrome.storage.session */
   grants: 'grants.v1',
+  /** chrome.storage.session, one entry per tab (`${tabMemory}:${tabId}`): see engine/tab-memory.ts */
+  tabMemory: 'tabmem.v1',
 } as const;
 /** `inactive.detail` the relay sends when its replay lost registrations past its caps. */
 export const REPLAY_TRUNCATED_DETAIL = 'replay-truncated';

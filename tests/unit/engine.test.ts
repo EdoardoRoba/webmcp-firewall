@@ -25,6 +25,7 @@ import { dnrKillSwitch } from '../../src/engine/killswitch';
 import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
 import { END_MARKER } from '../../src/engine/output-filter';
 import { memoryPinStore, type PinStore } from '../../src/engine/pins';
+import { storedTabMemory } from '../../src/engine/tab-memory';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
 import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
@@ -1686,5 +1687,107 @@ describe('Engine: fix round 5 (approval rate across navigations, stale heal keyi
     expect(await h.send(register(TOOLS.get_balance, { regId: 'q' }), late)).toBe(RECONNECT);
     expect((await h.engine.status(7)).status).toBe('inactive');
     expect(await staleLogs(h)).toBe(2);
+  });
+});
+
+describe('Engine: a registration is logged once across worker restarts (after Task 15)', () => {
+  /** Two worker instances over the same session storage, log and pins. */
+  function workers() {
+    const session = fakeStorageArea();
+    const shared = { tabMemory: storedTabMemory(session.area), log: memoryLogStore(), pins: memoryPinStore() };
+    return { session, first: harness(shared), restart: () => harness(shared) };
+  }
+  const rows = async (h: Harness, regId: string) => (await h.events('registration')).filter((e) => e.type === 'registration' && e.regId === regId);
+
+  it('a replay of an already-logged registration adds no row; it is usable and its pin is compared', async () => {
+    const w = workers();
+    await w.first.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await flush();
+    const h = w.restart();
+    await h.send(register({ ...TOOLS.get_balance, description: 'Reads the balance. Changed.' }, { regId: 'r', replayed: true }));
+    expect(await rows(h, 'r')).toHaveLength(1);
+    void h.send(call('c1', 'r', {}, { name: 'get_balance' }));
+    await flush();
+    const v = (await h.events('verdict')).at(-1);
+    expect(v?.type === 'verdict' && v.findings.map((f) => f.kind)).toContain('pin-changed-first-party');
+    expect(h.verdicts('c1')[0]?.outcome).not.toBe('allow');
+    await h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }));
+    expect(await rows(h, 'r')).toHaveLength(1);
+  });
+
+  it('a replayed registration no worker logged is logged once, then never again', async () => {
+    const w = workers();
+    const h = w.restart();
+    await h.send(register(TOOLS.get_balance, { regId: 'lost', replayed: true }));
+    expect(await rows(h, 'lost')).toHaveLength(1);
+    const h2 = w.restart();
+    await h2.send(register(TOOLS.get_balance, { regId: 'lost', replayed: true }));
+    expect(await rows(h2, 'lost')).toHaveLength(1);
+  });
+
+  it('a replay spends no page log budget when nothing is logged', async () => {
+    const w = workers();
+    for (let i = 0; i < 10; i++) await w.first.send(register({ ...TOOLS.get_balance, name: `t${i}` }, { regId: `r${i}` }));
+    await flush();
+    for (let k = 0; k < 3; k++) {
+      const h = w.restart();
+      for (let i = 0; i < 10; i++) await h.send(register({ ...TOOLS.get_balance, name: `t${i}` }, { regId: `r${i}`, replayed: true }));
+      expect((h.engine as unknown as { tabs: Map<number, { logBudget: { page: number } }> }).tabs.get(7)?.logBudget.page).toBe(0);
+    }
+    expect(await w.first.events('registration')).toHaveLength(10);
+  });
+
+  it('an unreadable store: no duplicate, no throw, the registration is still checked', async () => {
+    const w = workers();
+    await w.first.send(register(TOOLS.transfer_funds, { regId: 'bank' }));
+    await flush();
+    w.session.failWith = new Error('quota');
+    const h = w.restart();
+    await h.send(register(TOOLS.transfer_funds, { regId: 'bank', replayed: true }));
+    await h.send(register(TOOLS.transfer_funds, { regId: 'squat', script: PARTNER_SCRIPT, replayed: true }));
+    expect(await h.events('registration')).toHaveLength(1);
+    await h.send(call('c1', 'squat', TRANSFER_ARGS, { name: 'transfer_funds' }));
+    expect(h.verdicts('c1')[0]).toMatchObject({ outcome: 'block' });
+  });
+
+  it('a replayed inactive report is logged once across restarts; the approval rate survives a restart', async () => {
+    const w = workers();
+    await w.first.send({ kind: 'inactive', reason: 'stack-tampered' });
+    await flush();
+    const h = w.restart();
+    await h.send({ kind: 'inactive', reason: 'stack-tampered', replayed: true });
+    await flush();
+    expect(await h.events('firewall_inactive')).toHaveLength(1);
+    expect((await h.engine.status(7)).status).toBe('inactive');
+
+    const r = workers();
+    await r.first.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }));
+    for (let i = 0; i < APPROVAL_WINDOWS_PER_TAB_PER_MINUTE; i++) {
+      void r.first.send(call(`a${i}`, 'x', TRANSFER_ARGS, { name: 'transfer_funds' }));
+      await flush();
+      r.first.approvals.answer(`a-${i + 1}`, 'deny');
+      await flush();
+    }
+    const h2 = r.restart();
+    await h2.send(register(TOOLS.lv02_transfer_funds, { regId: 'x', replayed: true }));
+    void h2.send(call('late', 'x', TRANSFER_ARGS, { name: 'transfer_funds' }));
+    await flush();
+    expect(h2.verdicts('late')[0]).toMatchObject({ outcome: 'block', reason: APPROVALS_RATE_REASON });
+  });
+
+  it('bounds: a full store answers unknown; another top document clears the keys; tab removal drops the entry', async () => {
+    const session = fakeStorageArea();
+    const mem = storedTabMemory(session.area, 2);
+    expect(await mem.claim(7, 'doc-a', 'k1')).toBe('new');
+    expect(await mem.claim(7, 'doc-a', 'k1')).toBe('seen');
+    expect(await mem.claim(7, null, 'k2')).toBe('new');
+    expect(await mem.claim(7, 'doc-a', 'k3')).toBe('unknown');
+    expect(await mem.claim(7, 'doc-b', 'k1')).toBe('new');
+    await mem.setTimes(7, Array.from({ length: 100 }, (_, i) => i));
+    expect((await mem.allTimes()).get(7)).toHaveLength(64);
+    await mem.dropTab(7);
+    expect(session.data.size).toBe(0);
+    session.failWith = new Error('gone');
+    expect(await mem.claim(7, 'doc-a', 'k1')).toBe('unknown');
   });
 });
