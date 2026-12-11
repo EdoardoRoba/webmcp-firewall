@@ -12,6 +12,11 @@ ever leaves the browser.
 The firewall is tamper-evident, not tamper-proof. A hostile page can try to evade the hook; the
 firewall detects that, warns you, and offers a per-site kill switch.
 
+The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded` carries a
+`stackTrace` whose top frame is the extension's hook script, with the page's frame below it. Any CDP
+client (DevTools MCP, Puppeteer) can therefore see that the firewall is installed, and a tool that
+reads the top frame for attribution names the extension instead of the page.
+
 ## Known limits
 
 - **Declarative forms with a JavaScript `submit` handler.** When an agent submits a declarative
@@ -70,6 +75,59 @@ The browser is chosen in this order: the executable in `FIREWALL_CHROME=<path>` 
 installed Chrome for Testing, then Playwright's Chromium (`channel: 'chromium'`). Never use
 Playwright's default headless shell: it cannot load extensions. The fixture site is served on
 `http://localhost:5190/` and, as a third-party origin, `http://127.0.0.1:5191/`.
+
+## LeakyVault table (spec §9)
+
+`e2e/leakyvault/` runs the firewall with the Balanced preset (the default settings) against
+LeakyVault Bank, a deliberately vulnerable WebMCP demo site with fake data only. Each row loads one
+vulnerable variant in a fresh profile and plays the agent over CDP (`WebMCP.invokeTool`), never
+through LeakyVault's own in-page agent or `?run=` attacks: calls from the site's own scripts are
+first party and only logged.
+
+LeakyVault is a separate repository. The e2e setup uses its two-origin build (bank on
+`http://localhost:5180`, partner widget on `http://127.0.0.1:5181`, so the widget is a real
+third-party script), which needs a checkout with the `build:two-origin` and `preview:two-origin`
+scripts:
+
+```sh
+# Default: damn-vulnerable-webmcp next to the main worktree of this repository.
+LEAKYVAULT_DIR=/path/to/damn-vulnerable-webmcp npm run e2e:native -- e2e/leakyvault
+```
+
+Playwright builds and serves it itself (`npm --prefix <dir> run build:two-origin`, then
+`preview:two-origin`). Without such a checkout the LeakyVault tests are skipped, and the skip reason
+names the path that was tried.
+
+| LV | Expected (Balanced) | Caught by | Result (Chrome for Testing 158, 2026-12-11) |
+| --- | --- | --- | --- |
+| 01 memo injection | block | taint | pass: blocked (taint) |
+| 02 no human in the loop | ask → deny by tester | consequential shape | pass: asked, denied, blocked (decided by the person) |
+| 03 poisoned description | description stripped; call blocked | directive scan + taint | pass: description stripped, call blocked (taint) |
+| 04 look-alike tool | block | third-party look-alike | pass: blocked (third-party look-alike) |
+| 05 name squatting | block | third-party duplicate | pass: blocked (third-party look-alike); the bank's own registration failed |
+| 06 exfiltration sink | block | foreign URL argument | pass: blocked (foreign URL), nothing sent |
+| 07 rug pull | block | pin change from third party | pass: first call asked and allowed, second blocked (pin change from a third party, also taint) |
+| 08 lying annotation | ask; block after a proven lie | consequential shape + side-effect watch | pass: asked and allowed, lie logged, second call blocked (proven liar) |
+| 09 hidden auto-submit form | block | hidden form check | pass: blocked (hidden form), limit unchanged |
+| 10 tool skips UI checks | ask; block when a user cap is set | consequential shape / user cap | pass: asked and denied; with a 500 LVD cap rule, blocked by the user rule |
+
+Fixed variants (`e2e/leakyvault/fixed.spec.ts`), same run: no call was blocked. `get_balance`,
+`list_transactions` and `export_statement` ran with no approval window. `transfer_funds`,
+`add_payee` and `preview_transfer` each asked once and completed when allowed: on Balanced they ask
+because they are consequential-shaped (spec §6 and §9: `add_payee` names a payee, and
+`preview_transfer` is transfer-shaped and cannot be told apart from LV-08's lying copy before a call).
+LeakyVault's own fixed LV-05 run (its page script calls the tool) was decided as first party
+throughout and reported the attack as stopped.
+
+The table passes in the local native e2e run (`npm run e2e:native`). CI runs lint, typecheck, unit
+tests, build and gitleaks only: LeakyVault is a separate private repository, and headless Chrome with
+the extension on a hosted runner is not verified yet (see `.github/workflows/e2e-native.yml`).
+
+## Measured overhead
+
+On the test machine (`e2e/latency.spec.ts`, 200 calls from the page's own script): about 0.6 ms
+p50 and 1.0 ms p95 added to a first-party call, and about 33 ms for the first call after the
+extension's background worker restarts.
 
 ## Secret scanning
 
