@@ -195,19 +195,29 @@ describe('relay', () => {
     expect(posted[0]).toEqual({ kind: 'inactive', reason: 'hook-error', detail: REPLAY_TRUNCATED_DETAIL, replayed: true });
   });
 
-  it('a bfcache restore (pageshow persisted) replays on the open port; a plain pageshow does not', () => {
+  it('a bfcache restore (pageshow persisted) replays on a fresh port; a plain pageshow does not', () => {
+    // Chrome for Testing 158 closes a cached page's ports without an onDisconnect in the content
+    // script (e2e/bfcache.spec.ts): the old port is dead, so the relay must not post on it.
     const { win, hook, port, rt } = setup();
     hook.send(reg('r-1'));
     hook.send(REC);
-    const before = port().posted.length;
+    const old = port();
+    const before = old.posted.length;
     win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }));
-    expect(port().posted).toHaveLength(before);
+    expect(rt.ports).toHaveLength(1);
+    expect(old.posted).toHaveLength(before);
     win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
-    expect(port().posted.slice(before)).toEqual([
+    expect(rt.ports).toHaveLength(2);
+    expect(old.posted).toHaveLength(before);
+    expect(port().posted).toEqual([
       { ...(reg('r-1') as object), replayed: true },
       { ...(REC as object), replayed: true },
     ]);
-    expect(rt.ports).toHaveLength(1);
+    // A call after the restore goes to the fresh port; a late disconnect of the old one changes nothing.
+    hook.send(CALL);
+    old.disconnect();
+    expect(rt.ports).toHaveLength(2);
+    expect(port().posted.at(-1)).toEqual(CALL);
   });
 
   it('a final verdict clears an outstanding call; pending and ask do not', () => {

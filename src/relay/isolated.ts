@@ -329,12 +329,21 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
     }
   };
 
-  // A document restored from the back/forward cache: the engine may have reset the tab meanwhile.
+  // A document restored from the back/forward cache: the engine may have reset the tab meanwhile,
+  // and Chrome closed this frame's port when the page entered the cache without an onDisconnect
+  // here (seen in Chrome for Testing 158, e2e/bfcache.spec.ts), so a post on it would be lost and
+  // the hook would fail open unseen. Always a fresh port, then the replay on it.
   win.addEventListener('pageshow', (e) => {
     try {
       if (!(e as PageTransitionEvent).persisted || stopped) return;
-      if (port === null) reconnect();
-      else replay();
+      const old = port;
+      port = null; // a late onDisconnect of the old port is then ignored (`from !== port`)
+      try {
+        old?.disconnect();
+      } catch {
+        // already gone
+      }
+      reconnect();
     } catch {
       // never throw out of an event handler
     }
