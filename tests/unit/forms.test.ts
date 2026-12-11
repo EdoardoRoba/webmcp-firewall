@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { formHiddenReason, installFormGuard, MAX_FIELD_NAMES, MAX_NAME_CHARS } from '../../src/hook/forms';
 import { VerdictClient } from '../../src/hook/verdict-client';
-import { BLOCK_PREFIX } from '../../src/shared/constants';
+import { BLOCK_PREFIX, FAIL_OPEN_MS } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import { flush } from '../helpers/hook-harness';
 
@@ -44,6 +44,8 @@ interface Page {
   client: VerdictClient;
   /** Fires a trusted submit (jsdom's requestSubmit) whose native agentInvoked is `agent`. */
   agentSubmit(agent?: boolean): void;
+  /** The same, for another form (e.g. one in a shadow root). */
+  agentSubmitIn(form: HTMLFormElement): void;
   /** Page listeners that ran, by label. */
   pageRan: string[];
 }
@@ -53,7 +55,16 @@ interface Page {
  * agentInvoked / respondWith), spies for HTMLFormElement.prototype.submit / reset taken before the
  * hook captures them, a VerdictClient wired to `engine`, and the guard installed.
  */
-function setup(engine: Engine, html = FORM, opts: { channel?: boolean; visible?: boolean } = {}): Page {
+interface SetupOptions {
+  channel?: boolean;
+  visible?: boolean;
+  /** Replaces the VerdictClient handed to the guard (its `request` only). */
+  request?: (m: HookMessage) => Promise<unknown>;
+  /** Runs before the guard is installed. */
+  before?: (win: Win) => void;
+}
+
+function setup(engine: Engine, html = FORM, opts: SetupOptions = {}): Page {
   const win = realm(html);
   let agent = false;
   const responded: Promise<unknown>[] = [];
@@ -99,7 +110,9 @@ function setup(engine: Engine, html = FORM, opts: { channel?: boolean; visible?:
     clearTimeout: ((t: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(t)) as typeof clearTimeout,
   });
   let n = 0;
-  installFormGuard(win as unknown as Window, { client, send, ids: () => `form-${++n}` });
+  opts.before?.(win);
+  const guardClient = opts.request ? ({ request: opts.request } as unknown as VerdictClient) : client;
+  installFormGuard(win as unknown as Window, { client: guardClient, send, ids: () => `form-${++n}` });
 
   const form = win.document.querySelector('form') as HTMLFormElement;
   const pageRan: string[] = [];
@@ -127,8 +140,20 @@ function setup(engine: Engine, html = FORM, opts: { channel?: boolean; visible?:
         agent = false;
       }
     },
+    agentSubmitIn(other: HTMLFormElement) {
+      agent = true;
+      try {
+        other.requestSubmit();
+      } finally {
+        agent = false;
+      }
+    },
   };
 }
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 const formMessages = (sent: HookMessage[]): FormSubmit[] => sent.filter((m): m is FormSubmit => m.kind === 'form-submit');
 
@@ -223,6 +248,7 @@ describe('form guard', () => {
       hidden: null,
       autosubmit: true,
       fieldNames: ['payee', 'amount'],
+      truncated: false,
     });
   });
 
@@ -349,6 +375,29 @@ describe('form guard', () => {
     expect(m!.fieldNames.slice(1, 3)).toEqual(['dup', 'field0']);
     expect(m!.toolDescription).toBe('');
     expect(m!.autosubmit).toBe(false);
+    expect(m!.truncated).toBe(true);
+  });
+
+  it('truncated: 201 distinct field names; a cut tool name; nothing cut', async () => {
+    let inputs = '';
+    for (let i = 0; i < 201; i++) inputs += `<input name="field${i}">`;
+    const many = setup(blockForms, `<form toolname="t">${inputs}</form>`);
+    many.agentSubmit();
+    await flush();
+    expect(formMessages(many.sent)[0]).toMatchObject({ truncated: true });
+    expect(formMessages(many.sent)[0]!.fieldNames).toHaveLength(MAX_FIELD_NAMES);
+
+    let exact = '';
+    for (let i = 0; i < 200; i++) exact += `<input name="field${i}"><input name="field${i}">`;
+    const full = setup(blockForms, `<form toolname="t">${exact}</form>`);
+    full.agentSubmit();
+    await flush();
+    expect(formMessages(full.sent)[0]).toMatchObject({ truncated: false });
+
+    const longTool = setup(blockForms, `<form toolname="${'t'.repeat(129)}"><input name="q"></form>`);
+    longTool.agentSubmit();
+    await flush();
+    expect(formMessages(longTool.sent)[0]).toMatchObject({ truncated: true, fieldNames: ['q'] });
   });
 
   it('hidden form is reported', async () => {
@@ -368,5 +417,96 @@ describe('form guard', () => {
     expect(p.sent[1]).toEqual({ kind: 'inactive', reason: 'channel' });
     expect(p.sent[2]).toEqual({ kind: 'cancel', callId: 'form-1' });
     expect(p.pageRan).toEqual([]);
+  });
+  it('internal error while handling the verdict: fails open with hook-error and submits', async () => {
+    const malformed = { kind: 'verdict' };
+    Object.defineProperty(malformed, 'verdict', {
+      get() {
+        throw new Error('broken result');
+      },
+    });
+    const p = setup(blockForms, FORM, { request: () => Promise.resolve(malformed) });
+    p.agentSubmit();
+    await expect(p.responded[0]).resolves.toBe('');
+    await flush();
+    expect(p.submits).toEqual([p.form]);
+    expect(p.sent).toEqual([
+      { kind: 'inactive', reason: 'hook-error' },
+      { kind: 'cancel', callId: 'form-1' },
+    ]);
+  });
+
+  it('engine silent: the form fails open on the timer with inactive + cancel, then submits', async () => {
+    vi.useFakeTimers();
+    const p = setup(() => []);
+    p.agentSubmit();
+    await vi.advanceTimersByTimeAsync(FAIL_OPEN_MS - 100);
+    expect(p.submits).toEqual([]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(p.submits).toEqual([p.form]);
+    expect(p.sent.map((m) => m.kind)).toEqual(['form-submit', 'inactive', 'cancel']);
+    expect(p.sent[1]).toEqual({ kind: 'inactive', reason: 'timeout' });
+    expect(p.sent[2]).toEqual({ kind: 'cancel', callId: 'form-1' });
+    vi.useRealTimers();
+    await expect(p.responded[0]).resolves.toBe('');
+  });
+});
+
+describe('form guard in shadow roots', () => {
+  /** A form in a shadow root the page makes after installation, with a page capture listener on the root. */
+  function shadowForm(p: Page, mode: 'open' | 'closed') {
+    const host = p.win.document.createElement('div');
+    p.win.document.body.append(host);
+    const root = host.attachShadow({ mode });
+    root.innerHTML = '<form toolname="shadow_form" toolautosubmit><input name="q"></form>';
+    const form = root.querySelector('form') as HTMLFormElement;
+    const rootRan: string[] = [];
+    root.addEventListener('submit', () => rootRan.push('root'), true);
+    return { host, root, form, rootRan };
+  }
+  it('agent submit in an attachShadow root (open or closed): blocked before the page root listener', async () => {
+    for (const mode of ['open', 'closed'] as const) {
+      const p = setup(blockForms);
+      const s = shadowForm(p, mode);
+      p.agentSubmitIn(s.form);
+      await expect(p.responded[0]).resolves.toBe(`${BLOCK_PREFIX}test block`);
+      await flush();
+      expect(s.rootRan).toEqual([]);
+      expect(p.resets).toEqual([s.form]);
+      expect(formMessages(p.sent)[0]).toMatchObject({ toolName: 'shadow_form', fieldNames: ['q'] });
+    }
+  });
+
+  it('open roots made before installation (as by the parser) are found by the scan at DOMContentLoaded', async () => {
+    let early: { root: ShadowRoot; form: HTMLFormElement } | null = null;
+    const p = setup(blockForms, FORM, {
+      before: (win) => {
+        const host = win.document.createElement('div');
+        win.document.body.append(host);
+        const outer = host.attachShadow({ mode: 'open' });
+        const inner = win.document.createElement('div');
+        outer.append(inner);
+        const root = inner.attachShadow({ mode: 'open' });
+        root.innerHTML = '<form toolname="nested_form"><input name="q"></form>';
+        // A page listener already on the root (it runs before the guard; it only keeps jsdom from navigating).
+        root.addEventListener('submit', (e) => e.preventDefault(), true);
+        early = { root, form: root.querySelector('form') as HTMLFormElement };
+      },
+    });
+    p.agentSubmitIn(early!.form);
+    await flush();
+    expect(formMessages(p.sent)).toEqual([]); // not guarded yet
+    p.win.dispatchEvent(new p.win.Event('DOMContentLoaded'));
+    await flush(100);
+    p.agentSubmitIn(early!.form);
+    await expect(p.responded[0]).resolves.toBe(`${BLOCK_PREFIX}test block`);
+    expect(formMessages(p.sent)[0]).toMatchObject({ toolName: 'nested_form' });
+  });
+
+  it('hidden check crosses shadow boundaries', () => {
+    const p = setup(blockForms);
+    const s = shadowForm(p, 'open');
+    s.host.style.display = 'none';
+    expect(formHiddenReason(s.form, p.win as unknown as Window)).toBe('display-none');
   });
 });

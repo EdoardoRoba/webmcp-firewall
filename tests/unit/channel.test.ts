@@ -302,10 +302,10 @@ describe('built-ins poisoned after open do not affect the channel', () => {
     poison(Array.prototype, 'toJSON' as never, () => 'forged');
     Object.defineProperty(Object.prototype, 'regId', { set() {}, configurable: true });
     restore.push(() => delete (Object.prototype as Record<string, unknown>).regId);
-    hook.send({ kind: 'reconcile', ownToolNames: ['a', 'b'] });
+    hook.send({ kind: 'reconcile', ownToolNames: ['a', 'b'], ownToolCount: 2, truncated: false });
     hook.send({ kind: 'unregister', regId: 'r-1' });
     while (restore.length) restore.pop()!();
-    expect(atRelay().map(plain)).toEqual([HOOK_READY, { kind: 'reconcile', ownToolNames: ['a', 'b'] }, { kind: 'unregister', regId: 'r-1' }]);
+    expect(atRelay().map(plain)).toEqual([HOOK_READY, { kind: 'reconcile', ownToolNames: ['a', 'b'], ownToolCount: 2, truncated: false }, { kind: 'unregister', regId: 'r-1' }]);
   });
 
   // Function.prototype.call/apply are not patched here: jsdom itself invokes listeners with .call.

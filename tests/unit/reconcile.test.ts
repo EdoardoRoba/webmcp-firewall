@@ -46,14 +46,14 @@ describe('reconciler', () => {
     ]);
     toolchange(fake.mc);
     await flush(100);
-    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'] }]);
+    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'], ownToolCount: 1, truncated: false }]);
   });
 
   it('reports once at DOMContentLoaded', async () => {
     const { sent } = setup(() => [{ name: 'own_tool', description: 'd', window }]);
     window.document.dispatchEvent(new window.Event('DOMContentLoaded', { bubbles: true }));
     await flush(100);
-    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'] }]);
+    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'], ownToolCount: 1, truncated: false }]);
   });
 
   it('a burst of (forged) toolchange events sends one report, re-read from native', async () => {
@@ -75,6 +75,30 @@ describe('reconciler', () => {
     const [r] = reconciles(sent);
     expect(r!.ownToolNames).toHaveLength(MAX_RECONCILE_TOOLS);
     expect(r!.ownToolNames[0]).toBe('x'.repeat(MAX_RECONCILE_NAME_CHARS));
+    expect(r!.ownToolCount).toBe(600);
+    expect(r!.truncated).toBe(true);
+  });
+
+  it('truncated and the uncapped count: 501 own tools (plus foreign ones); a cut name', async () => {
+    const many = setup(() => [
+      ...Array.from({ length: 501 }, (_, i) => ({ name: `tool_${i}`, description: 'd', window })),
+      { name: 'frame_tool', description: 'd', window: other },
+    ]);
+    toolchange(many.fake.mc);
+    await flush(100);
+    const [r] = reconciles(many.sent);
+    expect(r).toMatchObject({ ownToolCount: 501, truncated: true });
+    expect(r!.ownToolNames).toHaveLength(MAX_RECONCILE_TOOLS);
+
+    const exact = setup(() => Array.from({ length: 500 }, (_, i) => ({ name: `tool_${i}`, description: 'd', window })));
+    toolchange(exact.fake.mc);
+    await flush(100);
+    expect(reconciles(exact.sent)[0]).toMatchObject({ ownToolCount: 500, truncated: false });
+
+    const long = setup(() => [{ name: 'y'.repeat(129), description: 'd', window }]);
+    toolchange(long.fake.mc);
+    await flush(100);
+    expect(reconciles(long.sent)[0]).toEqual({ kind: 'reconcile', ownToolNames: ['y'.repeat(128)], ownToolCount: 1, truncated: true });
   });
 
   it('getTools replaced by the page after installation is not used', async () => {
@@ -83,7 +107,7 @@ describe('reconciler', () => {
     (fake.mc as unknown as { getTools: () => Promise<unknown[]> }).getTools = async () => [];
     toolchange(fake.mc);
     await flush(100);
-    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'] }]);
+    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'], ownToolCount: 1, truncated: false }]);
   });
 
   it('with a Tool interface, views are read through its captured getters; plain objects are ignored', async () => {
@@ -114,6 +138,6 @@ describe('reconciler', () => {
     Object.defineProperty(Tool.prototype, 'name', { get: () => 'patched', configurable: true });
     toolchange(fake.mc);
     await flush(100);
-    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'] }]);
+    expect(reconciles(sent)).toEqual([{ kind: 'reconcile', ownToolNames: ['own_tool'], ownToolCount: 1, truncated: false }]);
   });
 });

@@ -185,6 +185,40 @@ export function methodIn(o: object | null | undefined, key: string): ((...a: nev
   return typeof v === 'function' ? (v as (...a: never[]) => unknown) : null;
 }
 
+const ProxyCtor = Proxy;
+
+/**
+ * Replaces the own method (`kind: 'method'`) or getter (`kind: 'getter'`) `key` of `obj` with a
+ * Proxy of the native function that calls native with the caller's `this` and arguments, then
+ * passes the result to `after` (which must not throw; it is guarded anyway) and returns it. The
+ * property keeps its attributes. Name and length are the native ones; note that
+ * Function.prototype.toString of a Proxy prints `function () { [native code] }` without the name.
+ * No-op if the property is absent or not of that kind.
+ */
+export function wrapNative(obj: object | null, key: string, kind: 'method' | 'getter', after: (result: unknown) => void): void {
+  if (obj === null) return;
+  const d = P.getOwnDescriptor(obj, key);
+  if (d === undefined) return;
+  const original = kind === 'method' ? d.value : d.get;
+  if (typeof original !== 'function') return;
+  const proxy = new ProxyCtor(
+    original as (...a: unknown[]) => unknown,
+    bare({
+      apply(target: (...a: unknown[]) => unknown, thisArg: unknown, args: unknown[]): unknown {
+        const result = apply(target, thisArg, args);
+        try {
+          after(result);
+        } catch {
+          // best effort
+        }
+        return result;
+      },
+    }),
+  );
+  if (kind === 'method') P.defineProperty(obj, key, { value: proxy, writable: d.writable, enumerable: d.enumerable, configurable: d.configurable });
+  else P.defineProperty(obj, key, { get: proxy, set: d.set, enumerable: d.enumerable, configurable: d.configurable });
+}
+
 /**
  * A copy of `v` made only of prototype-less objects and arrays, so that
  * JSON.stringify finds no inherited toJSON and assignments hit no inherited

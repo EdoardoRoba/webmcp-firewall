@@ -20,6 +20,11 @@ firewall detects that, warns you, and offers a per-site kill switch.
   native `form.submit()`, which navigates to the form's `action`. The page's JavaScript handler for
   that submit does not run, so a form that relies on it (for example one that sends the data with
   `fetch` and calls `respondWith` itself) behaves differently while the firewall is active.
+- **Declarative forms in shadow DOM.** Forms in shadow roots made with `attachShadow` (open or
+  closed) are guarded. Open declarative shadow roots (`<template shadowrootmode="open">`) are found
+  by a scan when the page loads and when its tools change, so a page listener already on such a
+  root can answer first. Forms in closed declarative shadow roots cannot be reached from page script
+  and are not guarded; they still appear among the page's native tools.
 - **Frames reached through `window[n]`.** A same-origin frame realm that gets no content script
   (a sandboxed frame without `allow-scripts`, or an `srcdoc` frame before it commits) is patched
   only when the page reaches it through `contentWindow` / `contentDocument`. Indexed access

@@ -13,6 +13,7 @@ const FORM: Extract<HookMessage, { kind: 'form-submit' }> = {
   hidden: null,
   autosubmit: false,
   fieldNames: ['q'],
+  truncated: false,
 };
 
 function harness(ok = true) {

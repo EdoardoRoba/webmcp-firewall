@@ -57,6 +57,38 @@ describe('frame getter wrap', () => {
     expect(patched).toEqual([child, second.child]);
   });
 
+  it('a patched realm gets the wrap too: its getters reach further realms (nested, or a frame of the top)', () => {
+    const { patched, frame } = setup();
+    const a = frame();
+    const b = frame();
+    giveModelContext(a.child);
+    giveModelContext(b.child);
+    void a.f.contentWindow; // A is patched, and so are A's own frame getters
+    expect(patched).toEqual([a.child]);
+
+    // A's (native-looking) getter applied to a frame element of the top document.
+    const aGetter = Object.getOwnPropertyDescriptor((a.child as Win).HTMLIFrameElement.prototype, 'contentWindow')!.get!;
+    expect(Reflect.apply(aGetter, b.f, [])).toBe(b.child);
+    expect(patched).toEqual([a.child, b.child]);
+
+  });
+
+  it('nested realm with WebMCP is patched through the parent realm getter', () => {
+    const { patched, frame } = setup();
+    const a = frame();
+    giveModelContext(a.child);
+    void a.f.contentDocument;
+    const aWin = a.child as Win;
+    const aGetter = Object.getOwnPropertyDescriptor(aWin.HTMLIFrameElement.prototype, 'contentWindow')!;
+    const inner = aWin.document.createElement('iframe');
+    aWin.document.body.append(inner);
+    // Reach the inner realm without any getter of A: through A's frames collection.
+    const innerChild = aWin.frames[0] as Window & { ModelContext?: unknown };
+    giveModelContext(innerChild);
+    expect(Reflect.apply(aGetter.get!, inner, [])).toBe(innerChild);
+    expect(patched).toEqual([a.child, innerChild]);
+  });
+
   it('leaves realms that are already hooked or have no WebMCP', () => {
     const { patched, frame } = setup();
     const hooked = frame();

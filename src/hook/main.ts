@@ -73,9 +73,13 @@ function start(): void {
   guarded('forms', () => installFormGuard(window, { client, send, ids }));
   guarded('reconcile', () => installReconciler(window, send));
   // A fresh same-origin realm reached through a wrapped getter gets the registration patches (so its
-  // registerTool applied to this document's modelContext is gated) and the form guard. Not the
+  // registerTool applied to this document's modelContext is gated) and the form guard; frames.ts
+  // then wraps that realm's own frame getters with this same function, recursively. Not the
   // reconciler: its report would replace this document's list in the engine. Failures there are
   // swallowed (a page can provoke them): reconciliation is the control.
+  // Attribution (Task 13 accounting): everything a child realm reports (registrations, calls, form
+  // submits) goes through this document's channel, so the engine attributes it to this document's
+  // sender (documentId, origin) and docUrl, not to the child's document.
   const patchRealm = (w: Window): void => {
     try {
       installRegistrationPatches(w as Window & typeof globalThis, hookDeps);

@@ -2,7 +2,7 @@ import { BLOCK_PREFIX } from '../shared/constants';
 import { push } from '../shared/intrinsics';
 import type { HookMessage } from '../shared/protocol';
 import type { InactiveReason } from '../shared/types';
-import { P, bare, dict, getterIn, methodIn, newPromise } from './pristine';
+import { P, bare, dict, getterIn, methodIn, newPromise, wrapNative } from './pristine';
 import type { ClientResult, VerdictClient } from './verdict-client';
 
 /*
@@ -38,6 +38,25 @@ import type { ClientResult, VerdictClient } from './verdict-client';
  * promise given to respondWith is a pristine newPromise. Page code (formdata/reset listeners run by
  * submit()/reset()) runs only in promise callbacks, never inside a channel listener.
  *
+ * Shadow DOM (verified in Chrome for Testing 158): native getTools() lists `<form toolname>` inside
+ * an open shadow root, a closed one, and a declarative `<template shadowrootmode>` root, and an
+ * agent's submit of such a form never reaches window (`submit` is not composed). So the same
+ * listener is also added, as a capture listener, to every shadow root:
+ *   - roots made with Element.prototype.attachShadow (open or closed, any depth, custom elements
+ *     included): attachShadow is wrapped, and the listener goes on before the page gets the root,
+ *     so it is that root's first listener;
+ *   - open declarative roots (parser, setHTMLUnsafe, parseHTMLUnsafe): found by a bounded scan of
+ *     the document and its open roots at DOMContentLoaded and after each `toolchange` (debounced).
+ *     Such a root may already carry page listeners that run before the guard's.
+ * Not covered: closed declarative roots (no JS route to them except the custom element's own
+ * ElementInternals), open declarative roots in which the page's own listener answers first, and
+ * any root past the scan bound (MAX_SHADOW_SCAN elements). The engine still sees these forms as
+ * native declarative tools in reconciliation.
+ *
+ * Promise adoption (verified in Chrome 158): the browser adopts the promise given to respondWith
+ * (and an execute's return value) without calling Promise.prototype.then, so a page that replaced
+ * it cannot substitute its own text for the block string (`thenCalls 0`, the agent read the block).
+ *
  * Fail open: an engine that does not answer (timer or channel) gets `inactive` + `cancel` and the
  * form is submitted as on allow; an internal error does the same with `inactive: hook-error`. Reads
  * of page-controlled data (attributes, control names, styles) are native and cannot throw on a real
@@ -61,6 +80,10 @@ const MAX_ANCESTORS = 1024;
 const MIN_OPACITY = 0.05;
 /** Delay between answering a blocked submit and resetting the form. */
 const RESET_DELAY_MS = 0;
+/** At most this many elements are looked at per scan for open declarative shadow roots. */
+const MAX_SHADOW_SCAN = 50_000;
+/** Debounce for the shadow-root scan after toolchange bursts. */
+const SHADOW_SCAN_DELAY_MS = 50;
 /** A form box narrower or shorter than this (CSS px) counts as zero-size. */
 const MIN_SIZE_PX = 2;
 
@@ -73,6 +96,9 @@ interface Natives {
   getComputedStyle: Fn | null;
   getPropertyValue: Fn | null;
   parentElement: Getter | null;
+  getRootNode: Fn | null;
+  shadowHost: Getter | null;
+  shadowElementFromPoint: Fn | null;
   ownerDocument: Getter | null;
   documentElement: Getter | null;
   contains: Fn | null;
@@ -114,6 +140,9 @@ function natives(win: Window): Natives {
     getComputedStyle: methodIn(win, 'getComputedStyle'),
     getPropertyValue: methodIn(protoOf(win, 'CSSStyleDeclaration'), 'getPropertyValue'),
     parentElement: getterIn(node, 'parentElement'),
+    getRootNode: methodIn(node, 'getRootNode'),
+    shadowHost: getterIn(protoOf(win, 'ShadowRoot'), 'host'),
+    shadowElementFromPoint: methodIn(protoOf(win, 'ShadowRoot'), 'elementFromPoint'),
     ownerDocument: getterIn(node, 'ownerDocument'),
     documentElement: getterIn(doc, 'documentElement'),
     contains: methodIn(node, 'contains'),
@@ -158,6 +187,26 @@ function styleOf(n: Natives, win: Window, el: unknown, name: string): string {
   return typeof v === 'string' ? v : '';
 }
 
+/** The shadow root `el` is in, or null when it is in a document (brand-checked through the captured host getter). */
+function shadowRootOf(n: Natives, el: unknown): unknown {
+  if (n.getRootNode === null || n.shadowHost === null) return null;
+  const root = P.apply(n.getRootNode, el, []);
+  try {
+    n.shadowHost(root);
+    return root;
+  } catch {
+    return null; // a document (or a detached tree)
+  }
+}
+
+/** The parent element, crossing from the top of a shadow tree to its host. */
+function flatParent(n: Natives, el: unknown): unknown {
+  const parent = n.parentElement === null ? null : n.parentElement(el);
+  if (parent !== null) return parent;
+  const root = shadowRootOf(n, el);
+  return root === null || n.shadowHost === null ? null : n.shadowHost(root);
+}
+
 /** A CSS opacity value as computed; anything unparsable (or empty, as in jsdom) is 1. */
 function opacityValue(s: string): number {
   if (s === '') return 1;
@@ -181,6 +230,13 @@ function opacityValue(s: string): number {
  * still inside the scrollable area; text the same colour as the background, tiny fonts, or
  * individually hidden controls in a visible form box; z-ordering against a frame of its own; and
  * hiding the whole frame from its parent document (this check sees only the form's own document).
+ * Also: a position:fixed form placed above the viewport on a scrolled page (its document
+ * coordinates land inside the scrolled-past area, so it is not off-screen, and its centre is not in
+ * the viewport, so it is not checked for cover); a huge box with only a sliver on screen whose
+ * centre lies outside the viewport (no cover check, not off-screen); and transform: scale() down
+ * to just above MIN_SIZE_PX. getBoundingClientRect reflects transforms, so a scale that takes the
+ * box below MIN_SIZE_PX is caught as zero-size, but a 3 x 3 px box is not (any small threshold can
+ * be met from just above).
  */
 export function formHiddenReason(form: HTMLFormElement, win: Window): string | null {
   const n = natives(win);
@@ -189,7 +245,7 @@ export function formHiddenReason(form: HTMLFormElement, win: Window): string | n
   for (let depth = 0; el !== null && el !== undefined && depth < MAX_ANCESTORS; depth++) {
     if (styleOf(n, win, el, 'display') === 'none') return 'display-none';
     opacity *= opacityValue(styleOf(n, win, el, 'opacity'));
-    el = n.parentElement === null ? null : n.parentElement(el);
+    el = flatParent(n, el);
   }
   // Also catches content-visibility:hidden ancestors and a display:none chain deeper than MAX_ANCESTORS.
   if (n.checkVisibility !== null && P.apply(n.checkVisibility, form, []) === false) return 'display-none';
@@ -220,8 +276,12 @@ export function formHiddenReason(form: HTMLFormElement, win: Window): string | n
 
   const cx = left + width / 2;
   const cy = top + height / 2;
-  if (n.elementFromPoint !== null && doc !== null && cx >= 0 && cy >= 0 && cx < viewW && cy < viewH) {
-    const hit = P.apply(n.elementFromPoint, doc, [cx as never, cy as never]);
+  // In a shadow tree, ask its root: the document's answer is retargeted to the host.
+  const shadow = shadowRootOf(n, form);
+  const hitTest = shadow !== null ? n.shadowElementFromPoint : n.elementFromPoint;
+  const hitScope = shadow !== null ? shadow : doc;
+  if (hitTest !== null && hitScope !== null && cx >= 0 && cy >= 0 && cx < viewW && cy < viewH) {
+    const hit = P.apply(hitTest, hitScope, [cx as never, cy as never]);
     if (hit !== null && hit !== form && (n.contains === null || P.apply(n.contains, form, [hit as never]) !== true)) return 'covered';
   }
   return null;
@@ -306,24 +366,34 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): void {
     return typeof v === 'string' ? v : null;
   };
 
-  /** Distinct names of the form's named controls: the first MAX_FIELD_NAMES, each cut to MAX_NAME_CHARS. */
-  const fieldNames = (form: HTMLFormElement): string[] => {
+  /**
+   * Distinct names of the form's named controls: the first MAX_FIELD_NAMES, each cut to
+   * MAX_NAME_CHARS. `truncated`: a further distinct name exists, a name was cut, or the form has
+   * more controls than MAX_CONTROLS_SCANNED.
+   */
+  const fieldNames = (form: HTMLFormElement): { names: string[]; truncated: boolean } => {
     const names: string[] = [];
     const seen = dict<true>();
     const list = elements(form);
     const len = collectionLength(list);
     const count = typeof len === 'number' ? len : 0;
-    for (let i = 0; i < count && i < MAX_CONTROLS_SCANNED && names.length < MAX_FIELD_NAMES; i++) {
+    let truncated = count > MAX_CONTROLS_SCANNED;
+    for (let i = 0; i < count && i < MAX_CONTROLS_SCANNED; i++) {
       const control = P.apply(collectionItem, list, [i as never]);
       if (control === null || control === undefined) continue;
       const raw = P.apply(getAttribute, control, ['name' as never]);
       if (typeof raw !== 'string' || raw === '') continue;
       const name = cut(raw, MAX_NAME_CHARS);
       if (seen[name] === true) continue;
+      if (names.length >= MAX_FIELD_NAMES) {
+        truncated = true;
+        break;
+      }
+      if (name.length !== raw.length) truncated = true;
       seen[name] = true;
       push(names, name);
     }
-    return names;
+    return { names, truncated };
   };
 
   const describe = (form: HTMLFormElement, callId: string): Extract<HookMessage, { kind: 'form-submit' }> => {
@@ -335,15 +405,22 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): void {
     } catch {
       hidden = null; // the check could not run: not reported as hidden
     }
+    const fields = fieldNames(form);
+    const toolName = name === null ? '' : cut(name, MAX_NAME_CHARS);
+    const toolDescription = description === null ? '' : cut(description, MAX_DESCRIPTION_CHARS);
     return {
       kind: 'form-submit',
       callId,
-      toolName: name === null ? '' : cut(name, MAX_NAME_CHARS),
-      toolDescription: description === null ? '' : cut(description, MAX_DESCRIPTION_CHARS),
+      toolName,
+      toolDescription,
       agentInvoked: true,
       hidden,
       autosubmit: P.apply(hasAttribute, form, ['toolautosubmit' as never]) === true,
-      fieldNames: fieldNames(form),
+      fieldNames: fields.names,
+      truncated:
+        fields.truncated ||
+        (name !== null && toolName.length !== name.length) ||
+        (description !== null && toolDescription.length !== description.length),
     };
   };
 
@@ -359,9 +436,12 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): void {
 
     const { promise, resolve } = newPromise<string>();
     let decided = false;
+    /** Set once the block string was handed over: from then on the form is never submitted. */
+    let blocked = false;
     let callId = '';
 
     const allow = (): void => {
+      if (blocked) return;
       resolve('');
       try {
         P.apply(submit, form, []);
@@ -391,7 +471,9 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): void {
           allow();
           return;
         }
-        resolve(BLOCK_PREFIX + v.reason);
+        const text = BLOCK_PREFIX + v.reason;
+        blocked = true;
+        resolve(text);
         // The agent's values would otherwise stay in the fields for a later click (spike item 6).
         // Reset only after the browser has taken the block string: a reset while the invocation
         // is open cancels it ("Tool execution cancelled by a form reset"), and the agent would get
@@ -432,4 +514,60 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): void {
   };
 
   P.apply(addListener, win, ['submit' as never, onSubmit as never, true as never]);
+
+  // ---- shadow roots (see the header) ------------------------------------------------------------
+  /** Adds the guard to a shadow root; the same function and capture flag, so at most once per root. */
+  const guardRoot = (root: unknown): void => {
+    if (typeof root !== 'object' || root === null) return;
+    P.apply(addListener, root, ['submit' as never, onSubmit as never, true as never]);
+  };
+  wrapNative(elementProto, 'attachShadow', 'method', guardRoot);
+
+  const docQuery = methodIn(protoOf(win, 'Document'), 'querySelectorAll');
+  const fragmentQuery = methodIn(protoOf(win, 'DocumentFragment'), 'querySelectorAll');
+  const nodeListProto = protoOf(win, 'NodeList');
+  const nodeListLength = getterIn(nodeListProto, 'length');
+  const nodeListItem = methodIn(nodeListProto, 'item');
+  const shadowRootOfElement = getterIn(elementProto, 'shadowRoot');
+  if (docQuery === null || fragmentQuery === null || nodeListLength === null || nodeListItem === null || shadowRootOfElement === null) return;
+  const doc = win.document;
+
+  /** Guards every open shadow root in the document (nested ones too), looking at most at MAX_SHADOW_SCAN elements. */
+  const scanOpenRoots = (): void => {
+    scanScheduled = false;
+    try {
+      const scopes: unknown[] = [];
+      push(scopes, doc);
+      let budget = MAX_SHADOW_SCAN;
+      for (let s = 0; s < scopes.length && budget > 0; s++) {
+        const list = P.apply(s === 0 ? docQuery : fragmentQuery, scopes[s], ['*' as never]);
+        const len = nodeListLength(list);
+        const count = typeof len === 'number' ? len : 0;
+        for (let i = 0; i < count && budget > 0; i++) {
+          budget--;
+          const root = shadowRootOfElement(P.apply(nodeListItem, list, [i as never]));
+          if (root === null || root === undefined) continue;
+          guardRoot(root);
+          push(scopes, root);
+        }
+      }
+    } catch {
+      // best effort
+    }
+  };
+  let scanScheduled = false;
+  const scheduleScan = (): void => {
+    if (scanScheduled) return;
+    scanScheduled = true;
+    P.setTimeout(scanOpenRoots, SHADOW_SCAN_DELAY_MS);
+  };
+  P.apply(addListener, win, ['DOMContentLoaded' as never, scheduleScan as never, true as never]);
+  try {
+    const mc = (doc as unknown as { modelContext?: unknown }).modelContext;
+    const mcListen = typeof mc === 'object' && mc !== null ? methodIn(mc, 'addEventListener') : null;
+    // A forged toolchange only schedules another bounded scan.
+    if (mcListen !== null) P.apply(mcListen, mc, ['toolchange' as never, scheduleScan as never, false as never]);
+  } catch {
+    // no modelContext: DOMContentLoaded only
+  }
 }

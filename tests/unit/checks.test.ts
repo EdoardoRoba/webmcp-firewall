@@ -63,6 +63,7 @@ function form(p: Partial<FormSubmit> = {}): FormSubmit {
     hidden: null,
     autosubmit: false,
     fieldNames: [],
+    truncated: false,
     ...p,
   };
 }

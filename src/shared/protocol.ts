@@ -50,9 +50,15 @@ export type HookMessage =
       hidden: string | null;
       autosubmit: boolean;
       fieldNames: string[];
+      /** True: something was cut (field names past the cap or the control scan cap, a long tool name or description). */
+      truncated: boolean;
     }
-  /** One document's own native names; the engine keys it by the sender's documentId. */
-  | { kind: 'reconcile'; ownToolNames: string[] }
+  /**
+   * One document's own native names; the engine keys it by the sender's documentId. The list is
+   * capped; `ownToolCount` is the uncapped number of own tools, `truncated` says whether the list
+   * misses tools or has cut names.
+   */
+  | { kind: 'reconcile'; ownToolNames: string[]; ownToolCount: number; truncated: boolean }
   /** Sent by the hook, or by the relay itself when the hook never connected (reason 'channel'). */
   | { kind: 'inactive'; reason: InactiveReason; detail?: string };
 
@@ -71,6 +77,7 @@ const isStrOrNull = (x: unknown): boolean => x === null || isStr(x);
 const isStrArray = (x: unknown): boolean => Array.isArray(x) && x.every(isStr);
 const isOptStr = (x: unknown): boolean => x === undefined || isStr(x);
 const isOptBool = (x: unknown): boolean => x === undefined || isBool(x);
+const isCount = (x: unknown): boolean => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0;
 
 const EFFECTS: readonly unknown[] = ['storage', 'fetch', 'xhr', 'beacon'];
 const INACTIVE_REASONS: readonly unknown[] = ['timeout', 'channel', 'rules', 'hook-error', 'stack-tampered'] satisfies InactiveReason[];
@@ -125,10 +132,11 @@ export function isHookMessage(x: unknown): x is HookMessage {
         isBool(x.agentInvoked) &&
         isStrOrNull(x.hidden) &&
         isBool(x.autosubmit) &&
-        isStrArray(x.fieldNames)
+        isStrArray(x.fieldNames) &&
+        isBool(x.truncated)
       );
     case 'reconcile':
-      return isStrArray(x.ownToolNames);
+      return isStrArray(x.ownToolNames) && isCount(x.ownToolCount) && isBool(x.truncated);
     case 'inactive':
       return INACTIVE_REASONS.includes(x.reason) && isOptStr(x.detail);
     default:

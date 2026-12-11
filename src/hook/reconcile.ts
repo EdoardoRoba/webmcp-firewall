@@ -22,14 +22,17 @@ import { P, getterIn, methodIn } from './pristine';
  */
 
 
-/** At most this many names are reported. */
+/** At most this many names are listed (`ownToolCount` counts them all; `truncated` says so). */
 export const MAX_RECONCILE_TOOLS = 500;
 /** Each name is cut to this many characters. */
 export const MAX_RECONCILE_NAME_CHARS = 128;
 /** Debounce for toolchange bursts. */
 export const RECONCILE_DELAY_MS = 50;
-/** At most this many entries of the native list are looked at. */
-const MAX_SCANNED = 10_000;
+/**
+ * Safety bound on the entries of the native list looked at (native holds every registered tool, so
+ * this is far above any real page); past it the report says `truncated`.
+ */
+const MAX_SCANNED = 1_000_000;
 
 function ownValue(o: object, key: string): unknown {
   const d = P.getOwnDescriptor(o, key);
@@ -84,12 +87,22 @@ export function installReconciler(win: Window, send: (m: HookMessage) => boolean
     const len = ownValue(list as object, 'length');
     const n = typeof len === 'number' ? len : 0;
     const names: string[] = [];
-    for (let i = 0; i < n && i < MAX_SCANNED && names.length < MAX_RECONCILE_TOOLS; i++) {
+    // Every own tool is counted (the engine compares counts); only the first names are listed.
+    let count = 0;
+    let truncated = n > MAX_SCANNED;
+    for (let i = 0; i < n && i < MAX_SCANNED; i++) {
       const name = ownName(ownValue(list as object, `${i}`));
-      if (name !== null) push(names, name.length > MAX_RECONCILE_NAME_CHARS ? P.slice(name, 0, MAX_RECONCILE_NAME_CHARS) : name);
+      if (name === null) continue;
+      count++;
+      if (names.length >= MAX_RECONCILE_TOOLS) {
+        truncated = true;
+        continue;
+      }
+      if (name.length > MAX_RECONCILE_NAME_CHARS) truncated = true;
+      push(names, name.length > MAX_RECONCILE_NAME_CHARS ? P.slice(name, 0, MAX_RECONCILE_NAME_CHARS) : name);
     }
     try {
-      send({ kind: 'reconcile', ownToolNames: names });
+      send({ kind: 'reconcile', ownToolNames: names, ownToolCount: count, truncated });
     } catch {
       // no channel
     }
