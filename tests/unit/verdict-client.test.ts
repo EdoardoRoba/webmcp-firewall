@@ -141,6 +141,50 @@ describe('VerdictClient', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('ask cap sends cancel before denying', async () => {
+    const { client, sent } = harness();
+    let sentAtResolve: HookMessage[] | null = null;
+    const r = client.request(CALL);
+    void r.then(() => {
+      sentAtResolve = [...sent];
+    });
+    client.onEngineMessage(ask());
+    const cap = APPROVAL_TIMEOUT_MS + 5000;
+    for (let t = 1000; t < cap; t += 1000) {
+      await tick(1000);
+      client.onEngineMessage(pending());
+    }
+    expect(sent).toEqual([CALL]);
+    await tick(1000);
+    expect(await r).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } });
+    expect(sent).toEqual([CALL, { kind: 'cancel', callId: 'c-1' }]);
+    expect(sentAtResolve).toEqual([CALL, { kind: 'cancel', callId: 'c-1' }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('ask cap still denies when the cancel cannot be sent', async () => {
+    let calls = 0;
+    const deps: VerdictClientDeps = {
+      send: () => {
+        calls++;
+        if (calls > 1) throw new Error('channel gone');
+        return true;
+      },
+      now: () => Date.now(),
+      setTimeout: globalThis.setTimeout,
+      clearTimeout: globalThis.clearTimeout,
+    };
+    const client = new VerdictClient(deps);
+    const r = track(client.request(CALL));
+    client.onEngineMessage(ask());
+    for (let t = 1000; t <= APPROVAL_TIMEOUT_MS + 5000; t += 1000) {
+      await tick(1000);
+      client.onEngineMessage(pending());
+    }
+    expect(calls).toBe(2);
+    expect(r.value).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } });
+  });
+
   it('ask then worker silent fails open after 3 s', async () => {
     // Documented: an unresponsive engine fails open; the relay's resend (Task 10) normally prevents this.
     const { client } = harness();
@@ -509,7 +553,7 @@ describe('VerdictClient after the page patches built-ins', () => {
     });
     expect(hits).toEqual([]);
     expect(timers.count()).toBe(0);
-    expect(sent).toEqual([CALL, { kind: 'result', callId: 'c-1', output: 'raw', threw: false }]);
+    expect(sent).toEqual([CALL, { kind: 'cancel', callId: 'c-1' }, { kind: 'result', callId: 'c-1', output: 'raw', threw: false }]);
     expect(await p).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } });
     expect(await out).toBe('filtered');
   });

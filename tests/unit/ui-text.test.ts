@@ -203,3 +203,10 @@ describe('lineDiff', () => {
     expect(d.length).toBeLessThanOrEqual(402);
   });
 });
+
+describe('relay-stopped detail', () => {
+  it('explains channel relay-stopped', () => {
+    expect(inactiveText('channel', 'relay-stopped').explain).toBe('The firewall lost contact with this page and has reconnected.');
+    expect(inactiveText('channel', 'relay-stopped', { failOpen: true }).explain).toBe('The firewall lost contact with this page and has reconnected.');
+  });
+});

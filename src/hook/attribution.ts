@@ -95,7 +95,8 @@ export function installStackGuard(): void {
   }
   P.defineProperty(ErrorCtor, 'prepareStackTrace', {
     configurable: false,
-    enumerable: true,
+    // Not enumerable: Object.keys(Error) stays as in a browser without the hook.
+    enumerable: false,
     get(): unknown {
       return capturing ? undefined : pagePrepare;
     },

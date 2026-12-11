@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MAX_OUTSTANDING, MAX_REPLAY_FAILED, MAX_REPLAY_INACTIVE_PER_REASON, MAX_REPLAY_REGISTRATIONS, REPLAY_TRUNCATED_DETAIL, startRelay } from '../../src/relay/isolated';
+import { MAX_OUTSTANDING, MAX_QUEUED_WHILE_DOWN, MAX_REPLAY_FAILED, MAX_REPLAY_INACTIVE_PER_REASON, MAX_REPLAY_REGISTRATIONS, RELAY_FINAL_RETRY_MS, RELAY_STOPPED_DETAIL, REPLAY_TRUNCATED_DETAIL, startRelay } from '../../src/relay/isolated';
 import { openHookSide, type Channel } from '../../src/shared/channel';
 import { PORT_NAME } from '../../src/shared/constants';
 import type { HookMessage } from '../../src/shared/protocol';
@@ -288,8 +288,139 @@ describe('relay', () => {
     vi.advanceTimersByTime(1000);
     expect(rt.ports).toHaveLength(5);
     port().disconnect(); // failure 5: stop
-    vi.advanceTimersByTime(60_000);
+    vi.advanceTimersByTime(RELAY_FINAL_RETRY_MS - 1);
     expect(rt.ports).toHaveLength(5);
+  });
+
+  /** Five disconnects within 10 s: the relay stops (the fifth port is the last one). */
+  function stopRelay(rt: ReturnType<typeof setup>['rt'], port: ReturnType<typeof setup>['port']): void {
+    for (let i = 0; i < 4; i++) {
+      port().disconnect();
+      vi.advanceTimersByTime(1000);
+    }
+    port().disconnect();
+    expect(rt.ports).toHaveLength(5);
+  }
+
+  it('after stopping, one final retry reports relay-stopped', () => {
+    vi.useFakeTimers();
+    const { hook, rt, port } = setup();
+    hook.send(reg('r-1'));
+    hook.send(CALL);
+    stopRelay(rt, port);
+    vi.advanceTimersByTime(RELAY_FINAL_RETRY_MS);
+    expect(rt.ports).toHaveLength(6);
+    expect(port().posted).toEqual([
+      { kind: 'inactive', reason: 'channel', detail: RELAY_STOPPED_DETAIL },
+      { ...(reg('r-1') as object), replayed: true },
+      CALL,
+    ]);
+    // The failure count starts again: the next disconnect reconnects at once.
+    port().disconnect();
+    expect(rt.ports).toHaveLength(7);
+    // The relay-stopped report is kept for later replays (a restarted worker greys the tab again), once.
+    const inactive = (port().posted as { kind: string; detail?: string }[]).filter((m) => m.kind === 'inactive');
+    expect(inactive).toEqual([{ kind: 'inactive', reason: 'channel', detail: RELAY_STOPPED_DETAIL, replayed: true }]);
+  });
+
+  it('the final retry happens once: stopping again stops for good', () => {
+    vi.useFakeTimers();
+    const { rt, port } = setup();
+    stopRelay(rt, port);
+    vi.advanceTimersByTime(RELAY_FINAL_RETRY_MS);
+    expect(rt.ports).toHaveLength(6);
+    for (let i = 0; i < 4; i++) {
+      port().disconnect();
+      vi.advanceTimersByTime(1000);
+    }
+    port().disconnect();
+    expect(rt.ports).toHaveLength(10);
+    vi.advanceTimersByTime(10 * RELAY_FINAL_RETRY_MS);
+    expect(rt.ports).toHaveLength(10);
+  });
+
+  it('a final retry whose connect fails stays stopped quietly', () => {
+    vi.useFakeTimers();
+    const { rt, port } = setup();
+    stopRelay(rt, port);
+    rt.failConnect = true;
+    expect(() => vi.advanceTimersByTime(RELAY_FINAL_RETRY_MS)).not.toThrow();
+    expect(rt.ports).toHaveLength(5);
+  });
+
+  it('messages sent while the port is down are flushed after reconnect', () => {
+    vi.useFakeTimers();
+    const { hook, rt, port } = setup();
+    hook.send(reg('r-1'));
+    hook.send(reg('r-2'));
+    hook.send(CALL);
+    port().disconnect(); // failure 1: at once
+    port().disconnect(); // failure 2: down for 250 ms
+    const effect: HookMessage = { kind: 'side-effect', regId: 'r-2', callId: 'c-1', effect: 'fetch', ambiguous: false };
+    hook.send({ kind: 'unregister', regId: 'r-1' });
+    hook.send(effect);
+    hook.send(effect); // an exact repeat changes nothing in the engine and is queued once
+    hook.send({ kind: 'inactive', reason: 'hook-error', detail: 'd-1' });
+    expect(rt.ports).toHaveLength(2);
+    vi.advanceTimersByTime(250);
+    expect(rt.ports).toHaveLength(3);
+    expect(port().posted).toEqual([
+      { kind: 'inactive', reason: 'hook-error', detail: 'd-1', replayed: true },
+      { ...(reg('r-2') as object), replayed: true },
+      CALL,
+      { kind: 'unregister', regId: 'r-1' },
+      effect,
+    ]);
+    // Flushed once: a later reconnect replays, but does not send the queue again.
+    port().disconnect(); // failure 3: 1 s
+    vi.advanceTimersByTime(1000);
+    expect(rt.ports).toHaveLength(4);
+    expect(port().posted).toContainEqual(CALL);
+    expect(port().posted).not.toContainEqual({ kind: 'unregister', regId: 'r-1' });
+    expect(port().posted).not.toContainEqual(effect);
+  });
+
+  it('a side effect queued while down reaches the port before the result of its call', () => {
+    vi.useFakeTimers();
+    const { hook, port } = setup();
+    hook.send(CALL);
+    port().deliver(ALLOW); // allowed: no longer outstanding, the call runs
+    port().disconnect();
+    port().disconnect(); // down for 250 ms
+    const effect: HookMessage = { kind: 'side-effect', regId: 'r-1', callId: 'c-1', effect: 'storage', ambiguous: false };
+    const result: HookMessage = { kind: 'result', callId: 'c-1', output: 'ok', threw: false };
+    hook.send(effect);
+    hook.send(result);
+    hook.send(CALL2);
+    vi.advanceTimersByTime(250);
+    expect(port().posted).toEqual([CALL2, effect, result]);
+  });
+
+  it('a queued unregister is dropped when the same regId registers again before the flush', () => {
+    vi.useFakeTimers();
+    const { hook, port } = setup();
+    hook.send(reg('r-1'));
+    port().disconnect();
+    port().disconnect(); // down for 250 ms
+    hook.send({ kind: 'unregister', regId: 'r-1' });
+    hook.send(reg('r-1'));
+    vi.advanceTimersByTime(250);
+    expect(port().posted).toEqual([{ ...(reg('r-1') as object), replayed: true }]);
+  });
+
+  it('queue keeps at most MAX_QUEUED_WHILE_DOWN, oldest dropped', () => {
+    vi.useFakeTimers();
+    const { hook, port } = setup();
+    port().disconnect();
+    port().disconnect(); // down for 250 ms
+    const n = MAX_QUEUED_WHILE_DOWN + 50;
+    for (let i = 0; i < n; i++) hook.send({ kind: 'unregister', regId: `r-${i}` });
+    hook.send({ kind: 'cancel', callId: 'c-9' }); // not queued
+    vi.advanceTimersByTime(250);
+    const posted = port().posted as { kind: string; regId?: string }[];
+    expect(posted).toHaveLength(MAX_QUEUED_WHILE_DOWN);
+    expect(posted[0]).toEqual({ kind: 'unregister', regId: `r-${n - MAX_QUEUED_WHILE_DOWN}` });
+    expect(posted[posted.length - 1]).toEqual({ kind: 'unregister', regId: `r-${n - 1}` });
   });
 
   it('a message from the port resets the failure count', () => {

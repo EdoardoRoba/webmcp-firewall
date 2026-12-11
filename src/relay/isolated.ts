@@ -33,6 +33,12 @@ const RECONNECT_DELAYS_MS = [0, 250, 1000];
 /** This many disconnects within FAILURE_WINDOW_MS, with no port message in between, stop the relay. */
 const MAX_FAILURES = 5;
 const FAILURE_WINDOW_MS = 10_000;
+/** After the relay stopped, it tries once more after this long (once per document). */
+export const RELAY_FINAL_RETRY_MS = 30_000;
+/** Most `unregister`/`side-effect` messages queued while the port is down; the oldest is dropped beyond this. */
+export const MAX_QUEUED_WHILE_DOWN = 200;
+/** Detail of the `inactive: channel` report the final retry sends when it reconnects. */
+export const RELAY_STOPPED_DETAIL = 'relay-stopped';
 
 export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): void {
   const channel = openRelaySide(win, doc);
@@ -59,9 +65,38 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   let failures = 0;
   let firstFailureAt = 0;
   let stopped = false;
+  let finalRetryUsed = false;
+  /**
+   * `unregister` and `side-effect` messages the hook sent while there was no port, in arrival
+   * order, sent once after the next replay. Nothing else needs it: registrations, the reconcile and
+   * inactive reports are replayed from memory, calls and results from `outstanding`. Each message
+   * is queued at most once (an exact repeat changes nothing in the engine), and a queued
+   * `unregister` is dropped when its regId registers again (the replay sends that registration).
+   */
+  type Queued = Extract<HookMessage, { kind: 'unregister' | 'side-effect' }>;
+  let downQueue: Queued[] = [];
+
+  const queueKey = (m: Queued): string =>
+    m.kind === 'unregister' ? `u|${m.regId}` : `s|${m.regId}|${m.callId}|${m.effect}|${m.ambiguous ? 1 : 0}`;
+
+  function enqueue(m: Queued): void {
+    const key = queueKey(m);
+    if (downQueue.some((q) => queueKey(q) === key)) return;
+    downQueue.push(m);
+    if (downQueue.length > MAX_QUEUED_WHILE_DOWN) downQueue.shift();
+  }
+
+  function flushQueue(): void {
+    const queued = downQueue;
+    downQueue = [];
+    for (const m of queued) post(m);
+  }
 
   const post = (m: HookMessage): void => {
-    if (port === null) return;
+    if (port === null) {
+      if (m.kind === 'unregister' || m.kind === 'side-effect') enqueue(m);
+      return;
+    }
     try {
       port.postMessage(m);
     } catch {
@@ -111,6 +146,10 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
       failures += 1;
       if (failures >= MAX_FAILURES) {
         stopped = true; // the hook fails open by its timer
+        if (!finalRetryUsed) {
+          finalRetryUsed = true;
+          setTimeout(finalRetry, RELAY_FINAL_RETRY_MS);
+        }
         return;
       }
       const delay = RECONNECT_DELAYS_MS[Math.min(failures, RECONNECT_DELAYS_MS.length) - 1]!;
@@ -135,9 +174,32 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   }
 
   /**
+   * The one retry after the relay stopped. On a new port it reports `inactive: channel` with
+   * RELAY_STOPPED_DETAIL (the frame was without the firewall meanwhile), replays, and starts the
+   * failure count again. The report is then kept for later replays.
+   */
+  function finalRetry(): void {
+    try {
+      if (!stopped || port !== null) return;
+      if (!connect()) return; // still stopped
+      stopped = false;
+      const report: HookMessage = { kind: 'inactive', reason: 'channel', detail: RELAY_STOPPED_DETAIL };
+      post(report);
+      replay();
+      remember(report);
+      failures = 0;
+    } catch {
+      // never throw out of a timer
+    }
+  }
+
+  /**
    * In this order: the inactive reports (a stack-tampered report must precede the registrations it
    * concerns), a `replay-truncated` report if registrations were dropped, the registrations (live
-   * and failed, in arrival order), the last reconcile, then the outstanding calls.
+   * and failed, in arrival order), the last reconcile, the outstanding calls and form submits, the
+   * messages queued while the port was down, then the outstanding results. A call's side effects
+   * happen before its result, and the engine only counts a side effect while the call runs, so a
+   * queued side effect must reach it before the result that ends the call.
    */
   function replay(): void {
     for (const list of inactiveReports.values()) for (const m of list) post({ ...m, replayed: true });
@@ -145,7 +207,9 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
     const regs = [...registrations.values(), ...failedRegistrations.values()].sort((a, b) => a[0] - b[0]);
     for (const [, m] of regs) post({ ...m, replayed: true });
     if (lastReconcile !== null) post({ ...lastReconcile, replayed: true });
-    for (const m of outstanding.values()) post(m);
+    for (const m of outstanding.values()) if (m.kind !== 'result') post(m);
+    flushQueue();
+    for (const m of outstanding.values()) if (m.kind === 'result') post(m);
   }
 
   function keep(map: Map<string, [number, Register]>, m: Register, cap: number): void {
@@ -159,6 +223,8 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
 
   function remember(m: HookMessage): void {
     if (m.kind === 'register') {
+      const key = `u|${m.regId}`;
+      if (downQueue.length > 0) downQueue = downQueue.filter((q) => queueKey(q) !== key);
       registrations.delete(m.regId);
       failedRegistrations.delete(m.regId);
       // Failed ones count too: a site's own tool that lost its name to a squatter (LV-05).

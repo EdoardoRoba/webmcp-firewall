@@ -157,10 +157,13 @@ export class VerdictClient {
     this.armFailOpen(p.callId, wait);
     if (p.kind === 'ask' && wait.cap === undefined) {
       const callId = p.callId;
-      wait.cap = this.setTimer(
-        () => this.finishCall(callId, { kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } }),
-        ASK_CAP_MS,
-      );
+      wait.cap = this.setTimer(() => {
+        // The engine answers at APPROVAL_TIMEOUT_MS; reaching the cap means that answer was lost.
+        // `cancel` closes the approval window; the engine ignores it for an approval it already
+        // concluded. The deny does not depend on the send.
+        this.trySend({ kind: 'cancel', callId });
+        this.finishCall(callId, { kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } });
+      }, ASK_CAP_MS);
     }
   }
 

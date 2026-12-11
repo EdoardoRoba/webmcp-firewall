@@ -82,6 +82,20 @@ describe('ownerScript', () => {
 });
 
 describe('captureStack', () => {
+  it('prepareStackTrace guard is not enumerable', () => {
+    installStackGuard();
+    expect(Object.keys(Error)).not.toContain('prepareStackTrace');
+    expect(Object.getOwnPropertyDescriptor(Error, 'prepareStackTrace')?.enumerable).toBe(false);
+    const fake = () => 'fake';
+    const E = Error as unknown as { prepareStackTrace: unknown };
+    E.prepareStackTrace = fake;
+    try {
+      expect(E.prepareStackTrace).toBe(fake);
+    } finally {
+      E.prepareStackTrace = undefined;
+    }
+  });
+
   it('page cannot fake attribution via Error.prepareStackTrace', () => {
     installStackGuard();
     const fake = () => 'at http://localhost:5180/x.js:1:1';

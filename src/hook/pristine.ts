@@ -74,6 +74,10 @@ const getPrototypeOf = Reflect.getPrototypeOf;
 const stringIndexOf = String.prototype.indexOf;
 const stringLastIndexOf = String.prototype.lastIndexOf;
 const stringSlice = String.prototype.slice;
+const WeakSetCtor = WeakSet;
+const weakSetAddFn = WeakSetCtor.prototype.add;
+const weakSetHasFn = WeakSetCtor.prototype.has;
+const weakSetDeleteFn = WeakSetCtor.prototype.delete;
 
 function getterOf(proto: object, name: string): (self: unknown) => unknown {
   const desc = getOwnDescriptor(proto, name);
@@ -154,6 +158,14 @@ export const P = bare({
   getPrototypeOf: (o: object): object | null => getPrototypeOf(o),
   /** DOMException.prototype.name getter; throws on a non-DOMException. */
   domExceptionName: (e: unknown): unknown => domExceptionNameGetter(e),
+
+  /** A new WeakSet; with no iterable the constructor looks up no `add`. Use it only through the three below. */
+  newWeakSet: (): WeakSet<object> => new WeakSetCtor<object>(),
+  weakSetAdd: (set: WeakSet<object>, v: object): void => {
+    apply(weakSetAddFn, set, [v]);
+  },
+  weakSetHas: (set: WeakSet<object>, v: unknown): boolean => apply(weakSetHasFn, set, [v]) as boolean,
+  weakSetDelete: (set: WeakSet<object>, v: unknown): boolean => apply(weakSetDeleteFn, set, [v]) as boolean,
 
   apply: <R>(fn: (...a: never[]) => R, self: unknown, args: readonly unknown[]): R => apply(fn as (...a: unknown[]) => R, self, args),
 });
