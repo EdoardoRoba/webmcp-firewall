@@ -21,12 +21,20 @@ describe('tokens', () => {
     ['transfer_funds', ['transfer', 'funds']],
     ['bank-verified version.of  this', ['bank', 'verified', 'version', 'of', 'this']],
     ['URLField', ['url', 'field']],
+    ['transfer2', ['transfer', '2']],
+    ['v2Payee', ['v', '2', 'payee']],
+    ['a1b2', ['a', '1', 'b', '2']],
+    ['send_2fa_code', ['send', '2', 'fa', 'code']],
   ])('%s', (input, expected) => {
     expect(tokens(input)).toEqual(expected);
   });
 });
 
 describe('isConsequentialShaped', () => {
+  it('a keyword joined to digits counts (transfer2funds)', () => {
+    expect(isConsequentialShaped(tool('transfer2funds', '', {}))).toBe(true);
+  });
+
   it.each([
     ['transfer_funds', TOOLS.transfer_funds],
     ['add_payee', TOOLS.add_payee],

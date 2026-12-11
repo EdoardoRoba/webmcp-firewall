@@ -37,8 +37,8 @@ export type LoggedTool = Omit<ToolSnapshot, 'description' | 'inputSchema'> & { d
 export const LOG_FIELD_MAX_BYTES = 16_384;
 export const LOG_FIELD_HEAD_CHARS = 2000;
 
-/** `v` itself, or a TruncatedField when its JSON (a string: the string) is over LOG_FIELD_MAX_BYTES. */
-export function capForLog<T>(v: T): T | TruncatedField {
+/** `v` itself, or a TruncatedField when its JSON (a string: the string) is over `maxBytes`. */
+export function capForLog<T>(v: T, maxBytes = LOG_FIELD_MAX_BYTES): T | TruncatedField {
   let text: string;
   try {
     text = typeof v === 'string' ? v : (JSON.stringify(v) ?? '');
@@ -46,9 +46,9 @@ export function capForLog<T>(v: T): T | TruncatedField {
     return { truncated: true, bytes: -1, head: '' };
   }
   // Every UTF-16 unit is at most 3 UTF-8 bytes: short texts need no encoding.
-  if (text.length * 3 <= LOG_FIELD_MAX_BYTES) return v;
+  if (text.length * 3 <= maxBytes) return v;
   const bytes = new TextEncoder().encode(text).length;
-  return bytes <= LOG_FIELD_MAX_BYTES ? v : { truncated: true, bytes, head: text.slice(0, LOG_FIELD_HEAD_CHARS) };
+  return bytes <= maxBytes ? v : { truncated: true, bytes, head: text.slice(0, LOG_FIELD_HEAD_CHARS) };
 }
 
 /** `keep`: trimmed last (see the file header); set by the engine on its never-throttled events. */

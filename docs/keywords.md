@@ -17,9 +17,12 @@ and `pay` does not match `payments`.
 1. A boundary goes between a lowercase letter or digit and the uppercase letter after it
    (`newLimit` → `new`, `limit`), and inside a run of capitals before a capitalised word
    (`URLField` → `url`, `field`).
-2. The text is lowercased and split on every character that is not `a-z` or `0-9`. That covers `_`,
-   `-`, `.` and spaces, and also the punctuation in descriptions (`,`, `:`, quotes, brackets).
-3. Empty tokens are dropped.
+2. The text is lowercased, and a boundary goes between a letter and a digit, either way round
+   (`transfer2funds` → `transfer`, `2`, `funds`; `v2Payee` → `v`, `2`, `payee`), so digits glued to
+   a keyword cannot hide it.
+3. The text is split on every character that is not `a-z` or `0-9`. That covers `_`, `-`, `.` and
+   spaces, and also the punctuation in descriptions (`,`, `:`, quotes, brackets).
+4. Empty tokens are dropped.
 
 Tokens are not stemmed: `payments` is not `payment`, `transactions` is not `transfer`.
 

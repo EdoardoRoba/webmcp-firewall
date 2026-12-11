@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApprovalManager } from '../../src/engine/approvals';
+import { APPROVAL_ARGS_MAX_BYTES, ApprovalManager } from '../../src/engine/approvals';
 import { badgeFor } from '../../src/engine/badge';
 import {
   APPROVAL_FAILED_REASON,
@@ -12,6 +12,7 @@ import {
   LOG_COMPACT_PER_TAB,
   LOG_TOOL_LIED_PER_TAB,
   RECONNECT,
+  RESTORE_WAIT_MS,
   MAX_CALLS,
   MAX_PENDING_PER_TAB,
   MAX_REGISTRATIONS_PER_TAB,
@@ -25,7 +26,7 @@ import { dnrKillSwitch } from '../../src/engine/killswitch';
 import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
 import { END_MARKER } from '../../src/engine/output-filter';
 import { memoryPinStore, type PinStore } from '../../src/engine/pins';
-import { storedTabMemory } from '../../src/engine/tab-memory';
+import { memoryTabMemory, storedTabMemory } from '../../src/engine/tab-memory';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
 import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
@@ -1989,5 +1990,98 @@ describe('Engine: final review R1 (a grant never answers unreadable arguments)',
     void h.send(call('c2', 'pay', { ...TRANSFER_ARGS, pad: nest(300) }));
     await flush();
     expect(h.verdicts('c2')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+  });
+});
+
+describe('Engine: M2 task 1 (hardening from the M1 backlog)', () => {
+  it('restore that never settles delays a decision at most RESTORE_WAIT_MS', async () => {
+    const h = harness({ tabMemory: { ...memoryTabMemory(), allTimes: () => new Promise<Map<number, number[]>>(() => undefined) } });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'bank' }));
+    await h.send(register({ ...TOOLS.transfer_funds, name: 'transfer_funds_secure', description: LV04_DESCRIPTION }, { regId: 'fake', script: PARTNER_SCRIPT }));
+    void h.send(call('c1', 'fake', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([]);
+    await vi.advanceTimersByTimeAsync(RESTORE_WAIT_MS);
+    await flush();
+    expect(h.verdicts('c1')[0]).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
+    // A form submit waits the same bounded time.
+    void h.send(form());
+    await vi.advanceTimersByTimeAsync(RESTORE_WAIT_MS);
+    await flush();
+    expect(h.verdicts('f1')).toHaveLength(1);
+  });
+
+  it('a settled restore adds no timer to a decision', async () => {
+    const h = harness();
+    await flush();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send(call('c1', 'r'));
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('calls map evicts first-party entries first', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(register(TOOLS.list_transactions, { regId: 'list' }));
+    // The external call is the oldest entry: M1 dropped it first once the map was full.
+    await h.send(call('x', 'list', { limit: 5 }));
+    expect(h.verdicts('x')[0]?.outcome).toBe('allow');
+    for (let i = 0; i < MAX_CALLS; i++) await h.send(call(`p${i}`, 'bal', {}, { caller: 'page', callerScript: BANK_SCRIPT }));
+    await h.send(call('p-last', 'bal', {}, { caller: 'page', callerScript: BANK_SCRIPT }));
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS);
+    await h.send({ kind: 'result', callId: 'x', output: LV01_MEMO, threw: false });
+    const out = h.replies.find((r) => r.kind === 'output' && r.callId === 'x');
+    expect(out?.kind === 'output' && out.output.startsWith('[tool output from list_transactions;')).toBe(true);
+    expect(h.engine.tabState(7)?.outputs).toEqual([{ kind: 'output', tool: 'list_transactions', text: LV01_MEMO, untrusted: true }]);
+  });
+
+  it('calls map: with no first-party entry the oldest overall is evicted', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.list_transactions, { regId: 'list' }));
+    for (let i = 0; i <= MAX_CALLS; i++) await h.send(call(`c${i}`, 'list', { limit: 5 }));
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS);
+    await h.send({ kind: 'result', callId: 'c0', output: 'plain', threw: false });
+    const out = h.replies.find((r) => r.kind === 'output' && r.callId === 'c0');
+    expect(out?.kind === 'output' && out.output.startsWith('[tool output from list_transactions')).toBe(false);
+  });
+
+  it('calls map: a first-party call among only other callers\' calls is kept (the oldest other is dropped)', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.list_transactions, { regId: 'list' }));
+    for (let i = 0; i < MAX_CALLS; i++) await h.send(call(`c${i}`, 'list', { limit: 5 }));
+    await h.send(call('p', 'list', { limit: 5 }, { caller: 'page', callerScript: BANK_SCRIPT }));
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS);
+    await h.send({ kind: 'result', callId: 'p', output: LV01_MEMO, threw: false });
+    expect(h.replies.filter((r) => r.kind === 'output' && r.callId === 'p')).toEqual([{ kind: 'output', callId: 'p', output: LV01_MEMO }]);
+  });
+
+  it('approval args over the cap arrive truncated', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    const big = { ...TRANSFER_ARGS, memo: 'x'.repeat(400_000) };
+    void h.send(call('c1', 'r', big));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    const req = h.approvals.get('a-1');
+    expect(req?.argsTruncated).toBe(true);
+    expect(req?.args).toMatchObject({ truncated: true });
+    const t = req?.args as { bytes: number; head: string };
+    expect(t.bytes).toBeGreaterThan(APPROVAL_ARGS_MAX_BYTES);
+    expect(t.head.startsWith('{"fromAccountId":"chk"')).toBe(true);
+    // The decision still used the full arguments; the log keeps its own cut.
+    const logged = (await h.events('call')).at(-1);
+    expect(logged?.type === 'call' && logged.args).toMatchObject({ truncated: true });
+  });
+
+  it('approval args under the cap arrive unchanged, without the flag', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    const args = { ...TRANSFER_ARGS, memo: 'y'.repeat(100_000) };
+    void h.send(call('c1', 'r', args));
+    await flush();
+    const req = h.approvals.get('a-1');
+    expect(req?.args).toEqual(args);
+    expect(req && 'argsTruncated' in req).toBe(false);
   });
 });

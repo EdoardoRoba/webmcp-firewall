@@ -6,12 +6,13 @@
 import type { ToolSnapshot } from '../shared/types';
 import { registrableDomain } from './site';
 
-/** Splits on camelCase boundaries and on every non-alphanumeric character, lowercased. */
+/** Splits on camelCase boundaries, between letters and digits, and on every non-alphanumeric character, lowercased. */
 export function tokens(s: string): string[] {
   return s
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
     .toLowerCase()
+    .replace(/(?<=[a-z])(?=[0-9])|(?<=[0-9])(?=[a-z])/g, ' ')
     .split(/[^a-z0-9]+/)
     .filter((t) => t !== '');
 }

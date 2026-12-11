@@ -1,6 +1,12 @@
 import { APPROVAL_TIMEOUT_MS } from '../shared/constants';
 import type { CallerKind, Finding, ToolSnapshot } from '../shared/types';
 
+/**
+ * Arguments whose JSON is larger than this many UTF-8 bytes reach the approval window as a
+ * TruncatedField (`argsTruncated` set); the decision itself always uses the full arguments.
+ */
+export const APPROVAL_ARGS_MAX_BYTES = 262_144;
+
 /** What the person picked in the approval window. */
 export type Choice = 'deny' | 'allow-once' | 'allow-site';
 
@@ -12,7 +18,10 @@ export interface ApprovalRequest {
   tool: ToolSnapshot;
   ownerScript: string | null;
   thirdParty: boolean;
+  /** The call's arguments, or a TruncatedField (see `capForLog`) when `argsTruncated` is set. */
   args: unknown;
+  /** The arguments were over APPROVAL_ARGS_MAX_BYTES: `args` holds only their size and head. */
+  argsTruncated?: true;
   findings: Finding[];
   pinned: ToolSnapshot | null;
   /** Who started the call (not who registered the tool: see ownerScript and thirdParty). */

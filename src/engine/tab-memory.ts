@@ -11,7 +11,9 @@
  *   navigation and a restart).
  *
  * Every entry is bounded; the whole entry is dropped on tab removal. Never rejects: a store that
- * cannot be read or is full answers `unknown`, and the caller then prefers not to log a replay again.
+ * cannot be read or written, or is full, answers `unknown`, and the caller then prefers not to log a
+ * replay again. Claims made together are batched per tab: one read and at most one write, and a
+ * failed write answers `unknown` to every claim of its batch.
  */
 import { STORAGE_KEYS } from '../shared/constants';
 
@@ -35,6 +37,13 @@ interface Entry {
   top: string | null;
   keys: Record<string, true>;
   times: number[];
+}
+
+/** A claim waiting for its tab's next flush. */
+interface Pending {
+  top: string | null;
+  key: string;
+  resolve: (c: Claim) => void;
 }
 
 const PREFIX = `${STORAGE_KEYS.tabMemory}:`;
@@ -66,16 +75,49 @@ export function storedTabMemory(area: chrome.storage.StorageArea, maxKeys = MAX_
     queue = next.catch(() => undefined);
     return next;
   };
+  // Claims are batched per tab: the first one queues a flush, every claim made before that flush
+  // starts joins it, and the flush does one read and at most one write for all of them (a page
+  // registering many tools at once costs two storage operations, not two per tool).
+  const pending = new Map<number, Pending[]>();
+  const flush = async (tabId: number): Promise<void> => {
+    const batch = pending.get(tabId) ?? [];
+    pending.delete(tabId);
+    try {
+      let e = await read(tabId);
+      let count = Object.keys(e.keys).length;
+      let changed = false;
+      const results: Claim[] = [];
+      for (const c of batch) {
+        const next = under(e, c.top);
+        if (next !== e) {
+          e = next;
+          count = 0;
+          changed = true;
+        }
+        if (Object.hasOwn(e.keys, c.key)) results.push('seen');
+        else if (count >= maxKeys) results.push('unknown');
+        else {
+          Object.defineProperty(e.keys, c.key, { value: true, enumerable: true, writable: true, configurable: true });
+          count++;
+          changed = true;
+          results.push('new');
+        }
+      }
+      if (changed) await area.set({ [keyOf(tabId)]: e });
+      batch.forEach((c, i) => c.resolve(results[i] ?? 'unknown'));
+    } catch {
+      for (const c of batch) c.resolve('unknown');
+    }
+  };
   return {
     claim: (tabId, top, key) =>
-      serial(async (): Promise<Claim> => {
-        const e = under(await read(tabId), top);
-        if (Object.hasOwn(e.keys, key)) return 'seen';
-        if (Object.keys(e.keys).length >= maxKeys) return 'unknown';
-        Object.defineProperty(e.keys, key, { value: true, enumerable: true, writable: true, configurable: true });
-        await area.set({ [keyOf(tabId)]: e });
-        return 'new';
-      }).catch((): Claim => 'unknown'),
+      new Promise<Claim>((resolve) => {
+        const batch = pending.get(tabId);
+        if (batch) return void batch.push({ top, key, resolve });
+        pending.set(tabId, [{ top, key, resolve }]);
+        // Queued now, so the flush keeps its place before a later setTimes or dropTab.
+        serial(() => flush(tabId)).catch(() => undefined);
+      }),
     setTimes: (tabId, times) =>
       serial(async () => {
         const e = await read(tabId);

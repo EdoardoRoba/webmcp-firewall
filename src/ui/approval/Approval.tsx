@@ -77,7 +77,8 @@ function shownOf(req: ApprovalRequest): Shown | null {
       caller: callerText(req.caller),
       callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? safeInline(req.callerOrigin) : null,
       args: args.text,
-      argsIncomplete: args.incomplete,
+      // The worker cut arguments over APPROVAL_ARGS_MAX_BYTES: only their head is here.
+      argsIncomplete: args.incomplete || req.argsTruncated === true,
       why: findings.map(findingText),
       diff,
       standIn: req.standIn === true,

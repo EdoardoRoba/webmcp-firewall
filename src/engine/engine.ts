@@ -54,7 +54,7 @@ import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
 import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot, Verdict } from '../shared/types';
-import type { ApprovalManager, Choice } from './approvals';
+import { APPROVAL_ARGS_MAX_BYTES, type ApprovalManager, type Choice } from './approvals';
 import { badgeFor, type TabStatus } from './badge';
 import { formRegistration, runCallChecks, runFormChecks } from './checks';
 import { decide, type Decision } from './decide';
@@ -137,8 +137,16 @@ export interface StatusView {
 /** Sends to the hook; returns false once its port is gone (heartbeats then stop). */
 export type Reply = (m: EngineMessage) => boolean | void;
 
-/** In-flight calls kept (call → result); the oldest is dropped beyond this. */
+/**
+ * In-flight calls kept (call → result); beyond this the oldest first-party page call is dropped,
+ * and the oldest call of any caller only when none is first party.
+ */
 export const MAX_CALLS = 500;
+/**
+ * The longest a call or form submit waits for an earlier worker's approval-window times. Past it
+ * the decision goes ahead with what is known (the times are still merged in when they arrive).
+ */
+export const RESTORE_WAIT_MS = 500;
 /** Pending approvals per tab; past it a call that would ask is blocked. */
 export const MAX_PENDING_PER_TAB = 10;
 /** Unwrapped-tool alerts kept per tab; past it one `(more)` entry. */
@@ -540,8 +548,12 @@ export class Engine {
   private pinQueue: Promise<unknown> = Promise.resolve();
 
   private readonly memory: TabMemory;
-  /** The approval-window times of an earlier worker, merged in before any call is decided. */
+  /**
+   * The approval-window times of an earlier worker, merged in before any call is decided (waited
+   * for at most RESTORE_WAIT_MS: see `restoredOrLate`).
+   */
   private readonly restored: Promise<void>;
+  private restoreSettled = false;
 
   constructor(deps: EngineDeps) {
     this.deps = deps;
@@ -554,7 +566,21 @@ export class Engine {
           this.approvalTimes.set(tabId, [...times, ...(this.approvalTimes.get(tabId) ?? [])]);
         }
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        this.restoreSettled = true;
+      });
+  }
+
+  /** `restored`, or RESTORE_WAIT_MS, whichever comes first; at once (no timer) once it settled. */
+  private async restoredOrLate(): Promise<void> {
+    if (this.restoreSettled) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([this.restored, new Promise<void>((resolve) => (timer = setTimeout(resolve, RESTORE_WAIT_MS)))]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // ---- entry points -------------------------------------------------------------------------
@@ -1105,7 +1131,7 @@ export class Engine {
     );
     if (standIn) this.markInactive(from.tabId, rec, from.origin, 'engine-error', 'unknown-registration');
 
-    await this.restored;
+    await this.restoredOrLate();
     const settings = await this.loadSettings();
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller);
     const preset = PRESETS[settings.settings.preset];
@@ -1141,7 +1167,7 @@ export class Engine {
     const noGrant = isOpaque(from.origin);
     this.log(from.tabId, rec, from.origin, { type: 'form-submit', toolName: cleanText(m.toolName, NAME_CHARS), agentInvoked: m.agentInvoked }, budgetOf(caller));
 
-    await this.restored;
+    await this.restoredOrLate();
     const settings = await this.loadSettings();
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller);
     const preset = PRESETS[settings.settings.preset];
@@ -1263,6 +1289,8 @@ export class Engine {
       for (const j of this.detach(p.key)) j({ kind: 'verdict', callId: p.callId, verdict });
       return;
     }
+    // The window gets a bounded copy of the arguments; the decision above used them whole.
+    const shownArgs = capForLog(p.args, APPROVAL_ARGS_MAX_BYTES);
     const { approvalId, decision: choice } = this.deps.approvals.request({
       callId: p.callId,
       tabId: p.tabId,
@@ -1270,7 +1298,8 @@ export class Engine {
       tool: p.reg.tool,
       ownerScript: p.reg.script,
       thirdParty: p.reg.thirdParty,
-      args: p.args,
+      args: shownArgs,
+      ...(shownArgs !== p.args ? { argsTruncated: true } : {}),
       findings: decision.findings,
       pinned: p.pin?.tool ?? null,
       caller: p.caller,
@@ -1419,9 +1448,20 @@ export class Engine {
     this.calls.delete(key);
     this.calls.set(key, entry);
     while (this.calls.size > MAX_CALLS) {
-      const oldest = this.calls.keys().next();
-      if (oldest.done) break;
-      this.calls.delete(oldest.value);
+      // A page flooding its own (logged-only) calls must not push out an agent's call, whose
+      // result is filtered and recorded as a taint source under its tool's name. The call just
+      // tracked is never its own victim: a first-party call among only other callers' calls
+      // drops the oldest of them, as before.
+      let victim: string | undefined;
+      for (const [k, c] of this.calls) {
+        if (k !== key && c.caller === 'page-first-party') {
+          victim = k;
+          break;
+        }
+      }
+      victim ??= this.calls.keys().next().value;
+      if (victim === undefined) break;
+      this.calls.delete(victim);
     }
   }
 

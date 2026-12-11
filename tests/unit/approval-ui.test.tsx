@@ -274,6 +274,12 @@ describe('Approval', () => {
     expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
   });
 
+  it('arguments cut by the worker (argsTruncated) show the warning even when their head fits', async () => {
+    await mount(fakeApi(request({ args: { truncated: true, bytes: 400_100, head: '{"to":"attacker"' }, argsTruncated: true })));
+    expect(byId('args')!.textContent).toContain('attacker');
+    expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
+  });
+
   it('I2: bidi and zero-width characters show as tokens in every page-provided field', async () => {
     const rlo = String.fromCodePoint(0x202e);
     const zw = String.fromCodePoint(0x200b);
