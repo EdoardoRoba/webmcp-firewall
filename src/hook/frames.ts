@@ -1,4 +1,6 @@
+import { installFormGuard, type FormGuardDeps } from './forms';
 import { P, getterIn, wrapNative } from './pristine';
+import { installRegistrationPatches, type HookDeps } from './register';
 
 /*
  * Best-effort patch of fresh same-origin realms the content script does not reach (spike item 4).
@@ -36,6 +38,16 @@ import { P, getterIn, wrapNative } from './pristine';
  * windows: a navigation keeps the WindowProxy but brings a new document, and usually a new realm.
  * A realm whose registerTool is already non-configurable (its own hook, or a previous patch) is
  * left alone.
+ *
+ * A patched child realm gets prototype patches only: its `document.modelContext` (and
+ * `navigator.modelContext`) is never read, so it gets no instance pins and no `toolchange` rescan
+ * of the form guard. Such a realm is often the initial empty document of a frame whose real
+ * document is about to commit (an `<iframe srcdoc>` reached right after insertion). Creating that
+ * document's ModelContext makes Chrome 158 kill the renderer on many loads ("bad IPC message,
+ * reason 346", RFHI_WEBMCP_DUPLICATE_BIND), with or without this extension and without any
+ * DevTools client. A page can still do that to itself; the hook must not do it on its behalf. The
+ * instance pins only stop shadowing on the instance, which gives a page nothing it cannot already
+ * do with an unpatched realm's registerTool (the uncovered routes above).
  */
 
 type Fn = (...a: unknown[]) => unknown;
@@ -107,4 +119,24 @@ export function installFrameGetterWrap(win: Window, patchRealm: (w: Window) => v
     wrapNative(proto, 'contentDocument', 'getter', visitDocument);
   }
   wrapNative(win, 'open', 'method', visitWindow);
+}
+
+/**
+ * The patch `installFrameGetterWrap` applies to a fresh same-origin child realm: the registration
+ * patches and the form guard, prototypes only (see the header). Failures are swallowed (a page can
+ * provoke them): reconciliation is the control.
+ */
+export function childRealmPatcher(hookDeps: HookDeps, formDeps: FormGuardDeps): (w: Window) => void {
+  return (w) => {
+    try {
+      installRegistrationPatches(w as Window & typeof globalThis, hookDeps, 'child');
+    } catch {
+      // see above
+    }
+    try {
+      installFormGuard(w, formDeps, 'child');
+    } catch {
+      // see above
+    }
+  };
 }

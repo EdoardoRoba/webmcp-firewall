@@ -343,7 +343,7 @@ export type GuardedFormNames = () => { forms: GuardedForm[]; truncated: boolean 
  * window capture listener for `submit`). A window without declarative WebMCP (no
  * SubmitEvent.prototype.agentInvoked / respondWith) gets no guard, and null is returned.
  */
-export function installFormGuard(win: Window, deps: FormGuardDeps): GuardedFormNames | null {
+export function installFormGuard(win: Window, deps: FormGuardDeps, realm: 'own' | 'child' = 'own'): GuardedFormNames | null {
   const submitEventProto = protoOf(win, 'SubmitEvent');
   const agentInvoked = getterIn(submitEventProto, 'agentInvoked');
   const respondWith = methodIn(submitEventProto, 'respondWith');
@@ -675,6 +675,9 @@ export function installFormGuard(win: Window, deps: FormGuardDeps): GuardedFormN
     P.setTimeout(scanOpenRoots, SHADOW_SCAN_DELAY_MS);
   };
   P.apply(addListener, win, ['DOMContentLoaded' as never, scheduleScan as never, true as never]);
+  // A realm patched through the parent: its document.modelContext is never read (see
+  // installRegistrationPatches in ./register), so no toolchange rescan there, DOMContentLoaded only.
+  if (realm === 'child') return guardedFormToolNames;
   try {
     const mc = (doc as unknown as { modelContext?: unknown }).modelContext;
     const mcListen = typeof mc === 'object' && mc !== null ? methodIn(mc, 'addEventListener') : null;

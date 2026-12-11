@@ -2,7 +2,7 @@ import { openHookSide } from '../shared/channel';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
 import { installStackGuard } from './attribution';
 import { installFormGuard, type GuardedFormNames } from './forms';
-import { installFrameGetterWrap } from './frames';
+import { childRealmPatcher, installFrameGetterWrap } from './frames';
 import { P } from './pristine';
 import { installReconciler } from './reconcile';
 import { installRegistrationPatches } from './register';
@@ -75,26 +75,14 @@ function start(): void {
     guardedForms = installFormGuard(window, { client, send, ids });
   });
   guarded('reconcile', () => installReconciler(window, send, guardedForms));
-  // A fresh same-origin realm reached through a wrapped getter gets the registration patches (so its
-  // registerTool applied to this document's modelContext is gated) and the form guard; frames.ts
-  // then wraps that realm's own frame getters with this same function, recursively. Not the
-  // reconciler: its report would replace this document's list in the engine. Failures there are
-  // swallowed (a page can provoke them): reconciliation is the control.
+  // A fresh same-origin realm reached through a wrapped getter gets the registration patches and the
+  // form guard (childRealmPatcher in ./frames: prototypes only), and frames.ts then wraps that realm's
+  // own frame getters with the same function, recursively. Not the reconciler: its report would
+  // replace this document's list in the engine.
   // Attribution (Task 13 accounting): everything a child realm reports (registrations, calls, form
   // submits) goes through this document's channel, so the engine attributes it to this document's
   // sender (documentId, origin) and docUrl, not to the child's document.
-  const patchRealm = (w: Window): void => {
-    try {
-      installRegistrationPatches(w as Window & typeof globalThis, hookDeps);
-    } catch {
-      // see above
-    }
-    try {
-      installFormGuard(w, { client, send, ids });
-    } catch {
-      // see above
-    }
-  };
+  const patchRealm = childRealmPatcher(hookDeps, { client, send, ids });
   guarded('frames', () => installFrameGetterWrap(window, patchRealm));
 }
 

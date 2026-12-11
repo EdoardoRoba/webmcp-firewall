@@ -76,13 +76,6 @@ for (const kind of ['sandbox', 'srcdoc'] as const) {
 
 for (const mode of ['src', 'srcdoc'] as const) {
   test(`child realm patched through the parent, then hooked itself (${mode}): one registration, one decision per call`, async ({ context, engine }) => {
-    // PRODUCT BUG (reported, Task 15): with mode=srcdoc the tab's renderer crashes on about 2-10% of
-    // loads ("Page crashed" in page.goto) when the extension is loaded, the parent touches
-    // f.contentWindow right after append (the hook's getter wrap patches the srcdoc frame's initial
-    // realm) and a CDP client has WebMCP enabled. Expected: no crash. Not seen without the
-    // extension, without the contentWindow touch, or without WebMCP.enable (0 in 60-100 loads each).
-    // The assertions below hold whenever the page does not crash. See the crash repro test below.
-    test.fixme(mode === 'srcdoc', 'renderer crash in 2-10% of loads; see the repro test below');
     await engine.setSettings(DENY_RULES);
     const page = await context.newPage();
     const agent = await CdpAgent.attach(page);
@@ -147,9 +140,10 @@ test('declarative autosubmit form in a child realm patched through the parent is
 });
 
 test('srcdoc child realm patched through the parent does not crash the renderer under CDP WebMCP', async ({ context }) => {
-  // PRODUCT BUG repro (see above). Observed: 0 to 2 crashes per 100 loads here (5 of 40 runs of the
-  // full test above). Expected: 0. It fails only by chance, so it stays fixme until the fix lands.
-  test.fixme(true, 'renderer crash on some loads of child-host.html?mode=srcdoc with the extension and CDP WebMCP.enable');
+  // Regression (Task 15 bug): the parent-side patch of the srcdoc frame's initial empty document read
+  // its document.modelContext, and Chrome 158 then killed the renderer on some loads (bad IPC message
+  // 346, RFHI_WEBMCP_DUPLICATE_BIND; 0-2 per 100 loads here). A child realm now gets prototype
+  // patches only (frames.ts childRealmPatcher). It can pass by chance with the bug present.
   test.setTimeout(120_000);
   let crashes = 0;
   for (let i = 0; i < 100; i++) {

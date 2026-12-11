@@ -200,7 +200,13 @@ function lock(obj: object, key: string, trap: (target: Fn, thisArg: unknown, arg
   P.defineProperty(obj, key, { value: proxy, writable: false, enumerable: d.enumerable, configurable: false });
 }
 
-export function installRegistrationPatches(win: Window & typeof globalThis, deps: HookDeps): void {
+/**
+ * `realm: 'child'`: `win` is a realm patched through the parent (frames.ts childRealmPatcher), not
+ * this hook's own. Only the prototype is patched; `document.modelContext` and
+ * `navigator.modelContext` are not read at all (reading the first creates the document's
+ * ModelContext, which crashes Chrome 158 in a frame's transient initial document; see frames.ts).
+ */
+export function installRegistrationPatches(win: Window & typeof globalThis, deps: HookDeps, realm: 'own' | 'child' = 'own'): void {
   const MC = (win as unknown as { ModelContext?: unknown }).ModelContext;
   if (typeof MC !== 'function') return;
   const proto = (MC as { prototype: object }).prototype;
@@ -673,6 +679,7 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
   };
 
   patchAll(proto);
+  if (realm === 'child') return;
   try {
     const dmc = (win.document as unknown as { modelContext?: unknown }).modelContext;
     if (typeof dmc === 'object' && dmc !== null) pinInstance(dmc, proto);
