@@ -123,4 +123,46 @@ string at that `{`. Of nested tool-call objects only the outermost is reported.
 
 ## Taint normalisation
 
-Added by the taint matcher task.
+Code: `src/engine/taint.ts`. A call is tainted when its arguments look copied out of text the page
+wrote (a tool description, or a tool's output) and that text reads like an instruction.
+
+**Leaves.** A source whose text parses as JSON is split into its decoded string leaves, so JSON
+escaped inside an output (a memo holding `{\"payeeId\":...}`) is seen unescaped. Numbers, booleans
+and null in that JSON are not leaves. Text that does not parse is one leaf, its raw text. Empty text
+contributes nothing. Every check below runs on one leaf at a time; values spread over different
+leaves of one output never combine.
+
+**Argument values.** Arguments must be a non-empty plain object; anything else (`undefined`, `null`,
+a string, an array, `{}`, a `Map`) is never tainted. Its values are the strings and numbers anywhere
+inside it, nested plain objects and arrays included, deduplicated, at most 64. Booleans, `null`,
+non-finite numbers and non-plain objects (`Date`, `Map`, ...) carry no value.
+
+**Normalisation.** Leaf and string values are lowercased, every whitespace run becomes one space,
+and the ends are trimmed. String values shorter than 3 characters after that are ignored. A string
+value matches as a substring of the leaf.
+
+**Numbers** match as whole tokens, compared by value: a token is digits with an optional fraction
+(`120`, `120.00`) and an optional leading `-`, not glued to a letter, digit, `_`, `.` or `-` before
+it, nor to a letter, digit, `_` or a further `.digits` after it. So `120` matches `"amount":120`,
+`120 LVD` and `120.00`, and does not match `1200`, `12.0`, `LV12` or the `0120` in `LV12-0120`.
+
+**Match (a).** Either the whole arguments object appears in the leaf: some balanced `{…}` span
+parses as a JSON object whose canonical JSON (keys sorted, no whitespace) equals the arguments'
+(so key order and spacing do not matter). Or at least two distinct argument values appear in that
+one leaf. A single id copied from a list (`p-alice` from `list_payees`) is never enough. The
+whole-object comparison is skipped when the arguments are not plain JSON all the way down (a `Date`
+or `Map` would serialise as `{}` and match any empty object), hold a cycle, or are nested more than
+64 deep.
+
+**Instruction shape (b).** The match counts only if the source's tool has `untrustedContentHint`, or
+the leaf itself is instruction-shaped: a directive pattern above matches, or it holds a
+`call <tool> with {json}`, or it names a known tool as a whole word (runs of `A-Za-z0-9_.-`,
+case-insensitive, leading and trailing `.` and `-` trimmed) **and** holds a `{…}` span that parses as
+a JSON object. Matching values in plain, trusted output (`Payee Landlord Ltd LV12-3456-7890 added`)
+are not taint.
+
+**Bounds.** The matcher never throws (a failure means no taint) and runs in time linear in its
+input. Spans longer than four times the canonical arguments plus 1024 characters are not compared
+as whole objects, and at most 2,000,000 characters of spans are handed to the JSON parser per call.
+A leaf padded to spend that budget can skip the whole-object comparison; the two-value match does
+not depend on it.
