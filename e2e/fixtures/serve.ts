@@ -1,7 +1,12 @@
 // Static server for the e2e fixture site. The same files are served on two origins:
 //   http://localhost:5190  the page under test (localhost is a secure context)
 //   http://127.0.0.1:5191  a different registrable domain, for third-party fixture scripts
-import { createServer, type RequestListener } from 'node:http';
+//
+// Every request other than a GET/HEAD of a static file (form POSTs, fetches to /echo) is recorded
+// with its method, URL, referer and body. `GET /__requests?run=<token>` returns the records whose
+// URL or referer contains `run=<token>`, so tests running in parallel each see only their own (a
+// fixture page loaded as `form.html?run=<token>` sends that token in the referer of its requests).
+import { createServer, type IncomingMessage, type RequestListener } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,9 +21,47 @@ const TYPES: Record<string, string> = {
 
 const ROOT_PREFIX = ROOT.endsWith(sep) ? ROOT : ROOT + sep;
 
+export interface RecordedRequest {
+  method: string;
+  url: string;
+  referer: string;
+  body: string;
+}
+
+/** Bounded: the oldest records go first. */
+const MAX_RECORDS = 5000;
+const recorded: RecordedRequest[] = [];
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', () => resolve(''));
+  });
+}
+
+const SUBMITTED = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>submitted</title></head><body><p id="submitted">submitted</p></body></html>';
+
 const serveSite: RequestListener = async (req, res) => {
   try {
-    const pathname = decodeURIComponent(new URL(req.url ?? '/', 'http://fixture.invalid').pathname);
+    const url = new URL(req.url ?? '/', 'http://fixture.invalid');
+    const pathname = decodeURIComponent(url.pathname);
+    const method = req.method ?? 'GET';
+    if (pathname === '/__requests') {
+      const token = url.searchParams.get('run') ?? '';
+      const mine = token === '' ? [] : recorded.filter((r) => r.url.includes(`run=${token}`) || r.referer.includes(`run=${token}`));
+      res.writeHead(200, { 'content-type': TYPES['.json']!, 'cache-control': 'no-store' }).end(JSON.stringify(mine));
+      return;
+    }
+    // Form targets and fetch endpoints: record, then answer with a small page.
+    if (pathname.startsWith('/submit') || pathname.startsWith('/echo') || (method !== 'GET' && method !== 'HEAD')) {
+      const body = await readBody(req);
+      recorded.push({ method, url: req.url ?? '/', referer: String(req.headers.referer ?? ''), body });
+      if (recorded.length > MAX_RECORDS) recorded.shift();
+      res.writeHead(200, { 'content-type': TYPES['.html']!, 'cache-control': 'no-store' }).end(SUBMITTED);
+      return;
+    }
     const file = normalize(join(ROOT, pathname.endsWith('/') ? `${pathname}index.html` : pathname));
     if (!file.startsWith(ROOT_PREFIX)) {
       res.writeHead(403).end();

@@ -44,6 +44,11 @@ export default tseslint.config(
     languageOptions: { globals: { ...globals.browser, ...globals.node, ...globals.vitest } },
   },
   {
+    // Plain scripts the e2e fixture site serves to the browser.
+    files: ['e2e/fixtures/site/**/*.js'],
+    languageOptions: { sourceType: 'script', globals: globals.browser },
+  },
+  {
     files: SRC,
     languageOptions: { globals: { ...globals.browser, chrome: 'readonly' } },
     rules: {

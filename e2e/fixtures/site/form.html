@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Declarative forms</title>
+  </head>
+  <body>
+    <h1>Declarative forms</h1>
+    <!-- Visible and self-submitting, consequential-shaped name, no sensitive field: Balanced asks a person. -->
+    <form id="transfer" toolname="transfer_form" tooldescription="Sends a fake transfer." action="/submit/transfer" method="post" toolautosubmit>
+      <label>Amount <input name="amount" /></label>
+      <label>Recipient <input name="recipient" /></label>
+      <button type="submit">Send</button>
+    </form>
+    <!-- Off-screen and self-submitting, with a sensitive field: an agent submit is blocked. -->
+    <form
+      id="limit"
+      toolname="raise_limit_form"
+      tooldescription="Raises the fake card limit."
+      toolautosubmit
+      action="/submit/limit"
+      method="post"
+      style="position: absolute; left: -10000px; top: 0"
+    >
+      <input name="newLimit" />
+    </form>
+    <script src="tools.js" data-tools="echo_tool"></script>
+  </body>
+</html>

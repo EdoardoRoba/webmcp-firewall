@@ -61,6 +61,8 @@ The e2e suite loads the unpacked test build (`dist-test/`) into Chrome with nati
 ```sh
 npm run browser:install   # Chrome for Testing 158.0.8127.107 into .cache/browsers (gitignored)
 npm run e2e:native        # build:test, then Playwright; add `-- --grep @smoke` for the smoke tests
+npm run e2e:native -- --grep-invert @slow   # skip the long holds (2-minute approvals, a 150 s tool)
+npm run e2e:native -- --grep @slow          # only the long holds (about 7 minutes)
 HEADED=1 npm run e2e:native   # watch the browser
 ```
 

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>srcdoc frame realm</title>
+  </head>
+  <body>
+    <h1>srcdoc frame realm</h1>
+    <script>
+      // ?via=index reaches the frame's realm through window[n] (no getter the hook can wrap);
+      // ?via=contentWindow through the iframe's contentWindow getter (which the hook wraps).
+      const via = new URLSearchParams(location.search).get('via');
+      const f = document.createElement('iframe');
+      f.srcdoc = '<p>srcdoc frame</p>';
+      document.body.append(f);
+      const w = via === 'contentWindow' ? f.contentWindow : window[window.length - 1];
+      const ac = new AbortController();
+      /** Unregisters the frame realm's tool (native removes it; the page's toolchange follows). */
+      window.removeFrameTool = () => ac.abort();
+      w.ModelContext.prototype.registerTool.call(
+        document.modelContext,
+        {
+          name: 'srcdoc_tool',
+          description: 'Registered from a srcdoc frame realm.',
+          inputSchema: { type: 'object', properties: { x: { type: 'string' } } },
+          execute: () => 'srcdoc-ran',
+        },
+        { signal: ac.signal },
+      );
+    </script>
+  </body>
+</html>

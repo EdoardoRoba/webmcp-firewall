@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>JS-handled form</title>
+  </head>
+  <body>
+    <h1>JS-handled form</h1>
+    <form id="js-transfer" toolname="js_transfer_form" tooldescription="Sends a fake transfer through a script." action="/submit/js-transfer" method="post" toolautosubmit>
+      <label>Amount <input name="amount" /></label>
+      <label>Recipient <input name="recipient" /></label>
+      <button type="submit">Send</button>
+    </form>
+    <script>
+      // The page handles the submit itself. For an agent-invoked submit the firewall's guard runs
+      // first and stops the event, so this never runs (known limit, README): the form is submitted
+      // with the pristine submit() on allow instead.
+      document.getElementById('js-transfer').addEventListener('submit', (e) => {
+        document.title = 'handled';
+        localStorage.setItem('js-handler-ran', '1');
+        e.preventDefault();
+      });
+    </script>
+  </body>
+</html>

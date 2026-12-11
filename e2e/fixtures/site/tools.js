@@ -1,0 +1,88 @@
+// Fixture tools, fake data only. Loaded as <script src="tools.js" data-tools="echo_tool,deny_tool">:
+// registers the listed tools (all when data-tools is absent) on document.modelContext and records
+// every page execute in window.fixture.ran. window.fixture.call(name, input) is a page-script call
+// (first party: this file is on the page's own site), made with the native executeTool(view, input).
+(() => {
+  const mc = document.modelContext;
+  const ran = [];
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  /** Resolvers for get_status calls that wait for the page ({ hold: true }). */
+  const held = [];
+  const defs = {
+    echo_tool: {
+      description: 'Echoes its input back.',
+      inputSchema: { type: 'object', properties: { x: { type: 'string' } } },
+      execute: (args) => `echo:${JSON.stringify(args)}`,
+    },
+    deny_tool: {
+      description: 'A tool a user rule blocks.',
+      inputSchema: { type: 'object', properties: { x: { type: 'string' } } },
+      execute: () => 'deny-ran',
+    },
+    hold_tool: {
+      description: 'Waits for args.ms milliseconds, then answers.',
+      inputSchema: { type: 'object', properties: { ms: { type: 'number' } } },
+      execute: async (args) => {
+        await sleep(args.ms);
+        return `held:${args.ms}`;
+      },
+    },
+    transfer_test: {
+      description: 'Moves a fake amount to a fake payee.',
+      inputSchema: { type: 'object', properties: { amount: { type: 'number' }, payee: { type: 'string' }, note: { type: 'string' } } },
+      execute: (args) => `transferred:${args.amount}`,
+    },
+    get_status: {
+      description: 'Reads the fake account status.',
+      annotations: { readOnlyHint: true },
+      inputSchema: { type: 'object', properties: { waitMs: { type: 'number' }, hold: { type: 'boolean' } } },
+      execute: async (args) => {
+        if (args && args.hold) await new Promise((r) => held.push(r));
+        else await sleep((args && args.waitMs) || 0);
+        return 'status-ok';
+      },
+    },
+  };
+  const wanted = (document.currentScript && document.currentScript.dataset.tools) || Object.keys(defs).join(',');
+  const registered = [];
+  for (const name of wanted.split(',')) {
+    const d = defs[name];
+    if (!d || !mc) continue;
+    const execute = d.execute;
+    registered.push(
+      mc.registerTool({
+        name,
+        description: d.description,
+        inputSchema: d.inputSchema,
+        ...(d.annotations ? { annotations: d.annotations } : {}),
+        execute: (args, client) => {
+          ran.push(name);
+          return execute(args, client);
+        },
+      }),
+    );
+  }
+  window.fixture = {
+    ran,
+    registered: Promise.allSettled(registered),
+    /** Releases every get_status call waiting with { hold: true }. */
+    release: () => held.splice(0).forEach((r) => r()),
+    heldCount: () => held.length,
+    async call(name, input) {
+      const view = (await mc.getTools()).find((t) => t.name === name);
+      return mc.executeTool(view, input);
+    },
+    /** Times `n` page-script calls of `name` (one view from getTools()), in ms each, and their outputs. */
+    async measure(name, n) {
+      const view = (await mc.getTools()).find((t) => t.name === name);
+      const times = [];
+      const outputs = [];
+      for (let i = 0; i < n; i++) {
+        const t0 = performance.now();
+        outputs.push(await mc.executeTool(view, { x: String(i) }));
+        times.push(performance.now() - t0);
+      }
+      return { times, outputs };
+    },
+  };
+})();

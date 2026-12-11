@@ -1,9 +1,87 @@
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { test as base, type BrowserContext, type Worker } from '@playwright/test';
+import { test as base, expect, type BrowserContext, type Page, type Worker } from '@playwright/test';
+import type { StatusView } from '../../src/engine/engine';
+import type { LogEvent } from '../../src/engine/log';
+import { STORAGE_KEYS } from '../../src/shared/constants';
+import type { RecordedRequest } from '../fixtures/serve';
 import { launchWithExtension } from './browser';
 
 /** e2e always loads the test build (`npm run build:test`). */
 export const EXT_DIR = fileURLToPath(new URL('../../dist-test/', import.meta.url));
+
+export const FIXTURE_ORIGIN = 'http://localhost:5190';
+/** The same fixture files on another registrable domain (third-party scripts). */
+export const THIRD_PARTY_ORIGIN = 'http://127.0.0.1:5191';
+
+/** A fixture page URL on the page origin. */
+export function fixtureUrl(path: string): string {
+  return `${FIXTURE_ORIGIN}/${path}`;
+}
+
+/** Polls `fn` until it returns a value that is not undefined, or throws after `timeoutMs`. */
+export async function until<T>(fn: () => Promise<T | undefined> | T | undefined, what: string, timeoutMs = 5000, everyMs = 25): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const v = await fn();
+    if (v !== undefined) return v;
+    if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs} ms waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, everyMs));
+  }
+}
+
+type Choice = 'deny' | 'allow-once' | 'allow-site';
+
+export interface Approvals {
+  /** The next approval window not returned before (oldest first), once its buttons are shown. */
+  next(timeoutMs?: number): Promise<Page>;
+  /**
+   * Clicks an answer. The window ignores clicks for 500 ms after it shows or gains focus, so this
+   * clicks until the window closes (the engine closes it as the answer lands); a click that ends
+   * with "target closed" is the click that took.
+   */
+  answer(p: Page, choice: Choice, timeoutMs?: number): Promise<void>;
+  /** Asserts that no approval window opens within `ms`. */
+  none(ms: number): Promise<void>;
+  /** Approval windows open now. */
+  open(): Page[];
+}
+
+export interface Engine {
+  /** The worker as it is now (a killed worker comes back as a new instance). */
+  worker(): Promise<Worker>;
+  setSettings(s: unknown): Promise<void>;
+  /** The tab whose URL starts with `tabUrlPrefix`. */
+  tabId(tabUrlPrefix: string): Promise<number>;
+  badge(tabUrlPrefix: string): Promise<string>;
+  status(tabId: number): Promise<StatusView>;
+  /** The worker's log (newest first), optionally only these types. */
+  log(types?: LogEvent['type'][]): Promise<LogEvent[]>;
+  /** Delays the engine's handling of every `call` message by `ms` (0 turns it off). */
+  stall(ms: number): Promise<void>;
+  /**
+   * Stops the extension's service worker. Method that works in Chrome for Testing 158 with a
+   * persistent context (where `context.browser()` is null, so there is no browser CDP session):
+   * a CDP session on `page` (a page target), `Target.getTargets` (it lists the service worker
+   * target too), then `Target.closeTarget` on the target of type `service_worker` whose URL is this
+   * extension's sw.js. The relay's port disconnects and reconnects at once, which starts a new
+   * worker instance (same target id; Playwright's Worker evaluates in the new instance). Proof of a
+   * restart: `__fwTest.bootId`, drawn at every worker start, changes. With `wait: false` this
+   * returns right after the close (to time the first call against a worker that is starting).
+   */
+  killWorker(page: Page, opts?: { wait?: boolean }): Promise<void>;
+  /** The worker's `__fwTest.bootId`. */
+  bootId(): Promise<string>;
+  /** Stored pins (chrome.storage.local), keyed `${site}|${tool}`. */
+  pins(): Promise<Record<string, unknown>>;
+}
+
+export interface Server {
+  /** A token to put in a fixture page's query (`?run=<token>`); see `requests`. */
+  run: string;
+  /** Requests the fixture server recorded (POSTs, fetches to /echo) whose URL or referer carries `run`. */
+  requests(): Promise<RecordedRequest[]>;
+}
 
 interface ExtensionFixtures {
   context: BrowserContext;
@@ -13,6 +91,106 @@ interface ExtensionFixtures {
 
 interface Launched extends ExtensionFixtures {
   launched: ExtensionFixtures;
+  approvals: Approvals;
+  engine: Engine;
+  server: Server;
+}
+
+function approvalsFor(context: BrowserContext, extensionId: string): Approvals {
+  const prefix = `chrome-extension://${extensionId}/approval.html`;
+  const taken = new WeakSet<Page>();
+  const open = (): Page[] => context.pages().filter((p) => !p.isClosed() && p.url().startsWith(prefix));
+  return {
+    async next(timeoutMs = 10_000) {
+      const page = await until(() => open().find((p) => !taken.has(p)), 'an approval window', timeoutMs);
+      taken.add(page);
+      await expect(page.getByTestId('deny')).toBeVisible();
+      return page;
+    },
+    async answer(p, choice, timeoutMs = 10_000) {
+      const closed = p.isClosed() ? Promise.resolve() : p.waitForEvent('close', { timeout: timeoutMs }).then(() => undefined);
+      let done = false;
+      void closed.then(() => (done = true), () => undefined);
+      const deadline = Date.now() + timeoutMs;
+      while (!done && Date.now() < deadline) {
+        await p
+          .getByTestId(choice)
+          .click({ timeout: 1000 })
+          .catch(() => undefined);
+        await Promise.race([closed, new Promise((r) => setTimeout(r, 150))]).catch(() => undefined);
+      }
+      await closed;
+    },
+    async none(ms) {
+      const before = new Set(open());
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        const fresh = open().filter((p) => !before.has(p));
+        expect(fresh.map((p) => p.url())).toEqual([]);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    },
+    open,
+  };
+}
+
+function engineFor(context: BrowserContext, extensionId: string): Engine {
+  const swUrl = `chrome-extension://${extensionId}/sw.js`;
+  const worker = async (): Promise<Worker> => {
+    const live = context.serviceWorkers().filter((w) => w.url() === swUrl);
+    return live[live.length - 1] ?? (await context.waitForEvent('serviceworker', { predicate: (w) => w.url() === swUrl }));
+  };
+  type Hooks = {
+    __fwTest: { stallMs: number; bootId: string; log(t?: string[]): Promise<LogEvent[]>; status(tabId: number): Promise<StatusView> };
+  };
+  const evaluate = async <R, A>(fn: (arg: A) => R | Promise<R>, arg: A): Promise<R> => (await worker()).evaluate(fn as (arg: unknown) => R | Promise<R>, arg as unknown);
+  const tabId = async (prefix: string): Promise<number> =>
+    until(
+      () => evaluate(async (p) => (await chrome.tabs.query({})).find((t) => t.url?.startsWith(p))?.id, prefix),
+      `a tab at ${prefix}`,
+    );
+  const bootId = (): Promise<string> => evaluate(() => (globalThis as unknown as Hooks).__fwTest.bootId, undefined);
+  return {
+    worker,
+    async setSettings(s) {
+      await evaluate(([key, value]) => chrome.storage.local.set({ [key]: value }), [STORAGE_KEYS.settings, s] as const);
+      // One more round trip, so the worker has run its storage.onChanged listener (settings cache).
+      await evaluate(() => chrome.storage.local.get(null), undefined);
+    },
+    tabId,
+    async badge(prefix) {
+      const id = await tabId(prefix);
+      return evaluate((t) => chrome.action.getBadgeText({ tabId: t }), id);
+    },
+    status: (id) => evaluate((t) => (globalThis as unknown as Hooks).__fwTest.status(t), id),
+    log: (types) => evaluate((t) => (globalThis as unknown as Hooks).__fwTest.log(t), types),
+    async stall(ms) {
+      await evaluate((m) => void ((globalThis as unknown as Hooks).__fwTest.stallMs = m), ms);
+    },
+    async killWorker(page, opts = {}) {
+      const before = await bootId();
+      const session = await context.newCDPSession(page);
+      try {
+        const { targetInfos } = (await session.send('Target.getTargets' as never)) as { targetInfos: { targetId: string; type: string; url: string }[] };
+        const target = targetInfos.find((t) => t.type === 'service_worker' && t.url === swUrl);
+        if (!target) throw new Error('killWorker: no service worker target for the extension');
+        await session.send('Target.closeTarget' as never, { targetId: target.targetId } as never);
+      } finally {
+        await session.detach().catch(() => undefined);
+      }
+      if (opts.wait === false) return;
+      await until(
+        async () => {
+          const now = await Promise.race([bootId().catch(() => before), new Promise<string>((r) => setTimeout(() => r(before), 1000))]);
+          return now !== before ? now : undefined;
+        },
+        'a new worker instance after killWorker',
+        10_000,
+      );
+    },
+    bootId,
+    pins: () => evaluate(async (key) => ((await chrome.storage.local.get(key))[key] ?? {}) as Record<string, unknown>, STORAGE_KEYS.pins),
+  };
 }
 
 /** Each test gets a fresh profile with the extension loaded. */
@@ -27,6 +205,16 @@ export const test = base.extend<Launched>({
   context: async ({ launched }, use) => use(launched.context),
   extensionId: async ({ launched }, use) => use(launched.extensionId),
   worker: async ({ launched }, use) => use(launched.worker),
+  approvals: async ({ launched }, use) => use(approvalsFor(launched.context, launched.extensionId)),
+  engine: async ({ launched }, use) => use(engineFor(launched.context, launched.extensionId)),
+  // eslint-disable-next-line no-empty-pattern
+  server: async ({}, use) => {
+    const run = randomUUID();
+    await use({
+      run,
+      requests: async () => (await (await fetch(`${FIXTURE_ORIGIN}/__requests?run=${run}`)).json()) as RecordedRequest[],
+    });
+  },
 });
 
-export { expect } from '@playwright/test';
+export { expect };
