@@ -112,13 +112,19 @@ function approvalsFor(context: BrowserContext, extensionId: string): Approvals {
       let done = false;
       void closed.then(() => (done = true), () => undefined);
       const deadline = Date.now() + timeoutMs;
+      let lastError: unknown = null;
       while (!done && Date.now() < deadline) {
         await p
           .getByTestId(choice)
           .click({ timeout: 1000 })
-          .catch(() => undefined);
+          .then(
+            () => (lastError = null),
+            (e: unknown) => (lastError = e),
+          );
         await Promise.race([closed, new Promise((r) => setTimeout(r, 150))]).catch(() => undefined);
       }
+      // The window did not close: say why the last click failed (e.g. no button with that test id).
+      if (!done && lastError !== null) throw lastError;
       await closed;
     },
     async none(ms) {

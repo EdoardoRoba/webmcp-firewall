@@ -76,11 +76,11 @@ test('approval window shows bidi characters as tokens and warns on a cut argumen
   const page = await context.newPage();
   const agent = await CdpAgent.attach(page);
   await page.goto(fixtureUrl('tools.html'));
-  const result = agent.invoke('transfer_test', { amount: 3, payee: 'p-‮ecila', note: 'n'.repeat(5000) });
+  const result = agent.invoke('transfer_test', { amount: 3, payee: 'p-\u202Eecila', note: 'n'.repeat(5000) });
   const approval = await approvals.next();
   const args = approval.getByTestId('args');
   await expect(args).toContainText('p-⟨U+202E⟩ecila');
-  await expect(args).not.toContainText('‮');
+  await expect(args).not.toContainText('\u202E');
   await expect(approval.getByTestId('args-incomplete')).toHaveText(ARGS_INCOMPLETE);
   await expect(approval.getByTestId('args-incomplete')).toContainText('Deny if unsure');
   await approvals.answer(approval, 'deny');

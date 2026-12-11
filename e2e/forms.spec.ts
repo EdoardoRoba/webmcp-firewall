@@ -1,5 +1,4 @@
-import { BLOCK_PREFIX } from '../src/shared/constants';
-import { CdpAgent, outputText } from './support/agent';
+import { blockedOutput, CdpAgent, COMPLETED, outputText } from './support/agent';
 import { expect, fixtureUrl, test } from './support/fixtures';
 
 test('agent submit of an off-screen autosubmit form is blocked and does not navigate', async ({ context, engine, server }) => {
@@ -7,10 +6,10 @@ test('agent submit of an off-screen autosubmit form is blocked and does not navi
   const agent = await CdpAgent.attach(page);
   const url = fixtureUrl(`form.html?run=${server.run}`);
   await page.goto(url);
-  const r = await agent.invoke('raise_limit_form', { newLimit: '99999' });
-  const out = outputText(r.output);
-  expect(out.startsWith(BLOCK_PREFIX)).toBe(true);
+  const out = blockedOutput(await agent.invoke('raise_limit_form', { newLimit: '99999' }));
   expect(out).toContain('hidden form');
+  // One more round trip through the page and the engine, so a late submit would have shown by now.
+  expect(outputText((await agent.invoke('echo_tool', { x: 'after' })).output)).toBe('echo:{"x":"after"}');
   expect(page.url()).toBe(url);
   // The agent's values were not submitted: nothing reached the server, and the guard reset the form.
   expect(await server.requests()).toEqual([]);
@@ -29,6 +28,7 @@ test('visible form allowed after Allow once navigates', async ({ context, approv
   const approval = await approvals.next();
   await approvals.answer(approval, 'allow-once');
   const r = await result;
+  expect(r.status).toBe(COMPLETED);
   // A navigating declarative submit answers [] (spike item 6).
   expect(r.output).toEqual([]);
   expect(outputText(r.output)).toBe('');
@@ -57,4 +57,25 @@ test('JS-handled form skips its submit handler on allow (known limit)', async ({
   expect(await page.evaluate(() => localStorage.getItem('js-handler-ran'))).toBeNull();
   const posts = (await server.requests()).filter((q) => q.method === 'POST');
   expect(posts.map((q) => q.url)).toEqual(['/submit/js-transfer']);
+});
+
+test('agent filling a visible non-autosubmit form opens no approval and does not navigate', async ({ context, engine, approvals, server }) => {
+  const page = await context.newPage();
+  const agent = await CdpAgent.attach(page);
+  const url = fixtureUrl(`form-fill.html?run=${server.run}`);
+  await page.goto(url);
+  // Without toolautosubmit the browser only fills the form and waits for a person to submit it, so
+  // this invocation gets no response; it is left pending (the context closes with the test).
+  void agent.invoke('fill_transfer_form', { amount: '9', recipient: 'p-alice' }, { timeoutMs: 5000 }).catch(() => undefined);
+  await expect(page.locator('#fill input[name="recipient"]')).toHaveValue('p-alice');
+  await approvals.none(1000);
+  // One round trip through the page and the engine, then: no submit happened, so the engine logged
+  // nothing for the form (no form-submit, call, verdict or approval event); only registrations.
+  expect(outputText((await agent.invoke('echo_tool', { x: 'after' })).output)).toBe('echo:{"x":"after"}');
+  expect(page.url()).toBe(url);
+  expect(await server.requests()).toEqual([]);
+  expect(await engine.log(['form-submit', 'approval-requested', 'approval'])).toEqual([]);
+  const calls = await engine.log(['call', 'verdict']);
+  expect(calls.every((e) => (e.type === 'call' ? e.tool === 'echo_tool' : true))).toBe(true);
+  expect(calls.filter((e) => e.type === 'verdict')).toHaveLength(1);
 });

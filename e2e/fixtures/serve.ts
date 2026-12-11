@@ -26,6 +26,9 @@ export interface RecordedRequest {
   url: string;
   referer: string;
   body: string;
+  /** Only these request headers: content-type and x-fixture ('' when absent). */
+  contentType: string;
+  xFixture: string;
 }
 
 /** Bounded: the oldest records go first. */
@@ -57,7 +60,14 @@ const serveSite: RequestListener = async (req, res) => {
     // Form targets and fetch endpoints: record, then answer with a small page.
     if (pathname.startsWith('/submit') || pathname.startsWith('/echo') || (method !== 'GET' && method !== 'HEAD')) {
       const body = await readBody(req);
-      recorded.push({ method, url: req.url ?? '/', referer: String(req.headers.referer ?? ''), body });
+      recorded.push({
+        method,
+        url: req.url ?? '/',
+        referer: String(req.headers.referer ?? ''),
+        body,
+        contentType: String(req.headers['content-type'] ?? ''),
+        xFixture: String(req.headers['x-fixture'] ?? ''),
+      });
       if (recorded.length > MAX_RECORDS) recorded.shift();
       res.writeHead(200, { 'content-type': TYPES['.html']!, 'cache-control': 'no-store' }).end(SUBMITTED);
       return;

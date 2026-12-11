@@ -26,7 +26,7 @@ const noNetworkProperties = [
 
 export default tseslint.config(
   {
-    ignores: ['node_modules/', 'dist/', 'dist-test/', '.cache/', 'e2e/.profiles/', 'test-results/', 'playwright-report/', '.superpowers/'],
+    ignores: ['node_modules/', '.claude/', 'dist/', 'dist-test/', '.cache/', 'e2e/.profiles/', 'test-results/', 'playwright-report/', '.superpowers/'],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,

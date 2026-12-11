@@ -9,3 +9,4 @@ playwright-report/
 .cache/
 dist-test/
 e2e/.profiles/
+.claude/

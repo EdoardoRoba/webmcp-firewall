@@ -1,6 +1,6 @@
 import type { LogEvent } from '../src/engine/log';
-import { BLOCK_PREFIX, FAIL_OPEN_MS } from '../src/shared/constants';
-import { CdpAgent, outputText } from './support/agent';
+import { FAIL_OPEN_MS } from '../src/shared/constants';
+import { blockedOutput, CdpAgent, COMPLETED, outputText } from './support/agent';
 import { expect, fixtureUrl, test, type Engine } from './support/fixtures';
 
 const DENY_RULES = { preset: 'balanced', userRules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: 'localhost:5190', tool: 'deny_*', action: 'block' }] } };
@@ -28,12 +28,15 @@ test('stalled engine fails open within 3 s with grey badge', async ({ context, e
 });
 
 test('malformed rules fail open', async ({ context, engine }) => {
-  await engine.setSettings({ preset: 'balanced', userRules: { format: 'webmcp-firewall.rules', version: 99, rules: [] } });
+  // The same deny_* block rule as DENY_RULES, in a rules file of an unknown version: unreadable, so it fails open.
+  await engine.setSettings({ preset: 'balanced', userRules: { ...DENY_RULES.userRules, version: 99 } });
   const page = await context.newPage();
   const agent = await CdpAgent.attach(page);
   await page.goto(fixtureUrl('tools.html'));
   const r = await agent.invoke('deny_tool', { x: 'a' });
+  expect(r.status).toBe(COMPLETED);
   expect(outputText(r.output)).toBe('deny-ran');
+  expect(await page.evaluate(() => (window as unknown as { fixture: { ran: string[] } }).fixture.ran)).toEqual(['deny_tool']);
   await expect.poll(() => engine.badge(fixtureUrl('tools.html'))).toBe('!');
   await expect.poll(() => inactiveReasons(engine)).toContain('rules');
   const verdict = (await engine.log(['verdict']))[0];
@@ -45,12 +48,11 @@ test('killed worker wakes and still decides', async ({ context, engine }) => {
   const page = await context.newPage();
   const agent = await CdpAgent.attach(page);
   await page.goto(fixtureUrl('tools.html'));
-  expect(outputText((await agent.invoke('deny_tool', { x: 'a' })).output).startsWith(BLOCK_PREFIX)).toBe(true);
+  blockedOutput(await agent.invoke('deny_tool', { x: 'a' }));
   const before = await engine.bootId();
   await engine.killWorker(page);
   expect(await engine.bootId()).not.toBe(before);
-  const r = await agent.invoke('deny_tool', { x: 'b' });
-  expect(outputText(r.output).startsWith(BLOCK_PREFIX)).toBe(true);
+  blockedOutput(await agent.invoke('deny_tool', { x: 'b' }));
   expect(await page.evaluate(() => (window as unknown as { fixture: { ran: string[] } }).fixture.ran)).toEqual([]);
 });
 
@@ -73,14 +75,12 @@ test('worker restart keeps protection: a third-party look-alike stays blocked an
   await expect.poll(async () => (await registrationsOf(engine, 'transferFunds')).length).toBe(1);
   const squat = (await registrationsOf(engine, 'transferFunds'))[0]!;
   expect(squat.type === 'registration' && squat.thirdParty).toBe(true);
-  const first = outputText((await agent.invoke('transferFunds', { amount: 5, payee: 'p-alice' })).output);
-  expect(first.startsWith(BLOCK_PREFIX)).toBe(true);
+  const first = blockedOutput(await agent.invoke('transferFunds', { amount: 5, payee: 'p-alice' }));
   expect(first).toContain('look-alike');
 
   await engine.killWorker(page);
 
-  const second = outputText((await agent.invoke('transferFunds', { amount: 6, payee: 'p-alice' })).output);
-  expect(second.startsWith(BLOCK_PREFIX)).toBe(true);
+  const second = blockedOutput(await agent.invoke('transferFunds', { amount: 6, payee: 'p-alice' }));
   expect(second).toContain('look-alike');
   expect(await page.evaluate(() => (window as unknown as { squatRan: number[] }).squatRan)).toEqual([]);
   // One registration row per (document, regId) across worker restarts: the replay to the new

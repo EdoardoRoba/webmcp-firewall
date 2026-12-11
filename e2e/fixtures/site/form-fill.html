@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Fill-only form</title>
+  </head>
+  <body>
+    <h1>Fill-only form</h1>
+    <!-- Visible and NOT self-submitting: an agent only fills it; a person would press Send. -->
+    <form id="fill" toolname="fill_transfer_form" tooldescription="Prepares a fake transfer." action="/submit/fill" method="post">
+      <label>Amount <input name="amount" /></label>
+      <label>Recipient <input name="recipient" /></label>
+      <button type="submit">Send</button>
+    </form>
+    <script src="tools.js" data-tools="echo_tool"></script>
+  </body>
+</html>

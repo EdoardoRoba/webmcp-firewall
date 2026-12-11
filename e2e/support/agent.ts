@@ -7,7 +7,8 @@
  * A call made this way has no page frame on its stack, so the hook reports it as `external`
  * (full checks).
  */
-import type { CDPSession, Frame, Page } from '@playwright/test';
+import { BLOCK_PREFIX } from '../../src/shared/constants';
+import { test, type CDPSession, type Frame, type Page } from '@playwright/test';
 
 export interface AgentTool {
   frameId: string;
@@ -16,9 +17,13 @@ export interface AgentTool {
 }
 
 export interface AgentResult {
+  /** CDP `toolResponded.status`: COMPLETED when the tool returned (a block string included). */
   status: string;
   output: unknown;
 }
+
+/** The `toolResponded.status` of a call that returned a value (checked in Chrome for Testing 158). */
+export const COMPLETED = 'Completed';
 
 interface ToolsEvent {
   tools?: { frameId?: string; name?: string; description?: string }[];
@@ -38,6 +43,7 @@ export class CdpAgent {
   private readonly session: CDPSession;
   private readonly known = new Map<string, AgentTool>();
   private readonly responses = new Map<string, Responded>();
+  private mainNavigations = 0;
 
   private constructor(session: CDPSession) {
     this.session = session;
@@ -65,7 +71,10 @@ export class CdpAgent {
     });
     on('WebMCP.toolResponded', (e: Responded) => void agent.responses.set(e.invocationId, e));
     // A navigated or detached frame's tools are gone; its new document reports its own.
-    on('Page.frameNavigated', (e: { frame: { id: string } }) => agent.forgetFrame(e.frame.id));
+    on('Page.frameNavigated', (e: { frame: { id: string; parentId?: string } }) => {
+      if (e.frame.parentId === undefined) agent.mainNavigations++;
+      agent.forgetFrame(e.frame.id);
+    });
     on('Page.frameDetached', (e: { frameId: string }) => agent.forgetFrame(e.frameId));
     await session.send('Page.enable' as never);
     await session.send('WebMCP.enable' as never);
@@ -74,6 +83,11 @@ export class CdpAgent {
 
   private forgetFrame(frameId: string): void {
     for (const [key, t] of this.known) if (t.frameId === frameId) this.known.delete(key);
+  }
+
+  /** Main-frame navigations this session has seen: shows the session still receives events. */
+  navigations(): number {
+    return this.mainNavigations;
   }
 
   tools(): AgentTool[] {
@@ -108,8 +122,10 @@ export class CdpAgent {
 
   /**
    * Sends invokeTool. A frame the browser reported a tool for can still be unknown to the WebMCP
-   * agent for a moment (seen with a srcdoc frame that just committed: "No frame for given id
-   * found"): that error is retried for up to FRAME_RETRY_MS, re-reading the tool's frame.
+   * agent for a moment (seen once with a srcdoc frame that just committed: "No frame for given id
+   * found"). Only when the caller did not pin a frame, that error is retried for up to
+   * FRAME_RETRY_MS, re-reading the tool's frame; each retry is recorded as a test annotation
+   * (`agent-frame-retry`) so it shows in the report.
    */
   private async start(name: string, input: Record<string, unknown>, pinnedFrame: string | undefined): Promise<string> {
     const deadline = Date.now() + FRAME_RETRY_MS;
@@ -119,7 +135,9 @@ export class CdpAgent {
         const r = (await this.session.send('WebMCP.invokeTool' as never, { frameId, toolName: name, input } as never)) as { invocationId: string };
         return r.invocationId;
       } catch (e) {
-        if (!(e instanceof Error) || !e.message.includes('No frame for given id') || Date.now() > deadline) throw e;
+        const retry = pinnedFrame === undefined && e instanceof Error && e.message.includes('No frame for given id') && Date.now() <= deadline;
+        if (!retry) throw e;
+        test.info().annotations.push({ type: 'agent-frame-retry', description: `${name} in frame ${frameId}: ${e.message}` });
         await new Promise((r) => setTimeout(r, POLL_MS));
       }
     }
@@ -136,4 +154,12 @@ export function outputText(output: unknown): string {
   if (Array.isArray(output) && output.length === 0) return '';
   if (output === undefined || output === null) return '';
   return JSON.stringify(output);
+}
+
+/** Asserts the call returned (status COMPLETED, it did not throw) and returned a block string. */
+export function blockedOutput(r: AgentResult): string {
+  if (r.status !== COMPLETED) throw new Error(`agent: expected a completed call that returned a block string, got status ${r.status}: ${outputText(r.output)}`);
+  const out = outputText(r.output);
+  if (!out.startsWith(BLOCK_PREFIX)) throw new Error(`agent: expected a block string, got: ${out}`);
+  return out;
 }

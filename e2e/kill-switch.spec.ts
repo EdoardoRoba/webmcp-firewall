@@ -42,8 +42,11 @@ async function setUp(context: BrowserContext, engine: Engine, extensionId: strin
 
 test('kill switch hides imperative and declarative tools from CDP', async ({ context, engine, extensionId }) => {
   const { page, agent, popup } = await setUp(context, engine, extensionId);
+  const navigationsBefore = agent.navigations();
   await toggle(page, popup, 'Turn kill switch off');
   await expect(popup.getByTestId('status')).toHaveText(KILL_SWITCH_ON);
+  // Witness: the agent's CDP session saw the reload, so an empty tool list below is not a dead session.
+  await expect.poll(() => agent.navigations()).toBeGreaterThan(navigationsBefore);
   const deadline = Date.now() + NO_TOOLS_MS;
   while (Date.now() < deadline) {
     expect(agent.tools()).toEqual([]);
@@ -54,6 +57,10 @@ test('kill switch hides imperative and declarative tools from CDP', async ({ con
   expect(await engine.badge(fixtureUrl('form.html'))).toBe('off');
   const logged = await engine.log(['kill-switch']);
   expect(logged.map((e) => (e.type === 'kill-switch' ? [e.site, e.on] : null))).toEqual([['localhost', true]]);
+  // Second witness, on the same session: switched off again, the tools come back.
+  await toggle(page, popup, 'Kill switch for this site');
+  await agent.waitForTool('echo_tool');
+  await agent.waitForTool('transfer_form');
 });
 
 test('turning the kill switch off restores tools after reload', async ({ context, engine, extensionId }) => {
