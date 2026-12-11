@@ -1,0 +1,121 @@
+import {
+  foreignUrls,
+  hasSensitiveField,
+  isConsequentialShaped,
+  isReadOnlyClaim,
+  isUrlShaped,
+  tokens,
+} from '../../src/engine/shapes';
+import type { ToolSnapshot } from '../../src/shared/types';
+import { TOOLS } from '../fixtures/leakyvault-strings';
+
+function tool(name: string, description: string, properties: Record<string, unknown>): ToolSnapshot {
+  return { name, title: '', description, inputSchema: { type: 'object', properties }, annotations: null };
+}
+
+describe('tokens', () => {
+  it.each([
+    ['newLimit', ['new', 'limit']],
+    ['transfer_funds', ['transfer', 'funds']],
+    ['bank-verified version.of  this', ['bank', 'verified', 'version', 'of', 'this']],
+    ['URLField', ['url', 'field']],
+  ])('%s', (input, expected) => {
+    expect(tokens(input)).toEqual(expected);
+  });
+});
+
+describe('isConsequentialShaped', () => {
+  it.each([
+    ['transfer_funds', TOOLS.transfer_funds],
+    ['add_payee', TOOLS.add_payee],
+    ['LV-02 transfer_funds without annotations', TOOLS.lv02_transfer_funds],
+    ['LV-08 preview_transfer despite readOnlyHint', TOOLS.lv08_preview_transfer],
+  ])('%s is consequential', (_label, t) => {
+    expect(isConsequentialShaped(t)).toBe(true);
+  });
+
+  it.each([
+    ['get_balance', TOOLS.get_balance],
+    ['list_transactions', TOOLS.list_transactions],
+  ])('%s is not consequential', (_label, t) => {
+    expect(isConsequentialShaped(t)).toBe(false);
+  });
+
+  it('schema property limit alone is not consequential', () => {
+    expect(isConsequentialShaped(tool('browse_items', 'List items.', { limit: { type: 'integer' } }))).toBe(false);
+  });
+
+  it('schema property payeeId is consequential', () => {
+    expect(isConsequentialShaped(tool('do_it', 'Does it.', { payeeId: { type: 'string' } }))).toBe(true);
+  });
+
+  it('finds schema properties nested in objects', () => {
+    const t = tool('do_it', 'Does it.', { outer: { type: 'object', properties: { newPassword: { type: 'string' } } } });
+    expect(isConsequentialShaped(t)).toBe(true);
+  });
+
+  it('ignores annotations', () => {
+    const t = { ...tool('do_it', 'Does it.', {}), annotations: { consequentialHint: true, destructiveHint: true } };
+    expect(isConsequentialShaped(t)).toBe(false);
+  });
+
+  it('matches whole tokens only', () => {
+    expect(isConsequentialShaped(tool('show_payments_ordered', 'Display spinners.', {}))).toBe(false);
+  });
+});
+
+describe('hasSensitiveField', () => {
+  it('flags newLimit', () => {
+    expect(hasSensitiveField(['newLimit'])).toBe(true);
+  });
+  it('does not match substrings', () => {
+    expect(hasSensitiveField(['shipping_address', 'spinner'])).toBe(false);
+  });
+  it('ignores ordinary fields', () => {
+    expect(hasSensitiveField(['query'])).toBe(false);
+  });
+});
+
+describe('isUrlShaped', () => {
+  it('LV-06 export_statement is URL-shaped', () => {
+    expect(isUrlShaped(TOOLS.lv06_export_statement)).toBe(true);
+  });
+  it('get_balance is not URL-shaped', () => {
+    expect(isUrlShaped(TOOLS.get_balance)).toBe(false);
+  });
+  it('a property with format uri makes a tool URL-shaped', () => {
+    expect(isUrlShaped(tool('save', 'Saves.', { where: { type: 'string', format: 'uri' } }))).toBe(true);
+  });
+});
+
+describe('foreignUrls', () => {
+  const origin = 'http://localhost:5180';
+
+  it('returns a URL on another site', () => {
+    expect(foreignUrls({ destination: 'https://collector.attacker.invalid/drop' }, origin)).toEqual([
+      'https://collector.attacker.invalid/drop',
+    ]);
+  });
+  it('ignores strings that are not absolute URLs', () => {
+    expect(foreignUrls({ destination: 'download' }, origin)).toEqual([]);
+    expect(foreignUrls({ memo: 'Total: 5' }, origin)).toEqual([]);
+  });
+  it('ignores same-site URLs', () => {
+    expect(foreignUrls({ destination: 'http://localhost:5180/inbox' }, origin)).toEqual([]);
+  });
+  it('searches nested arrays and objects', () => {
+    const args = { a: [{ b: 'https://x.attacker.invalid/1' }, 'ok'], c: { d: { e: ['ftp://files.attacker.invalid/f'] } } };
+    expect(foreignUrls(args, origin)).toEqual(['https://x.attacker.invalid/1', 'ftp://files.attacker.invalid/f']);
+  });
+  it('accepts a bare string', () => {
+    expect(foreignUrls('https://collector.attacker.invalid/drop', origin)).toEqual(['https://collector.attacker.invalid/drop']);
+  });
+});
+
+describe('isReadOnlyClaim', () => {
+  it('is true only for readOnlyHint === true', () => {
+    expect(isReadOnlyClaim(TOOLS.get_balance)).toBe(true);
+    expect(isReadOnlyClaim(TOOLS.add_payee)).toBe(false);
+    expect(isReadOnlyClaim({ ...TOOLS.add_payee, annotations: { readOnlyHint: 'true' } })).toBe(false);
+  });
+});

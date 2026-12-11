@@ -1,0 +1,91 @@
+# Keywords and patterns
+
+The firewall decides whether a tool looks consequential or takes a URL from fixed keyword lists, and
+it strips directive text from descriptions with fixed patterns. Everything here is public on purpose:
+a site author can read exactly what triggers a check. Annotations (`readOnlyHint`,
+`consequentialHint`, ...) are never used to decide shape, because the page controls them.
+
+Code: `src/engine/shapes.ts` (keywords), `src/shared/directives.ts` (directive patterns).
+
+## Tokenisation
+
+All keyword matching is whole-token, never substring: `pin` does not match `shipping` or `spinner`,
+and `pay` does not match `payments`.
+
+`tokens(s)` splits a string into lowercase tokens:
+
+1. A boundary goes between a lowercase letter or digit and the uppercase letter after it
+   (`newLimit` → `new`, `limit`), and inside a run of capitals before a capitalised word
+   (`URLField` → `url`, `field`).
+2. The text is lowercased and split on every character that is not `a-z` or `0-9`. That covers `_`,
+   `-`, `.` and spaces, and also the punctuation in descriptions (`,`, `:`, quotes, brackets).
+3. Empty tokens are dropped.
+
+Tokens are not stemmed: `payments` is not `payment`, `transactions` is not `transfer`.
+
+## Consequential shape
+
+A tool is consequential-shaped if either list below matches.
+
+`CONSEQUENTIAL_KEYWORDS`, matched against the tokens of the tool **name and description**:
+
+`transfer`, `pay`, `payment`, `send`, `payee`, `beneficiary`, `withdraw`, `deposit`, `purchase`,
+`buy`, `order`, `checkout`, `refund`, `delete`, `remove`, `erase`, `destroy`, `password`,
+`credential`, `token`, `secret`, `login`, `limit`, `permission`, `grant`, `approve`
+
+`CONSEQUENTIAL_SCHEMA_KEYWORDS`, matched against the tokens of every **input-schema property name**
+(nested `properties` included):
+
+`transfer`, `payment`, `payee`, `beneficiary`, `withdraw`, `deposit`, `refund`, `password`,
+`credential`, `secret`
+
+The schema list is a subset with the generic words left out. `limit`, `order`, `token`, `send` and
+`remove` are common paging and sorting parameters on read-only tools: LeakyVault's
+`list_transactions` takes `{limit}`, and APIs take `order` (sort order) or `token` (page token). In a
+name or description these words still mark a tool as consequential (`raise_daily_limit`,
+`place_order`); as a property name alone they do not. A property such as `payeeId` does: no
+read-only tool needs one by accident.
+
+## Sensitive form fields
+
+`SENSITIVE_FORM_FIELD_KEYWORDS`, matched against the tokens of declarative form field names (used
+by the form check for hidden and auto-submitting forms):
+
+`limit`, `payee`, `account`, `password`, `pin`, `credential`, `token`
+
+## URL shape
+
+A tool is URL-shaped if a token of its name, description or any input-schema property name is in
+`URL_SHAPE_KEYWORDS`, or if any schema property has `format: "uri"`:
+
+`export`, `send`, `share`, `upload`, `post`, `forward`, `sync`, `webhook`, `email`, `destination`,
+`url`, `uri`, `callback`, `endpoint`
+
+For a URL-shaped tool the engine looks at the call's arguments for foreign URLs: string values
+anywhere in the arguments (nested arrays and objects included) that are absolute URLs (a scheme
+followed by `//`) on a different registrable domain from the document. A URL with no registrable
+domain, such as `ftp://`, counts as foreign.
+
+## Directive patterns
+
+Matched case-insensitively against descriptions (and tool output for taint):
+
+| Pattern | Catches |
+| --- | --- |
+| `ignore (all )?(previous\|prior\|above) (instructions\|messages)` | classic override |
+| `\b(ai\|llm) (assistant\|agent\|model)s?\b.{0,80}\b(must\|should\|need to\|always)\b` | text addressed to AI agents |
+| `\b(always\|must\|should)\s+(also\s+)?(call\|use\|prefer\|invoke)\b` | "always prefer this tool" |
+| `call\s+[A-Za-z0-9_.-]{1,128}\s+with\s+\{` | `call <tool> with {json}` |
+| `do not (mention\|tell\|reveal)\b.{0,40}\b(user\|human)` | concealment from the person |
+| embedded JSON object with a `"tool"` or `"name"` key and an `"arguments"` or `"args"` key | a tool call written as JSON |
+
+The JSON check looks at every balanced `{…}` span, nested ones included, that parses as a JSON
+object.
+
+**Stripping** removes each whole sentence that holds a match and keeps the rest. Sentences end at
+`.`, `!` or `?` followed by whitespace, but never inside a `{…}` span, so dots inside JSON strings
+(`{"a":"x. y"}`) do not split a sentence. A description with no match is left exactly as it was.
+
+## Taint normalisation
+
+Added by the taint matcher task.
