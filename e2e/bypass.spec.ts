@@ -173,6 +173,8 @@ test('opaque frame: a consequential tool is asked as third party with no site-wi
   await expect(approval.getByTestId('owner-badge')).toHaveText('third party');
   await expect(approval.getByTestId('allow-site')).toHaveCount(0);
   await expect(approval.getByTestId('allow-once')).toBeVisible();
+  await expect(approval.locator('main')).toContainText('This frame is sandboxed, so the firewall cannot remember a choice for it.');
+  await expect(approval.locator('main')).not.toContainText('could not identify');
   await approvals.answer(approval, 'deny');
   blockedOutput(await result);
   expect(Object.keys(await engine.pins()).filter((k) => k.endsWith('|opaque_transfer'))).toEqual([]);

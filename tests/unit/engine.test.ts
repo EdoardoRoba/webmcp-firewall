@@ -912,7 +912,7 @@ describe('Engine: fix round 1', () => {
     const h = harness();
     void h.send(call('c1', 'lost', {}, { name: 'mystery' }));
     await flush();
-    expect(h.approvals.get('a-1')?.standIn).toBe(true);
+    expect(h.approvals.get('a-1')).toMatchObject({ standIn: true, noGrant: true });
     h.approvals.answer('a-1', 'allow-site');
     await flush();
     expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'allow', decidedBy: 'person' });
@@ -930,6 +930,7 @@ describe('Engine: fix round 1', () => {
     void h.send(call('c1', 'r', TRANSFER_ARGS));
     await flush();
     expect(h.approvals.get('a-1')?.standIn).toBeUndefined();
+    expect(h.approvals.get('a-1')?.noGrant).toBeUndefined();
     h.approvals.answer('a-1', 'allow-site');
     await flush();
     expect(await h.deps.grants.has('localhost:5180|(unknown tool)')).toBe(true);
@@ -963,7 +964,8 @@ describe('Engine: fix round 1', () => {
     void h.send(call('c1', 'r', TRANSFER_ARGS, { caller: 'page', callerScript: null }), OPAQUE);
     await flush();
     expect((await h.events('call'))[0]).toMatchObject({ caller: 'page-third-party' });
-    expect(h.approvals.get('a-1')).toMatchObject({ site: 'opaque:doc-sandbox', standIn: true });
+    expect(h.approvals.get('a-1')).toMatchObject({ site: 'opaque:doc-sandbox', noGrant: true });
+    expect(h.approvals.get('a-1')?.standIn).toBeUndefined();
     h.approvals.answer('a-1', 'allow-site');
     await flush();
     expect(await h.events('approval')).toMatchObject([{ choice: 'allow-once' }]);

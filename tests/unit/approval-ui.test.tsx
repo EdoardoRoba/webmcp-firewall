@@ -244,6 +244,15 @@ describe('Approval', () => {
     expect(byId('allow-once')).not.toBeNull();
     expect(text()).toContain('(unknown tool)');
     expect(text()).toContain('The firewall could not identify this tool.');
+    expect(text()).not.toContain('sandboxed');
+  });
+
+  it('a sandboxed frame (no grant possible) offers no allow-site and says why, without calling the tool unidentified (final review 9)', async () => {
+    await mount(fakeApi(request({ noGrant: true })));
+    expect(byId('allow-site')).toBeNull();
+    expect(byId('allow-once')).not.toBeNull();
+    expect(text()).toContain('This frame is sandboxed, so the firewall cannot remember a choice for it.');
+    expect(text()).not.toContain('could not identify');
   });
 
   it('shows incomplete-input findings with their sentence', async () => {

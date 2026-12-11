@@ -42,6 +42,8 @@ interface Shown {
   why: string[];
   diff: DiffLine[] | null;
   standIn: boolean;
+  /** No session grant possible (stand-in or sandboxed frame): no "Allow this tool on this site". */
+  noGrant: boolean;
   expiresAt: number;
 }
 
@@ -79,6 +81,7 @@ function shownOf(req: ApprovalRequest): Shown | null {
       why: findings.map(findingText),
       diff,
       standIn: req.standIn === true,
+      noGrant: req.standIn === true || req.noGrant === true,
       expiresAt: req.expiresAt,
     };
   } catch {
@@ -190,6 +193,7 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
         <dd class="value">
           {s.tool}
           {s.standIn && <p class="warn">The firewall could not identify this tool.</p>}
+          {!s.standIn && s.noGrant && <p class="warn">This frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
         </dd>
         <dt>Requested by</dt>
         <dd class="value" data-testid="caller">
@@ -241,7 +245,7 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
         <div class="buttons">
           <button type="button" ref={denyRef} data-testid="deny" disabled={sent} onClick={answer('deny')}>Deny</button>
           <button type="button" data-testid="allow-once" disabled={sent} onClick={answer('allow-once')}>Allow once</button>
-          {!s.standIn && (
+          {!s.noGrant && (
             <button type="button" data-testid="allow-site" disabled={sent} onClick={answer('allow-site')}>
               Allow this tool on this site
               <span class="sub">until you close the browser</span>

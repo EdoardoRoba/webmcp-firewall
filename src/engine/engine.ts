@@ -1239,7 +1239,8 @@ export class Engine {
       pinned: p.pin?.tool ?? null,
       caller: p.caller,
       callerOrigin: p.callerOrigin,
-      ...(p.noGrant ? { standIn: true } : {}),
+      ...(p.standIn ? { standIn: true } : {}),
+      ...(p.noGrant ? { noGrant: true } : {}),
     });
     rec.state.counts.asked++;
     rec.approvalsOpened++;

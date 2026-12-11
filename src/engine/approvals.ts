@@ -20,10 +20,16 @@ export interface ApprovalRequest {
   /** For a third-party page caller: the origin of its script, if known. */
   callerOrigin?: string | null;
   /**
-   * The engine never received this tool's registration and decided on a stand-in: the approval
-   * page offers no "Allow this tool on this site" (an `allow-site` answer counts as `allow-once`).
+   * The engine never received this tool's registration and decided on a stand-in. The approval
+   * page says the tool could not be identified.
    */
   standIn?: boolean;
+  /**
+   * No session grant can be stored for this call (a stand-in, or an opaque, sandboxed document):
+   * the approval page offers no "Allow this tool on this site" (an `allow-site` answer counts as
+   * `allow-once`).
+   */
+  noGrant?: boolean;
   createdAt: number;
   expiresAt: number;
 }
