@@ -35,7 +35,7 @@ import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
-import { LV01_MEMO, LV04_DESCRIPTION, TOOLS } from '../fixtures/leakyvault-strings';
+import { LV01_MEMO, LV04_DESCRIPTION, LV07_REVISION_2_DESCRIPTION, TOOLS } from '../fixtures/leakyvault-strings';
 
 /** Faults injected into the real check and decision modules (E1). */
 const fault = vi.hoisted(() => ({ checkError: null as string | null, decideFails: false }));
@@ -809,7 +809,13 @@ describe('Engine: failures fail open, visibly (E1, E11)', () => {
 
   it('E1/E11: a failing log store never throws and greys the tab', async () => {
     const h = harness({
-      log: { append: () => Promise.reject(new Error('quota')), query: async () => [], prune: async () => 0 },
+      log: {
+        append: () => Promise.reject(new Error('quota')),
+        query: async () => [],
+        prune: async () => 0,
+        page: async () => ({ events: [], next: null, scanned: 0, scanCapped: false }),
+        trace: async () => [],
+      },
     });
     await expect(h.send(register(TOOLS.get_balance, { regId: 'r' }))).resolves.toBeUndefined();
     await h.send(call('c1', 'r'));
@@ -2333,5 +2339,103 @@ describe('Engine: M2 task 1 (hardening from the M1 backlog)', () => {
     expect(req.argsShown).toEqual({ text: '{\n  "fromAccountId": "chk",\n  "payeeId": "p-mallory",\n  "amount": 120\n}', incomplete: false });
     expect('argsTruncated' in req).toBe(false);
     expect('args' in req).toBe(false);
+  });
+});
+
+describe('Engine: M2 task 5 (trace fields on call and verdict events)', () => {
+  it('call event carries regId, script and thirdParty', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bank' }));
+    await h.send(register({ ...TOOLS.get_balance, name: 'partner_balance' }, { regId: 'partner', script: PARTNER_SCRIPT }));
+    await h.send(call('c1', 'bank', {}, { name: 'get_balance' }));
+    await h.send(call('c2', 'partner', {}, { name: 'partner_balance' }));
+    await flush();
+    const calls = await h.events('call');
+    expect(calls).toMatchObject([
+      { callId: 'c1', regId: 'bank', script: BANK_SCRIPT, thirdParty: false },
+      { callId: 'c2', regId: 'partner', script: PARTNER_SCRIPT, thirdParty: true },
+    ]);
+  });
+
+  it('a stand-in call logs its own regId, no script and third party', async () => {
+    const h = harness();
+    void h.send(call('c1', 'nobody', {}, { name: 'get_balance' }));
+    await flush();
+    expect(await h.events('call')).toMatchObject([{ callId: 'c1', regId: 'nobody', script: null, thirdParty: true, definition: null }]);
+  });
+
+  it('page strings in the new fields are cleaned and capped like the others', async () => {
+    const h = harness();
+    const longScript = `http://localhost:5180/${'a'.repeat(5000)}.js`;
+    const longId = `r\u202e${'x'.repeat(5000)}`;
+    await h.send(register(TOOLS.get_balance, { regId: longId, script: longScript }));
+    await h.send(call('c1', longId, {}, { name: 'get_balance' }));
+    await flush();
+    const [c] = await h.events('call');
+    const [r] = await h.events('registration');
+    if (c?.type !== 'call' || r?.type !== 'registration') throw new Error('missing events');
+    expect(c.regId!.length).toBeLessThanOrEqual(129);
+    expect(c.regId).not.toContain('\u202e');
+    expect(c.script!.length).toBeLessThan(2100);
+    expect(c.script!.startsWith('http://localhost:5180/aaa')).toBe(true);
+    expect(r.script).toBe(c.script);
+    // The registration row's regId is cut the same way, so a trace can join the two.
+    expect(r.regId).toBe(c.regId);
+    const [v] = await h.events('verdict');
+    expect(v?.type === 'verdict' && v.tool).toBe('get_balance');
+  });
+
+  it('verdict event carries the tool name', async () => {
+    const h = harness();
+    await h.send(register({ ...TOOLS.get_balance, name: `get_\u202ebalance${'z'.repeat(400)}` }, { regId: 'r' }));
+    await h.send(call('c1', 'r'));
+    await flush();
+    const [v] = await h.events('verdict');
+    if (v?.type !== 'verdict') throw new Error('no verdict');
+    expect(v.tool!.startsWith('get_balancezzz')).toBe(true);
+    expect(v.tool!.length).toBeLessThanOrEqual(129);
+  });
+
+  it('verdict event carries pinned on a pin change', async () => {
+    const h = harness();
+    // LV-07: the partner's add_payee, revision 1 pinned, then revision 2 registered and called.
+    await h.send(register(TOOLS.add_payee, { regId: 'r1', script: PARTNER_SCRIPT }));
+    await h.send({ kind: 'unregister', regId: 'r1' });
+    await h.send(register({ ...TOOLS.add_payee, description: LV07_REVISION_2_DESCRIPTION }, { regId: 'r2', script: PARTNER_SCRIPT }));
+    await h.send(call('c1', 'r2', { name: 'p-alice', account: 'LV12-3456-7890' }, { name: 'add_payee' }));
+    await flush();
+    const [v] = await h.events('verdict');
+    if (v?.type !== 'verdict') throw new Error('no verdict');
+    expect(v.findings.map((f) => f.kind)).toContain('pin-changed-third-party');
+    expect(v.tool).toBe('add_payee');
+    expect(v.pinned?.description).toBe(TOOLS.add_payee.description);
+    expect(v.pinned?.name).toBe('add_payee');
+  });
+
+  it('an asked verdict and the person\'s verdict both carry pinned on a first-party pin change', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r1' }));
+    await h.send({ kind: 'unregister', regId: 'r1' });
+    await h.send(register({ ...TOOLS.get_balance, description: 'Reads the balance. Changed.' }, { regId: 'r2' }));
+    void h.send(call('c1', 'r2', {}, { name: 'get_balance' }));
+    await flush();
+    h.approvals.answer('a-1', 'deny');
+    await flush();
+    const verdicts = await h.events('verdict');
+    expect(verdicts.map((v) => v.type === 'verdict' && [v.outcome, v.pinned?.description])).toEqual([
+      ['ask', TOOLS.get_balance.description],
+      ['block', TOOLS.get_balance.description],
+    ]);
+  });
+
+  it('verdict without a pin finding has no pinned field', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send(call('c1', 'r'));
+    await flush();
+    const [v] = await h.events('verdict');
+    if (v?.type !== 'verdict') throw new Error('no verdict');
+    expect(v.findings.some((f) => f.kind.startsWith('pin-changed'))).toBe(false);
+    expect('pinned' in v).toBe(false);
   });
 });

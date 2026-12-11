@@ -1,5 +1,20 @@
-import { describe, expect, it } from 'vitest';
-import { capForLog, idbLogStore, LOG_FIELD_HEAD_CHARS, LOG_FIELD_MAX_BYTES, memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  capForLog,
+  idbLogStore,
+  idbScanStore,
+  LOG_FIELD_HEAD_CHARS,
+  LOG_FIELD_MAX_BYTES,
+  MAX_SCAN_SITES,
+  MAX_SCANS_PER_SITE,
+  memoryLogStore,
+  memoryScanStore,
+  OPEN_RETRY_MS,
+  SCAN_REPORT_MAX_BYTES,
+  type LogEvent,
+  type LogStore,
+  type ScanStore,
+} from '../../src/engine/log';
 import { LOG_MAX_EVENTS, LOG_MAX_KEPT_EVENTS } from '../../src/shared/constants';
 
 const DAY = 86_400_000;
@@ -53,7 +68,7 @@ describe.each([
   });
 
   it('is append-only: no update or delete-by-id method', () => {
-    expect(Object.keys(make()).sort()).toEqual(['append', 'prune', 'query']);
+    expect(Object.keys(make()).sort()).toEqual(['append', 'page', 'prune', 'query', 'trace']);
   });
 
   it('append returns increasing seq and query returns events with their seq', async () => {
@@ -172,6 +187,8 @@ describe('idbLogStore', () => {
       await expect(store.append(call(NOW))).rejects.toBeDefined();
       await expect(store.query({})).rejects.toBeDefined();
       await expect(store.prune(NOW, 30)).rejects.toBeDefined();
+      await expect(store.page({ pageSize: 10 })).rejects.toBeDefined();
+      await expect(store.trace('c-1', 1)).rejects.toBeDefined();
     } finally {
       globalThis.indexedDB = saved;
     }
@@ -323,5 +340,199 @@ describe('idbLogStore upgrade (final review 2)', () => {
     await store.append(call(NOW - 3));
     await store.append(call(NOW - 2));
     expect((await store.query({})).map((e) => e.t)).toEqual([NOW - 2, NOW - 4]);
+  });
+});
+
+/** Creates `name` at `version` with the stores and indexes milestone 1 had at that version, holding `events`. */
+async function rawOldDatabase(name: string, version: 1 | 2, events: object[], extra?: (d: IDBDatabase) => void): Promise<IDBDatabase> {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open(name, version);
+    req.onupgradeneeded = () => {
+      const s = req.result.createObjectStore('events', { keyPath: 'seq', autoIncrement: true });
+      s.createIndex('t', 't');
+      if (version === 2) s.createIndex('kt', 'kt');
+      extra?.(req.result);
+    };
+    req.onsuccess = () => {
+      const t = req.result.transaction('events', 'readwrite');
+      for (const e of events) t.objectStore('events').add(e);
+      t.oncomplete = () => resolve(req.result);
+      t.onerror = () => reject(t.error);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+/** An M1 call event: no regId, script or thirdParty. */
+function m1Call(t: number, origin: string, callId: string): object {
+  return { t, tabId: 4, origin, type: 'call', callId, tool: 'transfer_funds', args: {}, caller: 'external', definition: null };
+}
+/** An M1 verdict: no tool, no pinned. */
+function m1Verdict(t: number, origin: string, callId: string): object {
+  return { t, tabId: 4, origin, type: 'verdict', callId, outcome: 'block', findings: [], decidedBy: 'preset', reason: 'r' };
+}
+
+describe.each([1, 2] as const)('idbLogStore upgrade from v%i to v3', (version) => {
+  it(`upgrade from v${version} keeps events and adds indexes`, async () => {
+    const name = `webmcp-firewall-log-test-${++dbCounter}`;
+    const origin = 'http://bank.test';
+    const old = [m1Call(NOW - 30, origin, 'c-1'), m1Verdict(NOW - 20, origin, 'c-1'), m1Call(NOW - 10, 'http://other.test', 'c-2')];
+    if (version === 2) old.push({ ...base(NOW - 5, 4, origin), type: 'approval', approvalId: 'a-1', callId: 'c-1', choice: 'deny', keep: true, kt: NOW - 5 });
+    (await rawOldDatabase(name, version, old)).close();
+    const store = idbLogStore(name);
+    const byOrigin = await store.page({ origin, pageSize: 10 });
+    expect(byOrigin.events.map((e) => e.t)).toEqual((version === 2 ? [NOW - 5] : []).concat([NOW - 20, NOW - 30]));
+    expect(byOrigin.next).toBeNull();
+    expect((await store.page({ tabId: 4, pageSize: 10 })).events).toHaveLength(old.length);
+    expect((await store.page({ types: ['verdict'], pageSize: 10 })).events.map((e) => e.t)).toEqual([NOW - 20]);
+    expect((await store.page({ outcome: 'block', pageSize: 10 })).events.map((e) => e.t)).toEqual([NOW - 20]);
+    expect((await store.trace('c-1', 4)).map((e) => e.type)).toEqual(['call', 'verdict', ...(version === 2 ? ['approval'] : [])]);
+    // old rows lack the new optional fields and come back as they were
+    const v = (await store.page({ types: ['verdict'], pageSize: 1 })).events[0]!;
+    expect('tool' in v || 'pinned' in v).toBe(false);
+    // new appends land in the new indexes too
+    await store.append(call(NOW, 4, origin));
+    expect((await store.page({ origin, pageSize: 1 })).events.map((e) => e.t)).toEqual([NOW]);
+    // and the scans store exists in the same database
+    const scans = idbScanStore<{ n: number }>(name);
+    await scans.put('bank.test', NOW, { n: 1 });
+    expect(await scans.list('bank.test')).toEqual([{ t: NOW, report: { n: 1 } }]);
+  });
+});
+
+describe('idbLogStore upgrade failures', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('a failed upgrade rejects (never throws), keeps the old data, and is retried only after OPEN_RETRY_MS', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    const name = `webmcp-firewall-log-test-${++dbCounter}`;
+    // A v2 database that already has a 'scans' store: creating it again in the upgrade throws, so the upgrade aborts.
+    (await rawOldDatabase(name, 2, [m1Call(NOW - 30, 'http://bank.test', 'c-1')], (d) => d.createObjectStore('scans'))).close();
+    const opens = vi.spyOn(indexedDB, 'open');
+    const store = idbLogStore(name);
+    for (const op of [() => store.append(call(NOW)), () => store.page({ pageSize: 5 }), () => store.trace('c-1', 4), () => store.query({}), () => idbScanStore(name).list('bank.test')]) {
+      let r: Promise<unknown> | undefined;
+      expect(() => {
+        r = op();
+      }).not.toThrow();
+      await expect(r).rejects.toBeDefined();
+    }
+    // One failed upgrade for the log store and one for the scan store, not one per call.
+    expect(opens).toHaveBeenCalledTimes(2);
+    vi.setSystemTime(NOW + OPEN_RETRY_MS);
+    await expect(store.query({})).rejects.toBeDefined();
+    expect(opens).toHaveBeenCalledTimes(3);
+    // The database is still at version 2 with its event.
+    const d = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(name);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    expect(d.version).toBe(2);
+    const n = await new Promise<number>((resolve) => {
+      const req = d.transaction('events').objectStore('events').count();
+      req.onsuccess = () => resolve(req.result);
+    });
+    d.close();
+    expect(n).toBe(1);
+  });
+
+  it('a blocked upgrade rejects, then works once the old connection is gone', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    const name = `webmcp-firewall-log-test-${++dbCounter}`;
+    // Another context holds the v2 database open and does not close on versionchange.
+    const holder = await rawOldDatabase(name, 2, [m1Call(NOW - 30, 'http://bank.test', 'c-1')]);
+    const store = idbLogStore(name);
+    await expect(store.append(call(NOW))).rejects.toThrow('log database blocked');
+    await expect(store.page({ pageSize: 5 })).rejects.toBeDefined();
+    holder.close();
+    vi.setSystemTime(NOW + OPEN_RETRY_MS);
+    const p = await store.page({ origin: 'http://bank.test', pageSize: 5 });
+    expect(p.events.map((e) => e.t)).toEqual([NOW - 30]);
+    await store.append(call(NOW));
+    expect((await store.query({})).map((e) => e.t)).toEqual([NOW, NOW - 30]);
+  });
+});
+
+describe.each([
+  ['idbScanStore', (): ScanStore<{ n: number; text?: string }> => idbScanStore(`webmcp-firewall-log-test-${++dbCounter}`)],
+  ['memoryScanStore', (): ScanStore<{ n: number; text?: string }> => memoryScanStore()],
+])('%s', (_name, make) => {
+  it('scan store keeps the last 10 per site and 100 sites', async () => {
+    const store = make();
+    for (let i = 0; i < MAX_SCANS_PER_SITE + 3; i++) await store.put('bank.test', NOW + i, { n: i });
+    const kept = await store.list('bank.test');
+    expect(kept.map((r) => r.report.n)).toEqual(Array.from({ length: MAX_SCANS_PER_SITE }, (_, i) => MAX_SCANS_PER_SITE + 2 - i));
+    expect(kept[0]!.t).toBe(NOW + MAX_SCANS_PER_SITE + 2);
+    // 100 more sites: the stalest site (here the oldest scanned) goes, the one just scanned stays.
+    for (let i = 0; i < MAX_SCAN_SITES; i++) await store.put(`s${i}.test`, NOW + 100 + i, { n: i });
+    expect(await store.list('bank.test')).toEqual([]);
+    expect(await store.list('s0.test')).toEqual([{ t: NOW + 100, report: { n: 0 } }]);
+    await store.put('s0.test', NOW + 1000, { n: 99 });
+    await store.put('late.test', NOW + 1001, { n: 1 });
+    expect(await store.list('s1.test')).toEqual([]);
+    expect((await store.list('s0.test')).map((r) => r.report.n)).toEqual([99, 0]);
+    expect(await store.list('late.test')).toHaveLength(1);
+  });
+
+  it('lists newest first; reports are copies', async () => {
+    const store = make();
+    const r = { n: 1 };
+    await store.put('localhost:5180', NOW - 5, r);
+    await store.put('localhost:5180', NOW, { n: 2 });
+    await store.put('localhost:5180', NOW - 9, { n: 3 });
+    r.n = 100;
+    const got = await store.list('localhost:5180');
+    expect(got).toEqual([
+      { t: NOW, report: { n: 2 } },
+      { t: NOW - 5, report: { n: 1 } },
+      { t: NOW - 9, report: { n: 3 } },
+    ]);
+    got[0]!.report.n = 7;
+    expect((await store.list('localhost:5180'))[0]!.report.n).toBe(2);
+  });
+
+  it('only a plain site key is stored: no scheme, path, query, credentials or non-string', async () => {
+    const store = make();
+    for (const site of ['http://bank.test', 'bank.test/accounts', 'bank.test?u=p-alice', 'bank.test#x', 'p-alice@bank.test', 'BANK.test', '', ' bank.test', ['bank.test'], 5, null, 'opaque:doc-1']) {
+      let r: Promise<unknown> | undefined;
+      expect(() => {
+        r = store.put(site as string, NOW, { n: 1 });
+      }).not.toThrow();
+      await expect(r).rejects.toBeDefined();
+      expect(await store.list(site as string)).toEqual([]);
+    }
+    for (const t of [Number.NaN, Infinity, '1']) await expect(store.put('bank.test', t as number, { n: 1 })).rejects.toBeDefined();
+    expect(await store.list('bank.test')).toEqual([]);
+    await store.put('[::1]:5180', NOW, { n: 1 });
+    expect(await store.list('[::1]:5180')).toHaveLength(1);
+  });
+
+  it('a report over SCAN_REPORT_MAX_BYTES of JSON is refused', async () => {
+    const store = make();
+    await expect(store.put('bank.test', NOW, { n: 1, text: 'x'.repeat(SCAN_REPORT_MAX_BYTES) })).rejects.toThrow('too large');
+    await expect(store.put('bank.test', NOW, { n: 1, text: 'é'.repeat(SCAN_REPORT_MAX_BYTES / 2) })).rejects.toThrow('too large');
+    const cyclic: { n: number; self?: unknown } = { n: 1 };
+    cyclic.self = cyclic;
+    await expect(store.put('bank.test', NOW, cyclic)).rejects.toBeDefined();
+    expect(await store.list('bank.test')).toEqual([]);
+    await store.put('bank.test', NOW, { n: 1, text: 'x'.repeat(SCAN_REPORT_MAX_BYTES - 100) });
+    expect(await store.list('bank.test')).toHaveLength(1);
+  });
+});
+
+describe('idbScanStore', () => {
+  it('shares the log database: events and scans side by side', async () => {
+    const name = `webmcp-firewall-log-test-${++dbCounter}`;
+    const log = idbLogStore(name);
+    const scans = idbScanStore<{ n: number }>(name);
+    await Promise.all([log.append(call(NOW)), scans.put('bank.test', NOW, { n: 1 })]);
+    expect(await log.query({})).toHaveLength(1);
+    expect(await scans.list('bank.test')).toHaveLength(1);
+    expect(await idbScanStore<{ n: number }>(name).list('bank.test')).toEqual([{ t: NOW, report: { n: 1 } }]);
   });
 });

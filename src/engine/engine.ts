@@ -201,6 +201,8 @@ const MAX_LIST_NAMES = 500;
 const NAME_CHARS = 128;
 /** Page-provided details in the log are cut to this length. */
 const DETAIL_CHARS = 256;
+/** Script URLs (page-provided, from stacks) in the log are cut to this length. */
+const SCRIPT_CHARS = 2048;
 /** Calls cancelled while their decision was still being computed, remembered at most. */
 const MAX_CANCELLED = 1000;
 /** Inactive reports kept for top documents that are not (yet) the tab's current one. */
@@ -385,6 +387,13 @@ export const isOpaque = (origin: string): boolean => origin.startsWith(OPAQUE_PR
 const siteActionFor = (settings: Settings, site: string): SiteAction | null => settings.siteActions.find((s) => s.site === site)?.action ?? null;
 /** The site key rules, pins, grants and liars use; an opaque document is its own site. */
 const siteOf = (origin: string): string => (isOpaque(origin) ? origin : siteKey(origin));
+
+/** A script URL for the log: cleaned and cut like other page strings. */
+const loggedScript = (s: string | null): string | null => (s === null ? null : cleanText(s, SCRIPT_CHARS));
+
+/** The pinned definition for a verdict row, only when a finding is about a changed pin. */
+const pinnedFor = (findings: Finding[], pin: PinnedDef | null): { pinned: LoggedTool } | Record<string, never> =>
+  pin !== null && findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party') ? { pinned: loggedTool(pin.tool) } : {};
 
 /** A tool definition for the log: names cleaned, large description and schema cut. */
 function loggedTool(t: ToolSnapshot): LoggedTool {
@@ -1178,13 +1187,13 @@ export class Engine {
         name: cleanText(m.tool.name, NAME_CHARS),
         error: cleanText(m.error ?? 'unknown error'),
         handling: 'thrown',
-        script: m.script,
+        script: loggedScript(m.script),
         thirdParty,
       });
       return;
     }
     const stripped = m.stripped.slice(0, MAX_STRIPPED_LOGGED).map((x) => cleanText(x));
-    this.log(from.tabId, rec, from.origin, { type: 'registration', tool: loggedTool(tool), regId: m.regId, script: m.script, thirdParty, stripped });
+    this.log(from.tabId, rec, from.origin, { type: 'registration', tool: loggedTool(tool), regId: cleanText(m.regId, NAME_CHARS), script: loggedScript(m.script), thirdParty, stripped });
     // Only a definition the engine could see whole is a trustworthy first sighting.
     if (m.schemaUnserializable !== true && !isOpaque(from.origin)) await this.pinFirst(reg, from, rec);
   }
@@ -1216,7 +1225,7 @@ export class Engine {
   private onUnregister(regId: string, from: Sender, rec: TabRecord): void {
     const r = rec.state.registrations.get(regId);
     rec.state.removeRegistration(regId);
-    if (r) this.log(from.tabId, rec, from.origin, { type: 'unregistration', name: cleanText(r.tool.name, NAME_CHARS), regId });
+    if (r) this.log(from.tabId, rec, from.origin, { type: 'unregistration', name: cleanText(r.tool.name, NAME_CHARS), regId: cleanText(regId, NAME_CHARS) });
     this.evaluateUnwrapped(from.tabId, rec);
     this.badge(from.tabId);
   }
@@ -1282,7 +1291,17 @@ export class Engine {
       from.tabId,
       rec,
       from.origin,
-      { type: 'call', callId: m.callId, tool: cleanText(reg.tool.name, NAME_CHARS), args: capForLog(m.args), caller, definition: standIn ? null : loggedTool(reg.tool) },
+      {
+        type: 'call',
+        callId: m.callId,
+        tool: cleanText(reg.tool.name, NAME_CHARS),
+        args: capForLog(m.args),
+        caller,
+        definition: standIn ? null : loggedTool(reg.tool),
+        regId: cleanText(reg.regId, NAME_CHARS),
+        script: loggedScript(reg.script),
+        thirdParty: reg.thirdParty,
+      },
       budgetOf(caller),
     );
     if (standIn) this.markInactive(from.tabId, rec, from.origin, 'engine-error', 'unknown-registration');
@@ -1472,7 +1491,7 @@ export class Engine {
     if (this.restoreSettled) void this.memory.setTimes(p.tabId, [...times]);
     else this.timesUnsaved.add(p.tabId);
     this.log(p.tabId, rec, p.origin, { type: 'approval-requested', approvalId, callId: p.callId, tool: cleanText(p.reg.tool.name, NAME_CHARS) }, 'always');
-    this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason }, p.reg.tool.name, p.caller);
+    this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason, ...pinnedFor(decision.findings, p.pin) }, p.reg.tool.name, p.caller);
     const w: Waiting = { approvalId, final: Promise.resolve(null as unknown as FinalVerdict), cancelled: false };
     w.final = choice.then((c) => this.personDecided(p, w, c));
     this.waiting.set(p.key, w);
@@ -1583,6 +1602,7 @@ export class Engine {
         findings: p.decision.findings,
         decidedBy: verdict.decidedBy,
         reason: verdict.outcome === 'block' ? verdict.reason : p.decision.reason,
+        ...pinnedFor(p.decision.findings, p.pin),
       },
       p.reg.tool.name,
       p.caller,
@@ -1850,7 +1870,8 @@ export class Engine {
    * Past the external or third-party budget an ask or block is logged compact (LOG_COMPACT_PER_TAB),
    * then counted; an allow past it is counted. A page-budget verdict past its budget is counted.
    */
-  private logDecision(tabId: number, rec: TabRecord, origin: string | null, body: VerdictBody, tool: string, caller: CallerKind): void {
+  private logDecision(tabId: number, rec: TabRecord, origin: string | null, verdict: VerdictBody, tool: string, caller: CallerKind): void {
+    const body: VerdictBody = { ...verdict, tool: cleanText(tool, NAME_CHARS) };
     if (body.decidedBy === 'person' || body.decidedBy === 'timeout') {
       this.log(tabId, rec, origin, body, 'always');
       return;

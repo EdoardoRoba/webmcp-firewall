@@ -19,9 +19,22 @@
  * LogCategory) are trimmed separately: past LOG_MAX_KEPT_EVENTS the oldest kept events go; past
  * LOG_MAX_EVENTS the oldest unmarked events go first, kept ones only when no unmarked event is
  * left. Retention by age (`prune`) applies to both.
+ *
+ * Schema v3 (milestone 2): compound indexes `tab_t` [tabId, t], `origin_t` [origin, t], `type_t`
+ * [type, t], a `callId` index for per-call traces, `pt` (filled by the person-decided class), and
+ * a `scans` store for scan reports (`ScanStore`). IndexedDB builds the new indexes over existing
+ * records inside the upgrade; no record is rewritten. Records lacking a key path (a null `tabId`
+ * or `origin`, no `callId`) are simply not in that index. `page()` and `trace()` read one index
+ * range each, at most LOG_SCAN_MAX records per call, and treat a filter value of the wrong type as
+ * matching nothing (no array, date or number reaches a key range where a string belongs).
+ *
+ * A failed or blocked open (an upgrade another context blocks, quota) rejects every call; the next
+ * open is tried no sooner than OPEN_RETRY_MS later, so a failing upgrade over a large store is not
+ * retried on every append. The engine treats each rejection as fail-open (calls go on).
  */
 import { LOG_MAX_EVENTS, LOG_MAX_KEPT_EVENTS } from '../shared/constants';
 import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot } from '../shared/types';
+import { siteKey } from './rules';
 
 /** A logged field that was too large: its size and its first LOG_FIELD_HEAD_CHARS characters. */
 export interface TruncatedField {
@@ -57,9 +70,17 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
   | { type: 'unregistration'; name: string; regId: string }
   // script/thirdParty: superset of recorder v1
   | { type: 'registration-error'; name: string; error: string; handling: 'thrown'; script: string | null; thirdParty: boolean }
-  | { type: 'call'; callId: string; tool: string; args: unknown; caller: CallerKind; definition: LoggedTool | null }
+  /**
+   * regId, script, thirdParty: the called registration's (schema v3; older events lack them). A
+   * stand-in (no known registration) logs the call's regId, `script: null`, `thirdParty: true`.
+   */
+  | { type: 'call'; callId: string; tool: string; args: unknown; caller: CallerKind; definition: LoggedTool | null; regId?: string; script?: string | null; thirdParty?: boolean }
   | { type: 'result'; callId: string; ok: boolean; output: string | TruncatedField }
-  | { type: 'verdict'; callId: string; outcome: Outcome; findings: Finding[]; decidedBy: DecidedBy; reason?: string }
+  /**
+   * tool: the cleaned tool name; pinned: the pinned definition, only when a `pin-changed-*` finding
+   * is present (schema v3; older verdicts lack both).
+   */
+  | { type: 'verdict'; callId: string; outcome: Outcome; findings: Finding[]; decidedBy: DecidedBy; reason?: string; tool?: string; pinned?: LoggedTool }
   /** An approval window was asked for (never throttled). */
   | { type: 'approval-requested'; approvalId: string; callId: string; tool: string }
   /** The person's answer, the timeout, or `cancelled` (the page stopped waiting); never throttled. */
@@ -81,6 +102,8 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
   | { type: 'log-throttled'; category: LogCategory; dropped?: number }
   /** ambiguous: true means logged as a candidate only, no liar marked. */
   | { type: 'tool-lied'; name: string; effect: string; ambiguous: boolean }
+  /** A decoy tool was called, or its canary came back in a call's arguments (written from Task 15). */
+  | { type: 'decoy-hit'; callId: string; tool: string; via: 'call' | 'canary' }
 );
 
 /**
@@ -126,12 +149,226 @@ export interface LogQuery {
   limit?: number;
 }
 
+/** What `page()` filters on; every field is matched exactly. `outcome` matches events that have one. */
+export interface LogFilter {
+  tabId?: number;
+  origin?: string;
+  types?: LogEvent['type'][];
+  outcome?: Outcome;
+  /** Only events with `t >= since`. */
+  since?: number;
+  /** Only events with `t <= until`. */
+  until?: number;
+}
+
+/** Where a page ended: the next page starts strictly before (t, seq), newest first. */
+export interface LogCursor {
+  t: number;
+  seq: number;
+}
+
+export interface LogPageQuery extends LogFilter {
+  before?: LogCursor;
+  pageSize: number;
+}
+
+export interface LogPage {
+  /** Newest first. */
+  events: (LogEvent & { seq: number })[];
+  /** Pass as `before` for the next page; null when the range is exhausted. */
+  next: LogCursor | null;
+  /** Records read for this page. */
+  scanned: number;
+  /** The walk stopped at LOG_SCAN_MAX records before filling the page (`next` continues it). */
+  scanCapped: boolean;
+}
+
+/** `pageSize` is clamped to 1..LOG_PAGE_MAX (a non-finite one is LOG_PAGE_MAX). */
+export const LOG_PAGE_MAX = 200;
+/** Records read per `page()` or `trace()` call at most. */
+export const LOG_SCAN_MAX = 5000;
+/** Events a trace returns at most (the oldest). */
+export const TRACE_MAX = 50;
+/** A `types` filter longer than this matches nothing (there are fewer event types). */
+const MAX_FILTER_TYPES = 32;
+
+export type IndexPlan = { index: 'tab_t' | 'origin_t' | 'type_t' | 't'; prefix: [number] | [string] | null };
+
+const isTabId = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x);
+const OUTCOMES: readonly unknown[] = ['allow', 'ask', 'block'] satisfies Outcome[];
+
+/**
+ * The index a filter reads: tabId → tab_t; else origin → origin_t; else exactly one type → type_t
+ * [type]; else an outcome with no types → type_t ['verdict'] (compact verdicts only when the caller
+ * lists ['verdict', 'verdict-compact'], which walks t); else t. A value of the wrong type is no prefix.
+ */
+export function planQuery(f: LogFilter): IndexPlan {
+  if (isTabId(f.tabId)) return { index: 'tab_t', prefix: [f.tabId] };
+  if (typeof f.origin === 'string') return { index: 'origin_t', prefix: [f.origin] };
+  if (Array.isArray(f.types) && f.types.length === 1 && typeof f.types[0] === 'string') return { index: 'type_t', prefix: [f.types[0]] };
+  if (f.outcome !== undefined && f.types === undefined) return { index: 'type_t', prefix: ['verdict'] };
+  return { index: 't', prefix: null };
+}
+
+/** A page query checked field by field; `lower`/`upper` bound `t` (inclusive). */
+interface CleanPageQuery {
+  filter: LogFilter;
+  types: Set<string> | null;
+  lower: number;
+  upper: number;
+  before: LogCursor | null;
+  pageSize: number;
+}
+
+const EMPTY_PAGE = (): LogPage => ({ events: [], next: null, scanned: 0, scanCapped: false });
+
+/**
+ * The query as plain values of the expected types, or null when it can match nothing (a filter
+ * value of the wrong type, an empty or over-long `types`, an empty time range). A non-finite
+ * cursor is ignored (the walk starts at the newest); a NaN time bound is no bound. Never throws.
+ */
+function cleanPageQuery(q: unknown): CleanPageQuery | null {
+  try {
+    if (q === null || typeof q !== 'object') return null;
+    const r = q as Record<string, unknown>;
+    const filter: LogFilter = {};
+    const { tabId, origin, types, outcome, since, until, before, pageSize } = r;
+    if (tabId !== undefined) {
+      if (!isTabId(tabId)) return null;
+      filter.tabId = tabId;
+    }
+    if (origin !== undefined) {
+      if (typeof origin !== 'string') return null;
+      filter.origin = origin;
+    }
+    let typeSet: Set<string> | null = null;
+    if (types !== undefined) {
+      if (!Array.isArray(types) || types.length === 0 || types.length > MAX_FILTER_TYPES) return null;
+      const list: string[] = [];
+      for (const x of types as unknown[]) {
+        if (typeof x !== 'string') return null;
+        list.push(x);
+      }
+      typeSet = new Set(list);
+      filter.types = [...typeSet] as LogEvent['type'][];
+    }
+    if (outcome !== undefined) {
+      if (!OUTCOMES.includes(outcome)) return null;
+      filter.outcome = outcome as Outcome;
+    }
+    const bound = (x: unknown, absent: number): number | null => (x === undefined ? absent : typeof x !== 'number' ? null : Number.isNaN(x) ? absent : x);
+    const lower = bound(since, -Infinity);
+    let upper = bound(until, Infinity);
+    if (lower === null || upper === null) return null;
+    if (lower !== -Infinity) filter.since = lower;
+    if (upper !== Infinity) filter.until = upper;
+    let cursor: LogCursor | null = null;
+    if (before !== null && typeof before === 'object' && !Array.isArray(before)) {
+      const { t, seq } = before as Record<string, unknown>;
+      if (typeof t === 'number' && Number.isFinite(t) && typeof seq === 'number' && Number.isFinite(seq)) cursor = { t, seq };
+    }
+    if (cursor !== null) upper = Math.min(upper, cursor.t);
+    if (lower > upper) return null;
+    if (typeof pageSize !== 'number') return null;
+    const size = Number.isNaN(pageSize) ? LOG_PAGE_MAX : Math.min(LOG_PAGE_MAX, Math.max(1, Math.floor(pageSize)));
+    return { filter, types: typeSet, lower, upper, before: cursor, pageSize: size };
+  } catch {
+    return null;
+  }
+}
+
+function matchesPage(e: LogEvent, q: CleanPageQuery): boolean {
+  const f = q.filter;
+  if (e.t < q.lower || e.t > q.upper) return false;
+  if (f.tabId !== undefined && e.tabId !== f.tabId) return false;
+  if (f.origin !== undefined && e.origin !== f.origin) return false;
+  if (q.types !== null && !q.types.has(e.type)) return false;
+  if (f.outcome !== undefined && !('outcome' in e && e.outcome === f.outcome)) return false;
+  return true;
+}
+
+/** Whether `e` is in the index range `plan` and `q` describe (what the IndexedDB range selects). */
+function inPlanRange(e: LogEvent, plan: IndexPlan, q: CleanPageQuery): boolean {
+  if (typeof e.t !== 'number' || e.t < q.lower || e.t > q.upper) return false;
+  if (plan.prefix === null) return true;
+  const key = plan.index === 'tab_t' ? e.tabId : plan.index === 'origin_t' ? e.origin : e.type;
+  return key === plan.prefix[0];
+}
+
+type Step = 'next' | 'jump' | 'stop';
+
+/**
+ * One page's walk, newest first, shared by both stores. Records at the cursor's time with
+ * `seq >= before.seq` were on an earlier page: the first such record asks for a `jump` (IndexedDB:
+ * `continuePrimaryKey` to `before.seq`), so at most two of them are read. Past `pageSize` matches
+ * one more record is read only to learn whether more exist.
+ */
+class PageWalk {
+  readonly events: (LogEvent & { seq: number })[] = [];
+  scanned = 0;
+  next: LogCursor | null = null;
+  capped = false;
+  private jumped = false;
+  constructor(private readonly q: CleanPageQuery) {}
+
+  visit(record: unknown, seq: number): Step {
+    this.scanned++;
+    const e = record as Stored;
+    const b = this.q.before;
+    if (b !== null && e.t === b.t && seq >= b.seq) {
+      if (this.scanned >= LOG_SCAN_MAX) return this.stop(b, true);
+      if (seq > b.seq && !this.jumped) {
+        this.jumped = true;
+        return 'jump';
+      }
+      return 'next';
+    }
+    if (this.events.length >= this.q.pageSize) {
+      const last = this.events.at(-1)!;
+      return this.stop({ t: last.t, seq: last.seq }, false);
+    }
+    if (matchesPage(e, this.q)) this.events.push(fromStored(e) as LogEvent & { seq: number });
+    if (this.scanned >= LOG_SCAN_MAX) return this.stop({ t: e.t, seq }, this.events.length < this.q.pageSize);
+    return 'next';
+  }
+
+  result(): LogPage {
+    return { events: this.events, next: this.next, scanned: this.scanned, scanCapped: this.capped };
+  }
+
+  private stop(next: LogCursor, capped: boolean): Step {
+    this.next = next;
+    this.capped = capped;
+    return 'stop';
+  }
+}
+
+/** A trace's arguments checked, or null when they can match nothing. */
+function cleanTraceArgs(callId: unknown, tabId: unknown): { callId: string; tabId: number | null } | null {
+  if (typeof callId !== 'string') return null;
+  if (tabId !== null && !isTabId(tabId)) return null;
+  return { callId, tabId };
+}
+
+/** Oldest first: by time, then by seq. */
+const oldestFirst = (a: LogEvent, b: LogEvent): number => a.t - b.t || (a.seq ?? 0) - (b.seq ?? 0);
+
 export interface LogStore {
   /** Stores a copy of the event (any `seq` it carries is ignored) and returns its new `seq`. */
   append(e: LogEvent): Promise<number>;
   query(q: LogQuery): Promise<LogEvent[]>;
   /** Deletes events older than `retentionDays` before `now`; returns how many. */
   prune(now: number, retentionDays: number): Promise<number>;
+  /**
+   * One page, newest first, read from one index range (`planQuery`), at most LOG_SCAN_MAX records.
+   * A query that can match nothing answers an empty page; only a storage failure rejects.
+   */
+  page(q: LogPageQuery): Promise<LogPage>;
+  /**
+   * The events logged under `callId` on tab `tabId` (exactly; null matches null), oldest first, at
+   * most TRACE_MAX (the oldest), from at most LOG_SCAN_MAX records of the `callId` index.
+   */
+  trace(callId: string, tabId: number | null): Promise<LogEvent[]>;
 }
 
 const DAY_MS = 86_400_000;
@@ -142,7 +379,17 @@ const T_INDEX = 't';
  * is no valid index key). Records without it are not in this index. Stripped from query results.
  */
 const KEPT_INDEX = 'kt';
-const DB_VERSION = 2;
+const TAB_INDEX = 'tab_t';
+const ORIGIN_INDEX = 'origin_t';
+const TYPE_INDEX = 'type_t';
+const CALL_INDEX = 'callId';
+/** The person-decided class (Task 6 fills it; records carry `pt`, like `kt`). Created in v3 so v3 is the last schema change. */
+const PERSON_INDEX = 'pt';
+const SCANS = 'scans';
+const SITE_INDEX = 'site_t';
+const DB_VERSION = 3;
+/** After a failed or blocked open, calls reject without a new open for this long. */
+export const OPEN_RETRY_MS = 30_000;
 
 function matches(e: LogEvent, q: LogQuery): boolean {
   if (q.since !== undefined && e.t < q.since) return false;
@@ -186,10 +433,20 @@ function open(dbName: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(dbName, DB_VERSION);
     req.onupgradeneeded = (ev) => {
-      const store = ev.oldVersion < 1 ? req.result.createObjectStore(STORE, { keyPath: 'seq', autoIncrement: true }) : req.transaction!.objectStore(STORE);
+      const d = req.result;
+      const store = ev.oldVersion < 1 ? d.createObjectStore(STORE, { keyPath: 'seq', autoIncrement: true }) : req.transaction!.objectStore(STORE);
       if (ev.oldVersion < 1) store.createIndex(T_INDEX, 't');
       // Version 1 records have no `kt`: they count as unmarked.
       if (ev.oldVersion < 2) store.createIndex(KEPT_INDEX, 'kt');
+      if (ev.oldVersion < 3) {
+        // Built by IndexedDB over the existing records; a throw here aborts the upgrade (the old version stays).
+        store.createIndex(TAB_INDEX, ['tabId', 't']);
+        store.createIndex(ORIGIN_INDEX, ['origin', 't']);
+        store.createIndex(TYPE_INDEX, ['type', 't']);
+        store.createIndex(CALL_INDEX, 'callId');
+        store.createIndex(PERSON_INDEX, 'pt');
+        d.createObjectStore(SCANS, { keyPath: 'id', autoIncrement: true }).createIndex(SITE_INDEX, ['site', 't']);
+      }
     };
     let gaveUp = false;
     req.onsuccess = () => {
@@ -209,6 +466,45 @@ function open(dbName: string): Promise<IDBDatabase> {
       reject(new Error('log database blocked'));
     };
   });
+}
+
+/**
+ * One connection to the log database, opened on first use. A failed open is retried, no sooner
+ * than OPEN_RETRY_MS later (until then every call rejects with its error); a connection closed by a
+ * version change is reopened once.
+ */
+function connection(dbName: string): (store: string, mode: IDBTransactionMode) => Promise<IDBTransaction> {
+  let dbPromise: Promise<IDBDatabase> | null = null;
+  let failedAt = -Infinity;
+  let lastError: unknown = null;
+  const db = (): Promise<IDBDatabase> => {
+    if (!dbPromise) {
+      if (Date.now() - failedAt < OPEN_RETRY_MS) return Promise.reject(lastError);
+      const opening = open(dbName);
+      dbPromise = opening;
+      // A failed open is retried later (unless a newer open already replaced it).
+      opening.catch((e: unknown) => {
+        if (dbPromise !== opening) return;
+        dbPromise = null;
+        failedAt = Date.now();
+        lastError = e;
+      });
+    }
+    return dbPromise;
+  };
+  return async (store, mode) => {
+    const current = db();
+    const d = await current;
+    try {
+      return d.transaction(store, mode);
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'InvalidStateError')) throw err;
+      // The connection was closed (e.g. on a version change): reopen once. Only drop the cached
+      // promise if no concurrent call has already replaced it, so no second connection is opened.
+      if (dbPromise === current) dbPromise = null;
+      return (await db()).transaction(store, mode);
+    }
+  };
 }
 
 /** Walks the `t` index from newest to oldest within `range`, calling `visit` until it returns false. */
@@ -259,31 +555,8 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
   let known: number | null = null;
   /** Kept events, likewise. */
   let knownKept = 0;
-  let dbPromise: Promise<IDBDatabase> | null = null;
-  const db = (): Promise<IDBDatabase> => {
-    if (!dbPromise) {
-      const opening = open(dbName);
-      dbPromise = opening;
-      // A failed open is retried on the next call (unless a newer open already replaced it).
-      opening.catch(() => {
-        if (dbPromise === opening) dbPromise = null;
-      });
-    }
-    return dbPromise;
-  };
-  const tx = async (mode: IDBTransactionMode): Promise<IDBTransaction> => {
-    const current = db();
-    const d = await current;
-    try {
-      return d.transaction(STORE, mode);
-    } catch (err) {
-      if (!(err instanceof DOMException && err.name === 'InvalidStateError')) throw err;
-      // The connection was closed (e.g. on a version change): reopen once. Only drop the cached
-      // promise if no concurrent call has already replaced it, so no second connection is opened.
-      if (dbPromise === current) dbPromise = null;
-      return (await db()).transaction(STORE, mode);
-    }
-  };
+  const connect = connection(dbName);
+  const tx = (mode: IDBTransactionMode): Promise<IDBTransaction> => connect(STORE, mode);
 
   return {
     async append(e) {
@@ -325,6 +598,54 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
       if (known !== null) known = Math.max(0, known - deleted);
       await trim();
       return deleted;
+    },
+    async page(q) {
+      const clean = cleanPageQuery(q);
+      if (clean === null) return EMPTY_PAGE();
+      const plan = planQuery(clean.filter);
+      const p = plan.prefix;
+      const range = p === null ? IDBKeyRange.bound(clean.lower, clean.upper) : IDBKeyRange.bound([p[0], clean.lower], [p[0], clean.upper]);
+      const walk = new PageWalk(clean);
+      const t = await tx('readonly');
+      const walked = new Promise<void>((resolve, reject) => {
+        const req = t.objectStore(STORE).index(plan.index).openCursor(range, 'prev');
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) return resolve();
+          try {
+            const step = walk.visit(cursor.value, cursor.primaryKey as number);
+            if (step === 'stop') resolve();
+            // Valid by construction: same key, a primary key below the cursor's (direction prev).
+            else if (step === 'jump') cursor.continuePrimaryKey(cursor.key, clean.before!.seq);
+            else cursor.continue();
+          } catch (e) {
+            reject(e);
+          }
+        };
+      });
+      await Promise.all([walked, done(t)]);
+      return walk.result();
+    },
+    async trace(callId, tabId) {
+      const args = cleanTraceArgs(callId, tabId);
+      if (args === null) return [];
+      const out: LogEvent[] = [];
+      let read = 0;
+      const t = await tx('readonly');
+      const walked = walkNewestFirst(
+        t.objectStore(STORE).index(CALL_INDEX),
+        IDBKeyRange.only(args.callId),
+        (cursor) => {
+          read++;
+          const e = cursor.value as Stored;
+          if (e.tabId === args.tabId) out.push(fromStored(e));
+          return out.length < TRACE_MAX && read < LOG_SCAN_MAX;
+        },
+        'next',
+      );
+      await Promise.all([walked, done(t)]);
+      return out.sort(oldestFirst);
     },
   };
 
@@ -420,6 +741,149 @@ export function memoryLogStore(maxEvents = LOG_MAX_EVENTS, maxKept = LOG_MAX_KEP
       }
       trim();
       return deleted;
+    },
+    /** The same walk as idbLogStore over the same range, sorted as the index orders it. */
+    async page(q) {
+      const clean = cleanPageQuery(q);
+      if (clean === null) return EMPTY_PAGE();
+      const plan = planQuery(clean.filter);
+      const range = [...unmarked, ...kept].filter((e) => inPlanRange(e, plan, clean)).sort(newestFirst);
+      const walk = new PageWalk(clean);
+      const b = clean.before;
+      for (let i = 0; i < range.length; i++) {
+        const step = walk.visit(range[i], range[i]!.seq!);
+        if (step === 'stop') break;
+        // Like continuePrimaryKey: on to the first record at or below the cursor.
+        if (step === 'jump') while (i + 1 < range.length && range[i + 1]!.t === b!.t && range[i + 1]!.seq! > b!.seq) i++;
+      }
+      const page = walk.result();
+      return { ...page, events: structuredClone(page.events) };
+    },
+    async trace(callId, tabId) {
+      const args = cleanTraceArgs(callId, tabId);
+      if (args === null) return [];
+      // The callId index's order: by seq.
+      const indexed = [...unmarked, ...kept].filter((e) => 'callId' in e && e.callId === args.callId).sort((a, b) => a.seq! - b.seq!);
+      const out = indexed.slice(0, LOG_SCAN_MAX).filter((e) => e.tabId === args.tabId).slice(0, TRACE_MAX);
+      return structuredClone(out).sort(oldestFirst);
+    },
+  };
+}
+
+/**
+ * Scan reports (milestone 2), kept in the log database's `scans` store. A report holds a site and
+ * origins only, never a page path or query (the producer's rule, Task 8); `put` stores it under a
+ * plain site key (`siteKey` of an http(s) origin: host and non-default port, nothing else) and
+ * refuses a report whose JSON is over SCAN_REPORT_MAX_BYTES. Stored values are copies. A refused
+ * report or a storage failure rejects; `list` of anything but a plain site key answers [].
+ */
+export interface ScanStore<T> {
+  put(site: string, t: number, report: T): Promise<void>;
+  /** Newest first, at most MAX_SCANS_PER_SITE. */
+  list(site: string): Promise<{ t: number; report: T }[]>;
+}
+
+export const MAX_SCANS_PER_SITE = 10;
+/** Past this many sites, the reports of the site scanned least recently are deleted. */
+export const MAX_SCAN_SITES = 100;
+/** A report's JSON is at most this many UTF-8 bytes (1 MiB). */
+export const SCAN_REPORT_MAX_BYTES = 1_048_576;
+const MAX_SITE_KEY_CHARS = 300;
+
+/** A site key as `siteKey` makes it from an http(s) origin: lower-case host, optional port, no scheme, credentials, path, query or fragment. */
+function isPlainSiteKey(site: unknown): site is string {
+  if (typeof site !== 'string' || site.length === 0 || site.length > MAX_SITE_KEY_CHARS) return false;
+  return siteKey(`http://${site}`) === site && siteKey(`http://${site}/`) === site;
+}
+
+/** Rejects (with the reason) a put that must not be stored; else resolves to the report's copy. */
+function checkScan<T>(site: unknown, t: unknown, report: T): T {
+  if (!isPlainSiteKey(site)) throw new Error('scan store: not a plain site key');
+  if (typeof t !== 'number' || !Number.isFinite(t)) throw new Error('scan store: time must be a finite number');
+  const json = JSON.stringify(report);
+  if (typeof json !== 'string') throw new Error('scan store: report is not JSON');
+  if (json.length * 3 > SCAN_REPORT_MAX_BYTES && new TextEncoder().encode(json).length > SCAN_REPORT_MAX_BYTES) throw new Error('scan store: report too large');
+  return structuredClone(report);
+}
+
+interface ScanRecord<T> {
+  id?: number;
+  site: string;
+  t: number;
+  report: T;
+}
+
+/** Same database as idbLogStore (`dbName`), its own connection. */
+export function idbScanStore<T>(dbName = 'webmcp-firewall-log'): ScanStore<T> {
+  const connect = connection(dbName);
+  const siteRange = (site: string): IDBKeyRange => IDBKeyRange.bound([site, -Infinity], [site, Infinity]);
+  return {
+    async put(site, t, report) {
+      const record: ScanRecord<T> = { site, t, report: checkScan(site, t, report) };
+      const tr = await connect(SCANS, 'readwrite');
+      const store = tr.objectStore(SCANS);
+      const bySite = store.index(SITE_INDEX);
+      const deleteOldest = (range: IDBKeyRange, n: number): Promise<void> => {
+        let left = n;
+        if (left <= 0) return Promise.resolve();
+        return walkNewestFirst(bySite, range, (c) => (c.delete(), --left > 0), 'next');
+      };
+      const work = request(store.add(record))
+        .then(() => request(bySite.count(siteRange(site))))
+        .then((n) => deleteOldest(siteRange(site), n - MAX_SCANS_PER_SITE))
+        .then(async () => {
+          // Each site's newest scan, one read per site: from a site's newest key, jump below the site.
+          const newest: { site: string; t: number }[] = [];
+          await new Promise<void>((resolve, reject) => {
+            const req = bySite.openKeyCursor(null, 'prev');
+            req.onerror = () => reject(req.error);
+            req.onsuccess = () => {
+              const c = req.result;
+              if (!c) return resolve();
+              const [s, at] = c.key as [string, number];
+              newest.push({ site: s, t: at });
+              c.continue([s, -Infinity]);
+            };
+          });
+          const stalest = newest.filter((x) => x.site !== site).sort((a, b) => a.t - b.t);
+          for (const x of stalest.slice(0, Math.max(0, newest.length - MAX_SCAN_SITES))) await deleteOldest(siteRange(x.site), Infinity);
+        });
+      await Promise.all([work, done(tr)]);
+    },
+    async list(site) {
+      if (!isPlainSiteKey(site)) return [];
+      const out: { t: number; report: T }[] = [];
+      const tr = await connect(SCANS, 'readonly');
+      const walked = walkNewestFirst(tr.objectStore(SCANS).index(SITE_INDEX), siteRange(site), (c) => {
+        const r = c.value as ScanRecord<T>;
+        out.push({ t: r.t, report: r.report });
+        return out.length < MAX_SCANS_PER_SITE;
+      });
+      await Promise.all([walked, done(tr)]);
+      return out;
+    },
+  };
+}
+
+/** The same caps as idbScanStore, in memory. */
+export function memoryScanStore<T>(): ScanStore<T> {
+  /** Per site, newest first (a later put of the same time first, as the index orders it). */
+  const sites = new Map<string, { t: number; report: T }[]>();
+  return {
+    async put(site, t, report) {
+      const copy = checkScan(site, t, report);
+      const list = sites.get(site) ?? [];
+      const at = list.findIndex((r) => r.t <= t);
+      list.splice(at < 0 ? list.length : at, 0, { t, report: copy });
+      list.splice(MAX_SCANS_PER_SITE);
+      sites.set(site, list);
+      if (sites.size <= MAX_SCAN_SITES) return;
+      const stalest = [...sites].filter(([s]) => s !== site).sort((a, b) => a[1][0]!.t - b[1][0]!.t);
+      for (const [s] of stalest.slice(0, sites.size - MAX_SCAN_SITES)) sites.delete(s);
+    },
+    async list(site) {
+      if (!isPlainSiteKey(site)) return [];
+      return structuredClone(sites.get(site) ?? []);
     },
   };
 }
