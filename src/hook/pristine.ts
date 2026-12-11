@@ -36,3 +36,123 @@ export function bare<T extends object>(o: T): T {
   setPrototypeOf(o, null);
   return o;
 }
+
+/*
+ * Uncurried built-ins. Each is captured once here and invoked through the
+ * captured Reflect.apply, so a page that later patches a prototype method,
+ * Function.prototype.call/apply/bind or a global constructor reaches none of
+ * them. Event init dictionaries passed to the constructors must be bare()
+ * objects, or the constructor would read absent members from Object.prototype.
+ */
+const apply = Reflect.apply;
+const getOwnDescriptor = Reflect.getOwnPropertyDescriptor;
+const defineProperty = Reflect.defineProperty;
+const objectKeys = Object.keys;
+const isArray = Array.isArray;
+const jsonStringify = JSON.stringify;
+const jsonParse = JSON.parse;
+const speciesSymbol = Symbol.species;
+const dateNow = Date.now;
+const mathRandom = Math.random;
+const setTimeoutFn = setTimeout;
+const clearTimeoutFn = clearTimeout;
+const ET = EventTarget.prototype;
+const addEventListenerFn = ET.addEventListener;
+const removeEventListenerFn = ET.removeEventListener;
+const dispatchEventFn = ET.dispatchEvent;
+const stopImmediatePropagationFn = Event.prototype.stopImmediatePropagation;
+const createElementFn = Document.prototype.createElement;
+const promiseThenFn = PromiseCtor.prototype.then;
+
+function getterOf(proto: object, name: string): (self: unknown) => unknown {
+  const desc = getOwnDescriptor(proto, name);
+  const get = desc === undefined ? undefined : desc.get;
+  if (get === undefined) throw new Error(`no getter ${name}`);
+  return (self) => apply(get, self, []);
+}
+const relatedTargetGetter = getterOf(MouseEvent.prototype, 'relatedTarget');
+const detailGetter = getterOf(CustomEvent.prototype, 'detail');
+
+/*
+ * Promise.prototype.then looks up `constructor` and then Symbol.species to
+ * build its result promise; both are patchable. promiseThen pins an own
+ * `constructor` on the promise whose species is the captured Promise.
+ */
+const speciesHolder = bare({ [speciesSymbol]: PromiseCtor });
+const pinnedConstructor = bare({ value: speciesHolder, writable: false, enumerable: false, configurable: false });
+
+type Listener = (e: Event) => void;
+
+export const P = bare({
+  JSON_stringify: (value: unknown): string => jsonStringify(value),
+  JSON_parse: (text: string, reviver?: (this: unknown, key: string, value: unknown) => unknown): unknown => jsonParse(text, reviver),
+  CustomEvent: CustomEvent,
+  MouseEvent: MouseEvent,
+  dispatchEvent: (target: EventTarget, event: Event): boolean => apply(dispatchEventFn, target, [event]),
+  /** `capture` is a boolean, never an options object (which would be read through Object.prototype). */
+  addEventListener: (target: EventTarget, type: string, fn: Listener, capture: boolean): void =>
+    apply(addEventListenerFn, target, [type, fn, capture]),
+  removeEventListener: (target: EventTarget, type: string, fn: Listener, capture: boolean): void =>
+    apply(removeEventListenerFn, target, [type, fn, capture]),
+  stopImmediatePropagation: (event: Event): void => apply(stopImmediatePropagationFn, event, []),
+  /** Only for native promises the hook created; it pins their `constructor` (see above). */
+  promiseThen: <T>(p: Promise<T>, onFulfilled?: (v: T) => unknown, onRejected?: (e: unknown) => unknown): Promise<unknown> => {
+    defineProperty(p, 'constructor', pinnedConstructor);
+    return apply(promiseThenFn, p, [onFulfilled, onRejected]);
+  },
+  createElement: (doc: Document, tag: string): HTMLElement => apply(createElementFn, doc, [tag]),
+  ErrorCtor: Error,
+  setTimeout: (fn: () => void, ms: number): ReturnType<typeof setTimeout> => setTimeoutFn(fn, ms),
+  clearTimeout: (t: ReturnType<typeof setTimeout> | undefined): void => clearTimeoutFn(t),
+  now: (): number => dateNow(),
+  random: (): number => mathRandom(),
+  /** MouseEvent.prototype.relatedTarget getter; throws on a non-MouseEvent. */
+  relatedTarget: (event: Event): unknown => relatedTargetGetter(event),
+  /** CustomEvent.prototype.detail getter; throws on a non-CustomEvent. */
+  detail: (event: Event): unknown => detailGetter(event),
+});
+
+/**
+ * A copy of `v` made only of prototype-less objects and arrays, so that
+ * JSON.stringify finds no inherited toJSON and assignments hit no inherited
+ * setter. Functions, symbols and bigints become undefined, as JSON drops
+ * them; objects with a toJSON of their own (Date) are copied by own keys.
+ * A cycle overflows the stack and throws, as JSON.stringify would.
+ */
+function nullProtoCopy(v: unknown): unknown {
+  if (typeof v === 'function' || typeof v === 'bigint' || typeof v === 'symbol') return undefined;
+  if (typeof v !== 'object' || v === null) return v;
+  if (isArray(v)) {
+    const out: unknown[] = [];
+    setPrototypeOf(out, null);
+    const n = v.length;
+    for (let i = 0; i < n; i++) out[i] = nullProtoCopy(v[i]);
+    return out;
+  }
+  const out = objectCreate(null) as Record<string, unknown>;
+  const src = v as Record<string, unknown>;
+  const keys = objectKeys(src);
+  const n = keys.length;
+  for (let i = 0; i < n; i++) {
+    const k = keys[i] as string;
+    out[k] = nullProtoCopy(src[k]);
+  }
+  return out;
+}
+
+/** JSON text for `v` that no patched prototype can alter. Throws if `v` cannot be serialised. */
+export function toWire(v: unknown): string {
+  const s = jsonStringify(nullProtoCopy(v)) as string | undefined;
+  if (typeof s !== 'string') throw new P.ErrorCtor('not serialisable');
+  return s;
+}
+
+function dropPrototype(this: unknown, _key: string, value: unknown): unknown {
+  if (typeof value === 'object' && value !== null) setPrototypeOf(value, null);
+  return value;
+}
+
+/** Parses JSON text into prototype-less objects and arrays, so reads of absent fields never reach a patched prototype. */
+export function fromWire(s: string): unknown {
+  return jsonParse(s, dropPrototype);
+}

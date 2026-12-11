@@ -1,4 +1,4 @@
-import type { InactiveReason, ToolSnapshot, Verdict } from './types';
+import type { DecidedBy, InactiveReason, ToolSnapshot, Verdict } from './types';
 
 /** hook → worker, via the relay. */
 export type HookMessage =
@@ -89,6 +89,46 @@ export function isHookMessage(x: unknown): x is HookMessage {
       return isStrArray(x.ownToolNames);
     case 'inactive':
       return INACTIVE_REASONS.includes(x.reason) && isOptStr(x.detail);
+    default:
+      return false;
+  }
+}
+
+const DECIDED_BY: readonly unknown[] = [
+  'preset',
+  'user-rule',
+  'managed-rule',
+  'session-grant',
+  'person',
+  'timeout',
+  'first-party',
+  'fail-open',
+] satisfies DecidedBy[];
+
+function isVerdict(x: unknown): x is Verdict {
+  if (!isObj(x)) return false;
+  switch (x.outcome) {
+    case 'allow':
+      return DECIDED_BY.includes(x.decidedBy);
+    case 'block':
+      return isStr(x.reason) && DECIDED_BY.includes(x.decidedBy);
+    case 'ask':
+      return isStr(x.approvalId);
+    default:
+      return false;
+  }
+}
+
+/** Structural guard for messages arriving from the worker; the relay forwards only these to the hook. */
+export function isEngineMessage(x: unknown): x is EngineMessage {
+  if (!isObj(x) || !isStr(x.callId)) return false;
+  switch (x.kind) {
+    case 'verdict':
+      return isVerdict(x.verdict);
+    case 'pending':
+      return true;
+    case 'output':
+      return isStr(x.output);
     default:
       return false;
   }
