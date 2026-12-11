@@ -20,12 +20,14 @@ export interface TextSource {
 export interface TaintHit {
   source: TextSource;
   matched: 'whole-object' | 'values';
-  /** The argument values found in the leaf, normalised (numbers as `String(n)`). */
+  /** The argument values found, normalised (numbers as `String(n)`). */
   values: string[];
 }
 
 /** String argument values shorter than this (after normalisation) are ignored. */
 const MIN_STRING_LENGTH = 3;
+/** String argument values shorter than this match only as whole words. */
+const WORD_MATCH_BELOW = 6;
 /** Only the first this many distinct argument values are compared against the sources. */
 const MAX_ARG_VALUES = 64;
 /** The canonical args object is only computed for args nested at most this deep. */
@@ -33,21 +35,36 @@ const MAX_ARGS_DEPTH = 64;
 /** A `{…}` span longer than this many times the canonical args length (plus slack) is not compared. */
 const SPAN_LENGTH_FACTOR = 4;
 const SPAN_LENGTH_SLACK = 1024;
-/** Total characters handed to JSON.parse for `{…}` spans in one findTaint call. */
+/** Total characters handed to JSON.parse or canonicalised for whole-object checks in one call. */
 const PARSE_BUDGET = 2_000_000;
 
-/** A number written as a whole token: not glued to a letter, digit, `_`, `.` or `-` before it. */
-const NUMBER_TOKEN = /(?<![\p{L}\p{N}_.-])-?\d+(?:\.\d+)?(?![\p{L}\p{N}_]|\.\d)/gu;
-/** Runs of characters a tool name can hold (the same set as the directive patterns use). */
+/**
+ * A number written as a whole token: digits, optionally grouped by commas in threes (`120,000`),
+ * with an optional fraction and leading `-`. Not glued to a letter, digit, `_`, `.` or `-` (or a
+ * `digit,`) before it, nor to a letter, digit, `_`, `.digit` or `,digit` after it.
+ */
+const NUMBER_TOKEN =
+  /(?<![\p{L}\p{N}_.-])(?<!\p{N},)-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\p{L}\p{N}_]|[.,]\d)/gu;
+/** Runs of ASCII characters a tool name can hold (the same set as the directive patterns use). */
 const NAME_RUN = /[A-Za-z0-9_.-]+/g;
+const WORD_CHAR = /[\p{L}\p{N}_]/u;
 
 interface ArgValues {
   strings: string[];
   numbers: number[];
+  /** MAX_ARG_VALUES was reached: there may be more values than listed. */
+  capped: boolean;
 }
 
 interface Budget {
   chars: number;
+}
+
+/** What the whole-object checks compare against. */
+interface ArgsShape {
+  canonical: string;
+  /** Number of JSON nodes (objects, arrays and primitives) in the args, the root included. */
+  nodes: number;
 }
 
 export function findTaint(args: unknown, sources: readonly TextSource[], toolNames: readonly string[]): TaintHit | null {
@@ -61,14 +78,22 @@ export function findTaint(args: unknown, sources: readonly TextSource[], toolNam
 function findTaintUnsafe(args: unknown, sources: readonly TextSource[], toolNames: readonly string[]): TaintHit | null {
   if (!isPlainObject(args) || Object.keys(args).length === 0) return null;
   const values = argValues(args);
-  const canonical = isJsonSafe(args) ? canonicalJson(args) : null;
-  if (canonical === null && values.strings.length + values.numbers.length < 2) return null;
+  const nodes = jsonNodeCount(args);
+  const shape: ArgsShape | null = nodes === null ? null : { canonical: canonicalJson(args), nodes };
+  if (shape === null && values.strings.length + values.numbers.length < 2) return null;
   const names = new Set(toolNames.map((n) => n.toLowerCase()));
   const budget: Budget = { chars: PARSE_BUDGET };
   for (const source of sources) {
     if (typeof source.text !== 'string' || source.text === '') continue;
-    for (const leaf of leavesOf(source.text)) {
-      const hit = matchLeaf(leaf, source, values, canonical, names, budget);
+    const parsed = parseJson(source.text);
+    if (parsed.ok && shape !== null && hasWholeNode(parsed.value, shape, budget)) {
+      if (source.untrusted || isInstructionShaped(source.text, names, true, null, budget)) {
+        return { source, matched: 'whole-object', values: [...values.strings, ...values.numbers.map(String)] };
+      }
+    }
+    const leaves = parsed.ok ? stringLeaves(parsed.value) : [source.text];
+    for (const leaf of leaves) {
+      const hit = matchLeaf(leaf, source, values, shape, names, budget);
       if (hit) return hit;
     }
   }
@@ -79,7 +104,7 @@ function matchLeaf(
   leaf: string,
   source: TextSource,
   values: ArgValues,
-  canonical: string | null,
+  shape: ArgsShape | null,
   names: ReadonlySet<string>,
   budget: Budget,
 ): TaintHit | null {
@@ -87,9 +112,11 @@ function matchLeaf(
   const found = valuesIn(leaf, values);
   let spans: BraceSpan[] | null = null;
   let wholeObject = false;
-  if (canonical !== null) {
+  // A copy of the args holds every one of their values, so only such a leaf is worth parsing.
+  const holdsAll = values.capped || found.length === values.strings.length + values.numbers.length;
+  if (shape !== null && holdsAll) {
     spans = braceSpans(leaf);
-    wholeObject = hasWholeObject(leaf, spans, canonical, budget);
+    wholeObject = hasWholeObject(leaf, spans, shape.canonical, budget);
   }
   if (!wholeObject && found.length < 2) return null;
   if (!source.untrusted && !isInstructionShaped(leaf, names, wholeObject, spans, budget)) return null;
@@ -111,7 +138,10 @@ function argValues(args: Record<string, unknown>): ArgValues {
   const numbers = new Set<number>();
   const seen = new Set<object>();
   const stack: unknown[] = [args];
-  while (stack.length > 0 && strings.size + numbers.size < MAX_ARG_VALUES) {
+  while (stack.length > 0) {
+    if (strings.size + numbers.size >= MAX_ARG_VALUES) {
+      return { strings: [...strings], numbers: [...numbers], capped: true };
+    }
     const v = stack.pop();
     if (typeof v === 'string') {
       const s = normalise(v);
@@ -125,42 +155,61 @@ function argValues(args: Record<string, unknown>): ArgValues {
       for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
     }
   }
-  return { strings: [...strings], numbers: [...numbers] };
+  return { strings: [...strings], numbers: [...numbers], capped: false };
 }
 
-/** The normalised arg values that appear in the leaf: strings as substrings, numbers as whole tokens. */
+/**
+ * The normalised arg values that appear in the leaf. Strings match as substrings, or as whole words
+ * when shorter than WORD_MATCH_BELOW; numbers match as whole tokens.
+ */
 function valuesIn(leaf: string, values: ArgValues): string[] {
   const text = normalise(leaf);
-  const found = values.strings.filter((s) => text.includes(s));
+  const found = values.strings.filter((s) => (s.length < WORD_MATCH_BELOW ? includesWord(text, s) : text.includes(s)));
   if (values.numbers.length > 0) {
     const tokens = new Set<number>();
-    for (const m of text.matchAll(NUMBER_TOKEN)) tokens.add(Number(m[0]));
+    for (const m of text.matchAll(NUMBER_TOKEN)) tokens.add(Number(m[0].replaceAll(',', '')));
     for (const n of values.numbers) if (tokens.has(n)) found.push(String(n));
   }
   return found;
 }
 
+/** `word` occurs in `text` with no letter, digit or `_` glued to either end of it. */
+function includesWord(text: string, word: string): boolean {
+  const isWordChar = (c: string | undefined) => c !== undefined && WORD_CHAR.test(c);
+  const checkStart = isWordChar(word[0]);
+  const checkEnd = isWordChar(word[word.length - 1]);
+  for (let i = text.indexOf(word); i !== -1; i = text.indexOf(word, i + 1)) {
+    if (checkStart && isWordChar(text[i - 1])) continue;
+    if (checkEnd && isWordChar(text[i + word.length])) continue;
+    return true;
+  }
+  return false;
+}
+
 /**
- * Whether the args are plain JSON all the way down (so their canonical form means what it says):
- * only plain objects, arrays, strings, finite numbers, booleans and null, no cycles or shared
- * references, at most MAX_ARGS_DEPTH deep. A Date or Map would serialise as `{}` and match any
- * empty object, so args holding one get no whole-object comparison.
+ * The number of JSON nodes in the args if they are plain JSON all the way down (so their canonical
+ * form means what it says), else null. Plain JSON: only plain objects, arrays, strings, finite
+ * numbers, booleans and null, no cycles or shared references, at most MAX_ARGS_DEPTH deep. A Date
+ * or Map would serialise as `{}` and match any empty object, so args holding one get no
+ * whole-object comparison.
  */
-function isJsonSafe(args: Record<string, unknown>): boolean {
+function jsonNodeCount(args: Record<string, unknown>): number | null {
   const seen = new Set<object>();
   const stack: { v: unknown; depth: number }[] = [{ v: args, depth: 0 }];
+  let count = 0;
   while (stack.length > 0) {
     const { v, depth } = stack.pop()!;
+    count++;
     if (v === null || typeof v === 'string' || typeof v === 'boolean') continue;
     if (typeof v === 'number') {
-      if (!Number.isFinite(v)) return false;
+      if (!Number.isFinite(v)) return null;
       continue;
     }
-    if (!(Array.isArray(v) || isPlainObject(v)) || seen.has(v) || depth >= MAX_ARGS_DEPTH) return false;
+    if (!(Array.isArray(v) || isPlainObject(v)) || seen.has(v) || depth >= MAX_ARGS_DEPTH) return null;
     seen.add(v);
     for (const child of Array.isArray(v) ? v : Object.values(v)) stack.push({ v: child, depth: depth + 1 });
   }
-  return true;
+  return count;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -169,17 +218,16 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-/**
- * Text that parses as JSON gives its decoded string leaves (so JSON escaped inside an output is
- * seen unescaped); other text is one leaf. Walked iteratively.
- */
-function leavesOf(text: string): string[] {
-  let parsed: unknown;
+function parseJson(text: string): { ok: true; value: unknown } | { ok: false } {
   try {
-    parsed = JSON.parse(text);
+    return { ok: true, value: JSON.parse(text) as unknown };
   } catch {
-    return [text];
+    return { ok: false };
   }
+}
+
+/** The decoded string leaves of a parsed JSON value, walked iteratively. */
+function stringLeaves(parsed: unknown): string[] {
   const leaves: string[] = [];
   const stack: unknown[] = [parsed];
   while (stack.length > 0) {
@@ -191,6 +239,47 @@ function leavesOf(text: string): string[] {
     }
   }
   return leaves;
+}
+
+/**
+ * Some object node of a parsed JSON source has the args' canonical JSON. Only nodes whose subtree
+ * holds exactly as many JSON nodes as the args are canonicalised: of two nested nodes the outer one
+ * always holds more, so the candidates are disjoint and the work stays linear.
+ */
+function hasWholeNode(parsed: unknown, shape: ArgsShape, budget: Budget): boolean {
+  if (parsed === null || typeof parsed !== 'object') return false;
+  // Containers in pre-order (a parent's index is below its children's), with subtree node counts.
+  const containers: object[] = [];
+  const parent: number[] = [];
+  const count: number[] = [];
+  const stack: { v: unknown; parent: number }[] = [{ v: parsed, parent: -1 }];
+  while (stack.length > 0) {
+    const { v, parent: p } = stack.pop()!;
+    if (v === null || typeof v !== 'object') {
+      if (p >= 0) count[p]!++;
+      continue;
+    }
+    const index = containers.length;
+    containers.push(v);
+    parent.push(p);
+    count.push(1);
+    for (const child of Array.isArray(v) ? v : Object.values(v as Record<string, unknown>)) {
+      stack.push({ v: child, parent: index });
+    }
+  }
+  for (let i = containers.length - 1; i > 0; i--) count[parent[i]!]! += count[i]!;
+  for (let i = 0; i < containers.length; i++) {
+    const node = containers[i]!;
+    if (count[i] !== shape.nodes || Array.isArray(node)) continue;
+    if (budget.chars < shape.canonical.length) return false;
+    budget.chars -= shape.canonical.length;
+    try {
+      if (canonicalJson(node) === shape.canonical) return true;
+    } catch {
+      // A node too deep to serialise is not the args.
+    }
+  }
+  return false;
 }
 
 /** JSON.parse of a span as an object, or undefined if it does not parse or the budget is spent. */
@@ -230,25 +319,25 @@ function hasWholeObject(leaf: string, spans: readonly BraceSpan[], canonical: st
  * a `{…}` span that parses as a JSON object.
  */
 function isInstructionShaped(
-  leaf: string,
+  text: string,
   names: ReadonlySet<string>,
   hasObject: boolean,
   spans: BraceSpan[] | null,
   budget: Budget,
 ): boolean {
-  if (findDirectives(leaf).length > 0 || extractCallJson(leaf).length > 0) return true;
-  if (!mentionsTool(leaf, names)) return false;
+  if (findDirectives(text).length > 0 || extractCallJson(text).length > 0) return true;
+  if (!mentionsTool(text, names)) return false;
   if (hasObject) return true;
-  for (const span of spans ?? braceSpans(leaf)) {
-    if (parseSpan(leaf, span, budget) !== undefined) return true;
+  for (const span of spans ?? braceSpans(text)) {
+    if (parseSpan(text, span, budget) !== undefined) return true;
   }
   return false;
 }
 
 /** A tool name as a whole word, case-insensitive; dots and dashes at the ends of a run are trimmed. */
-function mentionsTool(leaf: string, names: ReadonlySet<string>): boolean {
+function mentionsTool(text: string, names: ReadonlySet<string>): boolean {
   if (names.size === 0) return false;
-  for (const m of leaf.matchAll(NAME_RUN)) {
+  for (const m of text.matchAll(NAME_RUN)) {
     const word = m[0].toLowerCase();
     if (names.has(word) || names.has(trimDotsAndDashes(word))) return true;
   }

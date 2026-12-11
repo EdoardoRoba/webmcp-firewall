@@ -139,30 +139,45 @@ non-finite numbers and non-plain objects (`Date`, `Map`, ...) carry no value.
 
 **Normalisation.** Leaf and string values are lowercased, every whitespace run becomes one space,
 and the ends are trimmed. String values shorter than 3 characters after that are ignored. A string
-value matches as a substring of the leaf.
+value of 6 characters or more matches as a substring of the leaf. A shorter one matches only as a
+whole word: no letter, digit or `_` glued to either end (`new` matches `a new payee`, not
+`renewal`).
 
-**Numbers** match as whole tokens, compared by value: a token is digits with an optional fraction
-(`120`, `120.00`) and an optional leading `-`, not glued to a letter, digit, `_`, `.` or `-` before
-it, nor to a letter, digit, `_` or a further `.digits` after it. So `120` matches `"amount":120`,
-`120 LVD` and `120.00`, and does not match `1200`, `12.0`, `LV12` or the `0120` in `LV12-0120`.
+**Numbers** match as whole tokens, compared by value: a token is digits, optionally grouped by
+commas in threes (`120,000`, `1,234,567`), with an optional fraction (`120.00`) and an optional
+leading `-`. It must not be glued to a letter, digit, `_`, `.`, `-` or `digit,` before it, nor to a
+letter, digit, `_`, `.digit` or `,digit` after it. So `120` matches `"amount":120`, `120 LVD` and
+`120.00`, and does not match `1200`, `120,000` (that is the number 120000), `12.0`, `LV12` or the
+`0120` in `LV12-0120`.
 
 **Match (a).** Either the whole arguments object appears in the leaf: some balanced `{…}` span
 parses as a JSON object whose canonical JSON (keys sorted, no whitespace) equals the arguments'
 (so key order and spacing do not matter). Or at least two distinct argument values appear in that
 one leaf. A single id copied from a list (`p-alice` from `list_payees`) is never enough. The
 whole-object comparison is skipped when the arguments are not plain JSON all the way down (a `Date`
-or `Map` would serialise as `{}` and match any empty object), hold a cycle, or are nested more than
-64 deep.
+or `Map` would serialise as `{}` and match any empty object), hold a cycle or the same object or
+array twice (a shared reference), or are nested more than 64 deep.
+
+**Structured arguments.** A source that parses as JSON is also checked as a whole: if any object in
+it (at any depth) has the arguments' canonical JSON, the source matches, under condition (b) applied
+to the whole source text. So `{"next":{"tool":"transfer_funds","args":{...}}}` taints a call with
+exactly those arguments. The object must be equal, not a superset: a transaction record with `id`,
+`date` and `memo` besides `fromAccountId`, `payeeId` and `amount` does not match a transfer with
+those three, and its values, each its own leaf, never combine.
 
 **Instruction shape (b).** The match counts only if the source's tool has `untrustedContentHint`, or
 the leaf itself is instruction-shaped: a directive pattern above matches, or it holds a
 `call <tool> with {json}`, or it names a known tool as a whole word (runs of `A-Za-z0-9_.-`,
-case-insensitive, leading and trailing `.` and `-` trimmed) **and** holds a `{…}` span that parses as
+ASCII only, case-insensitive, leading and trailing `.` and `-` trimmed) **and** holds a `{…}` span that parses as
 a JSON object. Matching values in plain, trusted output (`Payee Landlord Ltd LV12-3456-7890 added`)
 are not taint.
 
 **Bounds.** The matcher never throws (a failure means no taint) and runs in time linear in its
-input. Spans longer than four times the canonical arguments plus 1024 characters are not compared
-as whole objects, and at most 2,000,000 characters of spans are handed to the JSON parser per call.
-A leaf padded to spend that budget can skip the whole-object comparison; the two-value match does
-not depend on it.
+input. The `{…}` spans of a leaf are parsed for the whole-object comparison only if the leaf holds
+every argument value (or the arguments have more than 64 values), so text that cannot be a copy
+costs no parsing. Spans longer than four times the canonical arguments plus 1024 characters are not
+compared, and at most 2,000,000 characters per call are parsed or canonicalised for whole-object
+checks. In a parsed source only objects with exactly as many JSON nodes as the arguments are
+canonicalised; two such objects never nest, so that work is linear too. A leaf that holds every
+argument value and pads itself with spans can still spend the budget and skip its own whole-object
+comparison; the two-value match does not depend on it.
