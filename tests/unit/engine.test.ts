@@ -1859,3 +1859,30 @@ describe('Engine: final review 1 (deep input never allows silently)', () => {
     expect(await h.events('verdict')).toMatchObject([{ callId: 'c1', outcome: 'allow', decidedBy: 'fail-open' }]);
   });
 });
+
+describe('Engine: final review 2 (kept log events)', () => {
+  it('never-throttled events are marked keep; budgeted ones are not', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    h.approvals.answer('a-1', 'deny');
+    await flush();
+    await h.engine.setKillSwitch(7, true);
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' });
+    const all = await h.events();
+    const keptTypes = all.filter((e) => e.keep === true).map((e) => (e.type === 'verdict' ? `verdict:${e.decidedBy}` : e.type));
+    expect(keptTypes).toEqual(['approval-requested', 'approval', 'verdict:person', 'kill-switch', 'firewall_inactive']);
+    expect(all.filter((e) => e.keep !== true).map((e) => e.type)).toEqual(['registration', 'call', 'verdict']);
+  });
+
+  it('log-throttled markers are marked keep', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    for (let i = 0; i <= LOG_BUDGET_PER_TAB; i++) await h.send({ kind: 'unregister', regId: `x${i}` });
+    for (let i = 0; i <= LOG_BUDGET_PER_TAB; i++) await h.send(reconcile([`n${i}`]));
+    const markers = await h.events('log-throttled');
+    expect(markers.length).toBeGreaterThan(0);
+    expect(markers.every((e) => e.keep === true)).toBe(true);
+  });
+});

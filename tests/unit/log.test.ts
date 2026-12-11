@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { capForLog, idbLogStore, LOG_FIELD_HEAD_CHARS, LOG_FIELD_MAX_BYTES, memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
-import { LOG_MAX_EVENTS } from '../../src/shared/constants';
+import { LOG_MAX_EVENTS, LOG_MAX_KEPT_EVENTS } from '../../src/shared/constants';
 
 const DAY = 86_400_000;
 const NOW = 1_800_000_000_000;
@@ -218,5 +218,87 @@ describe('idbLogStore trim slack (M4)', () => {
     await store.append(call(NOW - 100 + 9));
     const kept = await store.query({});
     expect(kept.map((e) => e.t)).toEqual([9, 8, 7, 6, 5].map((t) => NOW - 100 + t));
+  });
+});
+
+function approval(t: number): LogEvent {
+  return { ...base(t), type: 'approval', approvalId: `a-${t}`, callId: `c-${t}`, choice: 'deny', keep: true };
+}
+
+describe.each([
+  ['idbLogStore', (max: number, maxKept: number): LogStore => idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, max, 0, maxKept)],
+  ['memoryLogStore', (max: number, maxKept: number): LogStore => memoryLogStore(max, maxKept)],
+])('%s: kept events (final review 2)', (_name, make) => {
+  it('a page flood trims unmarked events first: an approval survives', async () => {
+    const store = make(20, 5);
+    await store.append(approval(NOW - 1000));
+    for (let i = 0; i < 60; i++) await store.append(call(NOW - 900 + i));
+    const all = await store.query({});
+    expect(all).toHaveLength(20);
+    expect(all.filter((e) => e.type === 'approval').map((e) => e.t)).toEqual([NOW - 1000]);
+    expect(Object.keys(all.find((e) => e.type === 'approval')!).sort()).toEqual(['approvalId', 'callId', 'choice', 'keep', 'origin', 'seq', 't', 'tabId', 'type']);
+  });
+
+  it('past their own cap, the oldest kept events are dropped', async () => {
+    const store = make(20, 5);
+    for (let i = 0; i < 6; i++) await store.append(approval(NOW - 100 + i));
+    await store.append(call(NOW - 50));
+    const kept = (await store.query({ types: ['approval'] })).map((e) => e.t);
+    expect(kept).toEqual([5, 4, 3, 2, 1].map((i) => NOW - 100 + i));
+    expect(await store.query({ types: ['call'] })).toHaveLength(1);
+  });
+
+  it('kept events go only when no unmarked event is left', async () => {
+    const store = make(3, 10);
+    await store.append(call(NOW - 10));
+    for (let i = 0; i < 4; i++) await store.append(approval(NOW - 5 + i));
+    expect((await store.query({})).map((e) => e.t)).toEqual([NOW - 2, NOW - 3, NOW - 4]);
+  });
+
+  it('retention applies to kept events too', async () => {
+    const store = make(20, 5);
+    await store.append(approval(NOW - 31 * DAY));
+    await store.append(call(NOW - 31 * DAY));
+    await store.append(approval(NOW - DAY));
+    expect(await store.prune(NOW, 30)).toBe(2);
+    expect((await store.query({})).map((e) => e.t)).toEqual([NOW - DAY]);
+  });
+});
+
+describe('memoryLogStore at full size (final review 2)', () => {
+  it('60,000 page events and 1 approval: the approval survives; 10,001 kept events: the oldest is dropped', async () => {
+    const store = memoryLogStore();
+    await store.append(approval(NOW - 100_000));
+    for (let i = 0; i < 60_000; i++) await store.append(call(NOW - 90_000 + i));
+    expect(await store.query({ types: ['approval'] })).toHaveLength(1);
+    expect(await store.query({})).toHaveLength(LOG_MAX_EVENTS);
+    for (let i = 0; i < LOG_MAX_KEPT_EVENTS; i++) await store.append(approval(NOW - 20_000 + i));
+    const kept = await store.query({ types: ['approval'] });
+    expect(kept).toHaveLength(LOG_MAX_KEPT_EVENTS);
+    expect(kept.at(-1)?.t).toBe(NOW - 20_000);
+  });
+});
+
+describe('idbLogStore upgrade (final review 2)', () => {
+  it('a version 1 database keeps its events, as unmarked', async () => {
+    const name = `webmcp-firewall-log-test-${++dbCounter}`;
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open(name, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('events', { keyPath: 'seq', autoIncrement: true }).createIndex('t', 't');
+      req.onsuccess = () => {
+        const t = req.result.transaction('events', 'readwrite');
+        t.objectStore('events').add(call(NOW - 5));
+        t.oncomplete = () => {
+          req.result.close();
+          resolve();
+        };
+      };
+      req.onerror = () => reject(req.error);
+    });
+    const store = idbLogStore(name, 2, 0, 5);
+    await store.append(approval(NOW - 4));
+    await store.append(call(NOW - 3));
+    await store.append(call(NOW - 2));
+    expect((await store.query({})).map((e) => e.t)).toEqual([NOW - 2, NOW - 4]);
   });
 });

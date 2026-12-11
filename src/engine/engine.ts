@@ -40,8 +40,9 @@
  *
  * Audit log (N4): per tab and top navigation, the page, third-party and external budgets, then
  * compact decisions, then counts (`StatusView.logDropped`); person-involved events, markers and
- * the first `firewall_inactive` per reason are never throttled. What a page can still make the log
- * lose is listed with LogCategory in log.ts.
+ * the first `firewall_inactive` per reason are never throttled, and are marked `keep` so a full
+ * log store drops them last (final review 2). What a page can still make the log lose is listed
+ * with LogCategory in log.ts.
  *
  * Stale frames (M9): after an active top document's connect resets the tab, earlier subframe
  * ports and other top documents' ports are stale. Their messages are not applied: the tab is
@@ -1548,7 +1549,7 @@ export class Engine {
    */
   private log(tabId: number, rec: TabRecord, origin: string | null, body: LogBody, budget: Budget | 'always' = 'page'): boolean {
     if (budget === 'always') {
-      this.append(tabId, rec, origin, body);
+      this.append(tabId, rec, origin, body, true);
       return true;
     }
     const used = ++rec.logBudget[budget];
@@ -1556,7 +1557,7 @@ export class Engine {
       this.append(tabId, rec, origin, body);
       return true;
     }
-    if (used === LIMITS[budget] + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: budget });
+    if (used === LIMITS[budget] + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: budget }, true);
     return false;
   }
 
@@ -1580,14 +1581,15 @@ export class Engine {
         return;
       }
       rec.logDropped++;
-      if (used === LOG_COMPACT_PER_TAB + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: 'compact', dropped: rec.logDropped });
+      if (used === LOG_COMPACT_PER_TAB + 1) this.append(tabId, rec, origin, { type: 'log-throttled', category: 'compact', dropped: rec.logDropped }, true);
       return;
     }
     rec.logDropped++;
   }
 
-  private append(tabId: number, rec: TabRecord, origin: string | null, entry: LogBody): void {
-    const event = { t: this.deps.now(), tabId, origin, ...entry } as LogEvent;
+  /** `keep`: a never-throttled event, which a full log store drops last (log.ts). */
+  private append(tabId: number, rec: TabRecord, origin: string | null, entry: LogBody, keep = false): void {
+    const event = { t: this.deps.now(), tabId, origin, ...entry, ...(keep ? { keep: true } : {}) } as LogEvent;
     let appended: Promise<number>;
     try {
       appended = this.deps.log.append(event);

@@ -13,9 +13,14 @@
  * details). The engine strips control and bidi characters from names, titles and details and cuts
  * large fields (`capForLog`); descriptions, arguments and outputs are stored as the page sent them.
  * Whatever reads the log (dashboard, export) must render every string as text (`textContent`, Preact
- * text nodes), never as HTML. The store keeps at most LOG_MAX_EVENTS events (oldest dropped first).
+ * text nodes), never as HTML.
+ *
+ * Size (final review 2): the store keeps at most LOG_MAX_EVENTS events. Events marked `keep` (see
+ * LogCategory) are trimmed separately: past LOG_MAX_KEPT_EVENTS the oldest kept events go; past
+ * LOG_MAX_EVENTS the oldest unmarked events go first, kept ones only when no unmarked event is
+ * left. Retention by age (`prune`) applies to both.
  */
-import { LOG_MAX_EVENTS } from '../shared/constants';
+import { LOG_MAX_EVENTS, LOG_MAX_KEPT_EVENTS } from '../shared/constants';
 import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot } from '../shared/types';
 
 /** A logged field that was too large: its size and its first LOG_FIELD_HEAD_CHARS characters. */
@@ -46,7 +51,8 @@ export function capForLog<T>(v: T): T | TruncatedField {
   return bytes <= LOG_FIELD_MAX_BYTES ? v : { truncated: true, bytes, head: text.slice(0, LOG_FIELD_HEAD_CHARS) };
 }
 
-export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: string | null } & (
+/** `keep`: trimmed last (see the file header); set by the engine on its never-throttled events. */
+export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: string | null; keep?: true } & (
   | { type: 'registration'; tool: LoggedTool; regId: string; script: string | null; thirdParty: boolean; stripped: string[] }
   | { type: 'unregistration'; name: string; regId: string }
   // script/thirdParty: superset of recorder v1
@@ -88,18 +94,22 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
  * - `compact`: past the external or third-party budget, every ask or block decision is still
  *   logged as a `verdict-compact` (no arguments, outputs or findings), up to 5,000 per tab.
  *
- * Never throttled: approval events (`approval-requested`, `approval`), verdicts decided by a person
- * or a timeout, kill-switch changes. Approval events are bounded per tab and top navigation: at
- * most MAX_APPROVAL_WINDOWS_PER_TAB windows, of which at most MAX_CANCELLED_APPROVALS_PER_TAB
- * cancelled; past either, asks become blocks with no window (logged as decisions),
- * the first `firewall_inactive` of each reason, and the `log-throttled` markers (one per category).
+ * Never throttled, and marked `keep` so a full store drops them last (final review 2): approval
+ * events (`approval-requested`, `approval`), verdicts decided by a person or a timeout, kill-switch
+ * changes, the first `firewall_inactive` of each reason per tab and top navigation, and the
+ * `log-throttled` markers (one per category). Approval events are bounded per tab: at most
+ * MAX_APPROVAL_WINDOWS_PER_TAB windows per top navigation, of which at most
+ * MAX_CANCELLED_APPROVALS_PER_TAB cancelled, and APPROVAL_WINDOWS_PER_TAB_PER_MINUTE windows in any
+ * minute across navigations; past any of these, asks become blocks with no window (logged as
+ * decisions, in their caller's budget).
  *
  * What a page can still make the log lose (residual, owner's list): past its budgets, its own
  * events (registrations, first-party calls and results, repeated inactive details) and the full
  * form (arguments, findings, outputs) of external and third-party calls; after 2,000 full plus
  * 5,000 compact forged external or third-party ask/block decisions on one tab, later non-person
  * decisions (an agent's included) are only counted (`StatusView.logDropped`, the compact marker),
- * as are allowed external calls past the budget. A person's approvals and decisions are never lost.
+ * as are allowed external calls past the budget. A person's approvals and decisions are always
+ * logged; a full store drops them last, and only past LOG_MAX_KEPT_EVENTS or after LOG_RETENTION.
  */
 export type LogCategory = 'page' | 'third-party' | 'external' | 'tool-lied' | 'compact';
 
@@ -126,6 +136,12 @@ export interface LogStore {
 const DAY_MS = 86_400_000;
 const STORE = 'events';
 const T_INDEX = 't';
+/**
+ * Kept events only, by time: an IndexedDB record of a `keep` event carries `kt` (its `t`; a boolean
+ * is no valid index key). Records without it are not in this index. Stripped from query results.
+ */
+const KEPT_INDEX = 'kt';
+const DB_VERSION = 2;
 
 function matches(e: LogEvent, q: LogQuery): boolean {
   if (q.since !== undefined && e.t < q.since) return false;
@@ -167,10 +183,12 @@ function done(tx: IDBTransaction): Promise<void> {
 
 function open(dbName: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(dbName, 1);
-    req.onupgradeneeded = () => {
-      const store = req.result.createObjectStore(STORE, { keyPath: 'seq', autoIncrement: true });
-      store.createIndex(T_INDEX, 't');
+    const req = indexedDB.open(dbName, DB_VERSION);
+    req.onupgradeneeded = (ev) => {
+      const store = ev.oldVersion < 1 ? req.result.createObjectStore(STORE, { keyPath: 'seq', autoIncrement: true }) : req.transaction!.objectStore(STORE);
+      if (ev.oldVersion < 1) store.createIndex(T_INDEX, 't');
+      // Version 1 records have no `kt`: they count as unmarked.
+      if (ev.oldVersion < 2) store.createIndex(KEPT_INDEX, 'kt');
     };
     let gaveUp = false;
     req.onsuccess = () => {
@@ -217,18 +235,29 @@ function timeRange(since: number | undefined, until: number | undefined): IDBKey
   return null;
 }
 
-/** `maxEvents`: the count cap (oldest events, by `t`, are dropped first). */
 /** Events an IndexedDB log may hold past its cap before one trim brings it back to the cap (M4). */
 export const LOG_TRIM_SLACK = 1000;
 
+type Stored = LogEvent & { kt?: number };
+
+/** The event as the caller appended it: no internal index field. */
+function fromStored(v: unknown): LogEvent {
+  const e = v as Stored;
+  delete e.kt;
+  return e;
+}
+
 /**
- * Trims with slack: the store is counted once, then the count is kept by hand; only past
- * `maxEvents + slack` is it trimmed (oldest first) back to `maxEvents`, so appends at the cap do
- * not each cost a count and a delete.
+ * Trims with slack: the store is counted once, then the counts (all events, kept events) are kept
+ * by hand; only past `maxEvents + slack` events or `maxKept + slack` kept events is it trimmed back
+ * (see the file header), so appends at the cap do not each cost a count and a delete. A trim skips
+ * at most the kept events (bounded by `maxKept + slack`) while it looks for unmarked ones.
  */
-export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_EVENTS, slack = LOG_TRIM_SLACK): LogStore {
+export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_EVENTS, slack = LOG_TRIM_SLACK, maxKept = LOG_MAX_KEPT_EVENTS): LogStore {
   /** Events in the store as last counted plus appends since; null until the first count. */
   let known: number | null = null;
+  /** Kept events, likewise. */
+  let knownKept = 0;
   let dbPromise: Promise<IDBDatabase> | null = null;
   const db = (): Promise<IDBDatabase> => {
     if (!dbPromise) {
@@ -257,12 +286,15 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
 
   return {
     async append(e) {
-      const record = withoutSeq(e);
+      const record: Stored = withoutSeq(e);
+      const keep = record.keep === true;
+      if (keep) record.kt = record.t;
       const t = await tx('readwrite');
       // Await both together so neither rejection is left unhandled.
       const [seq] = await Promise.all([request(t.objectStore(STORE).add(record)), done(t)]);
       if (known !== null) known++;
-      if (known === null || known > maxEvents + slack) await trim();
+      if (keep) knownKept++;
+      if (known === null || known > maxEvents + slack || knownKept > maxKept + slack) await trim();
       return seq as number;
     },
     async query(q) {
@@ -272,7 +304,7 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
       if (q.since !== undefined && q.until !== undefined && q.since > q.until) return out;
       const t = await tx('readonly');
       const walked = walkNewestFirst(t.objectStore(STORE).index(T_INDEX), timeRange(q.since, q.until), (cursor) => {
-        const e = cursor.value as LogEvent;
+        const e = fromStored(cursor.value);
         if (matches(e, q)) out.push(e);
         return out.length < limit;
       });
@@ -295,55 +327,96 @@ export function idbLogStore(dbName = 'webmcp-firewall-log', maxEvents = LOG_MAX_
     },
   };
 
-  /** Counts the store and drops the oldest events beyond `maxEvents`. */
+  /** Counts the store, then drops the oldest kept events beyond `maxKept` and the oldest events (unmarked first) beyond `maxEvents`. */
   async function trim(): Promise<void> {
     const t = await tx('readwrite');
     const store = t.objectStore(STORE);
-    const counted = request(store.count());
-    const trimmed = counted.then((n) => {
-      let excess = n - maxEvents;
-      known = Math.min(n, maxEvents);
-      if (excess <= 0) return;
+    const byTime = store.index(T_INDEX);
+    const kept = store.index(KEPT_INDEX);
+    let total = 0;
+    let keptCount = 0;
+    /** Deletes up to `n` events from the oldest in `index`, those `pick` accepts; returns how many. */
+    const dropOldest = (index: IDBIndex, n: number, pick: (v: Stored) => boolean): Promise<number> => {
+      let left = n;
+      if (left <= 0) return Promise.resolve(0);
       return walkNewestFirst(
-        store.index(T_INDEX),
+        index,
         null,
         (cursor) => {
+          if (!pick(cursor.value as Stored)) return true;
           cursor.delete();
-          return --excess > 0;
+          return --left > 0;
         },
         'next',
-      );
-    });
+      ).then(() => n - left);
+    };
+    const trimmed = Promise.all([request(store.count()), request(kept.count())])
+      .then(async ([n, k]) => {
+        total = n;
+        keptCount = k;
+        const keptOver = await dropOldest(kept, keptCount - maxKept, () => true);
+        total -= keptOver;
+        keptCount -= keptOver;
+        const unmarked = await dropOldest(byTime, total - maxEvents, (v) => v.kt === undefined);
+        total -= unmarked;
+        const lastResort = await dropOldest(kept, total - maxEvents, () => true);
+        total -= lastResort;
+        keptCount -= lastResort;
+      })
+      .finally(() => {
+        known = total;
+        knownKept = keptCount;
+      });
     await Promise.all([trimmed, done(t)]);
   }
 }
 
-export function memoryLogStore(maxEvents = LOG_MAX_EVENTS): LogStore {
-  const events: LogEvent[] = [];
+/** The same trimming as idbLogStore, without slack: two lists (unmarked, kept), each oldest first. */
+export function memoryLogStore(maxEvents = LOG_MAX_EVENTS, maxKept = LOG_MAX_KEPT_EVENTS): LogStore {
+  const unmarked: LogEvent[] = [];
+  const kept: LogEvent[] = [];
   let nextSeq = 1;
   const newestFirst = (a: LogEvent, b: LogEvent) => b.t - a.t || (b.seq ?? 0) - (a.seq ?? 0);
+  /** Inserts keeping the list oldest first (appends are usually the newest: a push). */
+  const insert = (list: LogEvent[], e: LogEvent): void => {
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (newestFirst(list[mid]!, e) >= 0) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo === list.length) list.push(e);
+    else list.splice(lo, 0, e);
+  };
   const trim = (): void => {
-    if (events.length <= maxEvents) return;
-    events.sort((a, b) => -newestFirst(a, b));
-    events.splice(0, events.length - maxEvents);
+    if (kept.length > maxKept) kept.splice(0, kept.length - maxKept);
+    const over = unmarked.length + kept.length - maxEvents;
+    if (over <= 0) return;
+    const fromUnmarked = Math.min(over, unmarked.length);
+    unmarked.splice(0, fromUnmarked);
+    if (over > fromUnmarked) kept.splice(0, over - fromUnmarked);
   };
   return {
     async append(e) {
       const record = withoutSeq(e);
       record.seq = nextSeq++;
-      events.push(record);
+      insert(record.keep === true ? kept : unmarked, record);
       trim();
       return record.seq;
     },
     async query(q) {
-      const found = events.filter((e) => matches(e, q)).sort(newestFirst);
+      const found = [...unmarked, ...kept].filter((e) => matches(e, q)).sort(newestFirst);
       return structuredClone(found.slice(0, limitOf(q)));
     },
     async prune(now, retentionDays) {
       const cutoff = cutoffOf(now, retentionDays);
-      const kept = events.filter((e) => e.t >= cutoff);
-      const deleted = events.length - kept.length;
-      events.splice(0, events.length, ...kept);
+      let deleted = 0;
+      for (const list of [unmarked, kept]) {
+        const recent = list.filter((e) => e.t >= cutoff);
+        deleted += list.length - recent.length;
+        list.splice(0, list.length, ...recent);
+      }
       trim();
       return deleted;
     },
