@@ -1386,6 +1386,65 @@ describe('Engine: fix round 2', () => {
     expect([...(h.engine.tabState(7)?.registrations.keys() ?? [])]).toEqual(['p']);
   });
 
+  it('decision 4: a frame-0 document that is not active (prerender) never navigates the tab; its activation does', async () => {
+    const h = harness();
+    const top: Sender = { ...TOP, documentLifecycle: 'active' };
+    top.epoch = h.engine.onConnect(top, 'active');
+    await h.send(register(TOOLS.list_transactions, { regId: 'list' }), top);
+    await h.send(register(TOOLS.transfer_funds, { regId: 'pay' }), top);
+    await h.send(call('c1', 'list', { limit: 5 }), top);
+    await h.send({ kind: 'result', callId: 'c1', output: LV01_MEMO, threw: false }, top);
+    void h.send(call('ask', 'pay', { fromAccountId: 'chk', payeeId: 'p-alice', amount: 5 }), top);
+    await flush();
+    expect(h.approvals.pendingFor(7)).toBe(1);
+    const state = h.engine.tabState(7)!;
+    const outputs = state.outputs.length;
+    expect(outputs).toBeGreaterThan(0);
+
+    // A prerendering document of the same tab, frame 0 as Chrome may report it, connects and registers.
+    const pre: Sender = { ...TOP, documentId: 'doc-prerender', documentLifecycle: 'prerender' };
+    pre.epoch = h.engine.onConnect(pre, 'prerender');
+    await h.send(register(TOOLS.get_balance, { regId: 'pre-bal' }), pre);
+    await h.send(reconcile(['get_balance']), pre);
+    expect(h.engine.tabState(7)).toBe(state);
+    expect(state.outputs).toHaveLength(outputs);
+    expect(h.approvals.pendingFor(7)).toBe(1);
+    expect([...state.registrations.keys()]).toEqual(['list', 'pay', 'pre-bal']);
+    expect(state.registrations.get('pre-bal')?.documentId).toBe('doc-prerender');
+    expect((await h.engine.status(7)).status).not.toBe('inactive');
+    // The visible page's calls are still decided, taint included.
+    await h.send(call('c3', 'pay', TRANSFER_ARGS), top);
+    expect(h.verdicts('c3')[0]).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
+
+    // Activation: the relay reconnects on a fresh port, now an active top document: a navigation.
+    const activated: Sender = { ...TOP, documentId: 'doc-prerender', documentLifecycle: 'active' };
+    activated.epoch = h.engine.onConnect(activated, 'active');
+    expect(h.engine.tabState(7)).not.toBe(state);
+    expect(h.engine.tabState(7)?.outputs).toEqual([]);
+    expect(h.approvals.pendingFor(7)).toBe(0);
+    await h.send(register(TOOLS.get_balance, { regId: 'pre-bal', replayed: true }), activated);
+    expect([...(h.engine.tabState(7)?.registrations.keys() ?? [])]).toEqual(['pre-bal']);
+    // The visible page that is gone cannot navigate the tab back.
+    expect(await h.send(register(TOOLS.get_balance, { regId: 'list', replayed: true }), top)).toBe(RECONNECT);
+  });
+
+  it('decision 4: cached and pending_deletion top documents never reset the tab either', async () => {
+    for (const documentLifecycle of ['cached', 'pending_deletion']) {
+      const h = harness();
+      await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+      const state = h.engine.tabState(7);
+      await h.send(register(TOOLS.add_payee, { regId: 'old' }), { ...TOP, documentId: 'doc-old', documentLifecycle });
+      expect(h.engine.tabState(7), documentLifecycle).toBe(state);
+      expect(h.engine.tabState(7)?.registrations.has('r')).toBe(true);
+    }
+  });
+
+  it('senderFrom carries documentLifecycle and frameType', () => {
+    const s = senderFrom({ id: 'ext', tab: { id: 7 } as chrome.tabs.Tab, frameId: 0, documentId: 'd', origin: SITE, documentLifecycle: 'prerender', frameType: 'outermost_frame' } as chrome.runtime.MessageSender, 'ext');
+    expect(s).toMatchObject({ documentLifecycle: 'prerender', frameType: 'outermost_frame' });
+    expect(senderFrom({ id: 'ext', tab: { id: 7 } as chrome.tabs.Tab, frameId: 0, documentId: 'd', origin: SITE } as chrome.runtime.MessageSender, 'ext')).toEqual({ tabId: 7, frameId: 0, documentId: 'd', origin: SITE });
+  });
+
   it('m4: no record for a tab removed before its connect; a removed tab\'s message is ignored', async () => {
     const h = harness();
     h.engine.onTabRemoved(7);

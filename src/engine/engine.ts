@@ -109,7 +109,17 @@ export interface Sender {
    * The kill switch works on hosts, so it still applies to such a page (final review 4).
    */
   urlHost?: string;
+  /**
+   * `port.sender.documentLifecycle` when Chrome gives it (`active`, `prerender`, `cached`,
+   * `pending_deletion`). A document that is not active never navigates the tab (decision 4).
+   */
+  documentLifecycle?: string;
+  /** `port.sender.frameType` when Chrome gives it (`outermost_frame`, `fenced_frame`, `sub_frame`). */
+  frameType?: string;
 }
+
+/** The sender's document is known not to be active (prerendering, cached, being unloaded). */
+const notActive = (from: Sender): boolean => from.documentLifecycle !== undefined && from.documentLifecycle !== 'active';
 
 export interface StatusView {
   status: TabStatus;
@@ -402,9 +412,15 @@ export function senderFrom(s: chrome.runtime.MessageSender | undefined, extensio
         origin = opaque;
       }
     }
-    if (origin !== opaque) return { tabId, frameId, documentId, origin };
-    const urlHost = urlHostOf(s.url);
-    return urlHost === null ? { tabId, frameId, documentId, origin } : { tabId, frameId, documentId, origin, urlHost };
+    const from: Sender = { tabId, frameId, documentId, origin };
+    if (origin === opaque) {
+      const urlHost = urlHostOf(s.url);
+      if (urlHost !== null) from.urlHost = urlHost;
+    }
+    const life = s as { documentLifecycle?: unknown; frameType?: unknown };
+    if (typeof life.documentLifecycle === 'string') from.documentLifecycle = life.documentLifecycle;
+    if (typeof life.frameType === 'string') from.frameType = life.frameType;
+    return from;
   } catch {
     return null;
   }
@@ -818,7 +834,7 @@ export class Engine {
    * document_start, before any of its subframes exist), so subframe ports opened before it are
    * stale from then on (M9). Never throws.
    */
-  onConnect(from: Sender, lifecycle?: string): number | undefined {
+  onConnect(from: Sender, lifecycle: string | undefined = from.documentLifecycle): number | undefined {
     try {
       if (this.removedTabs.has(from.tabId)) return undefined;
       let rec = this.tabs.get(from.tabId);
@@ -913,7 +929,11 @@ export class Engine {
       return 'stale';
     }
     if (rec.staleFrames.delete(`${from.frameId}|${from.documentId}`)) this.healStale(from.tabId, rec);
-    if (from.frameId !== 0) return rec;
+    // Decision 4: a document that is not active (prerendering, cached, being unloaded) never
+    // navigates the tab, whatever its frameId. Like a subframe, its registrations are kept under
+    // its own documentId and its calls are decided; its activation reconnects (relay) and resets
+    // the tab then, in onConnect.
+    if (from.frameId !== 0 || notActive(from)) return rec;
     if (rec.topDocumentId !== null && rec.topDocumentId !== from.documentId) {
       const navigates = m.kind === 'register' || m.kind === 'reconcile' || (m.kind === 'inactive' && m.reason === 'channel');
       if (!navigates) {
@@ -963,6 +983,7 @@ export class Engine {
    */
   private isStale(from: Sender, rec: TabRecord): boolean {
     if (!rec.resetOnConnect) return false;
+    if (from.frameId === 0 && notActive(from)) return false;
     if (from.frameId !== 0) return from.epoch !== undefined && from.epoch < rec.epoch;
     return rec.topDocumentId !== null && from.documentId !== rec.topDocumentId;
   }

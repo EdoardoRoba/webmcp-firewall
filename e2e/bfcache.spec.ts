@@ -52,6 +52,31 @@ const ran = (page: Page): Promise<string[]> => page.evaluate(() => (window as un
 const describePorts = (ports: SeenPort[], path: string): string =>
   JSON.stringify(ports.filter((p) => p.url?.includes(path)).map(({ url, ...rest }) => ({ path: url === undefined ? undefined : new URL(url).pathname, ...rest })));
 
+/**
+ * From `path` (bfcache.html…, already loaded) to index.html and back. This Chrome restores the page
+ * from the back/forward cache (shown by these tests): anything else FAILS with notRestoredReasons.
+ * Waits for the restore's own pageshow (a restored page holds [false] until it lands).
+ */
+async function backFromCache(page: Page, path: string): Promise<void> {
+  await page.goto(fixtureUrl('index.html'));
+  await page.goBack({ waitUntil: 'commit' });
+  const restored = await until(
+    () => page.evaluate(() => (((window as unknown as { pageshows?: boolean[] }).pageshows?.length ?? 0) >= 2 ? true : undefined)).catch(() => undefined),
+    `a second pageshow on ${path}`,
+    10_000,
+  ).catch(() => false);
+  const state = await page.evaluate(() => ({
+    path: location.pathname,
+    shows: (window as unknown as { pageshows?: boolean[] }).pageshows ?? null,
+    reasons: JSON.stringify((performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming & { notRestoredReasons?: unknown } | undefined)?.notRestoredReasons ?? null),
+  }));
+  if (!restored) throw new Error(`${path} was not restored from the back/forward cache: ${JSON.stringify(state)}`);
+  expect(state.shows).toEqual([false, true]);
+}
+
+const lastCall = async (engine: Engine, tool: string): Promise<Extract<LogEvent, { type: 'call' }> | undefined> =>
+  (await engine.log(['call'])).find((e): e is Extract<LogEvent, { type: 'call' }> => e.type === 'call' && e.tool === tool);
+
 test.describe('back/forward cache', () => {
   test.use({ bfcache: true });
 
@@ -60,26 +85,7 @@ test.describe('back/forward cache', () => {
     const page = await context.newPage();
     await page.goto(fixtureUrl('bfcache.html'));
     await expect.poll(async () => (await registrationsOf(engine, 'transfer_test')).length).toBe(1);
-    await page.goto(fixtureUrl('index.html'));
-    await page.goBack({ waitUntil: 'commit' });
-    // Restored: a second pageshow with persisted === true. Reloaded: one pageshow (false) after load.
-    const shows = await until(
-      () =>
-        page
-          .evaluate(() => {
-            const w = window as unknown as { pageshows?: boolean[] };
-            return location.pathname === '/bfcache.html' && document.readyState === 'complete' && (w.pageshows?.length ?? 0) > 0 ? w.pageshows : undefined;
-          })
-          .catch(() => undefined),
-      'bfcache.html shown again',
-      10_000,
-    );
-    if (shows.at(-1) !== true) {
-      const reasons = await page.evaluate(() => JSON.stringify((performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming & { notRestoredReasons?: unknown }).notRestoredReasons ?? null));
-      test.info().annotations.push({ type: 'bfcache-not-restored', description: reasons });
-      test.fixme(true, `Chrome for Testing did not restore bfcache.html from the back/forward cache; notRestoredReasons: ${reasons}`);
-    }
-    expect(shows).toEqual([false, true]);
+    await backFromCache(page, 'bfcache.html');
     const tabId = await engine.tabId(fixtureUrl('bfcache.html'));
 
     // Attached after the restore, so the CDP session itself cannot keep the page out of the cache.
@@ -90,11 +96,84 @@ test.describe('back/forward cache', () => {
     blockedOutput(await result);
     expect(await ran(page)).toEqual([]);
 
-    const call = (await engine.log(['call'])).find((e) => e.type === 'call' && e.tool === 'transfer_test');
-    expect(call?.type === 'call' && call.tabId).toBe(tabId);
-    const verdict = (await engine.log(['verdict'])).find((e) => e.type === 'verdict' && call?.type === 'call' && e.callId === call.callId);
+    const call = await lastCall(engine, 'transfer_test');
+    expect(call?.tabId).toBe(tabId);
+    const verdict = (await engine.log(['verdict'])).find((e) => e.type === 'verdict' && e.callId === call?.callId);
     expect(verdict).toMatchObject({ type: 'verdict', tabId, outcome: 'block', decidedBy: 'person' });
+    // documentLifecycle / frameType as port.sender gives them, before and after the restore (decision 4).
     test.info().annotations.push({ type: 'bfcache-lifecycle', description: describePorts(await seen(), '/bfcache.html') });
+  });
+
+  test('a call waiting for its approval when the page was frozen is never a silent allow after the restore', async ({ context, engine, approvals }) => {
+    const page = await context.newPage();
+    await page.goto(fixtureUrl('bfcache.html?third=1'));
+    await page.waitForFunction(() => typeof (window as unknown as { deepCall?: unknown }).deepCall === 'function');
+    await expect.poll(async () => (await registrationsOf(engine, 'transfer_test')).length).toBe(1);
+    // A third-party script's consequential call asks; nobody answers before the page goes.
+    await page.evaluate(() => {
+      const w = window as unknown as { deepCall: (d: number) => Promise<unknown>; pendingResult?: string };
+      void w.deepCall(1).then(
+        (r) => (w.pendingResult = String(r)),
+        (e: unknown) => (w.pendingResult = `threw: ${String(e)}`),
+      );
+    });
+    await approvals.next();
+    await backFromCache(page, 'bfcache.html?third=1');
+    const tabId = await engine.tabId(fixtureUrl('bfcache.html'));
+    // After the restore: answer (deny) any approval window that opens, until the call settles.
+    const outcome = await until(
+      async () => {
+        for (const w of approvals.open()) await approvals.answer(w, 'deny').catch(() => undefined);
+        return page.evaluate(() => (window as unknown as { pendingResult?: string }).pendingResult);
+      },
+      'the frozen call to settle',
+      30_000,
+    );
+    const status = await engine.status(tabId);
+    const inactive = await engine.log(['firewall_inactive']);
+    const ranIt = (await ran(page)).includes('transfer_test');
+    test.info().annotations.push({ type: 'bfcache-frozen-call', description: JSON.stringify({ outcome, ranIt, status: status.status, failOpen: status.failOpen, inactive: inactive.map((e) => e.type === 'firewall_inactive' && [e.tabId, e.reason, e.detail]) }) });
+    if (ranIt) {
+      // It ran: only acceptable as a visible fail open (grey tab and a log row).
+      expect(status.status).toBe('inactive');
+      expect(inactive.some((e) => e.tabId === tabId)).toBe(true);
+    } else {
+      expect(outcome).toContain('Blocked by WebMCP Firewall');
+    }
+  });
+
+  test('a restored page with a subframe is not left grey or stale, and both frames\' calls are decided', async ({ context, engine, approvals }) => {
+    await engine.setSettings(DENY_RULES);
+    const seen = await watchPorts(engine);
+    const page = await context.newPage();
+    await page.goto(fixtureUrl('bfcache.html?frame=1'));
+    await expect.poll(async () => (await registrationsOf(engine, 'deny_tool')).length).toBe(2);
+    await backFromCache(page, 'bfcache.html?frame=1');
+    const tabId = await engine.tabId(fixtureUrl('bfcache.html'));
+    const agent = await CdpAgent.attach(page);
+    // The top frame's transfer_test asks (denied here).
+    const result = agent.invoke('transfer_test', { amount: 5, payee: 'p-alice' });
+    await approvals.answer(await approvals.next(), 'deny');
+    blockedOutput(await result);
+    // After a restore neither Playwright nor CDP WebMCP tracks the subframe any more (seen in Chrome
+    // for Testing 158), so its tool is called from the page: a first-party page call, which the
+    // engine must still decide and log (never a call the hook fails open on unseen).
+    const frameOut = await page.evaluate(() => {
+      const w = document.querySelector('iframe')!.contentWindow as unknown as { fixture: { call(n: string, i: unknown): Promise<unknown> } };
+      return w.fixture.call('deny_tool', { x: 'sub' }).then(String, (e: unknown) => `threw: ${String(e)}`);
+    });
+    const subCall = (await engine.log(['call'])).find((e): e is Extract<LogEvent, { type: 'call' }> => e.type === 'call' && e.tool === 'deny_tool' && JSON.stringify(e.args).includes('sub'));
+    expect(subCall, `subframe call logged (output ${frameOut})`).toBeDefined();
+    expect((await engine.log(['verdict'])).some((e) => e.type === 'verdict' && e.callId === subCall?.callId)).toBe(true);
+    // The subframe's relay reconnected after the restore too.
+    expect((await seen()).filter((p) => p.url?.endsWith('/child-frame.html')).length).toBeGreaterThanOrEqual(2);
+    // Settled: not grey (a subframe port that was stale has reconnected and healed).
+    await expect.poll(async () => (await engine.status(tabId)).status).not.toBe('inactive');
+    expect((await engine.status(tabId)).failOpen).toBeNull();
+    test.info().annotations.push({
+      type: 'bfcache-subframe',
+      description: JSON.stringify({ ports: JSON.parse(describePorts(await seen(), '/')) as unknown, inactive: (await engine.log(['firewall_inactive'])).map((e) => e.type === 'firewall_inactive' && [e.reason, e.detail]) }),
+    });
   });
 });
 
@@ -115,15 +194,19 @@ test('a prerendered page\'s calls are gated after activation', async ({ context,
     test.info().annotations.push({ type: 'prerender-lifecycle', description: JSON.stringify({ prerender: settled, ports: JSON.parse(describePorts(await seen(), '/')) as unknown }) });
     test.fixme(true, `Chrome for Testing did not prerender tools.html: ${reason}`);
   }
-  // The prerendered tools.html registers while the tab still shows prerender.html.
-  await expect.poll(async () => (await registrationsOf(engine, 'deny_tool')).length).toBe(1);
+  // The visible page's own tool is the tab state the activation must reset (decision 4: the
+  // prerendering document never navigates the tab; its activation reconnects and does).
+  await expect.poll(async () => (await registrationsOf(engine, 'visible_tool')).length).toBe(1);
   const before = await engine.status(tabId);
+  expect(before.tools).toBeGreaterThanOrEqual(1);
 
   await page.click('#go');
   await page.waitForURL(fixtureUrl('tools.html'));
   const state = await page.evaluate(() => (window as unknown as { prerender: { atStart: boolean; activated: boolean } }).prerender);
   expect(state).toEqual({ atStart: true, activated: true });
   expect(await engine.tabId(fixtureUrl('tools.html'))).toBe(tabId);
+  // Reset on activation: only tools.html's five tools are live, not visible_tool.
+  await expect.poll(async () => (await engine.status(tabId)).tools).toBe(5);
 
   const agent = await CdpAgent.attach(page);
   blockedOutput(await agent.invoke('deny_tool', { x: 'a' }));

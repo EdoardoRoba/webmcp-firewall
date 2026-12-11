@@ -119,14 +119,14 @@ function keyText(k: string, cutFlag: { cut: boolean }): string {
  * its own, head and tail kept, so one padded string cannot push other fields out of view. Keys are
  * shown up to ARG_MAX_NODES values, ARG_MAX_DEPTH levels and ARGS_MAX_CHARS characters of text in
  * all: past the node cap the rest is counted as "more fields not shown"; past the character cap the
- * text is cut and the top-level fields that got no line are counted the same way (nested ones are
- * not). Any cut sets `incomplete` (the page then warns). Invisible characters are made visible.
+ * text is cut and the top-level fields whose line was not completed are counted the same way
+ * (nested ones are not). Any cut sets `incomplete` (the page then warns). Invisible characters are made visible.
  * Never throws.
  */
 export function argsText(args: unknown): ArgsText {
   if (args === undefined) return { text: '(no arguments)', incomplete: false };
   let nodes = 0;
-  /** Fields that got no line (see the loop in `walk`). */
+  /** Fields not shown in full (see the loop in `walk`). */
   let skipped = 0;
   let length = 0;
   let over = false;
@@ -173,6 +173,11 @@ export function argsText(args: unknown): ArgsText {
       if (keys) emit(`${keyText(keys[i]!, cutFlag)}: `);
       walk(isArray ? (v as unknown[])[i] : (v as Record<string, unknown>)[keys![i]!], depth + 1, inner);
       emit(i < size - 1 ? ',\n' : '\n');
+      if (over) {
+        // The ceiling fell inside field i (key, value or separator): its line is not complete.
+        if (depth === 0) skipped += size - i;
+        break;
+      }
     }
     emit(`${indent}${close}`);
     ancestors.delete(v);

@@ -39,6 +39,12 @@ export const RELAY_FINAL_RETRY_MS = 30_000;
 export const MAX_QUEUED_WHILE_DOWN = 200;
 /** Detail of the `inactive: channel` report the final retry sends when it reconnects. */
 export const RELAY_STOPPED_DETAIL = 'relay-stopped';
+/**
+ * At most one fresh-port reconnect for a bfcache restore or a prerender activation per this many ms;
+ * a second one inside it only replays on the current port. Defensive: only trusted (browser) events
+ * trigger one.
+ */
+export const RESTORE_RECONNECT_MS = 1000;
 /** Detail of the `inactive: channel` report kept (and replayed) once the down-queue first dropped a message. */
 export const QUEUE_TRUNCATED_DETAIL = 'queue-truncated';
 
@@ -68,6 +74,7 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   let firstFailureAt = 0;
   let stopped = false;
   let finalRetryUsed = false;
+  let lastRestoreAt = -Infinity;
   /**
    * `unregister`, `cancel` and `side-effect` messages the hook sent while there was no port, in
    * arrival order, sent once after the next replay. Nothing else needs it: registrations, the
@@ -207,15 +214,51 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
     try {
       if (!stopped || port !== null) return;
       if (!connect()) return; // still stopped
-      stopped = false;
-      const report: HookMessage = { kind: 'inactive', reason: 'channel', detail: RELAY_STOPPED_DETAIL };
-      post(report);
-      replay();
-      remember(report);
-      failures = 0;
+      resume();
     } catch {
       // never throw out of a timer
     }
+  }
+
+  /** A stopped relay that got a new port: relay-stopped, the replay, a fresh failure count. */
+  function resume(): void {
+    stopped = false;
+    const report: HookMessage = { kind: 'inactive', reason: 'channel', detail: RELAY_STOPPED_DETAIL };
+    post(report);
+    replay();
+    remember(report);
+    failures = 0;
+  }
+
+  /**
+   * A trusted bfcache restore or prerender activation. Chrome closed a cached page's port without
+   * an onDisconnect here (seen in Chrome for Testing 158, e2e/bfcache.spec.ts), so a post on it
+   * would be lost and the hook would fail open unseen; an activated prerender must reach the
+   * engine as an active top document. So: a fresh port, then the replay on it. A stopped relay
+   * gets one connect attempt (protection comes back when the person returns). At most one per
+   * RESTORE_RECONNECT_MS; a second one inside it only replays on the current port.
+   */
+  function restore(): void {
+    const now = Date.now();
+    if (now - lastRestoreAt < RESTORE_RECONNECT_MS) {
+      if (port !== null) replay();
+      return;
+    }
+    lastRestoreAt = now;
+    const old = port;
+    port = null; // a late onDisconnect of the old port is then ignored (`from !== port`)
+    try {
+      old?.disconnect();
+    } catch {
+      // already gone
+    }
+    const wasStopped = stopped;
+    if (!connect()) {
+      stopped = true;
+      return;
+    }
+    if (wasStopped) resume();
+    else replay();
   }
 
   /**
@@ -316,6 +359,17 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   });
 
   // Global constraint "frame without a channel": no HOOK_READY by DOMContentLoaded → inactive.
+  // Only the browser's DOMContentLoaded counts: one the page dispatches is ignored and does not use
+  // up the listener.
+  const onLoaded = (e: Event): void => {
+    try {
+      if (!e.isTrusted) return;
+      doc.removeEventListener('DOMContentLoaded', onLoaded);
+      checkHook();
+    } catch {
+      // never throw out of an event handler
+    }
+  };
   const checkHook = (): void => {
     try {
       if (hookReady || reported) return;
@@ -329,21 +383,21 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
     }
   };
 
-  // A document restored from the back/forward cache: the engine may have reset the tab meanwhile,
-  // and Chrome closed this frame's port when the page entered the cache without an onDisconnect
-  // here (seen in Chrome for Testing 158, e2e/bfcache.spec.ts), so a post on it would be lost and
-  // the hook would fail open unseen. Always a fresh port, then the replay on it.
+  // A bfcache restore or a prerender activation (see `restore`). Only trusted events: page script
+  // can dispatch a `pageshow` with persisted: true or a `prerenderingchange` at will, and each
+  // reconnect would drop the port a verdict is on its way to.
   win.addEventListener('pageshow', (e) => {
     try {
-      if (!(e as PageTransitionEvent).persisted || stopped) return;
-      const old = port;
-      port = null; // a late onDisconnect of the old port is then ignored (`from !== port`)
-      try {
-        old?.disconnect();
-      } catch {
-        // already gone
-      }
-      reconnect();
+      if (!e.isTrusted || !(e as PageTransitionEvent).persisted) return;
+      restore();
+    } catch {
+      // never throw out of an event handler
+    }
+  });
+  doc.addEventListener('prerenderingchange', (e) => {
+    try {
+      if (!e.isTrusted) return;
+      restore();
     } catch {
       // never throw out of an event handler
     }
@@ -351,7 +405,7 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
 
   connect();
   if (doc.readyState === 'loading') {
-    doc.addEventListener('DOMContentLoaded', checkHook, { once: true });
+    doc.addEventListener('DOMContentLoaded', onLoaded);
   } else {
     // Past DOMContentLoaded already (e.g. an initial about:blank). The hook
     // runs right after this script, so check on the next task, not now.

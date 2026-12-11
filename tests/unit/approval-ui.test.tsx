@@ -287,6 +287,14 @@ describe('Approval', () => {
     await mount(fakeApi(request({ argsShown: { text: '{\n  "to": "p-alice"\n}', incomplete: false }, argsTruncated: true })));
     expect(byId('args-truncated')!.textContent).toBe(ARGS_TRUNCATED_BY_FIREWALL);
     expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
+    // One warning block for one cut, both sentences in it.
+    expect(root.querySelectorAll('.warn')).toHaveLength(1);
+    expect(byId('args-warning')!.textContent).toBe(`${ARGS_TRUNCATED_BY_FIREWALL} ${ARGS_INCOMPLETE}`);
+    render(null, root);
+    // Incomplete but not cut by the worker: the "Deny if unsure" sentence alone.
+    await mount(fakeApi(request({ argsShown: { text: '{}', incomplete: true } })));
+    expect(byId('args-truncated')).toBeNull();
+    expect(byId('args-warning')!.textContent).toBe(ARGS_INCOMPLETE);
     render(null, root);
     await mount(fakeApi(request()));
     expect(byId('args-truncated')).toBeNull();

@@ -15,22 +15,38 @@ export class ReadLimitExceeded extends Error {
 export interface CountedReads<T> {
   /** The input to pass to the code under test, in place of the original. */
   value: T;
-  /** String-keyed property reads done through `value` so far, at any depth. */
+  /**
+   * Work done through `value` so far, at any depth: string-keyed property reads (`get`),
+   * descriptor reads (`getOwnPropertyDescriptor`: `Object.keys`, `Object.values`, `hasOwn` and
+   * for…in each make them, one per key they look at) and key listings (`ownKeys`, one per call).
+   */
   reads(): number;
+  /**
+   * Keys handed out by `ownKeys` (not in `reads`): a for…in or `Object.keys` lists every key of
+   * an object at once, however early the loop stops, so this is the input's size, not a bound.
+   */
+  keysListed(): number;
   /** Whether the limit was passed (the code under test may have caught the throw). */
   exceeded(): boolean;
 }
 
 /**
- * Wraps `root` in proxies, built lazily as the code under test reads its way in, that count every
- * string-keyed property read (`get`; key enumeration and `hasOwn` checks are not counted). One proxy
- * per object, so shared references and cycles keep their identity (`Set`/`WeakMap` bookkeeping in
- * the code under test still sees one object). Past `limit` reads every further read throws
- * ReadLimitExceeded. Only for plain objects and arrays built by the test (not frozen ones).
+ * Wraps `root` in proxies, built lazily as the code under test reads its way in, that count its
+ * work (see `CountedReads.reads`). One proxy per object, so shared references and cycles keep
+ * their identity (`Set`/`WeakMap` bookkeeping in the code under test still sees one object). Past
+ * `limit` every further counted step throws ReadLimitExceeded. Only for plain objects and arrays
+ * built by the test (not frozen ones).
  */
 export function countReads<T>(root: T, limit: number): CountedReads<T> {
   let reads = 0;
+  let keysListed = 0;
   let exceeded = false;
+  const step = (): void => {
+    if (++reads > limit) {
+      exceeded = true;
+      throw new ReadLimitExceeded(limit);
+    }
+  };
   const proxies = new WeakMap<object, object>();
   const wrap = (v: unknown): unknown => {
     if (v === null || typeof v !== 'object') return v;
@@ -38,20 +54,25 @@ export function countReads<T>(root: T, limit: number): CountedReads<T> {
     if (p === undefined) {
       p = new Proxy(v, {
         get(target, key, receiver) {
-          if (typeof key === 'string') {
-            if (++reads > limit) {
-              exceeded = true;
-              throw new ReadLimitExceeded(limit);
-            }
-          }
+          if (typeof key === 'string') step();
           return wrap(Reflect.get(target, key, receiver));
+        },
+        getOwnPropertyDescriptor(target, key) {
+          if (typeof key === 'string') step();
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+        ownKeys(target) {
+          step();
+          const keys = Reflect.ownKeys(target);
+          keysListed += keys.length;
+          return keys;
         },
       });
       proxies.set(v, p);
     }
     return p;
   };
-  return { value: wrap(root) as T, reads: () => reads, exceeded: () => exceeded };
+  return { value: wrap(root) as T, reads: () => reads, keysListed: () => keysListed, exceeded: () => exceeded };
 }
 
 /**

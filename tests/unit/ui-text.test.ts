@@ -152,12 +152,36 @@ describe('cut and argsText', () => {
     const fields = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`f${String(i).padStart(2, '0')}`, String.fromCharCode(97 + i).repeat(1900)]));
     const { text, incomplete } = argsText(fields);
     expect(incomplete).toBe(true);
-    // A field "got a line" if its key was written before the ceiling stopped output.
-    const hidden = Object.keys(fields).filter((k) => !text.includes(`"${k}"`)).length;
-    expect(hidden).toBeGreaterThan(0);
+    // A field is shown only if its whole line was written before the ceiling stopped output.
+    const shownWhole = Object.entries(fields).filter(([k, v]) => text.includes(`"${k}": "${v}"`)).length;
+    const hidden = 12 - shownWhole;
+    expect(hidden).toBeGreaterThan(Object.keys(fields).filter((k) => !text.includes(`"${k}"`)).length); // the cut one counts
     expect(text).toContain('… (cut)');
     expect(text.endsWith(`\n… ${hidden} more fields not shown`)).toBe(true);
     expect(text.length).toBeLessThan(ARGS_MAX_CHARS + 100);
+  });
+
+  it('a ceiling that falls inside a key counts that field as not shown', () => {
+    // Fillers shown whole, so that the next line starts 40 characters before the ceiling; that
+    // line's 90-character key is where the ceiling falls.
+    const line = (k: string, v: string) => `  ${JSON.stringify(k)}: ${JSON.stringify(v)},\n`;
+    const fields: Record<string, unknown> = {};
+    let used = 2; // "{\n"
+    let i = 0;
+    while (ARGS_MAX_CHARS - 40 - used >= line('f00', 'a'.repeat(1000)).length + 50) {
+      const k = `f${String(i++).padStart(2, '0')}`;
+      fields[k] = 'a'.repeat(1000);
+      used += line(k, 'a'.repeat(1000)).length;
+    }
+    const last = `f${String(i).padStart(2, '0')}`;
+    fields[last] = 'b'.repeat(ARGS_MAX_CHARS - 40 - used - line(last, '').length);
+    fields['k'.repeat(90)] = 1;
+    fields.z = 2;
+    const { text } = argsText(fields);
+    expect(text).toContain(`"${'k'.repeat(30)}`);
+    expect(text).toContain('… (cut)');
+    expect(text).not.toContain('"z"');
+    expect(text.endsWith('\n… 2 more fields not shown')).toBe(true);
   });
 
   it('head and tail cut on code points without splitting pairs', () => {

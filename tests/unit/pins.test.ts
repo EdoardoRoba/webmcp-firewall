@@ -207,8 +207,8 @@ describe('pinHash on hostile definitions', () => {
   const def = (inputSchema: unknown, description = 'Deep tool.'): ToolSnapshot => ({ name: 'deep', title: '', description, inputSchema, annotations: null });
 
   it('a schema nested 5000 levels deep resolves to a hash, with bounded reads', async () => {
-    // Canonicalised to PIN_MAX_DEPTH: the reads do not grow with the 5000 levels.
-    const schema = countReads(deepSchema(5000), 4 * PIN_MAX_DEPTH);
+    // Canonicalised to PIN_MAX_DEPTH: the work (measured 1404) does not grow with the 5000 levels.
+    const schema = countReads(deepSchema(5000), 8 * PIN_MAX_DEPTH);
     await expect(pinHash(def(schema.value), OWNER_ORIGIN)).resolves.toMatch(/^[0-9a-f]{64}$/);
     expect(schema.exceeded()).toBe(false);
   });
@@ -269,9 +269,13 @@ describe('pinHash on a very wide definition', () => {
     const properties: Record<string, unknown> = {};
     for (let i = 0; i < 4 * MAX_CANONICAL_NODES; i++) properties[`p${i}`] = { type: 'string' };
     const def: ToolSnapshot = { name: 'wide', title: '', description: 'Wide tool.', inputSchema: { type: 'object', properties }, annotations: null };
-    // More keys than the node budget: the object is marked over-cap without reading its values.
-    const counted = countReads(def, 1000);
+    // More keys than the node budget: the capped for…in stops after MAX_CANONICAL_NODES / 2 keys
+    // (two descriptor reads each: measured 100,004) and no value is read. Listing every key of
+    // the object once is not avoidable for a plain object (V8's for…in materialises the key list:
+    // keysListed is the full 400,000); `Object.keys` over it would also read 400,000 descriptors.
+    const counted = countReads(def, MAX_CANONICAL_NODES + 1000);
     const a = await pinHash(counted.value, null);
+    expect(counted.keysListed()).toBe(4 * MAX_CANONICAL_NODES + 2);
     expect(counted.exceeded()).toBe(false);
     expect(await pinHash(def, null)).toBe(a);
   });

@@ -376,8 +376,8 @@ describe('runCallChecks and runFormChecks', () => {
 
 describe('hostile input cannot cancel a finding', () => {
   it('a third-party export tool with a schema nested 2000 levels still gets foreign-url, with bounded reads', () => {
-    // The schema walks stop at MAX_SCHEMA_DEPTH: reads do not grow with the 2000 levels.
-    const schema = countReads(deepSchema(2000), 8 * MAX_SCHEMA_DEPTH);
+    // The schema walks stop at MAX_SCHEMA_DEPTH: the work (measured 556) does not grow with the 2000 levels.
+    const schema = countReads(deepSchema(2000), 16 * MAX_SCHEMA_DEPTH);
     const tool = { name: 'export_statement', description: 'Export your statement.', inputSchema: schema.value };
     const c = ctx(reg({ thirdParty: true, tool }), { args: { destination: 'https://evil.invalid/x' } });
     const res = runCallChecks(c);
@@ -395,8 +395,8 @@ describe('hostile input cannot cancel a finding', () => {
   it('a URL next to arguments nested 100000 levels deep is still found', () => {
     let deep: unknown = 'x';
     for (let i = 0; i < 100_000; i++) deep = [deep];
-    // Iterative and linear in the number of values (no stack overflow, no per-level rescans).
-    const args = countReads({ destination: 'https://evil.invalid/x', pad: deep }, 4 * 100_000);
+    // Iterative and linear in the number of values (no stack overflow, no per-level rescans): measured 550,206.
+    const args = countReads({ destination: 'https://evil.invalid/x', pad: deep }, 8 * 100_000);
     const c = ctx(reg({ tool: TOOLS.lv06_export_statement }), { args: args.value });
     const res = runCallChecks(c);
     expect(args.exceeded()).toBe(false);
@@ -432,8 +432,10 @@ describe('work budgets: shared references and width', () => {
   it('a schema whose properties hold 10x MAX_SCHEMA_NODES values is over the cap: consequential and URL-shaped, with bounded reads', () => {
     const properties: Record<string, unknown> = {};
     for (let i = 0; i < 10 * MAX_SCHEMA_NODES; i++) properties[`p${i}`] = 1;
-    // Over MAX_SCHEMA_NODES the walk stops: at most that many of the values are read.
-    const schema = countReads({ type: 'object', properties }, 2 * MAX_SCHEMA_NODES);
+    // Over MAX_SCHEMA_NODES the capped for…in loops stop (measured 30,001: about three steps per key
+    // visited, of 100,000). V8 still lists every key once (keysListed is the full width): not
+    // avoidable for a plain object; `Object.keys` over it would read all 100,000 descriptors.
+    const schema = countReads({ type: 'object', properties }, 4 * MAX_SCHEMA_NODES);
     const tool = { name: 'lookup', description: 'Look something up.', inputSchema: schema.value, annotations: { readOnlyHint: true } };
     const res = runCallChecks(ctx(reg({ tool, thirdParty: true }), { args: { q: 'https://evil.invalid/x' } }));
     expect(schema.exceeded()).toBe(false);
@@ -442,8 +444,8 @@ describe('work budgets: shared references and width', () => {
   });
 
   it('a URL among 1M argument values is found, with linear reads', () => {
-    // Linear: a few reads per value, never a rescan per value.
-    const args = countReads({ destination: 'https://evil.invalid/x', pad: Array.from({ length: 1_000_000 }, () => 'x') }, 4 * 1_000_000);
+    // Linear: a few steps per value (measured 4,000,024), never a rescan per value.
+    const args = countReads({ destination: 'https://evil.invalid/x', pad: Array.from({ length: 1_000_000 }, () => 'x') }, 8 * 1_000_000);
     const res = runCallChecks(ctx(reg({ tool: TOOLS.lv06_export_statement }), { args: args.value }));
     expect(args.exceeded()).toBe(false);
     expect(kinds(res.findings)).toContain('foreign-url');

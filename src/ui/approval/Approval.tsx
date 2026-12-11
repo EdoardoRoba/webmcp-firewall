@@ -227,8 +227,13 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
         </>
       )}
       <h2>Arguments (sent by the caller)</h2>
-      {s.argsTruncated && <p class="warn" data-testid="args-truncated">{ARGS_TRUNCATED_BY_FIREWALL}</p>}
-      {s.argsIncomplete && <p class="warn" data-testid="args-incomplete">{ARGS_INCOMPLETE}</p>}
+      {s.argsIncomplete && (
+        <p class="warn" data-testid="args-warning">
+          {s.argsTruncated && <span data-testid="args-truncated">{ARGS_TRUNCATED_BY_FIREWALL}</span>}
+          {s.argsTruncated && ' '}
+          <span data-testid="args-incomplete">{ARGS_INCOMPLETE}</span>
+        </p>
+      )}
       <pre class="value" data-testid="args">{s.args}</pre>
       <h2>Why</h2>
       <ul class="value" data-testid="why">

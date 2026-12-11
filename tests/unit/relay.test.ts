@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MAX_OUTSTANDING, MAX_QUEUED_WHILE_DOWN, MAX_REPLAY_FAILED, MAX_REPLAY_INACTIVE_PER_REASON, MAX_REPLAY_REGISTRATIONS, QUEUE_TRUNCATED_DETAIL, RELAY_FINAL_RETRY_MS, RELAY_STOPPED_DETAIL, REPLAY_TRUNCATED_DETAIL, startRelay } from '../../src/relay/isolated';
+import { MAX_OUTSTANDING, MAX_QUEUED_WHILE_DOWN, MAX_REPLAY_FAILED, MAX_REPLAY_INACTIVE_PER_REASON, MAX_REPLAY_REGISTRATIONS, QUEUE_TRUNCATED_DETAIL, RELAY_FINAL_RETRY_MS, RELAY_STOPPED_DETAIL, REPLAY_TRUNCATED_DETAIL, RESTORE_RECONNECT_MS, startRelay } from '../../src/relay/isolated';
 import { openHookSide, type Channel } from '../../src/shared/channel';
 import { PORT_NAME } from '../../src/shared/constants';
 import type { HookMessage } from '../../src/shared/protocol';
@@ -19,11 +19,38 @@ function loadingDoc(): Document {
   return doc;
 }
 
+type Listener = (e: Event) => void;
+
+/**
+ * Records the listeners `target` gets (they stay registered too), so a test can call them with a
+ * trusted event: jsdom cannot make one (`isTrusted` is false for every dispatched event).
+ */
+function recordListeners(target: EventTarget): Map<string, Listener[]> {
+  const seen = new Map<string, Listener[]>();
+  const add = target.addEventListener.bind(target);
+  const remove = target.removeEventListener.bind(target);
+  target.addEventListener = ((type: string, fn: Listener, o?: boolean | AddEventListenerOptions) => {
+    seen.set(type, [...(seen.get(type) ?? []), fn]);
+    add(type, fn, o);
+  }) as EventTarget['addEventListener'];
+  target.removeEventListener = ((type: string, fn: Listener, o?: boolean | EventListenerOptions) => {
+    seen.set(type, (seen.get(type) ?? []).filter((f) => f !== fn));
+    remove(type, fn, o);
+  }) as EventTarget['removeEventListener'];
+  return seen;
+}
+
 function setup(opts: { hook?: boolean; doc?: Document } = {}) {
   const win = new EventTarget() as unknown as Window;
   const doc = opts.doc ?? loadingDoc();
   const rt = fakeRuntime();
+  const winListeners = recordListeners(win);
+  const docListeners = recordListeners(doc);
   startRelay(win, doc, rt.runtime);
+  /** Calls the relay's listeners for `type` with a trusted event, as the browser would. */
+  const trusted = (on: 'win' | 'doc', type: string, props: Record<string, unknown> = {}): void => {
+    for (const fn of [...((on === 'win' ? winListeners : docListeners).get(type) ?? [])]) fn({ type, isTrusted: true, ...props } as unknown as Event);
+  };
   let hook: Channel | null = null;
   const atHook: unknown[] = [];
   if (opts.hook !== false) {
@@ -31,7 +58,7 @@ function setup(opts: { hook?: boolean; doc?: Document } = {}) {
     hook!.onMessage((m) => atHook.push(JSON.parse(JSON.stringify(m))));
   }
   const port = () => rt.ports[rt.ports.length - 1]!;
-  return { win, doc, rt, hook: hook!, atHook, port };
+  return { win, doc, rt, hook: hook!, atHook, port, trusted };
 }
 
 afterEach(() => {
@@ -198,15 +225,15 @@ describe('relay', () => {
   it('a bfcache restore (pageshow persisted) replays on a fresh port; a plain pageshow does not', () => {
     // Chrome for Testing 158 closes a cached page's ports without an onDisconnect in the content
     // script (e2e/bfcache.spec.ts): the old port is dead, so the relay must not post on it.
-    const { win, hook, port, rt } = setup();
+    const { hook, port, rt, trusted } = setup();
     hook.send(reg('r-1'));
     hook.send(REC);
     const old = port();
     const before = old.posted.length;
-    win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }));
+    trusted('win', 'pageshow', { persisted: false });
     expect(rt.ports).toHaveLength(1);
     expect(old.posted).toHaveLength(before);
-    win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    trusted('win', 'pageshow', { persisted: true });
     expect(rt.ports).toHaveLength(2);
     expect(old.posted).toHaveLength(before);
     expect(port().posted).toEqual([
@@ -218,6 +245,79 @@ describe('relay', () => {
     old.disconnect();
     expect(rt.ports).toHaveLength(2);
     expect(port().posted.at(-1)).toEqual(CALL);
+  });
+
+  it('a pageshow or prerenderingchange dispatched by the page opens no port and sends nothing', () => {
+    const { win, doc, hook, port, rt } = setup();
+    hook.send(reg('r-1'));
+    const before = port().posted.length;
+    for (let i = 0; i < 20; i++) {
+      win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+      doc.dispatchEvent(new Event('prerenderingchange'));
+    }
+    expect(rt.ports).toHaveLength(1);
+    expect(port().posted).toHaveLength(before);
+    hook.send(CALL);
+    expect(port().posted.at(-1)).toEqual(CALL);
+  });
+
+  it('a prerender activation (trusted prerenderingchange) reconnects on a fresh port and replays', () => {
+    const { hook, port, rt, trusted } = setup();
+    hook.send(reg('r-1'));
+    const old = port();
+    trusted('doc', 'prerenderingchange');
+    expect(rt.ports).toHaveLength(2);
+    expect(port()).not.toBe(old);
+    expect(port().posted).toEqual([{ ...(reg('r-1') as object), replayed: true }]);
+  });
+
+  it('at most one restore reconnect per RESTORE_RECONNECT_MS; a second one inside it only replays', () => {
+    vi.useFakeTimers();
+    const { hook, port, rt, trusted } = setup();
+    hook.send(reg('r-1'));
+    trusted('win', 'pageshow', { persisted: true });
+    expect(rt.ports).toHaveLength(2);
+    vi.advanceTimersByTime(RESTORE_RECONNECT_MS - 1);
+    trusted('doc', 'prerenderingchange');
+    trusted('win', 'pageshow', { persisted: true });
+    expect(rt.ports).toHaveLength(2);
+    const replayed = { ...(reg('r-1') as object), replayed: true };
+    expect(port().posted).toEqual([replayed, replayed, replayed]);
+    vi.advanceTimersByTime(1);
+    trusted('win', 'pageshow', { persisted: true });
+    expect(rt.ports).toHaveLength(3);
+  });
+
+  it('a restore while the relay is stopped tries one fresh connect: relay-stopped, then the replay', () => {
+    vi.useFakeTimers();
+    const { hook, rt, port, trusted } = setup();
+    hook.send(reg('r-1'));
+    stopRelay(rt, port);
+    vi.advanceTimersByTime(RELAY_FINAL_RETRY_MS);
+    expect(rt.ports).toHaveLength(6);
+    for (let i = 0; i < 4; i++) {
+      port().disconnect();
+      vi.advanceTimersByTime(1000);
+    }
+    port().disconnect(); // stopped for good: the final retry is used up
+    vi.advanceTimersByTime(10 * RELAY_FINAL_RETRY_MS);
+    expect(rt.ports).toHaveLength(10);
+    rt.failConnect = true;
+    expect(() => trusted('win', 'pageshow', { persisted: true })).not.toThrow();
+    expect(rt.ports).toHaveLength(10);
+    rt.failConnect = false;
+    vi.advanceTimersByTime(RESTORE_RECONNECT_MS);
+    trusted('win', 'pageshow', { persisted: true });
+    expect(rt.ports).toHaveLength(11);
+    // The fresh report, then the replay (which holds the report the final retry kept).
+    expect(port().posted).toEqual([
+      { kind: 'inactive', reason: 'channel', detail: RELAY_STOPPED_DETAIL },
+      { kind: 'inactive', reason: 'channel', detail: RELAY_STOPPED_DETAIL, replayed: true },
+      { ...(reg('r-1') as object), replayed: true },
+    ]);
+    // Running again: the next disconnect reconnects at once.
+    port().disconnect();
+    expect(rt.ports).toHaveLength(12);
   });
 
   it('a final verdict clears an outstanding call; pending and ask do not', () => {
@@ -501,21 +601,29 @@ describe('relay', () => {
   });
 
   it('no hook ack by DOMContentLoaded reports inactive channel', () => {
-    const { doc, port } = setup({ hook: false });
+    const { port, trusted } = setup({ hook: false });
+    trusted('doc', 'DOMContentLoaded');
+    trusted('doc', 'DOMContentLoaded');
+    expect(port().posted).toEqual([INACTIVE]);
+  });
+
+  it('a DOMContentLoaded dispatched by the page is ignored and does not use up the real one', () => {
+    const { doc, port, trusted } = setup({ hook: false });
     doc.dispatchEvent(new Event('DOMContentLoaded'));
-    doc.dispatchEvent(new Event('DOMContentLoaded'));
+    expect(port().posted).toEqual([]);
+    trusted('doc', 'DOMContentLoaded');
     expect(port().posted).toEqual([INACTIVE]);
   });
 
   it('after the inactive report a late hook gets no channel', () => {
-    const { win, doc } = setup({ hook: false });
-    doc.dispatchEvent(new Event('DOMContentLoaded'));
+    const { win, doc, trusted } = setup({ hook: false });
+    trusted('doc', 'DOMContentLoaded');
     expect(openHookSide(win, doc)).toBeNull();
   });
 
   it('hook ack before DOMContentLoaded reports nothing', () => {
-    const { doc, port } = setup();
-    doc.dispatchEvent(new Event('DOMContentLoaded'));
+    const { port, trusted } = setup();
+    trusted('doc', 'DOMContentLoaded');
     expect(port().posted).toEqual([]);
   });
 
