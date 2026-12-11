@@ -117,3 +117,16 @@ footer {
   font-size: 11px;
   opacity: 0.8;
 }
+.badge.third-party {
+  background: #b3261e;
+  color: #ffffff;
+  font-weight: 700;
+}
+/* Page-written text in a box of its own, so it cannot pass for the page's own sections. */
+.boxed {
+  border: 1px solid rgba(127, 127, 127, 0.5);
+  background: rgba(127, 127, 127, 0.08);
+  border-radius: 4px;
+  padding: 6px;
+  white-space: pre-wrap;
+}

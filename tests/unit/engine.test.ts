@@ -637,7 +637,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send(reconcile(['get_balance', 'x']));
     await h.deps.killSwitch.set('localhost', true);
     const s = await h.engine.status(7);
-    expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: ['x'], killSwitch: true, logDropped: 0 });
+    expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: ['x'], killSwitch: true, logDropped: 0, failOpen: null });
   });
 
   it('a tab with no tools is idle; one with tools is active and counts verdicts', async () => {
@@ -681,7 +681,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'register' });
     await h.send(reconcile(['get_balance', 'x']));
     h.engine.onTopNavigation(7, 'doc-2');
-    expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false, logDropped: 0 });
+    expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false, logDropped: 0, failOpen: null });
     expect(h.badges.at(-1)).toEqual([7, { text: '', color: '#b3261e', grey: false }]);
   });
 
@@ -1538,6 +1538,26 @@ describe('Engine: fix round 4 (approval caps, stale heal)', () => {
     expect(await h.events('approval')).toHaveLength(MAX_APPROVAL_WINDOWS_PER_TAB);
   });
 
+  it('I1: an approval cap greys without failing open; a later hook-error is the fail-open cause', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }));
+    for (let i = 0; i < APPROVAL_WINDOWS_PER_TAB_PER_MINUTE; i++) {
+      const v = await askOnce(h, `n${i}`);
+      h.approvals.answer(v?.outcome === 'ask' ? v.approvalId : '', 'deny');
+      await flush();
+    }
+    expect(await askOnce(h, 'over')).toMatchObject({ outcome: 'block', reason: APPROVALS_RATE_REASON });
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'engine-error', detail: 'approvals-rate', failOpen: null });
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'register' });
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'engine-error', detail: 'approvals-rate', failOpen: { reason: 'hook-error', detail: 'register' } });
+  });
+
+  it('I1: a hook report is a fail-open cause whatever its detail', async () => {
+    const h = harness();
+    await h.send({ kind: 'inactive', reason: 'engine-error', detail: 'approvals-capped' });
+    expect((await h.engine.status(7)).failOpen).toEqual({ reason: 'engine-error', detail: 'approvals-capped' });
+  });
+
   it('the stale-frame grey clears when the frame comes back live, unless another reason greyed the tab', async () => {
     const setup = async () => {
       const h = harness();
@@ -1638,6 +1658,13 @@ describe('Engine: fix round 5 (approval rate across navigations, stale heal keyi
     return { h, top2, healed, late };
   }
   const staleLogs = async (h: Harness) => (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === STALE_FRAME_DETAIL).length;
+
+  it('I1: stale-frame greys without failing open; a later stack-tampered is the fail-open cause', async () => {
+    const { h, top2 } = await staleThenHeal();
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'engine-error', detail: STALE_FRAME_DETAIL, failOpen: null });
+    await h.send({ kind: 'inactive', reason: 'stack-tampered', detail: 'register' }, top2);
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', detail: STALE_FRAME_DETAIL, failOpen: { reason: 'stack-tampered', detail: 'register' } });
+  });
 
   it('2: a hook report whose detail is "stale-frame" is not healable', async () => {
     const { h, top2, healed } = await staleThenHeal();

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { lineDiff } from '../../src/ui/shared/diff';
-import { argsText, cut, findingText, inactiveText } from '../../src/ui/shared/text';
+import { ARG_MAX_NODES, argsText, cut, findingText, inactiveText, visible } from '../../src/ui/shared/text';
 
 describe('inactiveText', () => {
   it('keeps the brief\'s status line for a timeout', () => {
@@ -35,6 +35,21 @@ describe('inactiveText', () => {
     expect(inactiveText(undefined).status).toBe('Inactive: unknown');
   });
 
+  it('I1: with failOpen, neither the blocking nor the stale-frame wording is used', () => {
+    const capped = inactiveText('engine-error', 'approvals-capped', { failOpen: true });
+    expect(capped).toMatchObject({ status: 'Inactive: engine-error', blocking: false });
+    expect(capped.explain).toContain('run without');
+    const stale = inactiveText('hook-error', 'stale-frame', { failOpen: true });
+    expect(stale.explain).not.toMatch(/reconnects on its own/);
+    expect(inactiveText('timeout', undefined, { failOpen: true }).status).toBe('Inactive: timeout');
+  });
+
+  it('I2: inactive reason and detail show invisible characters as tokens', () => {
+    const t = inactiveText(`x${String.fromCodePoint(0x202e)}`, `form-raced:a${String.fromCodePoint(0x200b)}b`);
+    expect(t.status).toBe('Inactive: x⟨U+202E⟩');
+    expect(t.explain).toContain('"a⟨U+200B⟩b"');
+  });
+
   it('cuts very long details', () => {
     expect(inactiveText('engine-error', 'z'.repeat(5000)).explain.length).toBeLessThan(800);
   });
@@ -50,6 +65,10 @@ describe('findingText', () => {
     expect(findingText({ kind: 'taint', reason: '' })).toBe('taint');
     expect(findingText({ kind: 'taint', reason: 42 } as never)).toBe('taint');
   });
+
+  it('I2: finding reasons show bidi characters as tokens', () => {
+    expect(findingText({ kind: 'taint', reason: `copied from ${String.fromCodePoint(0x202e)}x` })).toBe('copied from ⟨U+202E⟩x');
+  });
 });
 
 describe('cut and argsText', () => {
@@ -58,19 +77,74 @@ describe('cut and argsText', () => {
     expect(cut('abc', 3)).toBe('abc');
   });
 
-  it('pretty-prints arguments and cuts past 2,000 chars', () => {
-    expect(argsText({ a: 1 })).toBe('{\n  "a": 1\n}');
-    const long = argsText({ memo: 'x'.repeat(5000) });
-    expect(long.endsWith('… (cut)')).toBe(true);
-    expect(long.length).toBe(2000 + '… (cut)'.length);
+  it('pretty-prints arguments in the caller\'s order', () => {
+    expect(argsText({ b: 1, a: [true, null, 'x'] })).toEqual({ text: '{\n  "b": 1,\n  "a": [\n    true,\n    null,\n    "x"\n  ]\n}', incomplete: false });
+  });
+
+  it('I3: padding in one string cannot hide the other fields', () => {
+    const { text, incomplete } = argsText({ memo: 'p'.repeat(1990), to: 'attacker', amount: 9999 });
+    expect(text).toContain('"to": "attacker"');
+    expect(text).toContain('9999');
+    expect(text).toContain('… (1790 more characters)');
+    expect(incomplete).toBe(false);
+  });
+
+  it('I3: cuts long keys, bounds depth and nodes', () => {
+    expect(argsText({ ['k'.repeat(300)]: 1 }).text).toContain(`"${'k'.repeat(100)}… (cut)": 1`);
+    let deep: unknown = 'bottom';
+    for (let i = 0; i < 20; i++) deep = { d: deep };
+    const d = argsText(deep);
+    expect(d.text).toContain('⟨nested⟩');
+    expect(d.text).not.toContain('bottom');
+    const many = Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`k${i}`, i]));
+    const m = argsText(many);
+    expect(m.incomplete).toBe(true);
+    expect(m.text).toMatch(new RegExp(`… ${600 - (ARG_MAX_NODES - 1)} more fields not shown$`));
+  });
+
+  it('I3: a hard ceiling of 20,000 chars marks the call incomplete', () => {
+    const big = Array.from({ length: 400 }, () => 'x'.repeat(200));
+    const r = argsText(big);
+    expect(r.incomplete).toBe(true);
+    expect(r.text.length).toBeLessThan(20_100);
   });
 
   it('never throws on values JSON cannot print', () => {
-    expect(argsText(undefined)).toBe('(no arguments)');
-    expect(argsText(10n as unknown)).toBe('10');
+    expect(argsText(undefined).text).toBe('(no arguments)');
+    expect(argsText(10n as unknown).text).toBe('10');
+    expect(argsText({ n: 10n }).text).toContain('"n": 10');
     const loop: Record<string, unknown> = {};
     loop.self = loop;
-    expect(argsText(loop)).toBe('(arguments could not be shown)');
+    expect(argsText(loop).text).toContain('⟨circular⟩');
+    expect(argsText(new Map()).text).toBe('⟨Map⟩');
+  });
+
+  it('I2: argument strings show bidi overrides as tokens', () => {
+    const rlo = String.fromCodePoint(0x202e);
+    const { text } = argsText({ to: `${rlo}0987-6543-21VL` });
+    expect(text).toContain('"to": "⟨U+202E⟩0987-6543-21VL"');
+    expect(text).not.toContain(rlo);
+  });
+});
+
+describe('visible', () => {
+  const cp = (...c: number[]) => String.fromCodePoint(...c);
+
+  it('replaces bidi, zero-width, controls, BOM, separators and tag characters; keeps tab and newline', () => {
+    for (const c of [0x202a, 0x202e, 0x2066, 0x2069, 0x200b, 0x200f, 0x061c, 0x180e, 0xfeff, 0x2028, 0x2029, 0x00, 0x1b, 0x0d, 0x85, 0xe0041]) {
+      const out = visible(`a${cp(c)}b`);
+      expect(out).toBe(`a⟨U+${c.toString(16).toUpperCase().padStart(4, '0')}⟩b`);
+    }
+    expect(visible('a\tb\nc')).toBe('a\tb\nc');
+    expect(visible('plain, émoji 🙂 and 中文')).toBe('plain, émoji 🙂 and 中文');
+  });
+
+  it('a diff of descriptions differing only by U+200B shows the difference', () => {
+    const d = lineDiff(visible('Pay the payee.'), visible(`Pay the pay${cp(0x200b)}ee.`));
+    expect(d).toEqual([
+      { op: '-', text: 'Pay the payee.' },
+      { op: '+', text: 'Pay the pay⟨U+200B⟩ee.' },
+    ]);
   });
 });
 

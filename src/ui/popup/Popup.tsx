@@ -5,10 +5,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { StatusView } from '../../engine/engine';
 import type { FirewallApi } from '../shared/api';
-import { cut, inactiveText, SHORT_CHARS } from '../shared/text';
+import { inactiveText, POPUP_NOT_RESPONDING, shown } from '../shared/text';
 
 export const UNWRAPPED_ALERT = "A tool on this page bypassed the firewall. Use the kill switch to stop this site's tools.";
-const NOT_RESPONDING = 'The firewall is not responding.';
 /** Unwrapped names listed at most (the engine keeps 50 plus a "(more)" entry). */
 const MAX_NAMES = 51;
 
@@ -37,6 +36,12 @@ const count = (x: unknown): number => (typeof x === 'number' && Number.isFinite(
 
 /** The status line, its explanation, and whether to show the grey `!`. */
 function statusLine(v: StatusView): { text: string; explain?: string; bang: boolean } {
+  // A cause that fails open always wins: calls run unchecked, whatever else greyed the tab first.
+  const failOpen = typeof v.failOpen === 'object' && v.failOpen !== null ? v.failOpen : null;
+  if (failOpen !== null) {
+    const t = inactiveText(failOpen.reason, failOpen.detail, { failOpen: true });
+    return { text: t.status, explain: t.explain, bang: true };
+  }
   if (v.killSwitch === true || v.status === 'kill-switch') return { text: 'Kill switch on for this site', bang: false };
   if (v.status === 'inactive') {
     const t = inactiveText(v.reason, v.detail);
@@ -86,7 +91,7 @@ export function Popup({ api, tabId, reload }: PopupProps) {
   );
 
   if (state.kind !== 'ready') {
-    const text = state.kind === 'loading' ? 'Loading…' : state.kind === 'no-tab' ? 'No tab to show.' : NOT_RESPONDING;
+    const text = state.kind === 'loading' ? 'Loading…' : state.kind === 'no-tab' ? 'No tab to show.' : POPUP_NOT_RESPONDING;
     return (
       <main class="popup">
         <h1>WebMCP Firewall</h1>
@@ -98,7 +103,7 @@ export function Popup({ api, tabId, reload }: PopupProps) {
 
   const v = state.view;
   const line = statusLine(v);
-  const unwrapped = Array.isArray(v.unwrapped) ? v.unwrapped.slice(0, MAX_NAMES).map((n) => cut(String(n), SHORT_CHARS)) : [];
+  const unwrapped = Array.isArray(v.unwrapped) ? v.unwrapped.slice(0, MAX_NAMES).map((n) => shown(String(n))) : [];
   const cancelled = count(v.cancelled);
   const dropped = count(v.logDropped);
   const counts = `${count(v.tools)} tools / ${count(v.allowed)} allowed / ${count(v.asked)} asked / ${count(v.blocked)} blocked${cancelled > 0 ? ` / ${cancelled} cancelled` : ''}`;

@@ -34,6 +34,8 @@ export class TabState {
   /** The last MAX_OUTPUTS outputs, oldest first, each text capped at MAX_OUTPUT_CHARS. Add with `addOutput`. */
   outputs: TextSource[] = [];
   inactive: { reason: InactiveReason; detail?: string } | null = null;
+  /** The most recent inactive cause that fails open (Engine.markInactive); see StatusView.failOpen. */
+  failOpen: { reason: InactiveReason; detail?: string } | null = null;
   counts = { allowed: 0, asked: 0, blocked: 0 };
   /** `${origin}|${name}` → number of live (ok) registrations the hook saw. Kept by add/removeRegistration. */
   seen = new Map<string, number>();

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApprovalRequest } from '../../src/engine/approvals';
 import { Approval, CLICK_GUARD_MS } from '../../src/ui/approval/Approval';
 import type { FirewallApi } from '../../src/ui/shared/api';
+import { ARGS_INCOMPLETE, NOT_RESPONDING } from '../../src/ui/shared/text';
 
 const T0 = 1_000_000;
 
@@ -143,18 +144,45 @@ describe('Approval', () => {
     expect(api.approvalAnswer).toHaveBeenCalledWith('ap-1', 'allow-site');
   });
 
-  it('focuses Deny and Enter on the window never allows', async () => {
+  it('m3: focuses Deny; no form, no key handlers, every button is type=button', async () => {
+    const added: string[] = [];
+    const real = EventTarget.prototype.addEventListener;
+    const spy = vi.spyOn(EventTarget.prototype, 'addEventListener').mockImplementation(function (this: EventTarget, type: string, ...rest: unknown[]) {
+      added.push(type);
+      return (real as (...a: unknown[]) => void).call(this, type, ...rest);
+    } as typeof EventTarget.prototype.addEventListener);
+    try {
+      await mount(fakeApi());
+    } finally {
+      spy.mockRestore();
+    }
+    expect(document.activeElement).toBe(byId('deny'));
+    expect(root.querySelector('form')).toBeNull();
+    expect(added.filter((t) => t.startsWith('key'))).toEqual([]);
+    const buttons = [...root.querySelectorAll('button')];
+    expect(buttons).toHaveLength(3);
+    for (const b of buttons) expect(b.getAttribute('type')).toBe('button');
+  });
+
+  it('m4: the click guard restarts on window focus and on becoming visible', async () => {
     const api = fakeApi();
     await mount(api);
-    expect(document.activeElement).toBe(byId('deny'));
-    await advance(CLICK_GUARD_MS);
+    await advance(CLICK_GUARD_MS + 100);
     await act(async () => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      window.dispatchEvent(new Event('focus'));
     });
-    expect(api.approvalAnswer).not.toHaveBeenCalledWith('ap-1', 'allow-once');
-    expect(api.approvalAnswer).not.toHaveBeenCalledWith('ap-1', 'allow-site');
-    for (const id of ['deny', 'allow-once', 'allow-site']) expect(byId(id)!.getAttribute('type')).toBe('button');
+    await click('allow-once');
+    expect(api.approvalAnswer).not.toHaveBeenCalled();
+    await advance(CLICK_GUARD_MS + 100);
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange')); // jsdom is always 'visible'
+    });
+    await advance(CLICK_GUARD_MS - 1);
+    await click('allow-once');
+    expect(api.approvalAnswer).not.toHaveBeenCalled();
+    await advance(1);
+    await click('allow-once');
+    expect(api.approvalAnswer).toHaveBeenCalledWith('ap-1', 'allow-once');
   });
 
   it('labels the buttons exactly', async () => {
@@ -193,10 +221,50 @@ describe('Approval', () => {
     expect(byId('why')!.textContent).toContain("The firewall could not read all of this call's input.");
   });
 
-  it('cuts very long arguments', async () => {
-    await mount(fakeApi(request({ args: { memo: 'x'.repeat(10_000) } })));
-    expect(byId('args')!.textContent!.endsWith('… (cut)')).toBe(true);
-    expect(byId('args')!.textContent!.length).toBeLessThan(2100);
+  it('I3: padding cannot hide fields; too much input shows the warning', async () => {
+    await mount(fakeApi(request({ args: { memo: 'x'.repeat(1990), to: 'attacker', amount: 9999 } })));
+    expect(byId('args')!.textContent).toContain('"to": "attacker"');
+    expect(byId('args')!.textContent).toContain('9999');
+    expect(byId('args-incomplete')).toBeNull();
+    render(null, root);
+    await mount(fakeApi(request({ args: Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`k${i}`, i])) })));
+    expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
+  });
+
+  it('I2: bidi and zero-width characters show as tokens in every page-provided field', async () => {
+    const rlo = String.fromCodePoint(0x202e);
+    const zw = String.fromCodePoint(0x200b);
+    const tool = { ...request().tool, name: `pay${zw}`, description: `Pays.${rlo}` };
+    await mount(
+      fakeApi(
+        request({
+          site: `http://localhost:5180${rlo}`,
+          tool,
+          ownerScript: `http://127.0.0.1:5181/${rlo}sj.js`,
+          args: { to: `${rlo}0987-6543-21VL` },
+          findings: [{ kind: 'pin-changed-first-party', reason: `changed${rlo}` }],
+          pinned: { ...tool, description: 'Pays.' },
+        }),
+      ),
+    );
+    expect(text()).not.toContain(rlo);
+    expect(text()).not.toContain(zw);
+    expect(byId('args')!.textContent).toContain('"to": "⟨U+202E⟩0987-6543-21VL"');
+    expect(byId('owner-script')!.textContent).toBe('http://127.0.0.1:5181/⟨U+202E⟩sj.js');
+    expect(text()).toContain('pay⟨U+200B⟩');
+    expect(byId('pin-diff')!.textContent).toContain('+ Pays.⟨U+202E⟩');
+    expect(byId('why')!.textContent).toContain('changed⟨U+202E⟩');
+  });
+
+  it('m1/m6: labels page-written sections and marks third party distinctly', async () => {
+    await mount(fakeApi());
+    expect(text()).toContain('Description (written by the page)');
+    expect(text()).toContain('Arguments (sent by the caller)');
+    expect(byId('description')!.className).toContain('boxed');
+    expect(byId('owner-badge')!.className).toContain('third-party');
+    render(null, root);
+    await mount(fakeApi(request({ thirdParty: false, ownerScript: 'http://localhost:5180/app.js' })));
+    expect(byId('owner-badge')!.className).not.toContain('third-party');
   });
 
   it('unknown or expired id shows the expired text', async () => {
@@ -209,7 +277,7 @@ describe('Approval', () => {
     'shows not-responding when approvalGet gives %s',
     async (_label, value) => {
       await mount(fakeApi(value));
-      expect(text()).toContain('The firewall is not responding. The request will be denied when it times out.');
+      expect(text()).toContain(NOT_RESPONDING);
     },
   );
 
@@ -228,7 +296,7 @@ describe('Approval', () => {
     await mount(api2);
     await advance(CLICK_GUARD_MS);
     await click('deny');
-    expect(text()).toContain('The firewall is not responding. The request will be denied when it times out.');
+    expect(text()).toContain(NOT_RESPONDING);
   });
 
   it('does not mutate the request it was given', async () => {

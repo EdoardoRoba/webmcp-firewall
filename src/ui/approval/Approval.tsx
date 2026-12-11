@@ -4,14 +4,15 @@
  * Everything shown (site, tool, script URL, arguments, reasons) may come from the page: rendered as
  * Preact text nodes only, never as markup, links or attributes. The page cannot answer: Deny has
  * the initial focus, no allow button is a default, and clicks in the first CLICK_GUARD_MS after the
- * request is shown are ignored (a window that pops up under the cursor). If the worker restarts or
+ * request is shown, or after the window is focused or becomes visible again, are ignored (a window
+ * that pops up under the cursor). Invisible and bidi characters are shown as ⟨U+XXXX⟩ tokens. If the worker restarts or
  * stops answering, the page says so; the engine then denies at its timeout.
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ApprovalRequest, Choice } from '../../engine/approvals';
 import type { FirewallApi } from '../shared/api';
 import { lineDiff, type DiffLine } from '../shared/diff';
-import { argsText, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, SHORT_CHARS } from '../shared/text';
+import { ARGS_INCOMPLETE, argsText, countdown, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe } from '../shared/text';
 
 /** Clicks this soon after the request is shown are ignored. */
 export const CLICK_GUARD_MS = 500;
@@ -33,6 +34,7 @@ interface Shown {
   ownerScript: string | null;
   badge: string;
   args: string;
+  argsIncomplete: boolean;
   why: string[];
   diff: DiffLine[] | null;
   standIn: boolean;
@@ -47,17 +49,19 @@ function shownOf(req: ApprovalRequest): Shown | null {
     if (typeof req !== 'object' || req === null || typeof req.expiresAt !== 'number') return null;
     const tool = (typeof req.tool === 'object' && req.tool !== null ? req.tool : {}) as Partial<ApprovalRequest['tool']>;
     const findings = Array.isArray(req.findings) ? req.findings.filter((f) => typeof f === 'object' && f !== null) : [];
-    const ownerScript = typeof req.ownerScript === 'string' ? cut(req.ownerScript, SHORT_CHARS) : null;
+    const ownerScript = typeof req.ownerScript === 'string' ? safe(req.ownerScript) : null;
     const pinFinding = findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party');
     const pinned = req.pinned;
-    const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? lineDiff(cut(str(pinned.description), DESCRIPTION_CHARS), cut(str(tool.description), DESCRIPTION_CHARS)) : null;
+    const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? lineDiff(safe(str(pinned.description), DESCRIPTION_CHARS), safe(str(tool.description), DESCRIPTION_CHARS)) : null;
+    const args = argsText(req.args);
     return {
-      site: cut(str(req.site), SHORT_CHARS),
-      tool: cut(str(tool.name), SHORT_CHARS),
-      description: cut(str(tool.description), DESCRIPTION_CHARS),
+      site: safe(str(req.site)),
+      tool: safe(str(tool.name)),
+      description: safe(str(tool.description), DESCRIPTION_CHARS),
       ownerScript,
       badge: ownerScript === null ? 'inline or bundled code' : req.thirdParty === true ? 'third party' : 'first party',
-      args: argsText(req.args),
+      args: args.text,
+      argsIncomplete: args.incomplete,
       why: findings.map(findingText),
       diff,
       standIn: req.standIn === true,
@@ -68,7 +72,7 @@ function shownOf(req: ApprovalRequest): Shown | null {
   }
 }
 
-type Phase = { kind: 'loading' } | { kind: 'shown'; shown: Shown; shownAt: number } | { kind: 'expired' } | { kind: 'not-responding' } | { kind: 'answered' };
+type Phase = { kind: 'loading' } | { kind: 'shown'; shown: Shown } | { kind: 'expired' } | { kind: 'not-responding' } | { kind: 'answered' };
 
 export function Approval({ id, api, now, close = () => window.close() }: ApprovalProps) {
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' });
@@ -90,7 +94,7 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
         if (!live) return;
         if (req === null) return setPhase({ kind: 'expired' });
         const shown = req === undefined ? null : shownOf(req);
-        setPhase(shown === null ? { kind: 'not-responding' } : { kind: 'shown', shown, shownAt: now() });
+        setPhase(shown === null ? { kind: 'not-responding' } : { kind: 'shown', shown });
       },
       () => live && setPhase({ kind: 'not-responding' }),
     );
@@ -113,8 +117,24 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
     if (shown !== null) denyRef.current?.focus();
   }, [shown]);
 
+  // The guard restarts whenever the window gains focus or becomes visible again.
+  const guardFrom = useRef(0);
+  useEffect(() => {
+    if (shown === null) return;
+    guardFrom.current = now();
+    const restart = (): void => {
+      if (document.visibilityState === 'visible') guardFrom.current = now();
+    };
+    window.addEventListener('focus', restart);
+    document.addEventListener('visibilitychange', restart);
+    return () => {
+      window.removeEventListener('focus', restart);
+      document.removeEventListener('visibilitychange', restart);
+    };
+  }, [shown]);
+
   const answer = (choice: Choice) => (): void => {
-    if (phase.kind !== 'shown' || sentRef.current || now() - phase.shownAt < CLICK_GUARD_MS || phase.shown.expiresAt - now() <= 0) return;
+    if (phase.kind !== 'shown' || sentRef.current || now() - guardFrom.current < CLICK_GUARD_MS || phase.shown.expiresAt - now() <= 0) return;
     sentRef.current = true;
     setSent(true);
     let reply: Promise<boolean | undefined>;
@@ -158,16 +178,17 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
         <dt>Script</dt>
         <dd class="value">
           {s.ownerScript !== null && <code data-testid="owner-script">{s.ownerScript}</code>}{' '}
-          <span class="badge" data-testid="owner-badge">{s.badge}</span>
+          <span class={s.badge === 'third party' ? 'badge third-party' : 'badge'} data-testid="owner-badge">{s.badge}</span>
         </dd>
       </dl>
       {s.description !== '' && (
         <>
-          <h2>Description</h2>
-          <p class="value description">{s.description}</p>
+          <h2>Description (written by the page)</h2>
+          <div class="value boxed description" data-testid="description">{s.description}</div>
         </>
       )}
-      <h2>Arguments</h2>
+      <h2>Arguments (sent by the caller)</h2>
+      {s.argsIncomplete && <p class="warn" data-testid="args-incomplete">{ARGS_INCOMPLETE}</p>}
       <pre class="value" data-testid="args">{s.args}</pre>
       <h2>Why</h2>
       <ul class="value" data-testid="why">

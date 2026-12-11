@@ -45,6 +45,7 @@
  */
 import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON } from '../shared/constants';
 import { findDirectives } from '../shared/directives';
+import { invisiblePattern } from '../shared/invisible';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
 import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot, Verdict } from '../shared/types';
 import type { ApprovalManager, Choice } from './approvals';
@@ -98,6 +99,12 @@ export interface StatusView {
   reason?: string;
   /** The first inactive report's detail (cleaned, cut; may come from the page): text only. */
   detail?: string;
+  /**
+   * The most recent cause that made the tab fail open (calls run unchecked), or null. Not set by
+   * the approval caps (calls still blocked) or the self-healing stale-frame grey; any hook report
+   * counts, whatever its detail. The popup shows this first when set.
+   */
+  failOpen: { reason: InactiveReason; detail?: string } | null;
   tools: number;
   allowed: number;
   asked: number;
@@ -167,6 +174,8 @@ export const APPROVALS_RATE_DETAIL = 'approvals-rate';
 export const DENIED_REASON = 'denied by the person using this browser';
 export const APPROVAL_FAILED_REASON = 'the firewall could not ask for approval';
 export const OPAQUE_PREFIX = 'opaque:';
+/** engine-error details that grey the tab without failing open: calls are still blocked, or the grey heals itself. */
+const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, STALE_FRAME_DETAIL]);
 
 const ARGS_UNREADABLE: Finding = { kind: 'incomplete-input', reason: 'the arguments could not be read, so they were not checked' };
 const FORM_TRUNCATED: Finding = { kind: 'incomplete-input', reason: 'the form was too large to read whole, so part of it was not checked' };
@@ -276,13 +285,8 @@ interface Progress {
 
 const describe = (e: unknown): string => (e instanceof Error ? `${e.name}: ${e.message}` : 'unknown error');
 
-/** Control, zero-width, line-separator and bidi characters, built from code points (no invisible literals in source). */
-const INVISIBLE = new RegExp(
-  `[${[[0x00, 0x1f], [0x7f, 0x9f], [0x200b, 0x200f], [0x2028, 0x2029], [0x202a, 0x202e], [0x2066, 0x2069]]
-    .map(([a, b]) => `${String.fromCharCode(a!)}-${String.fromCharCode(b!)}`)
-    .join('')}]`,
-  'g',
-);
+/** Control, zero-width, line-separator, bidi and tag characters (src/shared/invisible.ts). */
+const INVISIBLE = invisiblePattern();
 
 /** Page-provided text for the log: no control or bidi characters, cut to `max` (then `…`). */
 export function cleanText(s: string, max = DETAIL_CHARS): string {
@@ -510,6 +514,7 @@ export class Engine {
       unwrapped: rec ? [...rec.unwrapped] : [],
       killSwitch: rec?.killSwitch ?? false,
       logDropped: rec?.logDropped ?? 0,
+      failOpen: rec?.state.failOpen ? { ...rec.state.failOpen } : null,
     };
     if (status === 'inactive' && rec?.state.inactive) {
       view.reason = rec.state.inactive.reason;
@@ -723,7 +728,7 @@ export class Engine {
     if (reason === 'stack-tampered' && rec.tamperedDocs.size < MAX_DOCS_PER_TAB) rec.tamperedDocs.add(from.documentId);
     if (detail === REPLAY_TRUNCATED_DETAIL) rec.registrationsIncomplete = true;
     rec.otherInactive = true; // a hook report is never the healable stale-frame grey, whatever its detail
-    this.markInactive(from.tabId, rec, from.origin, reason, detail, !(replayed && rec.inactiveLogged.has(reason)));
+    this.markInactive(from.tabId, rec, from.origin, reason, detail, !(replayed && rec.inactiveLogged.has(reason)), true);
   }
 
   private async refreshKillSwitch(tabId: number, rec: TabRecord): Promise<void> {
@@ -1370,8 +1375,12 @@ export class Engine {
    * Greys the tab (the first reason stays until top navigation) and logs `firewall_inactive`: the
    * first of each reason always (never throttled), later ones up to MAX_INACTIVE_LOGS_PER_TAB (page budget).
    */
-  private markInactive(tabId: number, rec: TabRecord, origin: string | null, reason: InactiveReason, detail?: string, log = true): void {
+  /** `fromHook`: a hook report, always a fail-open cause whatever its detail (the page may own the channel). */
+  private markInactive(tabId: number, rec: TabRecord, origin: string | null, reason: InactiveReason, detail?: string, log = true, fromHook = false): void {
     const d = detail === undefined ? undefined : cleanText(detail);
+    if (fromHook || !(reason === 'engine-error' && d !== undefined && NOT_FAIL_OPEN_DETAILS.has(d))) {
+      rec.state.failOpen = d === undefined ? { reason } : { reason, detail: d };
+    }
     if (!(reason === 'engine-error' && d === STALE_FRAME_DETAIL)) rec.otherInactive = true;
     if (rec.state.inactive === null) rec.state.inactive = d === undefined ? { reason } : { reason, detail: d };
     const first = !rec.inactiveLogged.has(reason);

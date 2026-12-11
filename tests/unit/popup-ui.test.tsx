@@ -6,7 +6,7 @@ import { findTabId, Popup } from '../../src/ui/popup/Popup';
 import type { FirewallApi } from '../../src/ui/shared/api';
 
 function view(over: Partial<StatusView> = {}): StatusView {
-  return { status: 'active', tools: 3, allowed: 2, asked: 1, blocked: 4, cancelled: 0, unwrapped: [], killSwitch: false, logDropped: 0, ...over };
+  return { status: 'active', tools: 3, allowed: 2, asked: 1, blocked: 4, cancelled: 0, unwrapped: [], killSwitch: false, logDropped: 0, failOpen: null, ...over };
 }
 
 function fakeApi(...given: [StatusView | undefined | Error] | []) {
@@ -66,6 +66,31 @@ describe('Popup', () => {
     expect(byId('status')!.textContent).not.toContain('Inactive');
   });
 
+  it('I1: cap first, then a hook-error: the fail-open cause wins', async () => {
+    await mount(fakeApi(view({ status: 'inactive', reason: 'engine-error', detail: 'approvals-capped', failOpen: { reason: 'hook-error', detail: 'register' } })));
+    expect(byId('status')!.textContent).toContain('Inactive: hook-error');
+    expect(byId('status')!.textContent).toContain('!');
+    expect(text()).not.toContain('further requests are blocked');
+    expect(text()).not.toContain('still on');
+  });
+
+  it('I1: hook-error first, then a cap: still the fail-open cause', async () => {
+    await mount(fakeApi(view({ status: 'inactive', reason: 'hook-error', failOpen: { reason: 'hook-error' } })));
+    expect(byId('status')!.textContent).toContain('Inactive: hook-error');
+    expect(text()).not.toContain('further requests are blocked');
+  });
+
+  it('I1: stale-frame first, then stack-tampered: no "reconnects on its own"', async () => {
+    await mount(fakeApi(view({ status: 'inactive', reason: 'engine-error', detail: 'stale-frame', failOpen: { reason: 'stack-tampered', detail: 'register' } })));
+    expect(byId('status')!.textContent).toContain('Inactive: stack-tampered');
+    expect(text()).not.toContain('reconnects on its own');
+  });
+
+  it('I1: stale-frame alone keeps its self-healing wording', async () => {
+    await mount(fakeApi(view({ status: 'inactive', reason: 'engine-error', detail: 'stale-frame' })));
+    expect(text()).toContain('reconnects on its own');
+  });
+
   it('shows No WebMCP tools on this page when idle', async () => {
     await mount(fakeApi(view({ status: 'idle', tools: 0 })));
     expect(byId('status')!.textContent).toBe('No WebMCP tools on this page');
@@ -79,6 +104,14 @@ describe('Popup', () => {
     await mount(fakeApi(view({ unwrapped: [] })));
     expect(byId('unwrapped')).toBeNull();
     expect(text()).not.toContain('bypassed the firewall');
+  });
+
+  it('I2: unwrapped names and inactive details show bidi characters as tokens', async () => {
+    const rlo = String.fromCodePoint(0x202e);
+    await mount(fakeApi(view({ unwrapped: [`x${rlo}y`], status: 'inactive', reason: 'hook-error', detail: `form-raced:a${rlo}`, failOpen: { reason: 'hook-error', detail: `form-raced:a${rlo}` } })));
+    expect(text()).not.toContain(rlo);
+    expect(byId('unwrapped')!.textContent).toContain('x⟨U+202E⟩y');
+    expect(text()).toContain('"a⟨U+202E⟩"');
   });
 
   it('renders page-provided names as text', async () => {
