@@ -191,6 +191,13 @@ export const LOG_TOOL_LIED_PER_TAB = 500;
 export const TOOL_LIED_PER_CALL = 20;
 /** `verdict-compact` records per tab and top document (decisions past the external/third-party budget). */
 export const LOG_COMPACT_PER_TAB = 5000;
+/**
+ * Page-caused never-throttled rows past their kept bounds (`claimKept`), logged unmarked per tab and
+ * top document without charging any other budget (fix round 2). Sized from what one load can
+ * cause: 6 first `firewall_inactive` reasons, 5 `log-throttled` markers and MAX_APPROVAL_WINDOWS_PER_TAB
+ * windows of up to 3 rows (101), with room to spare. Past it they are counted (`logDropped`).
+ */
+export const LOG_DEMOTED_PER_TAB = 128;
 /** Compact decision reasons are cut to this length. */
 const COMPACT_REASON_CHARS = 200;
 /** Tabs remembered as removed (a late connect or message must not bring a record back). */
@@ -274,6 +281,8 @@ interface TabRecord {
   logBudget: Record<LogCategory, number>;
   /** Decisions not logged in any form (counted; StatusView.logDropped). */
   logDropped: number;
+  /** Page-caused rows logged unmarked past their kept bounds (LOG_DEMOTED_PER_TAB). */
+  demoted: number;
   /** A stale frame's message was seen (logged and greyed once). */
   staleSeen: boolean;
   /** `${frameId}|${documentId}` of frames whose stale port was closed; healed on their next live message. */
@@ -588,6 +597,7 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
     cancelled: 0,
     logBudget: { page: 0, 'third-party': 0, external: 0, 'tool-lied': 0, compact: 0 },
     logDropped: 0,
+    demoted: 0,
     staleSeen: false,
     staleFrames: new Set(),
     otherInactive: false,
@@ -691,16 +701,17 @@ export class Engine {
       });
   }
 
-  /** An earlier worker's kept-row state, merged with what this one recorded meanwhile. */
+  /** An earlier worker's kept-row state, merged with what this one recorded meanwhile; a stored time later than now counts as now. */
   private mergeKept(tabs: Map<number, number[]>, sites: KeptSites): void {
+    const now = this.deps.now();
     for (const [tabId, times] of tabs) {
       if (this.removedTabs.has(tabId)) continue;
-      const merged = [...times, ...(this.keptTimes.get(tabId) ?? [])].sort((a, b) => a - b).slice(-KEPT_ROWS_PER_TAB_PER_HOUR);
+      const merged = [...times.map((t) => Math.min(t, now)), ...(this.keptTimes.get(tabId) ?? [])].sort((a, b) => a - b).slice(-KEPT_ROWS_PER_TAB_PER_HOUR);
       this.keptTimes.set(tabId, merged);
     }
     const mine = new Map(this.keptSites);
     this.keptSites.clear();
-    for (const [site, kinds] of sites) this.keptSites.set(site, { ...kinds });
+    for (const [site, kinds] of sites) this.keptSites.set(site, Object.fromEntries(Object.entries(kinds).map(([k, t]) => [k, Math.min(t, now)])));
     for (const [site, kinds] of mine) {
       const merged = { ...(this.keptSites.get(site) ?? {}) };
       for (const [k, t] of Object.entries(kinds)) merged[k] = Math.max(merged[k] ?? -Infinity, t);
@@ -724,7 +735,8 @@ export class Engine {
    * Whether a page-caused never-throttled row may be kept-class (fix round 1), and if so, records
    * it: the tab has logged fewer than KEPT_ROWS_PER_TAB_PER_HOUR kept rows in the last
    * KEPT_WINDOW_MS, and a `firewall_inactive` (per reason) or `log-throttled` (per category) is
-   * the first of its kind for the tab's top site in that window.
+   * the first of its kind for the tab's top site in that window. A removed tab (its approvals
+   * settling after removal) gets only the per-site rule: its per-tab state is not recreated.
    */
   private claimKept(tabId: number, rec: TabRecord, origin: string | null, body: LogBody): boolean {
     const now = this.deps.now();
@@ -734,11 +746,13 @@ export class Engine {
       const last = this.keptSites.get(site)?.[kind];
       if (last !== undefined && now - last < KEPT_WINDOW_MS) return false;
     }
-    const times = (this.keptTimes.get(tabId) ?? []).filter((t) => now - t < KEPT_WINDOW_MS);
-    this.keptTimes.set(tabId, times);
-    if (times.length >= KEPT_ROWS_PER_TAB_PER_HOUR) return false;
-    times.push(now);
-    this.saveKeptTimes(tabId);
+    if (!this.removedTabs.has(tabId)) {
+      const times = (this.keptTimes.get(tabId) ?? []).filter((t) => now - t < KEPT_WINDOW_MS);
+      this.keptTimes.set(tabId, times);
+      if (times.length >= KEPT_ROWS_PER_TAB_PER_HOUR) return false;
+      times.push(now);
+      this.saveKeptTimes(tabId);
+    }
     if (kind !== null) {
       const kinds = { ...(this.keptSites.get(site) ?? {}), [kind]: now };
       this.keptSites.delete(site);
@@ -1976,15 +1990,19 @@ export class Engine {
   }
 
   /**
-   * A page-caused never-throttled row: kept-class within `claimKept`'s bounds; else an ordinary
-   * page-budget row, counted as dropped when that budget refuses it. Returns whether it was logged.
+   * A page-caused never-throttled row: kept-class within `claimKept`'s bounds; else an unmarked row
+   * in its own budget (LOG_DEMOTED_PER_TAB per tab and top document; no other budget is charged),
+   * counted as dropped past it. Returns whether it was logged.
    */
   private logPageCaused(tabId: number, rec: TabRecord, origin: string | null, body: LogBody): boolean {
     if (this.claimKept(tabId, rec, origin, body)) {
       this.append(tabId, rec, origin, body, 'keep');
       return true;
     }
-    if (this.log(tabId, rec, origin, body, 'page')) return true;
+    if (++rec.demoted <= LOG_DEMOTED_PER_TAB) {
+      this.append(tabId, rec, origin, body);
+      return true;
+    }
     rec.logDropped++;
     return false;
   }

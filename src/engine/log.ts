@@ -152,8 +152,13 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
  * decisions (an agent's included) are only counted (`StatusView.logDropped`, the compact marker),
  * as are allowed external calls past the budget. A person's approvals and decisions are always
  * logged; a full store drops them last, only past LOG_MAX_EVENTS with nothing else left, past
- * LOG_MAX_PERSON_EVENTS of them, or after the retention period (LOG_RETENTION_DAYS_DEFAULT days by default). Page-caused kept events
- * (unanswered approvals among them) keep at most LOG_MAX_PAGE_WARNINGS, the oldest going first.
+ * LOG_MAX_PERSON_EVENTS of them, or after the retention period (LOG_RETENTION_DAYS_DEFAULT days
+ * by default). Page-caused kept events (unanswered approvals among them) keep at most
+ * LOG_MAX_PAGE_WARNINGS, the oldest going first. The engine marks a page-caused event `keep` only
+ * within its bounds (one `firewall_inactive` per reason and one `log-throttled` per category per
+ * site and hour, KEPT_ROWS_PER_TAB_PER_HOUR per tab); past them it is logged unmarked in its own
+ * per-tab, per-navigation budget (LOG_DEMOTED_PER_TAB, charging no other budget), and only past
+ * that is it counted as dropped (`StatusView.logDropped`).
  */
 export type LogCategory = 'page' | 'third-party' | 'external' | 'tool-lied' | 'compact';
 

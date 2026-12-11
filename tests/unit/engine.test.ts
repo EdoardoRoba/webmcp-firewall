@@ -9,6 +9,7 @@ import {
   APPROVALS_RATE_REASON,
   Engine,
   LOG_BUDGET_PER_TAB,
+  LOG_DEMOTED_PER_TAB,
   LOG_COMPACT_PER_TAB,
   LOG_TOOL_LIED_PER_TAB,
   RECONNECT,
@@ -2102,6 +2103,94 @@ describe('Engine: page-caused kept rows are bounded per site and per tab (Task 6
     await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 501, 'http://fresh2.attacker.test'));
     expect(await keptOf(h, 9)).toHaveLength(1);
     expect(await keptOf(h, 7)).toHaveLength(KEPT_ROWS_PER_TAB_PER_HOUR + 1);
+  });
+});
+
+describe('Engine: demoted page-caused rows have their own budget (Task 6 fix round 2)', () => {
+  function load(h: Harness, n: number, origin = SITE, tabId = 7): Sender {
+    const top: Sender = { tabId, frameId: 0, documentId: `doc-${tabId}-${n}`, origin };
+    top.epoch = h.engine.onConnect(top, 'active');
+    return top;
+  }
+  const keptTimesOf = (h: Harness) => (h.engine as unknown as { keptTimes: Map<number, number[]> }).keptTimes;
+
+  it('past the kept ceiling and with the page budget spent, a fail-open report is still logged (unmarked)', async () => {
+    const h = harness();
+    let top = load(h, 0);
+    for (let i = 1; i <= KEPT_ROWS_PER_TAB_PER_HOUR; i++) {
+      top = load(h, i, `http://s${i}.attacker.test`);
+      await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, top);
+    }
+    for (let i = 0; i < LOG_BUDGET_PER_TAB + 100; i++) await h.send(register({ ...TOOLS.get_balance, name: `t${i}` }, { regId: `r${i}` }), top);
+    await flush();
+    await h.send({ kind: 'inactive', reason: 'timeout', detail: 'y' }, top);
+    await flush();
+    const rows = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.reason === 'timeout');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.keep).toBeUndefined();
+  });
+
+  it('approval rows past the ceiling are logged on a load whose page budget is spent', async () => {
+    const h = harness();
+    for (let i = 1; i <= KEPT_ROWS_PER_TAB_PER_HOUR; i++) await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, i, `http://s${i}.attacker.test`));
+    const top = load(h, 999, 'http://last.attacker.test');
+    for (let i = 0; i < LOG_BUDGET_PER_TAB + 10; i++) await h.send(register({ ...TOOLS.get_balance, name: `t${i}` }, { regId: `g${i}` }), top);
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }), top);
+    void h.send(call('c1', 'r', TRANSFER_ARGS), top);
+    await flush();
+    await vi.advanceTimersByTimeAsync(APPROVAL_TIMEOUT_MS);
+    const all = (await h.events()).filter((e) => 'callId' in e && e.callId === 'c1');
+    const label = (e: LogEvent) => (e.type === 'verdict' ? `verdict:${e.decidedBy}` : e.type === 'approval' ? `approval:${e.choice}` : e.type);
+    expect(all.filter((e) => e.keep !== true && e.person !== true).map(label)).toEqual(expect.arrayContaining(['approval-requested', 'approval:timeout', 'verdict:timeout']));
+  });
+
+  it('LOG_DEMOTED_PER_TAB covers the most one load can cause: every demoted row of an approval flood is logged', async () => {
+    const h = harness();
+    for (let i = 1; i <= KEPT_ROWS_PER_TAB_PER_HOUR; i++) await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, i, `http://s${i}.attacker.test`));
+    const top = load(h, 999, 'http://last.attacker.test');
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }), top);
+    // Windows open past the per-load cap (they then block without a window); each times out.
+    for (let i = 0; i < MAX_APPROVAL_WINDOWS_PER_TAB + 10; i++) {
+      void h.send(call(`c${i}`, 'r', TRANSFER_ARGS), top);
+      await flush();
+      await vi.advanceTimersByTimeAsync(APPROVAL_TIMEOUT_MS);
+    }
+    const rows = (await h.events()).filter((e) => e.tabId === 7 && (e.type === 'approval-requested' || e.type === 'approval' || (e.type === 'verdict' && e.decidedBy === 'timeout')));
+    // Every row of every window is logged (the hour rolls during the 60 minutes of windows, so the
+    // last ones are kept-class again); the demoted ones stay within their budget.
+    expect(rows).toHaveLength(3 * MAX_APPROVAL_WINDOWS_PER_TAB);
+    const demoted = rows.filter((e) => e.keep !== true);
+    expect(demoted.length).toBeGreaterThan(80);
+    expect(demoted.length).toBeLessThanOrEqual(LOG_DEMOTED_PER_TAB);
+    expect((await h.engine.status(7)).logDropped).toBe(0);
+  });
+
+  it('closing a tab with a pending approval leaves no kept-row state for it', async () => {
+    const session = fakeStorageArea();
+    const h = harness({ tabMemory: storedTabMemory(session.area) });
+    await flush();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    h.engine.onTabRemoved(7);
+    await flush();
+    await vi.advanceTimersByTimeAsync(APPROVAL_TIMEOUT_MS);
+    await flush();
+    expect((await h.events('approval')).map((e) => e.type === 'approval' && e.choice)).toEqual(['timeout']);
+    expect(keptTimesOf(h).has(7)).toBe(false);
+    expect(Object.keys(await session.area.get(null)).filter((k) => k === 'tabmem.v1:7')).toEqual([]);
+  });
+
+  it('stored kept times in the future count as now', async () => {
+    const session = fakeStorageArea();
+    const far = Date.now() + 10 * 3_600_000;
+    await session.area.set({ 'tabmem.v1:7': { top: null, keys: {}, times: [], kept: Array.from({ length: KEPT_ROWS_PER_TAB_PER_HOUR }, () => far) } });
+    await session.area.set({ 'tabmem.v1:sites': [['bank.test', { 'inactive|hook-error': far }]] });
+    const h = harness({ tabMemory: storedTabMemory(session.area) });
+    await flush();
+    await vi.advanceTimersByTimeAsync(61 * 60_000);
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 1, 'http://bank.test'));
+    expect((await h.events('firewall_inactive')).map((e) => e.keep === true)).toEqual([true]);
   });
 });
 

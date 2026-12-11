@@ -70,7 +70,10 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   per site per hour, and the first "log throttled" marker of each kind per site per hour, are kept
   this way, and a tab gets at most 120 such kept warnings an hour, however often it reloads or
   changes site (a restart of the extension does not reset this). Past these limits the same
-  warnings are still logged, as ordinary events that a busy page can push out. So a reloading page
+  warnings are still logged, as ordinary events with their own allowance of 128 per tab and page
+  load, separate from the page's other budgets (so a page that spends its budget cannot stop them
+  being logged; past the 128 they are counted as dropped log entries). As ordinary events, a busy
+  page can later push them out of a full log, oldest first. So a reloading page
   can push out older ordinary events, but it needs more than 16 hours on its own to push out the
   kept warnings, including the first record of its own fail-open.
 - **A hostile page can make the firewall fail open.** If the engine does not answer within 3 seconds
