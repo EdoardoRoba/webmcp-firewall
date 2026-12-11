@@ -144,6 +144,18 @@ describe('Approval', () => {
     expect(api.approvalAnswer).toHaveBeenCalledWith('ap-1', 'allow-site');
   });
 
+  it('round 2: the click guard is armed with the buttons, before any effect or timer runs', async () => {
+    const api = fakeApi();
+    render(<Approval id="ap-1" api={api} now={() => Date.now()} close={vi.fn()} />, root); // no act: effects wait for a frame
+    vi.advanceTimersByTime(100); // runs the mount effect (approvalGet) only
+    expect(api.approvalGet).toHaveBeenCalled();
+    for (let i = 0; i < 10; i++) await Promise.resolve(); // the reply, then the re-render with the buttons
+    expect(byId('allow-once')).not.toBeNull();
+    byId('allow-once')!.click();
+    byId('allow-site')!.click();
+    expect(api.approvalAnswer).not.toHaveBeenCalled();
+  });
+
   it('m3: focuses Deny; no form, no key handlers, every button is type=button', async () => {
     const added: string[] = [];
     const real = EventTarget.prototype.addEventListener;
@@ -227,6 +239,10 @@ describe('Approval', () => {
     expect(byId('args')!.textContent).toContain('9999');
     expect(byId('args-incomplete')).toBeNull();
     render(null, root);
+    await mount(fakeApi(request({ args: { memo: 'x'.repeat(5000), to: 'attacker' } })));
+    expect(byId('args')!.textContent).toContain('"to": "attacker"');
+    expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
+    render(null, root);
     await mount(fakeApi(request({ args: Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`k${i}`, i])) })));
     expect(byId('args-incomplete')!.textContent).toBe(ARGS_INCOMPLETE);
   });
@@ -251,9 +267,17 @@ describe('Approval', () => {
     expect(text()).not.toContain(zw);
     expect(byId('args')!.textContent).toContain('"to": "⟨U+202E⟩0987-6543-21VL"');
     expect(byId('owner-script')!.textContent).toBe('http://127.0.0.1:5181/⟨U+202E⟩sj.js');
+    expect(text()).toContain('http://localhost:5180⟨U+202E⟩');
     expect(text()).toContain('pay⟨U+200B⟩');
     expect(byId('pin-diff')!.textContent).toContain('+ Pays.⟨U+202E⟩');
     expect(byId('why')!.textContent).toContain('changed⟨U+202E⟩');
+  });
+
+  it('round 2: newlines and tabs in site, tool and script cells show as tokens', async () => {
+    await mount(fakeApi(request({ site: 'http://localhost:5180\nok', ownerScript: 'http://127.0.0.1:5181/a\tb.js', tool: { ...request().tool, name: 'pay\rnow' } })));
+    expect(text()).toContain('http://localhost:5180⟨U+000A⟩ok');
+    expect(byId('owner-script')!.textContent).toBe('http://127.0.0.1:5181/a⟨U+0009⟩b.js');
+    expect(text()).toContain('pay⟨U+000D⟩now');
   });
 
   it('m1/m6: labels page-written sections and marks third party distinctly', async () => {

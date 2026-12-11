@@ -86,6 +86,13 @@ describe('Popup', () => {
     expect(text()).not.toContain('reconnects on its own');
   });
 
+  it('round 2: kill switch on and a fail-open cause show both lines', async () => {
+    await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true, failOpen: { reason: 'hook-error' } })));
+    expect(byId('status')!.textContent).toContain('Inactive: hook-error');
+    expect(byId('kill-switch-status')!.textContent).toBe('Kill switch on for this site');
+    expect(byId('kill-switch')!.textContent).toBe('Turn kill switch off');
+  });
+
   it('I1: stale-frame alone keeps its self-healing wording', async () => {
     await mount(fakeApi(view({ status: 'inactive', reason: 'engine-error', detail: 'stale-frame' })));
     expect(text()).toContain('reconnects on its own');

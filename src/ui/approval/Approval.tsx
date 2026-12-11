@@ -12,7 +12,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ApprovalRequest, Choice } from '../../engine/approvals';
 import type { FirewallApi } from '../shared/api';
 import { lineDiff, type DiffLine } from '../shared/diff';
-import { ARGS_INCOMPLETE, argsText, countdown, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe } from '../shared/text';
+import { ARGS_INCOMPLETE, argsText, countdown, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline } from '../shared/text';
 
 /** Clicks this soon after the request is shown are ignored. */
 export const CLICK_GUARD_MS = 500;
@@ -49,14 +49,14 @@ function shownOf(req: ApprovalRequest): Shown | null {
     if (typeof req !== 'object' || req === null || typeof req.expiresAt !== 'number') return null;
     const tool = (typeof req.tool === 'object' && req.tool !== null ? req.tool : {}) as Partial<ApprovalRequest['tool']>;
     const findings = Array.isArray(req.findings) ? req.findings.filter((f) => typeof f === 'object' && f !== null) : [];
-    const ownerScript = typeof req.ownerScript === 'string' ? safe(req.ownerScript) : null;
+    const ownerScript = typeof req.ownerScript === 'string' ? safeInline(req.ownerScript) : null;
     const pinFinding = findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party');
     const pinned = req.pinned;
     const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? lineDiff(safe(str(pinned.description), DESCRIPTION_CHARS), safe(str(tool.description), DESCRIPTION_CHARS)) : null;
     const args = argsText(req.args);
     return {
-      site: safe(str(req.site)),
-      tool: safe(str(tool.name)),
+      site: safeInline(str(req.site)),
+      tool: safeInline(str(tool.name)),
       description: safe(str(tool.description), DESCRIPTION_CHARS),
       ownerScript,
       badge: ownerScript === null ? 'inline or bundled code' : req.thirdParty === true ? 'third party' : 'first party',
@@ -80,6 +80,8 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
   const [sent, setSent] = useState(false);
   const sentRef = useRef(false);
   const denyRef = useRef<HTMLButtonElement>(null);
+  /** When the click guard was last armed; Infinity (never clickable) until the buttons are shown. */
+  const guardFrom = useRef(Number.POSITIVE_INFINITY);
 
   useEffect(() => {
     let live = true;
@@ -94,6 +96,8 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
         if (!live) return;
         if (req === null) return setPhase({ kind: 'expired' });
         const shown = req === undefined ? null : shownOf(req);
+        // Armed with the state that renders the buttons, not in an effect after paint.
+        if (shown !== null) guardFrom.current = now();
         setPhase(shown === null ? { kind: 'not-responding' } : { kind: 'shown', shown });
       },
       () => live && setPhase({ kind: 'not-responding' }),
@@ -117,11 +121,9 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
     if (shown !== null) denyRef.current?.focus();
   }, [shown]);
 
-  // The guard restarts whenever the window gains focus or becomes visible again.
-  const guardFrom = useRef(0);
+  // The guard also restarts whenever the window gains focus or becomes visible again.
   useEffect(() => {
     if (shown === null) return;
-    guardFrom.current = now();
     const restart = (): void => {
       if (document.visibilityState === 'visible') guardFrom.current = now();
     };

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { lineDiff } from '../../src/ui/shared/diff';
-import { ARG_MAX_NODES, argsText, cut, findingText, inactiveText, visible } from '../../src/ui/shared/text';
+import { ARG_MAX_NODES, argsText, cut, findingText, inactiveText, visible, visibleInline } from '../../src/ui/shared/text';
 
 describe('inactiveText', () => {
   it('keeps the brief\'s status line for a timeout', () => {
@@ -85,12 +85,41 @@ describe('cut and argsText', () => {
     const { text, incomplete } = argsText({ memo: 'p'.repeat(1990), to: 'attacker', amount: 9999 });
     expect(text).toContain('"to": "attacker"');
     expect(text).toContain('9999');
-    expect(text).toContain('… (1790 more characters)');
-    expect(incomplete).toBe(false);
+    expect(incomplete).toBe(false); // 1,990 chars are shown whole
+    const padded = argsText({ memo: 'p'.repeat(5000), to: 'attacker', amount: 9999 });
+    expect(padded.text).toContain('"to": "attacker"');
+    expect(padded.text).toContain('9999');
+    expect(padded.text).toContain(' … (3200 characters not shown) … ');
+    expect(padded.incomplete).toBe(true);
+  });
+
+  it('round 2: a cut string shows its head and its last 300 chars, and warns', () => {
+    const url = `https://pay.example.invalid/${'a'.repeat(4700)}&to=attacker-${'z'.repeat(280)}END`;
+    expect(Array.from(url).length).toBeGreaterThan(5000);
+    const r = argsText({ url });
+    expect(r.incomplete).toBe(true);
+    expect(r.text).toContain('"https://pay.example.invalid/aaa');
+    expect(r.text).toContain(`"${url.slice(-300)}"`);
+    expect(r.text).toContain('&to=attacker-');
+  });
+
+  it('round 2: cuts on code points, never splitting a surrogate pair', () => {
+    const emoji = '🙂';
+    // the 1,500th code point is an emoji, and so is the first of the tail
+    const s = `${'a'.repeat(1499)}${emoji}${'b'.repeat(1000)}${emoji}${'c'.repeat(299)}`;
+    const r = argsText(s);
+    expect(r.text).toContain(`${'a'.repeat(10)}${emoji}" … (1000 characters not shown) … "${emoji}c`);
+    expect(r.text).not.toMatch(/\\ud83d|\\ude42/i);
+    expect(r.text).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/);
+    const ceiling = argsText(Array.from({ length: 300 }, () => emoji.repeat(100)));
+    expect(ceiling.incomplete).toBe(true);
+    expect(ceiling.text).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/);
   });
 
   it('I3: cuts long keys, bounds depth and nodes', () => {
-    expect(argsText({ ['k'.repeat(300)]: 1 }).text).toContain(`"${'k'.repeat(100)}… (cut)": 1`);
+    const longKey = argsText({ ['k'.repeat(300)]: 1 });
+    expect(longKey.text).toContain(`"${'k'.repeat(100)}"… (200 more characters): 1`);
+    expect(longKey.incomplete).toBe(true);
     let deep: unknown = 'bottom';
     for (let i = 0; i < 20; i++) deep = { d: deep };
     const d = argsText(deep);
@@ -135,7 +164,11 @@ describe('visible', () => {
       const out = visible(`a${cp(c)}b`);
       expect(out).toBe(`a⟨U+${c.toString(16).toUpperCase().padStart(4, '0')}⟩b`);
     }
+    for (const c of [0xad, 0x34f, 0x115f, 0x1160, 0x3164, 0xffa0, 0x17b4, 0x17b5, 0x2800, 0xfe00, 0xfe0f, 0xe0100, 0xe01ef]) {
+      expect(visible(`a${cp(c)}b`)).toBe(`a⟨U+${c.toString(16).toUpperCase().padStart(4, '0')}⟩b`);
+    }
     expect(visible('a\tb\nc')).toBe('a\tb\nc');
+    expect(visibleInline('a\tb\nc\rd')).toBe('a⟨U+0009⟩b⟨U+000A⟩c⟨U+000D⟩d');
     expect(visible('plain, émoji 🙂 and 中文')).toBe('plain, émoji 🙂 and 中文');
   });
 

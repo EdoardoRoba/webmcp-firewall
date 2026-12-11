@@ -35,14 +35,17 @@ export interface PopupProps {
 const count = (x: unknown): number => (typeof x === 'number' && Number.isFinite(x) && x >= 0 ? Math.floor(x) : 0);
 
 /** The status line, its explanation, and whether to show the grey `!`. */
-function statusLine(v: StatusView): { text: string; explain?: string; bang: boolean } {
+const KILL_SWITCH_ON = 'Kill switch on for this site';
+
+/** The status line, its explanation, whether to show the grey `!`, and a second kill-switch line. */
+function statusLine(v: StatusView): { text: string; explain?: string; bang: boolean; alsoKillSwitch?: boolean } {
   // A cause that fails open always wins: calls run unchecked, whatever else greyed the tab first.
   const failOpen = typeof v.failOpen === 'object' && v.failOpen !== null ? v.failOpen : null;
   if (failOpen !== null) {
     const t = inactiveText(failOpen.reason, failOpen.detail, { failOpen: true });
-    return { text: t.status, explain: t.explain, bang: true };
+    return { text: t.status, explain: t.explain, bang: true, alsoKillSwitch: v.killSwitch === true || v.status === 'kill-switch' };
   }
-  if (v.killSwitch === true || v.status === 'kill-switch') return { text: 'Kill switch on for this site', bang: false };
+  if (v.killSwitch === true || v.status === 'kill-switch') return { text: KILL_SWITCH_ON, bang: false };
   if (v.status === 'inactive') {
     const t = inactiveText(v.reason, v.detail);
     return { text: t.status, explain: t.explain, bang: true };
@@ -118,6 +121,11 @@ export function Popup({ api, tabId, reload }: PopupProps) {
         {line.text}
       </p>
       {line.explain !== undefined && <p class="explain">{line.explain}</p>}
+      {line.alsoKillSwitch === true && (
+        <p class="status" data-testid="kill-switch-status">
+          {KILL_SWITCH_ON}
+        </p>
+      )}
       <p data-testid="counts">{counts}</p>
       {dropped > 0 && <p class="explain">Some log entries were dropped ({dropped})</p>}
       {unwrapped.length > 0 && (

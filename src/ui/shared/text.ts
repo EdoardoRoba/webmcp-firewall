@@ -16,8 +16,15 @@ export const POPUP_NOT_RESPONDING = 'The firewall is not responding.';
 export const EXPIRED = 'This request has already been answered or has expired.';
 export const APPROVALS_BLOCKED = 'Too many approval requests on this page; further requests are blocked.';
 
+/** The first `n` UTF-16 units of `s`, one fewer if that would split a surrogate pair. */
+function headUnits(s: string, n: number): string {
+  if (n <= 0) return '';
+  const c = s.charCodeAt(n - 1);
+  return s.slice(0, c >= 0xd800 && c <= 0xdbff ? n - 1 : n);
+}
+
 export function cut(s: string, max: number): string {
-  return s.length > max ? s.slice(0, max) + CUT_MARK : s;
+  return s.length > max ? headUnits(s, max) + CUT_MARK : s;
 }
 
 /** Invisible and bidi characters, except tab and newline (which a `<pre>` shows as they are). */
@@ -28,11 +35,22 @@ const HIDDEN = invisiblePattern([0x09, 0x0a]);
  * reorder itself, hide characters, or make two different strings look the same.
  */
 export function visible(text: string): string {
-  return text.replace(HIDDEN, (ch) => `⟨U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`);
+  return text.replace(HIDDEN, token);
+}
+
+/** Also tab, newline and carriage return: for one-line cells, where they would collapse to spaces. */
+const HIDDEN_INLINE = invisiblePattern();
+const token = (ch: string): string => `⟨U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`;
+
+/** `visible`, and tab, newline and carriage return as tokens too. */
+export function visibleInline(text: string): string {
+  return text.replace(HIDDEN_INLINE, token);
 }
 
 /** Cut, then made visible: the safe form of a short page-provided value. */
 export const shown = (s: string, max = SHORT_CHARS): string => visible(cut(s, max));
+/** `shown` for one-line cells (site, tool, script URL). */
+export const shownInline = (s: string, max = SHORT_CHARS): string => visibleInline(cut(s, max));
 
 const asText = (x: unknown): string => (typeof x === 'string' ? x : x === undefined || x === null ? '' : String(x));
 
@@ -109,8 +127,10 @@ export function findingText(f: Finding): string {
   return reason === '' ? shown(asText(f.kind)) : reason;
 }
 
-/** Each string value in the arguments is cut to this length (the rest is counted, not shown). */
-export const ARG_STRING_CHARS = 200;
+/** A string value longer than this (in code points) is shown as its head and tail only. */
+export const ARG_STRING_CHARS = 2000;
+export const ARG_HEAD_CHARS = 1500;
+export const ARG_TAIL_CHARS = 300;
 export const ARG_KEY_CHARS = 100;
 export const ARG_MAX_DEPTH = 8;
 export const ARG_MAX_NODES = 500;
@@ -120,19 +140,32 @@ export const ARGS_INCOMPLETE = 'This call has more input than can be shown. Deny
 
 export interface ArgsText {
   text: string;
-  /** Some of the input is not shown (node or length limit): the page shows ARGS_INCOMPLETE. */
+  /** Some of the input is not shown (a cut string or key, node or length limit): the page shows ARGS_INCOMPLETE. */
   incomplete: boolean;
 }
 
-function stringValue(s: string): string {
-  if (s.length <= ARG_STRING_CHARS) return JSON.stringify(s);
-  return `${JSON.stringify(s.slice(0, ARG_STRING_CHARS))}… (${s.length - ARG_STRING_CHARS} more characters)`;
+/** A string value: whole, or head and tail around a count, cut on code points. `cut` is set if cut. */
+function stringValue(s: string, cutFlag: { cut: boolean }): string {
+  if (s.length <= ARG_STRING_CHARS) return JSON.stringify(s); // UTF-16 length ≥ code points
+  const cps = Array.from(s);
+  if (cps.length <= ARG_STRING_CHARS) return JSON.stringify(s);
+  cutFlag.cut = true;
+  const head = cps.slice(0, ARG_HEAD_CHARS).join('');
+  const tail = cps.slice(cps.length - ARG_TAIL_CHARS).join('');
+  return `${JSON.stringify(head)} … (${cps.length - ARG_HEAD_CHARS - ARG_TAIL_CHARS} characters not shown) … ${JSON.stringify(tail)}`;
+}
+
+function keyText(k: string, cutFlag: { cut: boolean }): string {
+  const cps = k.length <= ARG_KEY_CHARS ? null : Array.from(k);
+  if (cps === null || cps.length <= ARG_KEY_CHARS) return JSON.stringify(k);
+  cutFlag.cut = true;
+  return `${JSON.stringify(cps.slice(0, ARG_KEY_CHARS).join(''))}… (${cps.length - ARG_KEY_CHARS} more characters)`;
 }
 
 /**
  * Arguments pretty-printed for a `<pre>`, JSON-like, in the caller's order. Every key is shown (up
- * to ARG_MAX_NODES values) and each string is cut on its own, so padding cannot push other fields
- * out of view. Depth- and node-bounded; invisible characters made visible. Never throws.
+ * to ARG_MAX_NODES values) and each string is cut on its own, head and tail kept, so padding cannot
+ * push other fields out of view; any cut sets `incomplete` (the page then warns). Depth- and node-bounded; invisible characters made visible. Never throws.
  */
 export function argsText(args: unknown): ArgsText {
   if (args === undefined) return { text: '(no arguments)', incomplete: false };
@@ -140,11 +173,12 @@ export function argsText(args: unknown): ArgsText {
   let skipped = 0;
   let length = 0;
   let over = false;
+  const cutFlag = { cut: false };
   const out: string[] = [];
   const emit = (s: string): void => {
     if (over) return;
     if (length + s.length > ARGS_MAX_CHARS) {
-      out.push(s.slice(0, ARGS_MAX_CHARS - length), CUT_MARK);
+      out.push(headUnits(s, ARGS_MAX_CHARS - length), CUT_MARK);
       over = true;
       return;
     }
@@ -155,7 +189,7 @@ export function argsText(args: unknown): ArgsText {
 
   const walk = (v: unknown, depth: number, indent: string): void => {
     nodes++;
-    if (typeof v === 'string') return emit(stringValue(v));
+    if (typeof v === 'string') return emit(stringValue(v, cutFlag));
     if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return emit(String(v));
     if (v === null) return emit('null');
     if (typeof v !== 'object') return emit(String(v));
@@ -178,7 +212,7 @@ export function argsText(args: unknown): ArgsText {
         break;
       }
       emit(inner);
-      if (keys) emit(`${JSON.stringify(cut(keys[i]!, ARG_KEY_CHARS))}: `);
+      if (keys) emit(`${keyText(keys[i]!, cutFlag)}: `);
       walk(isArray ? (v as unknown[])[i] : (v as Record<string, unknown>)[keys![i]!], depth + 1, inner);
       emit(i < size - 1 ? ',\n' : '\n');
     }
@@ -192,7 +226,7 @@ export function argsText(args: unknown): ArgsText {
     return { text: '(arguments could not be shown)', incomplete: true };
   }
   if (skipped > 0) emit(`\n… ${skipped} more fields not shown`);
-  return { text: visible(out.join('')), incomplete: skipped > 0 || over };
+  return { text: visible(out.join('')), incomplete: skipped > 0 || over || cutFlag.cut };
 }
 
 /** `m:ss`, never below 0:00. */
