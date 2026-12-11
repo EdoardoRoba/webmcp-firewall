@@ -1,0 +1,435 @@
+import { BLOCK_PREFIX } from '../shared/constants';
+import { push } from '../shared/intrinsics';
+import type { HookMessage } from '../shared/protocol';
+import type { InactiveReason } from '../shared/types';
+import { P, bare, dict, getterIn, methodIn, newPromise } from './pristine';
+import type { ClientResult, VerdictClient } from './verdict-client';
+
+/*
+ * Declarative (form) tools: the guard for agent-invoked submits, and the hidden-form check.
+ *
+ * Spike item 6. A window capture `submit` listener sees `agentInvoked: true` on an agent's submit.
+ * The guard cancels it (preventDefault + stopImmediatePropagation), hands the browser a hook-made
+ * promise through `respondWith`, asks the engine through the same VerdictClient.request as tool
+ * calls, and then either submits with the pristine HTMLFormElement.prototype.submit (allow,
+ * fail-open) or resolves with the block string and resets the form (block). For an autosubmit
+ * navigation the agent's result is `[]`, not ''. Known limit (README): the page's own `submit`
+ * listeners never run for an agent-invoked submit, so a form that relies on a JS handler
+ * navigates through the pristine submit() on allow instead.
+ *
+ * Why the guard runs first. It is added at document_start, before any page script, as a capture
+ * listener on window: window is the first node of the capture path and listeners of one node run
+ * in the order they were added, so no page listener for this event runs before it. It then stops
+ * propagation (no page listener runs at all) and cancels the default, which nothing can undo
+ * (`returnValue = true` does not clear the canceled flag). The page holds no reference to the
+ * listener, so it cannot remove it.
+ *
+ * Forged events. The guard acts only on events the browser fired (`isTrusted`, read through the
+ * event's own non-configurable accessor, which no page can redefine) whose `agentInvoked` is true by
+ * the native getter captured at installation. A synthetic SubmitEvent, or one whose agentInvoked was
+ * forged with defineProperty or a subclass, is left untouched: the page's listeners run, and the
+ * hook never submits or resets a form for it.
+ *
+ * Pristine rules (as ./register): every built-in used at call time is captured at installation from
+ * `win`'s own prototypes and applied through the captured Reflect.apply; no live method or getter
+ * lookups, no iteration protocols, arrays grown only with defineProperty. Captured methods applied
+ * to the form are immune to DOM clobbering (a control named "submit" shadows `form.submit`, not the
+ * captured prototype method). Verdicts are consumed only through P.promiseThen, never awaited; the
+ * promise given to respondWith is a pristine newPromise. Page code (formdata/reset listeners run by
+ * submit()/reset()) runs only in promise callbacks, never inside a channel listener.
+ *
+ * Fail open: an engine that does not answer (timer or channel) gets `inactive` + `cancel` and the
+ * form is submitted as on allow; an internal error does the same with `inactive: hook-error`. Reads
+ * of page-controlled data (attributes, control names, styles) are native and cannot throw on a real
+ * form; the hidden check is wrapped and counts as "not hidden" if it fails, never as a hook error.
+ */
+
+type Fn = (...a: never[]) => unknown;
+type Getter = (self: unknown) => unknown;
+
+/** At most this many distinct control names are reported (the engine re-validates). */
+export const MAX_FIELD_NAMES = 200;
+/** Tool and control names are cut to this many characters. */
+export const MAX_NAME_CHARS = 128;
+/** The tooldescription attribute is cut to this many characters. */
+export const MAX_DESCRIPTION_CHARS = 1_000_000;
+/** At most this many controls are looked at when collecting names (bounded work on huge forms). */
+const MAX_CONTROLS_SCANNED = 10_000;
+/** At most this many ancestors are styled when looking for display:none and opacity. */
+const MAX_ANCESTORS = 1024;
+/** Below this combined opacity (form and its ancestors) the form counts as transparent. */
+const MIN_OPACITY = 0.05;
+/** Delay between answering a blocked submit and resetting the form. */
+const RESET_DELAY_MS = 0;
+/** A form box narrower or shorter than this (CSS px) counts as zero-size. */
+const MIN_SIZE_PX = 2;
+
+const WeakMapCtor = WeakMap;
+const weakGet = WeakMapCtor.prototype.get;
+const weakSet = WeakMapCtor.prototype.set;
+
+/** The built-ins of one window the hidden-form check uses, captured from that window's prototypes. */
+interface Natives {
+  getComputedStyle: Fn | null;
+  getPropertyValue: Fn | null;
+  parentElement: Getter | null;
+  ownerDocument: Getter | null;
+  documentElement: Getter | null;
+  contains: Fn | null;
+  elementFromPoint: Fn | null;
+  checkVisibility: Fn | null;
+  boundingRect: Fn | null;
+  rectLeft: Getter | null;
+  rectTop: Getter | null;
+  rectWidth: Getter | null;
+  rectHeight: Getter | null;
+  scrollWidth: Getter | null;
+  scrollHeight: Getter | null;
+  innerWidth: Getter | null;
+  innerHeight: Getter | null;
+  scrollX: Getter | null;
+  scrollY: Getter | null;
+}
+
+const nativesByWindow = new WeakMapCtor<object, Natives>();
+
+function protoOf(win: Window, name: string): object | null {
+  const d = P.getOwnDescriptor(win, name);
+  const ctor = d === undefined ? undefined : d.value;
+  if (typeof ctor !== 'function') return null;
+  const pd = P.getOwnDescriptor(ctor as object, 'prototype');
+  const proto = pd === undefined ? undefined : pd.value;
+  return typeof proto === 'object' && proto !== null ? proto : null;
+}
+
+/** Captured once per window, at installation (document_start) for the hook's own windows. */
+function natives(win: Window): Natives {
+  const cached = P.apply(weakGet as Fn, nativesByWindow, [win]) as Natives | undefined;
+  if (cached !== undefined) return cached;
+  const element = protoOf(win, 'Element');
+  const node = protoOf(win, 'Node');
+  const doc = protoOf(win, 'Document');
+  const rect = protoOf(win, 'DOMRectReadOnly');
+  const n: Natives = bare({
+    getComputedStyle: methodIn(win, 'getComputedStyle'),
+    getPropertyValue: methodIn(protoOf(win, 'CSSStyleDeclaration'), 'getPropertyValue'),
+    parentElement: getterIn(node, 'parentElement'),
+    ownerDocument: getterIn(node, 'ownerDocument'),
+    documentElement: getterIn(doc, 'documentElement'),
+    contains: methodIn(node, 'contains'),
+    elementFromPoint: methodIn(doc, 'elementFromPoint'),
+    checkVisibility: methodIn(element, 'checkVisibility'),
+    boundingRect: methodIn(element, 'getBoundingClientRect'),
+    rectLeft: getterIn(rect, 'left'),
+    rectTop: getterIn(rect, 'top'),
+    rectWidth: getterIn(rect, 'width'),
+    rectHeight: getterIn(rect, 'height'),
+    scrollWidth: getterIn(element, 'scrollWidth'),
+    scrollHeight: getterIn(element, 'scrollHeight'),
+    // Own accessors of the global in Chrome ([Replaceable]: the page can replace the property, not this getter).
+    innerWidth: getterIn(win, 'innerWidth'),
+    innerHeight: getterIn(win, 'innerHeight'),
+    scrollX: getterIn(win, 'scrollX'),
+    scrollY: getterIn(win, 'scrollY'),
+  });
+  P.apply(weakSet as Fn, nativesByWindow, [win, n]);
+  return n;
+}
+
+/** A number from a captured getter; without one (jsdom data properties, plain rects) the own data value. */
+function num(get: Getter | null, self: unknown, key: string): number {
+  let v: unknown;
+  try {
+    if (get !== null) v = get(self);
+  } catch {
+    v = undefined; // not a DOMRect (jsdom returns plain objects)
+  }
+  if (v === undefined && typeof self === 'object' && self !== null) {
+    const d = P.getOwnDescriptor(self, key);
+    v = d === undefined ? undefined : d.value;
+  }
+  return typeof v === 'number' ? v : 0;
+}
+
+function styleOf(n: Natives, win: Window, el: unknown, name: string): string {
+  if (n.getComputedStyle === null || n.getPropertyValue === null) return '';
+  const style = P.apply(n.getComputedStyle, win, [el as never]);
+  const v = P.apply(n.getPropertyValue, style, [name as never]);
+  return typeof v === 'string' ? v : '';
+}
+
+/** A CSS opacity value as computed; anything unparsable (or empty, as in jsdom) is 1. */
+function opacityValue(s: string): number {
+  if (s === '') return 1;
+  const v = +s;
+  return v === v ? v : 1; // NaN check without a global
+}
+
+/**
+ * Why `form` counts as hidden from a person, or null. Checks, in order: 'display-none' (the form or
+ * an ancestor, or checkVisibility() false), 'visibility-hidden', 'zero-size', 'transparent' (combined
+ * opacity of the form and its ancestors), 'off-screen' (box entirely outside the document's
+ * scrollable area, at least the viewport), 'covered' (the element at the box centre is neither the
+ * form nor inside it; only when the centre is in the viewport). Uses only built-ins captured from
+ * `win` (at installation for the hook's windows), so page patches to getComputedStyle,
+ * getBoundingClientRect, elementFromPoint and friends change nothing.
+ *
+ * What a page can still do to make a hidden form look visible (all CSS or layout the checks do not
+ * model): clip-path / clip / mask / filter:opacity(0); an ancestor with overflow:hidden and a small
+ * box (the form's own box stays large); an overlay with pointer-events:none (elementFromPoint skips
+ * it) or one that covers everything but the box centre; a scrolled-away or off-viewport box that is
+ * still inside the scrollable area; text the same colour as the background, tiny fonts, or
+ * individually hidden controls in a visible form box; z-ordering against a frame of its own; and
+ * hiding the whole frame from its parent document (this check sees only the form's own document).
+ */
+export function formHiddenReason(form: HTMLFormElement, win: Window): string | null {
+  const n = natives(win);
+  let opacity = 1;
+  let el: unknown = form;
+  for (let depth = 0; el !== null && el !== undefined && depth < MAX_ANCESTORS; depth++) {
+    if (styleOf(n, win, el, 'display') === 'none') return 'display-none';
+    opacity *= opacityValue(styleOf(n, win, el, 'opacity'));
+    el = n.parentElement === null ? null : n.parentElement(el);
+  }
+  // Also catches content-visibility:hidden ancestors and a display:none chain deeper than MAX_ANCESTORS.
+  if (n.checkVisibility !== null && P.apply(n.checkVisibility, form, []) === false) return 'display-none';
+  const visibility = styleOf(n, win, form, 'visibility');
+  if (visibility === 'hidden' || visibility === 'collapse') return 'visibility-hidden';
+
+  if (n.boundingRect === null) return opacity < MIN_OPACITY ? 'transparent' : null;
+  const r = P.apply(n.boundingRect, form, []);
+  const left = num(n.rectLeft, r, 'left');
+  const top = num(n.rectTop, r, 'top');
+  const width = num(n.rectWidth, r, 'width');
+  const height = num(n.rectHeight, r, 'height');
+  if (width < MIN_SIZE_PX || height < MIN_SIZE_PX) return 'zero-size';
+  if (opacity < MIN_OPACITY) return 'transparent';
+
+  const viewW = num(n.innerWidth, win, 'innerWidth');
+  const viewH = num(n.innerHeight, win, 'innerHeight');
+  const doc = n.ownerDocument === null ? null : n.ownerDocument(form);
+  const root = doc === null || n.documentElement === null ? null : n.documentElement(doc);
+  const scrollW = root === null ? 0 : num(n.scrollWidth, root, 'scrollWidth');
+  const scrollH = root === null ? 0 : num(n.scrollHeight, root, 'scrollHeight');
+  // Document coordinates; the scrollable area is never smaller than the viewport.
+  const docLeft = left + num(n.scrollX, win, 'scrollX');
+  const docTop = top + num(n.scrollY, win, 'scrollY');
+  const areaW = scrollW > viewW ? scrollW : viewW;
+  const areaH = scrollH > viewH ? scrollH : viewH;
+  if (docLeft + width <= 0 || docTop + height <= 0 || docLeft >= areaW || docTop >= areaH) return 'off-screen';
+
+  const cx = left + width / 2;
+  const cy = top + height / 2;
+  if (n.elementFromPoint !== null && doc !== null && cx >= 0 && cy >= 0 && cx < viewW && cy < viewH) {
+    const hit = P.apply(n.elementFromPoint, doc, [cx as never, cy as never]);
+    if (hit !== null && hit !== form && (n.contains === null || P.apply(n.contains, form, [hit as never]) !== true)) return 'covered';
+  }
+  return null;
+}
+
+export interface FormGuardDeps {
+  client: VerdictClient;
+  send(m: HookMessage): boolean;
+  ids(): string;
+}
+
+function cut(s: string, max: number): string {
+  return s.length > max ? P.slice(s, 0, max) : s;
+}
+
+/**
+ * Adds the guard to `win` (call at document_start, before any page script, so it is the first
+ * window capture listener for `submit`). A window without declarative WebMCP (no
+ * SubmitEvent.prototype.agentInvoked / respondWith) gets no guard.
+ */
+export function installFormGuard(win: Window, deps: FormGuardDeps): void {
+  const submitEventProto = protoOf(win, 'SubmitEvent');
+  const agentInvoked = getterIn(submitEventProto, 'agentInvoked');
+  const respondWith = methodIn(submitEventProto, 'respondWith');
+  if (agentInvoked === null || respondWith === null) return;
+  const eventProto = protoOf(win, 'Event');
+  const formProto = protoOf(win, 'HTMLFormElement');
+  const elementProto = protoOf(win, 'Element');
+  const collectionProto = protoOf(win, 'HTMLCollection');
+  const preventDefault = methodIn(eventProto, 'preventDefault');
+  const stopImmediate = methodIn(eventProto, 'stopImmediatePropagation');
+  const target = getterIn(eventProto, 'target');
+  const submit = methodIn(formProto, 'submit');
+  const reset = methodIn(formProto, 'reset');
+  const elements = getterIn(formProto, 'elements');
+  const getAttribute = methodIn(elementProto, 'getAttribute');
+  const hasAttribute = methodIn(elementProto, 'hasAttribute');
+  const collectionLength = getterIn(collectionProto, 'length');
+  const collectionItem = methodIn(collectionProto, 'item');
+  const addListener = methodIn(win, 'addEventListener'); // EventTarget.prototype's, resolved now
+  if (
+    preventDefault === null ||
+    stopImmediate === null ||
+    target === null ||
+    submit === null ||
+    reset === null ||
+    elements === null ||
+    getAttribute === null ||
+    hasAttribute === null ||
+    collectionLength === null ||
+    collectionItem === null ||
+    addListener === null
+  ) {
+    return;
+  }
+  natives(win); // captured now, before any page script
+
+  const client = deps.client;
+  const ids = deps.ids;
+  const send = (m: HookMessage): void => {
+    try {
+      deps.send(m);
+    } catch {
+      // no channel: the submit fails open by its own path
+    }
+  };
+  const inactive = (reason: InactiveReason): void => send({ kind: 'inactive', reason });
+
+  /**
+   * True only for an event the browser fired. `isTrusted` is a [LegacyUnforgeable] own accessor of
+   * every event (non-configurable: no page can redefine it); its getter differs per instance in
+   * Chrome, so the event's own one is used, after checking it is still the non-configurable original.
+   */
+  const trusted = (e: Event): boolean => {
+    const d = P.getOwnDescriptor(e, 'isTrusted');
+    if (d === undefined || d.configurable !== false || typeof d.get !== 'function') return false;
+    return P.apply(d.get as Fn, e, []) === true;
+  };
+
+  const attribute = (form: HTMLFormElement, name: string): string | null => {
+    const v = P.apply(getAttribute, form, [name as never]);
+    return typeof v === 'string' ? v : null;
+  };
+
+  /** Distinct names of the form's named controls: the first MAX_FIELD_NAMES, each cut to MAX_NAME_CHARS. */
+  const fieldNames = (form: HTMLFormElement): string[] => {
+    const names: string[] = [];
+    const seen = dict<true>();
+    const list = elements(form);
+    const len = collectionLength(list);
+    const count = typeof len === 'number' ? len : 0;
+    for (let i = 0; i < count && i < MAX_CONTROLS_SCANNED && names.length < MAX_FIELD_NAMES; i++) {
+      const control = P.apply(collectionItem, list, [i as never]);
+      if (control === null || control === undefined) continue;
+      const raw = P.apply(getAttribute, control, ['name' as never]);
+      if (typeof raw !== 'string' || raw === '') continue;
+      const name = cut(raw, MAX_NAME_CHARS);
+      if (seen[name] === true) continue;
+      seen[name] = true;
+      push(names, name);
+    }
+    return names;
+  };
+
+  const describe = (form: HTMLFormElement, callId: string): Extract<HookMessage, { kind: 'form-submit' }> => {
+    const name = attribute(form, 'toolname');
+    const description = attribute(form, 'tooldescription');
+    let hidden: string | null = null;
+    try {
+      hidden = formHiddenReason(form, win);
+    } catch {
+      hidden = null; // the check could not run: not reported as hidden
+    }
+    return {
+      kind: 'form-submit',
+      callId,
+      toolName: name === null ? '' : cut(name, MAX_NAME_CHARS),
+      toolDescription: description === null ? '' : cut(description, MAX_DESCRIPTION_CHARS),
+      agentInvoked: true,
+      hidden,
+      autosubmit: P.apply(hasAttribute, form, ['toolautosubmit' as never]) === true,
+      fieldNames: fieldNames(form),
+    };
+  };
+
+  const onSubmit = (e: Event): void => {
+    let form: HTMLFormElement;
+    try {
+      if (!trusted(e) || agentInvoked(e) !== true) return;
+      form = target(e) as HTMLFormElement;
+      elements(form); // brand check: throws for anything but a form
+    } catch {
+      return; // not ours to judge: the event goes on untouched
+    }
+
+    const { promise, resolve } = newPromise<string>();
+    let decided = false;
+    let callId = '';
+
+    const allow = (): void => {
+      resolve('');
+      try {
+        P.apply(submit, form, []);
+      } catch {
+        // a form that cannot navigate any more (detached): nothing to submit
+      }
+    };
+
+    const failOpen = (reason: InactiveReason): void => {
+      if (decided) return;
+      decided = true;
+      inactive(reason);
+      if (callId !== '') send({ kind: 'cancel', callId });
+      allow();
+    };
+
+    const onResult = (r: ClientResult): void => {
+      if (decided) return;
+      try {
+        if (r.kind === 'fail-open') {
+          failOpen(r.reason);
+          return;
+        }
+        const v = r.verdict;
+        decided = true;
+        if (v.outcome === 'allow') {
+          allow();
+          return;
+        }
+        resolve(BLOCK_PREFIX + v.reason);
+        // The agent's values would otherwise stay in the fields for a later click (spike item 6).
+        // Reset only after the browser has taken the block string: a reset while the invocation
+        // is open cancels it ("Tool execution cancelled by a form reset"), and the agent would get
+        // a cancellation instead of the reason (seen in Chrome 158).
+        P.setTimeout(() => {
+          try {
+            P.apply(reset, form, []);
+          } catch {
+            // nothing to reset
+          }
+        }, RESET_DELAY_MS);
+      } catch {
+        decided = false;
+        failOpen('hook-error');
+      }
+    };
+
+    try {
+      P.apply(preventDefault, e, []);
+      P.apply(stopImmediate, e, []);
+      P.apply(respondWith, e, [promise as never]);
+    } catch {
+      // The browser refused the hold: the default is cancelled, so the submit happens as allowed,
+      // after this dispatch has returned.
+      decided = true;
+      inactive('hook-error');
+      P.queueMicrotask(allow);
+      return;
+    }
+
+    try {
+      callId = ids();
+      P.promiseThen(client.request(describe(form, callId)), onResult, () => failOpen('hook-error'));
+    } catch {
+      // Submitting is deferred until this dispatch has returned (submit() inside a submit dispatch).
+      P.queueMicrotask(() => failOpen('hook-error'));
+    }
+  };
+
+  P.apply(addListener, win, ['submit' as never, onSubmit as never, true as never]);
+}

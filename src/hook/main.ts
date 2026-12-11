@@ -1,7 +1,10 @@
 import { openHookSide } from '../shared/channel';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
 import { installStackGuard } from './attribution';
+import { installFormGuard } from './forms';
+import { installFrameGetterWrap } from './frames';
 import { P } from './pristine';
+import { installReconciler } from './reconcile';
 import { installRegistrationPatches } from './register';
 import { installSideEffectWatch } from './side-effects';
 import { VerdictClient } from './verdict-client';
@@ -55,7 +58,37 @@ function start(): void {
     },
     stackTampered,
   );
-  installRegistrationPatches(window, { client, send, ids, docUrl, watch, stackTampered });
+  const hookDeps = { client, send, ids, docUrl, watch, stackTampered };
+  installRegistrationPatches(window, hookDeps);
+
+  // Each of these is independent: one failing (not expected at document_start) leaves the others.
+  const guarded = (what: string, install: () => void): void => {
+    try {
+      install();
+    } catch {
+      send({ kind: 'inactive', reason: 'hook-error', detail: what });
+    }
+  };
+  // The first window capture listener for `submit` (nothing above adds one).
+  guarded('forms', () => installFormGuard(window, { client, send, ids }));
+  guarded('reconcile', () => installReconciler(window, send));
+  // A fresh same-origin realm reached through a wrapped getter gets the registration patches (so its
+  // registerTool applied to this document's modelContext is gated) and the form guard. Not the
+  // reconciler: its report would replace this document's list in the engine. Failures there are
+  // swallowed (a page can provoke them): reconciliation is the control.
+  const patchRealm = (w: Window): void => {
+    try {
+      installRegistrationPatches(w as Window & typeof globalThis, hookDeps);
+    } catch {
+      // see above
+    }
+    try {
+      installFormGuard(w, { client, send, ids });
+    } catch {
+      // see above
+    }
+  };
+  guarded('frames', () => installFrameGetterWrap(window, patchRealm));
 }
 
 try {

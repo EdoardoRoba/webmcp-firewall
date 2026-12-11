@@ -157,6 +157,35 @@ export const P = bare({
 });
 
 /**
+ * The descriptor of `key` on `o` or the nearest of its first `depth` prototypes (prototype-less),
+ * or undefined. For capturing built-in members at installation; throws what the reads throw
+ * (a cross-origin WindowProxy throws SecurityError).
+ */
+export function lookupDescriptor(o: object | null | undefined, key: string, depth = 8): PropertyDescriptor | undefined {
+  let p: object | null = o === undefined ? null : o;
+  for (let i = 0; i < depth && p !== null; i++) {
+    const d = P.getOwnDescriptor(p, key);
+    if (d !== undefined) return d;
+    p = getPrototypeOf(p);
+  }
+  return undefined;
+}
+
+/** The getter of `key` on `o` or its prototypes, as a function of the receiver; null if there is none. */
+export function getterIn(o: object | null | undefined, key: string): ((self: unknown) => unknown) | null {
+  const d = lookupDescriptor(o, key);
+  const get = d === undefined ? undefined : d.get;
+  return typeof get === 'function' ? (self) => apply(get, self, []) : null;
+}
+
+/** The function value of `key` on `o` or its prototypes; null if there is none. */
+export function methodIn(o: object | null | undefined, key: string): ((...a: never[]) => unknown) | null {
+  const d = lookupDescriptor(o, key);
+  const v = d === undefined ? undefined : d.value;
+  return typeof v === 'function' ? (v as (...a: never[]) => unknown) : null;
+}
+
+/**
  * A copy of `v` made only of prototype-less objects and arrays, so that
  * JSON.stringify finds no inherited toJSON and assignments hit no inherited
  * setter. Functions, symbols and bigints become undefined, as JSON drops

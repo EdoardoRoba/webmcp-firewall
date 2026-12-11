@@ -12,6 +12,20 @@ ever leaves the browser.
 The firewall is tamper-evident, not tamper-proof. A hostile page can try to evade the hook; the
 firewall detects that, warns you, and offers a per-site kill switch.
 
+## Known limits
+
+- **Declarative forms with a JavaScript `submit` handler.** When an agent submits a declarative
+  WebMCP form (`<form toolname=…>`), the firewall holds the submit before any of the page's own
+  `submit` listeners run. If the call is allowed, the firewall submits the form with the browser's
+  native `form.submit()`, which navigates to the form's `action`. The page's JavaScript handler for
+  that submit does not run, so a form that relies on it (for example one that sends the data with
+  `fetch` and calls `respondWith` itself) behaves differently while the firewall is active.
+- **Frames reached through `window[n]`.** A same-origin frame realm that gets no content script
+  (a sandboxed frame without `allow-scripts`, or an `srcdoc` frame before it commits) is patched
+  only when the page reaches it through `contentWindow` / `contentDocument`. Indexed access
+  (`window[0]`, `frames[0]`) cannot be intercepted. A tool registered that way is still listed by
+  the browser, and the firewall reports it as a tool it never saw registered.
+
 ## Commands
 
 | Command | What it does |
