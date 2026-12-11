@@ -22,8 +22,11 @@ export interface PinStore {
   put(site: string, tool: string, p: PinnedDef): Promise<void>;
 }
 
-/** Scheme + host + port of a script URL; a value that is not a URL with an origin is used as given. */
-function toOrigin(owner: string | null): string | null {
+/**
+ * Scheme + host + port of the owner script URL. A value that is not a URL with an origin is used
+ * whole: an opaque owner such as a `data:` URL therefore hashes its whole URL.
+ */
+export function toOrigin(owner: string | null): string | null {
   if (owner === null) return null;
   try {
     const origin = new URL(owner).origin;
@@ -51,8 +54,27 @@ function pinKey(site: string, tool: string): string {
 }
 
 function isPinnedDef(v: unknown): v is PinnedDef {
-  return typeof v === 'object' && v !== null && typeof (v as PinnedDef).hash === 'string';
+  if (typeof v !== 'object' || v === null) return false;
+  const p = v as PinnedDef;
+  return (
+    typeof p.hash === 'string' &&
+    typeof p.tool === 'object' &&
+    p.tool !== null &&
+    typeof p.pinnedAt === 'number' &&
+    (p.ownerOrigin === null || typeof p.ownerOrigin === 'string')
+  );
 }
+
+/** A stored pin with the owner reduced to its origin, so stored pins never hold a script path. */
+function normalised(p: PinnedDef): PinnedDef {
+  return { ...p, ownerOrigin: toOrigin(p.ownerOrigin) };
+}
+
+/**
+ * Thrown when stored pins are malformed. Reading that as "no pin" would silently re-pin whatever
+ * the page registers now, so it fails like any storage failure (the engine fails open).
+ */
+export const PIN_STORE_CORRUPTED = 'pin store corrupted';
 
 type PinMap = Record<string, PinnedDef>;
 
@@ -61,19 +83,25 @@ export function storagePinStore(area: chrome.storage.StorageArea): PinStore {
   const read = async (): Promise<PinMap> => {
     const got = (await area.get(STORAGE_KEYS.pins)) as Record<string, unknown>;
     const map = got[STORAGE_KEYS.pins];
-    return typeof map === 'object' && map !== null && !Array.isArray(map) ? (map as PinMap) : {};
+    if (map === undefined) return {};
+    if (typeof map !== 'object' || map === null || Array.isArray(map)) throw new Error(PIN_STORE_CORRUPTED);
+    return map as PinMap;
   };
   // Writes are read-modify-write of one entry: run them one at a time so none is lost.
   let writes: Promise<unknown> = Promise.resolve();
   return {
     async get(site, tool) {
-      const p = (await read())[pinKey(site, tool)];
-      return isPinnedDef(p) ? p : null;
+      const map = await read();
+      const key = pinKey(site, tool);
+      if (!Object.hasOwn(map, key)) return null;
+      const p = map[key];
+      if (!isPinnedDef(p)) throw new Error(PIN_STORE_CORRUPTED);
+      return p;
     },
     put(site, tool, p) {
       const next = writes.then(async () => {
         const map = await read();
-        map[pinKey(site, tool)] = p;
+        map[pinKey(site, tool)] = normalised(p);
         await area.set({ [STORAGE_KEYS.pins]: map });
       });
       writes = next.catch(() => undefined);
@@ -90,7 +118,7 @@ export function memoryPinStore(): PinStore {
       return p ? structuredClone(p) : null;
     },
     async put(site, tool, p) {
-      map.set(pinKey(site, tool), structuredClone(p));
+      map.set(pinKey(site, tool), structuredClone(normalised(p)));
     },
   };
 }

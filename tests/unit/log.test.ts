@@ -162,3 +162,20 @@ describe('idbLogStore', () => {
     }
   });
 });
+
+describe('idbLogStore reconnects', () => {
+  it('reopens after a version change (delete) closed the connection, even with concurrent calls', async () => {
+    const name = `webmcp-firewall-log-test-${++dbCounter}`;
+    const store = idbLogStore(name);
+    await store.append(call(NOW - 1));
+    // Another context deletes the database: our connection closes on versionchange.
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.deleteDatabase(name);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+    const [a, b] = await Promise.all([store.append(call(NOW)), store.append(call(NOW + 1))]);
+    expect(b).not.toBe(a);
+    expect((await store.query({})).map((e) => e.t)).toEqual([NOW + 1, NOW]);
+  });
+});

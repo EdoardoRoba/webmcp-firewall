@@ -97,14 +97,23 @@ function open(dbName: string): Promise<IDBDatabase> {
       const store = req.result.createObjectStore(STORE, { keyPath: 'seq', autoIncrement: true });
       store.createIndex(T_INDEX, 't');
     };
+    let gaveUp = false;
     req.onsuccess = () => {
       const db = req.result;
+      // Opened after we already rejected as blocked: nobody holds this connection, close it.
+      if (gaveUp) {
+        db.close();
+        return;
+      }
       // Let a newer version (or a delete) proceed; the next call reopens.
       db.onversionchange = () => db.close();
       resolve(db);
     };
     req.onerror = () => reject(req.error);
-    req.onblocked = () => reject(new Error('log database blocked'));
+    req.onblocked = () => {
+      gaveUp = true;
+      reject(new Error('log database blocked'));
+    };
   });
 }
 
@@ -136,22 +145,25 @@ export function idbLogStore(dbName = 'webmcp-firewall-log'): LogStore {
   let dbPromise: Promise<IDBDatabase> | null = null;
   const db = (): Promise<IDBDatabase> => {
     if (!dbPromise) {
-      dbPromise = open(dbName);
-      // A failed open is retried on the next call.
-      dbPromise.catch(() => {
-        dbPromise = null;
+      const opening = open(dbName);
+      dbPromise = opening;
+      // A failed open is retried on the next call (unless a newer open already replaced it).
+      opening.catch(() => {
+        if (dbPromise === opening) dbPromise = null;
       });
     }
     return dbPromise;
   };
   const tx = async (mode: IDBTransactionMode): Promise<IDBTransaction> => {
-    const d = await db();
+    const current = db();
+    const d = await current;
     try {
       return d.transaction(STORE, mode);
     } catch (err) {
       if (!(err instanceof DOMException && err.name === 'InvalidStateError')) throw err;
-      // The connection was closed (e.g. on a version change): reopen once.
-      dbPromise = null;
+      // The connection was closed (e.g. on a version change): reopen once. Only drop the cached
+      // promise if no concurrent call has already replaced it, so no second connection is opened.
+      if (dbPromise === current) dbPromise = null;
       return (await db()).transaction(STORE, mode);
     }
   };

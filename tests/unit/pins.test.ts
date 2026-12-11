@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { STORAGE_KEYS } from '../../src/shared/constants';
 import type { ToolSnapshot } from '../../src/shared/types';
-import { memoryPinStore, pinHash, storagePinStore, type PinStore, type PinnedDef } from '../../src/engine/pins';
+import {
+  PIN_STORE_CORRUPTED,
+  memoryPinStore,
+  pinHash,
+  storagePinStore,
+  toOrigin,
+  type PinStore,
+  type PinnedDef,
+} from '../../src/engine/pins';
 import { fakeStorageArea } from '../helpers/fake-chrome';
 
 const OWNER = 'http://localhost:5180';
@@ -20,6 +28,18 @@ function tool(over: Partial<ToolSnapshot> = {}): ToolSnapshot {
     ...over,
   };
 }
+
+describe('toOrigin', () => {
+  it('reduces a script URL to scheme, host and port', () => {
+    expect(toOrigin('http://localhost:5180/assets/index-a.js')).toBe(OWNER);
+    expect(toOrigin(OWNER)).toBe(OWNER);
+    expect(toOrigin(null)).toBeNull();
+  });
+
+  it('keeps a data: owner (no origin) whole', () => {
+    expect(toOrigin('data:text/javascript,1')).toBe('data:text/javascript,1');
+  });
+});
 
 describe('pinHash', () => {
   it('is SHA-256 hex', async () => {
@@ -138,13 +158,38 @@ describe('storagePinStore', () => {
     expect(await store.get('s.test', 'a')).toEqual(p);
   });
 
-  it('ignores a malformed stored value', async () => {
+  it.each([
+    ['a map that is not an object', 'not a map'],
+    ['a map that is an array', []],
+    ['a map that is null', null],
+  ])('rejects get and put on %s and leaves it untouched', async (_label, value) => {
     const fake = fakeStorageArea();
-    fake.data.set(STORAGE_KEYS.pins, 'not a map');
+    fake.data.set(STORAGE_KEYS.pins, value);
     const store = storagePinStore(fake.area);
-    expect(await store.get('s.test', 'a')).toBeNull();
-    const p = await pinned();
+    await expect(store.get('s.test', 'a')).rejects.toThrow(PIN_STORE_CORRUPTED);
+    await expect(store.put('s.test', 'a', await pinned())).rejects.toThrow(PIN_STORE_CORRUPTED);
+    expect(fake.data.get(STORAGE_KEYS.pins)).toEqual(value);
+  });
+
+  it.each([
+    ['not an object', 'x'],
+    ['no hash', { tool: {}, ownerOrigin: null, pinnedAt: 1 }],
+    ['no tool', { hash: 'h', ownerOrigin: null, pinnedAt: 1 }],
+    ['tool not an object', { hash: 'h', tool: 'x', ownerOrigin: null, pinnedAt: 1 }],
+    ['pinnedAt not a number', { hash: 'h', tool: {}, ownerOrigin: null, pinnedAt: '1' }],
+  ])('rejects get on a malformed entry (%s)', async (_label, entry) => {
+    const fake = fakeStorageArea();
+    fake.data.set(STORAGE_KEYS.pins, { 's.test|a': entry });
+    const store = storagePinStore(fake.area);
+    await expect(store.get('s.test', 'a')).rejects.toThrow(PIN_STORE_CORRUPTED);
+    expect(await store.get('s.test', 'b')).toBeNull();
+  });
+
+  it('stores the owner as its origin, never a script path', async () => {
+    const fake = fakeStorageArea();
+    const store = storagePinStore(fake.area);
+    const p = { ...(await pinned()), ownerOrigin: 'http://localhost:5180/assets/index-a.js' };
     await store.put('s.test', 'a', p);
-    expect(await store.get('s.test', 'a')).toEqual(p);
+    expect((await store.get('s.test', 'a'))!.ownerOrigin).toBe(OWNER);
   });
 });
