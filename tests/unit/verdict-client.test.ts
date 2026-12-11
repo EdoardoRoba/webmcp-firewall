@@ -53,6 +53,16 @@ describe('VerdictClient', () => {
     vi.useRealTimers();
   });
 
+  it('a block decided by decoy or site-list resolves as a block, not dropped as malformed', async () => {
+    for (const decidedBy of ['decoy', 'site-list'] as const) {
+      const { client } = harness();
+      const p = client.request(CALL);
+      client.onEngineMessage({ kind: 'verdict', callId: 'c-1', verdict: { outcome: 'block', reason: 'decoy tool called', decidedBy } });
+      expect(await p).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: 'decoy tool called', decidedBy } });
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
   it('allow resolves', async () => {
     const { client, sent } = harness();
     const p = client.request(CALL);

@@ -64,7 +64,7 @@ import { filterOutput } from './output-filter';
 import { pinHash, type PinnedDef, type PinStore } from './pins';
 import { PRESETS, type Preset } from './presets';
 import { siteKey, type Rule } from './rules';
-import type { KeySet, LoadedSettings, PolicySource } from './settings';
+import type { KeySet, LoadedSettings, PolicySource, Settings, SiteAction } from './settings';
 import { isReadOnlyClaim, UNKNOWN_SCHEMA } from './shapes';
 import { isThirdParty } from './site';
 import { memoryTabMemory, type TabMemory } from './tab-memory';
@@ -381,6 +381,8 @@ const KEY_SEP = String.fromCharCode(0);
 const callKey = (documentId: string, callId: string): string => `${documentId}${KEY_SEP}${callId}`;
 
 export const isOpaque = (origin: string): boolean => origin.startsWith(OPAQUE_PREFIX);
+/** The person's setting for a site key (exact match), or null. Opaque documents get none (as with grants). */
+const siteActionFor = (settings: Settings, site: string): SiteAction | null => settings.siteActions.find((s) => s.site === site)?.action ?? null;
 /** The site key rules, pins, grants and liars use; an opaque document is its own site. */
 const siteOf = (origin: string): string => (isOpaque(origin) ? origin : siteKey(origin));
 
@@ -1304,7 +1306,8 @@ export class Engine {
 
     const { findings, errors } = runCallChecks({ reg, args: m.args, caller, tab: rec.state, pin, currentHash, site, liar });
     if (m.argsUnserializable === true) findings.push(ARGS_UNREADABLE);
-    const decision = this.decideOn(findings, errors, preset, reg, site, m.args, caller, managed, settings.settings.userRules.rules, granted, grantKey, from, rec);
+    const siteAction = isOpaque(reg.documentOrigin) ? null : siteActionFor(settings.settings, site);
+    const decision = this.decideOn(findings, errors, preset, reg, site, m.args, caller, managed, settings.settings.userRules.rules, siteAction, granted, grantKey, from, rec);
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
     const callerOrigin = caller === 'page-third-party' ? scriptOrigin(m.callerScript) : null;
     await this.conclude({ kind: 'call', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args: m.args, pin, decision, caller, callerOrigin, noGrant, standIn }, send);
@@ -1335,7 +1338,8 @@ export class Engine {
     const { findings, errors } = runFormChecks(m, reg);
     if (m.truncated) findings.push(FORM_TRUNCATED);
     const args = {};
-    const decision = this.decideOn(findings, errors, preset, reg, site, args, caller, managed, settings.settings.userRules.rules, granted, grantKey, from, rec);
+    const siteAction = isOpaque(from.origin) ? null : siteActionFor(settings.settings, site);
+    const decision = this.decideOn(findings, errors, preset, reg, site, args, caller, managed, settings.settings.userRules.rules, siteAction, granted, grantKey, from, rec);
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
     await this.conclude({ kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args, pin: null, decision, caller, callerOrigin: null, noGrant, standIn: false }, send);
   }
@@ -1384,13 +1388,14 @@ export class Engine {
     caller: CallerKind,
     managedRules: Rule[],
     userRules: Rule[],
+    siteAction: SiteAction | null,
     granted: boolean,
     grantKey: string,
     from: Sender,
     rec: TabRecord,
   ): Decision {
     if (errors.length > 0) this.markInactive(from.tabId, rec, from.origin, 'engine-error', errors.join('; '));
-    const decision = decide({ findings, preset, reg, site, args, caller, managedRules, userRules, grants: new Set(granted ? [grantKey] : []) });
+    const decision = decide({ findings, preset, reg, site, args, caller, managedRules, userRules, grants: new Set(granted ? [grantKey] : []), siteAction });
     if (decision.decidedBy === 'fail-open') this.markInactive(from.tabId, rec, from.origin, 'engine-error', decision.reason);
     return decision;
   }

@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import Ajv2020 from 'ajv/dist/2020';
-import { firstMatchingRule, globMatch, siteKey, validateRuleSet, type Rule } from '../../src/engine/rules';
+import { canonicalJson } from '../../src/shared/canonical';
+import { firstMatchingRule, globMatch, RULESET_LIMITS, siteKey, validateRuleSet, type Rule } from '../../src/engine/rules';
 
 const valid = {
   format: 'webmcp-firewall.rules',
@@ -27,7 +28,38 @@ const accepted: Record<string, unknown> = {
   },
 };
 
+const L = RULESET_LIMITS;
+const withRule = (r: Record<string, unknown>) => ({ ...valid, rules: [{ ...validRule, ...r }] });
+const keys = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`a${i}`, { gt: 1 }]));
+const items = (n: number) => Array.from({ length: n }, (_, i) => i);
+/** An object whose canonical JSON is exactly `chars` long: {"s":"xxx..."} is 8 characters plus the run. */
+const jsonOf = (chars: number) => ({ s: 'x'.repeat(chars - 8) });
+
+/** At the limits: still valid. */
+const atLimits: Record<string, unknown> = {
+  '1,000 rules': { ...valid, rules: Array.from({ length: L.maxRules }, () => validRule) },
+  'a 1,000-char site, tool, note and glob': withRule({ site: 's'.repeat(1000), tool: 't'.repeat(1000), note: 'n'.repeat(1000), when: { a: { glob: 'g'.repeat(1000) } } }),
+  '20 when keys': withRule({ when: keys(L.maxWhenKeys) }),
+  'in and notIn of 100 items': withRule({ when: { a: { in: items(100), notIn: items(100) } } }),
+  // 1,000 code points, 2,000 UTF-16 units: JSON Schema maxLength counts code points.
+  'a 1,000-code-point site of astral characters': withRule({ site: '\u{1F600}'.repeat(1000) }),
+};
+
+/** Over the limits, and checked by both validators. */
+const overLimits: Record<string, unknown> = {
+  '1,001 rules': { ...valid, rules: Array.from({ length: L.maxRules + 1 }, () => validRule) },
+  'a 1,001-char site': withRule({ site: 's'.repeat(1001) }),
+  'a 1,001-char tool': withRule({ tool: 't'.repeat(1001) }),
+  'a 1,001-char note': withRule({ note: 'n'.repeat(1001) }),
+  'a 1,001-char glob': withRule({ when: { a: { glob: 'g'.repeat(1001) } } }),
+  'a 1,001-char argument name': withRule({ when: { ['a'.repeat(1001)]: { gt: 1 } } }),
+  '21 when keys': withRule({ when: keys(L.maxWhenKeys + 1) }),
+  'in of 101 items': withRule({ when: { a: { in: items(101) } } }),
+  'notIn of 101 items': withRule({ when: { a: { notIn: items(101) } } }),
+};
+
 const rejected: Record<string, unknown> = {
+  ...overLimits,
   'version 2': { ...valid, version: 2 },
   'unknown action': { ...valid, rules: [{ ...validRule, action: 'maybe' }] },
   'missing site': { ...valid, rules: [{ tool: 'transfer_funds', action: 'block' }] },
@@ -40,6 +72,34 @@ const rejected: Record<string, unknown> = {
   'empty site': { ...valid, rules: [{ ...validRule, site: '' }] },
   'condition not an object': { ...valid, rules: [{ ...validRule, when: { amount: 500 } }] },
 };
+Object.assign(accepted, atLimits);
+
+/**
+ * Canonical-JSON length of `eq`/`ne` values and `in`/`notIn` items: Ajv cannot express it, so these
+ * are checked against `validateRuleSet` only (not in the schema agreement test).
+ */
+describe('validateRuleSet: value size (validateRuleSet only)', () => {
+  test('the sample sizes are what they say', () => {
+    expect(canonicalJson(jsonOf(1000)).length).toBe(1000);
+    expect(canonicalJson(jsonOf(1001)).length).toBe(1001);
+  });
+
+  test('an eq object whose canonical JSON is 1,000 chars is accepted, 1,001 rejected', () => {
+    expect(validateRuleSet(withRule({ when: { a: { eq: jsonOf(1000) } } })).ok).toBe(true);
+    const r = validateRuleSet(withRule({ when: { a: { eq: jsonOf(1001) } } }));
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errors[0]).toContain('rules[0].when.a.eq');
+  });
+
+  test.each(['ne', 'in', 'notIn'])('%s values over the size limit are rejected', (k) => {
+    const v = k === 'ne' ? jsonOf(1001) : [1, jsonOf(1001)];
+    expect(validateRuleSet(withRule({ when: { a: { [k]: v } } })).ok).toBe(false);
+  });
+});
+
+test('limits are the documented values', () => {
+  expect(RULESET_LIMITS).toEqual({ maxRules: 1000, maxStringChars: 1000, maxWhenKeys: 20, maxListItems: 100, maxValueJsonChars: 1000 });
+});
 
 describe('validateRuleSet', () => {
   test.each(Object.entries(accepted))('accepts %s', (_name, x) => {

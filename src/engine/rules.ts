@@ -39,6 +39,14 @@ type Obj = Record<string, unknown>;
 const isObj = (x: unknown): x is Obj => typeof x === 'object' && x !== null && !Array.isArray(x);
 const isNum = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
 
+/**
+ * Size limits on a rule set, the same in the JSON Schema except `maxValueJsonChars` (the
+ * canonical-JSON length of an `eq`/`ne` value or of one `in`/`notIn` item), which a schema cannot
+ * express. `maxStringChars` covers site, tool, note, glob and argument names.
+ */
+export const RULESET_LIMITS = Object.freeze({ maxRules: 1000, maxStringChars: 1000, maxWhenKeys: 20, maxListItems: 100, maxValueJsonChars: 1000 } as const);
+const L = RULESET_LIMITS;
+
 const TOP_KEYS = ['format', 'version', 'rules'];
 const RULE_KEYS = ['site', 'tool', 'when', 'action', 'note'];
 const CONDITION_KEYS = ['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'notIn', 'glob'];
@@ -55,8 +63,30 @@ function checkCondition(c: unknown, path: string, errors: string[]): void {
   }
   unknownKeys(c, CONDITION_KEYS, path, errors);
   for (const k of ['gt', 'gte', 'lt', 'lte']) if (k in c && !isNum(c[k])) errors.push(`${path}.${k}: must be a number`);
-  for (const k of ['in', 'notIn']) if (k in c && !Array.isArray(c[k])) errors.push(`${path}.${k}: must be an array`);
-  if ('glob' in c && typeof c.glob !== 'string') errors.push(`${path}.glob: must be a string`);
+  for (const k of ['in', 'notIn']) {
+    if (!(k in c)) continue;
+    const list = c[k];
+    if (!Array.isArray(list)) errors.push(`${path}.${k}: must be an array`);
+    else if (list.length > L.maxListItems) errors.push(`${path}.${k}: at most ${L.maxListItems} items`);
+    else list.forEach((v, i) => checkValueSize(v, `${path}.${k}[${i}]`, errors));
+  }
+  for (const k of ['eq', 'ne']) if (k in c) checkValueSize(c[k], `${path}.${k}`, errors);
+  if ('glob' in c) checkString(c.glob, `${path}.glob`, errors);
+}
+
+/** Longer than `maxStringChars` code points (JSON Schema's maxLength counts code points, not UTF-16 units). */
+const tooLong = (v: string): boolean => v.length > L.maxStringChars && Array.from(v).length > L.maxStringChars;
+
+function checkString(v: unknown, path: string, errors: string[]): void {
+  if (typeof v !== 'string') errors.push(`${path}: must be a string`);
+  else if (tooLong(v)) errors.push(`${path}: at most ${L.maxStringChars} characters`);
+}
+
+/** A rule value must be JSON (bounded canonical form) no longer than `maxValueJsonChars`. */
+function checkValueSize(v: unknown, path: string, errors: string[]): void {
+  const json = boundedCanonicalJson(v);
+  if (json === null) errors.push(`${path}: must be a JSON value`);
+  else if (json.length > L.maxValueJsonChars) errors.push(`${path}: at most ${L.maxValueJsonChars} characters as JSON`);
 }
 
 function checkRule(r: unknown, path: string, errors: string[]): void {
@@ -68,12 +98,23 @@ function checkRule(r: unknown, path: string, errors: string[]): void {
   for (const k of ['site', 'tool']) {
     const v = r[k];
     if (typeof v !== 'string' || v.length === 0) errors.push(`${path}.${k}: must be a non-empty string`);
+    else checkString(v, `${path}.${k}`, errors);
   }
   if (!ACTIONS.includes(r.action)) errors.push(`${path}.action: must be one of allow, ask, block`);
-  if ('note' in r && typeof r.note !== 'string') errors.push(`${path}.note: must be a string`);
+  if ('note' in r) checkString(r.note, `${path}.note`, errors);
   if ('when' in r) {
     if (!isObj(r.when)) errors.push(`${path}.when: must be an object`);
-    else for (const [arg, c] of Object.entries(r.when)) checkCondition(c, `${path}.when.${arg}`, errors);
+    else {
+      const entries = Object.entries(r.when);
+      if (entries.length > L.maxWhenKeys) errors.push(`${path}.when: at most ${L.maxWhenKeys} arguments`);
+      else
+        for (const [arg, c] of entries) {
+          // Name in the path is cut, so one long name cannot make every error message long.
+          const at = `${path}.when.${arg.length > 64 ? `${arg.slice(0, 64)}...` : arg}`;
+          if (tooLong(arg)) errors.push(`${at}: argument name at most ${L.maxStringChars} characters`);
+          checkCondition(c, at, errors);
+        }
+    }
   }
 }
 
@@ -85,6 +126,7 @@ export function validateRuleSet(x: unknown): { ok: true; value: RuleSet } | { ok
   if (x.format !== 'webmcp-firewall.rules') errors.push('format: must be "webmcp-firewall.rules"');
   if (x.version !== 1) errors.push('version: must be 1');
   if (!Array.isArray(x.rules)) errors.push('rules: must be an array');
+  else if (x.rules.length > L.maxRules) errors.push(`rules: at most ${L.maxRules} rules`);
   else x.rules.forEach((r, i) => checkRule(r, `rules[${i}]`, errors));
   return errors.length === 0 ? { ok: true, value: x as unknown as RuleSet } : { ok: false, errors };
 }

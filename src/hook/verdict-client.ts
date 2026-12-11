@@ -50,8 +50,12 @@ interface OutputWait {
   timer: Timer | undefined;
 }
 
-/** A switch, not Array.prototype.includes, which a page could patch. */
-function isDecidedBy(x: string): x is DecidedBy {
+/**
+ * A switch, not Array.prototype.includes, which a page could patch. Must list the same values as
+ * DECIDED_BY in src/shared/protocol.ts (tests/unit/protocol.test.ts compares them): a value
+ * missing here drops the verdict as malformed and the call fails open.
+ */
+export function isDecidedBy(x: string): x is DecidedBy {
   switch (x) {
     case 'preset':
     case 'user-rule':
@@ -61,6 +65,8 @@ function isDecidedBy(x: string): x is DecidedBy {
     case 'timeout':
     case 'first-party':
     case 'fail-open':
+    case 'site-list':
+    case 'decoy':
       return true;
     default:
       return false;

@@ -567,6 +567,26 @@ describe('Engine: unserializable and unknown input', () => {
   });
 });
 
+describe('Engine: site list (milestone 2)', () => {
+  it('the stored setting for the call\'s site reaches the decision', async () => {
+    const h = harness();
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, siteActions: [{ site: 'other.test', action: 'allow' }, { site: 'localhost:5180', action: 'block' }] } };
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    void h.send(call('c1', 'r', {}));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: 'your setting for this site', decidedBy: 'site-list' }]);
+  });
+
+  it('a setting for another site does nothing', async () => {
+    const h = harness();
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, siteActions: [{ site: 'localhost:5181', action: 'block' }] } };
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    void h.send(call('c1', 'r', {}));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+  });
+});
+
 describe('Engine: forms', () => {
   it('form-submit runs consequential checks: a visible transfer form asks', async () => {
     const h = harness();

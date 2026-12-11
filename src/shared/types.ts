@@ -42,7 +42,11 @@ export type DecidedBy =
   | 'person'
   | 'timeout'
   | 'first-party'
-  | 'fail-open';
+  | 'fail-open'
+  /** The person's setting for the site changed the preset's outcome (milestone 2). */
+  | 'site-list'
+  /** A decoy tool was called on the tab (milestone 2). */
+  | 'decoy';
 
 export type Verdict =
   | { outcome: 'allow'; decidedBy: DecidedBy }

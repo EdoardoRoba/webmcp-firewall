@@ -1,4 +1,6 @@
-import { isHookMessage, type HookMessage } from '../../src/shared/protocol';
+import { isDecidedBy } from '../../src/hook/verdict-client';
+import { DECIDED_BY, isEngineMessage, isHookMessage, type HookMessage } from '../../src/shared/protocol';
+import type { DecidedBy } from '../../src/shared/types';
 
 const tool = { name: 'get_balance', title: 'Balance', description: 'Reads the balance', inputSchema: {}, annotations: null };
 
@@ -68,3 +70,36 @@ const bad: unknown[] = [
 
 test.each(good)('accepts %o', (m) => expect(isHookMessage(m)).toBe(true));
 test.each(bad)('rejects %o', (m) => expect(isHookMessage(m)).toBe(false));
+
+describe('decidedBy guards', () => {
+  /** Every DecidedBy value; the Record type fails typecheck when one is added or removed. */
+  const ALL: Record<DecidedBy, true> = {
+    preset: true,
+    'user-rule': true,
+    'managed-rule': true,
+    'session-grant': true,
+    person: true,
+    timeout: true,
+    'first-party': true,
+    'fail-open': true,
+    'site-list': true,
+    decoy: true,
+  };
+
+  it('isEngineMessage accepts verdicts decided by site-list and decoy', () => {
+    for (const decidedBy of ['site-list', 'decoy']) {
+      expect(isEngineMessage({ kind: 'verdict', callId: 'c1', verdict: { outcome: 'block', reason: 'r', decidedBy } })).toBe(true);
+      expect(isEngineMessage({ kind: 'verdict', callId: 'c1', verdict: { outcome: 'allow', decidedBy } })).toBe(true);
+    }
+    expect(isEngineMessage({ kind: 'verdict', callId: 'c1', verdict: { outcome: 'block', reason: 'r', decidedBy: 'nobody' } })).toBe(false);
+  });
+
+  it('the protocol list, the hook switch and the DecidedBy type do not drift apart', () => {
+    expect([...DECIDED_BY].sort()).toEqual(Object.keys(ALL).sort());
+    for (const v of Object.keys(ALL)) expect(isDecidedBy(v)).toBe(true);
+    for (const v of ['nobody', '', 'Preset', 'toString', 'site list']) {
+      expect(isDecidedBy(v)).toBe(false);
+      expect(DECIDED_BY.includes(v)).toBe(false);
+    }
+  });
+});

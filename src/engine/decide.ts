@@ -1,13 +1,17 @@
 /**
- * The layered decision (spec §6): first-party page callers are only logged, then managed rules,
- * user rules and the preset, highest first; a session grant turns an `ask` into `allow` but never
- * lifts a block. A call with unreadable arguments (`incomplete-input`) from any other caller is
- * never allowed by a rule or a grant: it asks (a block still blocks). Pure, and total: a failing rule layer is skipped; only a failure of the whole
- * decision gives an `allow` decided by `fail-open`, which the engine reports as `firewall_inactive`.
+ * The layered decision (spec §6): first-party page callers are only logged; a called decoy blocks
+ * (decided by `decoy`); then managed rules, user rules and the preset, highest first. Only a preset
+ * result is then adjusted by the person's setting for the site (`site-list`: block blocks, ask asks
+ * where the preset allowed, allow allows where the preset asked; it never lifts a block). A session
+ * grant turns an `ask` into `allow` but never lifts a block. A call with unreadable arguments
+ * (`incomplete-input`) from any other caller is never allowed by a rule, a site allow or a grant: it
+ * asks (a block still blocks). Pure, and total: a failing rule layer is skipped; only a failure of
+ * the whole decision gives an `allow` decided by `fail-open`, which the engine reports as `firewall_inactive`.
  */
 import type { CallerKind, DecidedBy, Finding, FindingKind, Outcome } from '../shared/types';
 import type { Preset } from './presets';
 import { firstMatchingRule, type Rule } from './rules';
+import type { SiteAction } from './settings';
 import { isConsequentialShaped, isReadOnlyClaim } from './shapes';
 import type { Registration } from './tab-state';
 
@@ -22,6 +26,8 @@ export interface DecisionInput {
   userRules: Rule[];
   /** `${site}|${tool}` */
   grants: Set<string>;
+  /** The person's setting for this site (exact site key), or null for none. */
+  siteAction: SiteAction | null;
 }
 
 export interface Decision {
@@ -59,6 +65,7 @@ const UNRATED: Record<UnratedKind, Outcome> = {
 };
 
 const UNREAD_REASON = 'the arguments could not be read, so an allow rule does not apply';
+export const SITE_LIST_REASON = 'your setting for this site';
 
 const isUnrated = (kind: FindingKind): kind is UnratedKind => Object.hasOwn(UNRATED, kind);
 
@@ -99,20 +106,34 @@ function ruleLayer(rules: Rule[], i: DecisionInput): Rule | null {
   }
 }
 
+/**
+ * The person's setting for the site, applied to a preset result only. A block is never lifted; a
+ * site allow does not answer a call whose arguments could not be read. `site-list` only when the
+ * outcome changed.
+ */
+function siteLayer(result: Decision, action: SiteAction | null, unread: boolean): Decision {
+  if (action === null || result.outcome === 'block' || result.outcome === action) return result;
+  if (action === 'allow' && (result.outcome !== 'ask' || unread)) return result;
+  return { ...result, outcome: action, decidedBy: 'site-list', reason: SITE_LIST_REASON };
+}
+
 function decideUnsafe(i: DecisionInput): Decision {
   const findings = i.findings;
   if (i.caller === 'page-first-party') return { outcome: 'allow', decidedBy: 'first-party', reason: 'called by the site itself', findings };
+  // A called decoy blocks every call on the tab, whatever a rule, the site list or a grant says.
+  const decoy = findings.find((f) => f.kind === 'decoy-called');
+  if (decoy !== undefined) return { outcome: 'block', decidedBy: 'decoy', reason: decoy.reason, findings };
   const tool = i.reg.tool.name;
+  // Final review R1: arguments that could not be read were not checked (a padded call skips every
+  // argument condition and check). Neither an allow rule, a site allow nor a session grant answers
+  // for them: the person is asked. A block still blocks.
+  const unread = findings.some((f) => f.kind === 'incomplete-input');
   let result: Decision;
   const managed = ruleLayer(i.managedRules, i);
   const user = managed === null ? ruleLayer(i.userRules, i) : null;
   if (managed !== null) result = { outcome: managed.action, decidedBy: 'managed-rule', reason: managed.note ?? 'rule', findings };
   else if (user !== null) result = { outcome: user.action, decidedBy: 'user-rule', reason: user.note ?? 'rule', findings };
-  else result = { ...presetLayer(i), decidedBy: 'preset', findings };
-  // Final review R1: arguments that could not be read were not checked (a padded call skips every
-  // argument condition and check). Neither an allow rule nor a session grant answers for them: the
-  // person is asked. A block still blocks.
-  const unread = findings.some((f) => f.kind === 'incomplete-input');
+  else result = siteLayer({ ...presetLayer(i), decidedBy: 'preset', findings }, i.siteAction, unread);
   if (unread) {
     if (result.outcome === 'allow') return { ...result, outcome: 'ask', reason: `${UNREAD_REASON} (${result.reason})` };
     return result;

@@ -170,7 +170,11 @@ export function isHookMessage(x: unknown): x is HookMessage {
   }
 }
 
-const DECIDED_BY: readonly unknown[] = [
+/**
+ * Every DecidedBy value a verdict may carry. src/hook/verdict-client.ts keeps its own switch (the
+ * hook makes no Array method calls at call time); tests/unit/protocol.test.ts checks the two agree.
+ */
+export const DECIDED_BY: readonly unknown[] = Object.freeze([
   'preset',
   'user-rule',
   'managed-rule',
@@ -179,7 +183,9 @@ const DECIDED_BY: readonly unknown[] = [
   'timeout',
   'first-party',
   'fail-open',
-] satisfies DecidedBy[];
+  'site-list',
+  'decoy',
+] satisfies DecidedBy[]);
 
 function isVerdict(x: unknown): x is Verdict {
   if (!isObj(x)) return false;
