@@ -28,8 +28,10 @@ import { P, bare, dict, getterIn, methodIn } from './pristine';
  *   - the view of a form tool carries no declarative marker; its description is the tooldescription.
  * Rule for the engine (Task 13), per (document, name), with every name cut to 128 characters:
  *     unwrapped(name) = nativeCount(name) - seen(name) - guarded(name), clamped at 0,
- * where nativeCount is 0 or 1 (from ownToolNames; when `truncated`, names past the list are
- * unknown, so compare ownToolCount with the count the engine can explain and alert on a surplus),
+ * where nativeCount is how many entries of ownToolNames have that cut name (native lists one tool
+ * per full name, so this is 0 or 1 unless two long names share their first 128 characters; when
+ * `truncated`, names past the list are unknown, so compare ownToolCount with the count the engine
+ * can explain and alert on a surplus),
  * seen(name) is 1 if the hook saw a live registration of that name for that document (an
  * imperative tool the hook wrapped takes the name, so a same-name form cannot be what native
  * lists), and guarded(name) is 1 if the name is in guardedFormToolNames. A decoy form whose

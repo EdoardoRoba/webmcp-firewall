@@ -10,7 +10,10 @@ import { P } from './pristine';
  * methods included). Limits, accepted by the design (inline code counts as first party): any page
  * script can run code without a URL of its own (an injected inline <script>, a string timer, eval
  * with a `sourceURL`), and that code is attributed to the document or to the URL it names. A page
- * that freezes `Error.stackTraceLimit` at 0 leaves no frames, so attribution reads as first party.
+ * that freezes `Error.stackTraceLimit` below STACK_LIMIT makes every capture untrusted
+ * (`captureChecked`): the hook reports `stack-tampered` (the tab turns grey), a call then counts as
+ * external (full checks) and a registration's script as unknown, which the engine treats as third
+ * party for that document.
  */
 
 const ErrorCtor = P.ErrorCtor;

@@ -163,9 +163,12 @@ function keyText(k: string, cutFlag: { cut: boolean }): string {
 }
 
 /**
- * Arguments pretty-printed for a `<pre>`, JSON-like, in the caller's order. Every key is shown (up
- * to ARG_MAX_NODES values) and each string is cut on its own, head and tail kept, so padding cannot
- * push other fields out of view; any cut sets `incomplete` (the page then warns). Depth- and node-bounded; invisible characters made visible. Never throws.
+ * Arguments pretty-printed for a `<pre>`, JSON-like, in the caller's order. Each string is cut on
+ * its own, head and tail kept, so one padded string cannot push other fields out of view. Keys are
+ * shown up to ARG_MAX_NODES values, ARG_MAX_DEPTH levels and ARGS_MAX_CHARS characters of text in
+ * all: past the node cap the rest is counted as "more fields not shown", past the character cap the
+ * text is cut, so many or long keys can still hide later fields. Any cut sets `incomplete` (the page
+ * then warns). Invisible characters are made visible. Never throws.
  */
 export function argsText(args: unknown): ArgsText {
   if (args === undefined) return { text: '(no arguments)', incomplete: false };

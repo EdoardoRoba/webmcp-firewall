@@ -98,7 +98,7 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
  * events (`approval-requested`, `approval`), verdicts decided by a person or a timeout, kill-switch
  * changes, the first `firewall_inactive` of each reason per tab and top navigation, and the
  * `log-throttled` markers (one per category). Approval events are bounded per tab: at most
- * MAX_APPROVAL_WINDOWS_PER_TAB windows per top navigation, of which at most
+ * MAX_PENDING_PER_TAB windows waiting at once, MAX_APPROVAL_WINDOWS_PER_TAB per top navigation, of which at most
  * MAX_CANCELLED_APPROVALS_PER_TAB cancelled, and APPROVAL_WINDOWS_PER_TAB_PER_MINUTE windows in any
  * minute across navigations; past any of these, asks become blocks with no window (logged as
  * decisions, in their caller's budget).
@@ -109,7 +109,8 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
  * 5,000 compact forged external or third-party ask/block decisions on one tab, later non-person
  * decisions (an agent's included) are only counted (`StatusView.logDropped`, the compact marker),
  * as are allowed external calls past the budget. A person's approvals and decisions are always
- * logged; a full store drops them last, and only past LOG_MAX_KEPT_EVENTS or after LOG_RETENTION.
+ * logged; a full store drops them last, and only past LOG_MAX_KEPT_EVENTS kept events or after the
+ * retention period (LOG_RETENTION_DAYS_DEFAULT days by default).
  */
 export type LogCategory = 'page' | 'third-party' | 'external' | 'tool-lied' | 'compact';
 

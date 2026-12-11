@@ -2,7 +2,8 @@
 
 A free, open-source Chrome extension (Manifest V3) that sits between any AI agent and the WebMCP tools
 that web pages register. On every tool call it decides: let it through, ask a person, or block it. It
-logs everything and scans what sites expose. It needs no LLM, no server and no account, and no data
+keeps a local audit log of registrations, calls and decisions (within the limits listed under
+"Known limits") and scans what sites expose. It needs no LLM, no server and no account, and no data
 ever leaves the browser.
 
 **Status:** milestone 1 (the blocking engine, the toolbar popup and the approval window) is implemented.
@@ -140,8 +141,10 @@ hook in `.githooks/pre-commit` refuses to commit if gitleaks is missing, so inst
 brew install gitleaks
 ```
 
-`npm install` points git at the hooks (`git config core.hooksPath .githooks`). CI runs gitleaks over
-the full history on every push and pull request.
+`npm install` points git at the hooks (`git config core.hooksPath .githooks`). CI
+(`.github/workflows/ci.yml`) runs lint, typecheck, unit tests, the build and gitleaks on every push
+to `develop` or `main` and on every pull request into either; gitleaks scans the commits of that push
+or pull request. The native e2e workflow runs only when started by hand.
 
 ## Licence
 
