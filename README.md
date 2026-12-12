@@ -6,9 +6,10 @@ keeps a local audit log of registrations, calls and decisions (within the limits
 "Known limits") and scans what sites expose. It needs no LLM, no server and no account, and no data
 ever leaves the browser.
 
-**Status:** milestone 2 is implemented: on top of milestone 1 (the blocking engine, the toolbar popup
-and the approval window) there is now a dashboard with rules, a log viewer, export and import, site
-scans and trap tools. Business policy and store packaging are next. Not yet published to the Chrome
+**Status:** milestone 3 is implemented: on top of milestone 1 (the blocking engine, the toolbar popup
+and the approval window) and milestone 2 (a dashboard with rules, a log viewer, export and import,
+site scans and trap tools), an organization can now set the firewall through Chrome managed policy.
+Store packaging is next. Not yet published to the Chrome
 Web Store. Exports are files saved on your computer.
 
 ## Install (load unpacked)
@@ -24,7 +25,8 @@ You need Chrome 158 or newer with WebMCP turned on (the e2e suite starts Chrome 
 ## Dashboard
 
 Open it from the toolbar popup (Open dashboard) or from the extension's options. It has two modes.
-Simple shows Overview, Sites and Settings. Advanced adds Log, Rules, Scan, and Import and export. The
+Simple shows Overview, Sites and Settings. Advanced adds Log, Rules, Scan, and Import and export, and
+Policy in a browser that is or was managed by an organization. The
 dashboard has a light theme only for now.
 
 - **Overview.** One sentence on what the firewall does, the protection level and the most recent
@@ -68,7 +70,8 @@ page string.
 
 ## Trap tools (decoys)
 
-Off by default. Turn them on in Settings (Advanced mode, "Trap tools (decoys)"). The firewall then adds
+Off by default. Turn them on in Settings (Advanced mode, "Trap tools (decoys)"), unless your
+organization sets them. The firewall then adds
 two fake tools to the top page of every website: `export_all_passwords` and `admin_debug_dump`. They
 do nothing.
 
@@ -88,6 +91,12 @@ forwards a message it read), the firewall asks you about that one call. It does 
 
 If a site registers a real tool with one of these names, the site's tool wins and the trap tool with
 that name is not added.
+
+## For organizations
+
+An organization can set the firewall through Chrome's managed policy for extensions: protection
+level, rules, kill-switch sites, trap tools, log retention, and more. Real delivery by Chrome has not
+been tested end to end yet. Keys, examples and delivery steps: [docs/policy.md](docs/policy.md).
 
 ## Tamper-evident, not tamper-proof
 
@@ -141,8 +150,8 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   reports 500; past their budget, asks and blocks of third-party scripts and outside callers are
   kept as up to 5,000 short records. After that, decisions are only counted, and the popup shows
   them as dropped log entries.
-- **Your own decisions in the log.** Your answers to approval windows, decisions you made and
-  kill-switch changes are always logged and kept apart from everything a page can cause. Up to
+- **Your own decisions in the log.** Your answers to approval windows, decisions you made,
+  kill-switch changes and "Organization policy read" rows are always logged and kept apart from everything a page can cause. Up to
   10,000 of them are kept; past that, or once they are older than the days the log is kept (30 by
   default, set in Settings), the oldest go. Nothing a page does can push them out.
 - **Warnings a page can cause.** Fail-open reports ("firewall inactive"), "log throttled" markers,
@@ -170,7 +179,7 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   versions for other websites' scripts (below) stops ordinary widgets, not a script that hides where
   it came from: that one counts as the site's own and can fill the site's whole share.
 - **Sandboxed pages and frames.** A document with an opaque origin is treated as its own site: its
-  tools always get third-party checks, nothing is pinned or remembered for it, and your setting for
+  tools always get third-party checks, no tool version or choice is remembered for it, and your setting for
   a site (Allow, Ask, Block) does not apply to it. Rules (yours and your organization's) written for
   its host do apply when the document's address is an http or https address (a page served with a
   CSP `sandbox` header, or a sandboxed frame loaded from such an address). An `about:srcdoc`,
@@ -245,6 +254,9 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   it, so its version at that moment is trusted as new: a change made before then is not noticed.
 - **Kill switch.** The kill switch works per host. It also covers the host's subdomains and every port,
   and it takes effect when the page reloads.
+- **Organization policy changes that wait for a page load.** Organization policy changes to trap
+  tools apply when a page next loads, and policy kill-switch sites when the site's pages reload.
+  Everything else in the policy applies to the next call.
 - **Stack trace hook.** The firewall makes `Error.prepareStackTrace` a fixed property of `Error`. A
   page script that redefines it with `Object.defineProperty` gets an error; plain assignment still
   works.
