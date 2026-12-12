@@ -420,6 +420,18 @@ const SCREENS: Screen[] = [
       await dashboard(api);
     },
   },
+  {
+    name: 'Simple: Overview, a trap block (final wave B1)',
+    shows: ['recent-block'],
+    says: { 'recent-blocks': 'Blocked because a trap tool was used on that page.' },
+    simple: true,
+    setup: async () => {
+      const api = dashboardApi();
+      const trap = ev(13, { type: 'verdict', t: T0, tabId: 3, origin: 'https://shop.test', callId: 'c3', outcome: 'block', findings: [{ kind: 'decoy-called', reason: 'a trap tool was called' }], decidedBy: 'decoy', reason: 'a trap tool was called', tool: 'transfer', tid: 't3' });
+      api.logPage.mockImplementation(() => Promise.resolve(page([trap])));
+      await dashboard(api);
+    },
+  },
   { name: 'Simple: Overview, level locked', shows: ['locked-note'], simple: true, setup: () => dashboard(dashboardApi(ok({}, LOCKED))).then(() => undefined) },
   { name: 'Simple: Sites', shows: ['site-row', 'site-inherited'], simple: true, regions: { 'sites-message': 'status' }, setup: () => dashboard(dashboardApi(), 'sites').then(() => undefined) },
   {

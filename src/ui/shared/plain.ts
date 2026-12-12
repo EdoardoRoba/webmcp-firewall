@@ -10,10 +10,12 @@ import { APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_RE
 import type { DecidedBy, FindingKind } from '../../shared/types';
 
 /**
- * M1: the popup's sentence (Popup.tsx DECOY_ALERT). True whoever called the trap tool (an assistant
- * or another website's script), and it says the site's own calls are not the ones blocked.
+ * A trap tool block, as history (Recent blocks; final wave B1): past tense and short, true after the
+ * tab was reloaded too. True whoever called the trap tool (an assistant or another website's
+ * script). The popup's live sentence is Popup.tsx DECOY_ALERT. The approval window never shows it:
+ * a trap tool finding blocks without asking (decide.ts).
  */
-const TRAP_USED = "a trap tool was used on this page, so the firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it";
+const TRAP_USED = 'a trap tool was used on that page';
 
 export const PLAIN_FINDING: Record<FindingKind, string> = Object.freeze({
   taint: 'it copied instructions from the page',
