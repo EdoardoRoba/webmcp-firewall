@@ -12,6 +12,7 @@ import { parsePolicy, POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_LIMITS } from '
 import { PRESETS } from '../../src/engine/presets';
 import { RULESET_LIMITS, validateRuleSet } from '../../src/engine/rules';
 import { LOG_RETENTION_MAX_DAYS, LOG_RETENTION_MIN_DAYS } from '../../src/engine/settings';
+import { MAX_PERSON_KILL_SWITCHES } from '../../src/engine/killswitch';
 
 const ROOT = resolve(__dirname, '../..');
 const DOC_PATH = join(ROOT, 'docs/policy.md');
@@ -122,7 +123,48 @@ describe('docs/policy.md', () => {
       seen++;
       expect(parsePolicy(raw).errors, b.body.slice(0, 80)).toEqual([]);
     }
-    expect(seen).toBeGreaterThanOrEqual(POLICY_FIELDS.length + 3);
+    // The complete example, two smaller ones, the Admin console form and the Linux file.
+    expect(seen).toBeGreaterThanOrEqual(5);
+  });
+
+  /** The cells of the table row whose first cell is `first`. */
+  const row = (first: string): string[] => {
+    const line = doc.split('\n').find((l) => l.startsWith(`| ${first} |`));
+    if (line === undefined) throw new Error(`no table row "${first}"`);
+    return line.split(' | ').map((c) => c.replace(/^\| | \|$/g, '').trim());
+  };
+  const n = (x: number): string => x.toLocaleString('en-US');
+
+  it('each limit number is in its own table row (a wrong number fails)', () => {
+    expect(row('`rules`')[3]).toContain(`at most ${n(POLICY_LIMITS.maxRulesJsonChars)} characters, at most ${n(RULESET_LIMITS.maxRules)} rules`);
+    expect(row('`killSwitchSites`')[3]).toContain(`At most ${n(POLICY_LIMITS.maxKillSwitchSites)} hosts, each at most ${POLICY_LIMITS.maxHostChars} characters`);
+    expect(row('`logRetentionDays`')[3]).toContain(`from ${LOG_RETENTION_MIN_DAYS} to ${LOG_RETENTION_MAX_DAYS}`);
+    expect(row('Problems reported for one policy')[1]).toBe(String(POLICY_LIMITS.maxIssues));
+    expect(row("One problem's text")[1]).toBe(`${POLICY_LIMITS.maxIssueChars} characters`);
+    expect(row("The person's own kill switches")[1]).toBe(n(MAX_PERSON_KILL_SWITCHES));
+    const rules = section('Rules in a policy').replace(/\s+/g, ' ');
+    expect(rules).toContain(`at most ${n(RULESET_LIMITS.maxStringChars)} characters; at most ${RULESET_LIMITS.maxWhenKeys} argument conditions per rule; at most ${RULESET_LIMITS.maxListItems} items`);
+    expect(rules).toContain(`each compared value at most ${n(RULESET_LIMITS.maxValueJsonChars)} characters as JSON`);
+  });
+
+  it("the schema's JSON types match the table's type column", () => {
+    const schema = JSON.parse(readFileSync(join(ROOT, 'schemas/managed_schema.json'), 'utf8')) as { properties: Record<string, { type: string; items?: { type: string } }> };
+    expect(Object.keys(schema.properties).sort()).toEqual([...POLICY_FIELDS].sort());
+    for (const f of POLICY_FIELDS) {
+      const p = schema.properties[f]!;
+      const shown = p.type === 'array' ? `array of ${p.items!.type}s` : p.type;
+      expect(row(`\`${f}\``)[2], f).toBe(shown);
+    }
+  });
+
+  it('the rules strings of the macOS property list and the Windows .reg file are valid rules', () => {
+    const plist = all.find((b) => b.lang === 'xml')!.body;
+    const fromPlist = /<key>rules<\/key>\s*<string>([^<]+)<\/string>/.exec(plist)![1]!;
+    expect(validateRuleSet(JSON.parse(fromPlist.replace(/&lt;/g, '<').replace(/&amp;/g, '&'))).ok).toBe(true);
+    const reg = all.find((b) => b.lang === 'reg')!.body;
+    const fromReg = /^"rules"="(.*)"$/m.exec(reg)![1]!;
+    // .reg strings escape `"` as `\"` and `\` as `\\`.
+    expect(validateRuleSet(JSON.parse(fromReg.replace(/\\(["\\])/g, '$1'))).ok).toBe(true);
   });
 
   it('each platform section says it is not tested end to end', () => {

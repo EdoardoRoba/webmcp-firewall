@@ -25,12 +25,12 @@ own setting applies.
 | Policy key | Dashboard label | JSON type | Accepted values and limits | Effect | What the person sees |
 | --- | --- | --- | --- | --- | --- |
 | `preset` | Protection level | string | `relaxed`, `balanced` or `strict`, in lower case | The protection level for every site. | The Protection level choice in Overview is greyed and says "Set by your organization". |
-| `rules` | Rules | string | The text of a rules v1 file, at most 1,048,576 characters, at most 1,000 rules (see [Rules in a policy](#rules-in-a-policy)) | The organization's rules are checked before the person's rules and before the protection level. | A read-only list "Rules set by your organization" in Rules. No control is locked by this key alone. |
-| `greyCaseAction` | Calls that need approval | string | `ask` or `deny` | `ask`: a call that needs approval opens an approval window (the usual behavior). `deny`: it is blocked without a window. | Policy shows "Asked" or "Blocked, without asking". A blocked call's reason in the log is "your organization blocks calls that would need approval". |
+| `rules` | Rules | string | The text of a rules v1 file, at most 1,048,576 characters, at most 1,000 rules (see [Rules in a policy](#rules-in-a-policy)) | The organization's rules are checked before the person's rules and before the protection level. A rule's note is told to the caller; an Allow rule overrides the protection level. | A read-only list "Rules set by your organization" in Rules. No control is locked by this key alone. |
+| `greyCaseAction` | Calls that need approval | string | `ask` or `deny`, in lower case | `ask`: a call that needs approval opens an approval window (the usual behavior). `deny`: it is blocked without a window. | Policy shows "Asked" or "Blocked, without asking". A blocked call's reason in the log is "your organization blocks calls that would need approval". |
 | `decoys` | Trap tools | boolean | `true` or `false` | Turns trap tools (decoys) on or off. | The Trap tools control in Settings is greyed and says "Set by your organization". |
 | `logRetentionDays` | Keep the log for (days) | integer | A whole number from 1 to 365 | How many days the log keeps its entries. Older entries are deleted. | The log retention control in Settings is greyed and says "Set by your organization". |
-| `killSwitchSites` | Kill switch on for | array of strings | At most 1,000 hosts, each at most 253 characters (see [Kill-switch sites](#kill-switch-sites)) | Switches off every WebMCP tool on these hosts and their subdomains, on every port. | The kill switch for such a site, in the popup and in Sites, shows as on, is greyed and says "Set by your organization". |
-| `disableUserOverride` | Your own rules and site choices | boolean | `true` or `false` | `true`: the person's own rules, site choices and remembered allows can only make a call stricter (see [When the person's own choices are turned off](#when-the-persons-own-choices-are-turned-off)). | The rule editor, rules import and the "For this site" choices are greyed and say "Set by your organization". Policy shows "Can only make the firewall stricter" (or "Apply as usual" for `false`). |
+| `killSwitchSites` | Kill switch on for | array of strings | At most 1,000 hosts, each at most 253 characters (see [Kill-switch sites](#kill-switch-sites)) | Switches off every WebMCP tool on these hosts and their subdomains, on every port. If this key is missing while the policy sets other keys, the sites already switched off stay off; `[]` switches them back on. | The kill switch for such a site, in the popup and in Sites, shows as on, is greyed and says "Set by your organization". |
+| `disableUserOverride` | Your own rules and site choices | boolean | `true` or `false` | `true`: the person's own rules, site choices and remembered allows can only make a call stricter (see [When the person's own choices are turned off](#when-the-persons-own-choices-are-turned-off)). | The rule editor, rules import and the "For this site" choices are greyed and say "Set by your organization". Policy shows "Locked; yours are used only where they make the firewall stricter" (or "Apply as usual" for `false`). |
 
 The extension's schema for these keys is [`schemas/managed_schema.json`](../schemas/managed_schema.json).
 It declares the JSON types only. The values are checked by the extension, as described under
@@ -61,50 +61,18 @@ with `delete_` on every subdomain of `example.test`, and allow `search_pages` on
 tools switched off on `games.example.test` (and its subdomains) and on `192.0.2.1`; and the
 person's own choices can only make calls stricter.
 
-## Examples, field by field
+## Two smaller examples
 
-Each example sets one key. A policy may set any number of keys.
-
-The protection level:
-
-```json
-{ "preset": "balanced" }
-```
-
-Organization rules (the value is a string; see [Rules in a policy](#rules-in-a-policy)):
-
-```json
-{ "rules": "{\"format\":\"webmcp-firewall.rules\",\"version\":1,\"rules\":[{\"site\":\"*\",\"tool\":\"transfer_*\",\"action\":\"ask\"}]}" }
-```
-
-Block every call that would need approval, without asking:
+A policy may set any number of keys. Block every call that would need approval, without asking:
 
 ```json
 { "greyCaseAction": "deny" }
-```
-
-Trap tools off, whatever the person chose:
-
-```json
-{ "decoys": false }
-```
-
-Keep the log for one year:
-
-```json
-{ "logRetentionDays": 365 }
 ```
 
 Switch off WebMCP tools on two hosts and their subdomains:
 
 ```json
 { "killSwitchSites": ["example.test", "xn--bcher-kva.example.test"] }
-```
-
-Stop the person's own rules and site choices from loosening calls:
-
-```json
-{ "disableUserOverride": true }
 ```
 
 ## Rules in a policy
@@ -168,15 +136,18 @@ How organization rules work:
   not `example.test` itself.
 - The first matching organization rule decides. When one matches, the person's rules are not used,
   so a person's rule can never tighten or loosen an organization rule. Organization rules come
-  before the protection level and before the person's choice for the site.
+  before the protection level and before the person's choice for the site. One exception: when an
+  organization rule says `ask` and `disableUserOverride` is not `true`, an earlier "Allow this tool
+  on this site" of the browser session answers that ask.
 - An Allow rule lets a call through even when the protection level would block it. Only a called
   trap tool (which blocks the tab) and a call whose input could not be read in full (which asks, or
   is blocked under `greyCaseAction: "deny"`) are still stopped. Write Allow rules narrowly.
 - A rule's `note` is the reason the firewall gives for its decision: the assistant or script that
   made the call is told it, and it is logged. Do not put anything private in a note.
-- Limits (the same as for the person's rules): at most 1,000 rules; each site, tool, note, glob and
-  argument name at most 1,000 characters; at most 20 argument conditions per rule; at most 100 items
-  in an `in` or `notIn` list; each compared value at most 1,000 characters as JSON.
+- Limits (the same as for the person's rules; the text and rule count are in the table above): each
+  site, tool, note, glob and argument name at most 1,000 characters; at most 20 argument conditions
+  per rule; at most 100 items in an `in` or `notIn` list; each compared value at most 1,000
+  characters as JSON.
 - Rules do not apply to the site's own page scripts: their calls are only logged.
 
 ## Find the extension id
@@ -269,7 +240,8 @@ A quick test on a test machine, unverified:
 `defaults write com.google.Chrome.extensions.<extension-id> preset -string strict`. Chrome applies
 only values that macOS marks as managed, so a value written this way may not count as policy at
 all. If `chrome://policy` does not list it, use a configuration profile. Both ways change Chrome
-for every Chrome profile of that macOS user: use a test machine or a test account.
+for every Chrome profile of that macOS user, and a configuration profile can apply to every user of
+the device: use a test machine or a test account.
 
 ## Windows
 
@@ -363,18 +335,25 @@ it."
 ## When the browser starts
 
 Chrome can hand the policy to the extension a moment after the browser starts; a cloud policy from
-the Admin console can arrive much later.
+the Admin console can arrive much later. Until Chrome has confirmed it, an empty read may only mean
+the policy has not arrived yet. A read counts as confirmed when it is a change Chrome reports, a
+read that returns at least one policy key, a read in a browser session that already had a non-empty
+policy, or a read 60 seconds or more into the browser session. Other sections call this a confirmed
+read.
 
 - A browser that has had a policy before waits for the policy at its first decision after each
   start, up to about 2.5 seconds (Chrome answered in about 2 seconds in testing). The page's calls
-  wait meanwhile. If the policy still has not been read, the person's own settings apply to those
-  calls, the other checks still run, and the page shows "Some checks are off on this page" with the
-  reason that the organization's settings had not been read yet.
+  wait meanwhile.
+- After a full browser restart, if the policy has not been read by then, or the read is empty and
+  not confirmed yet, the person's own settings apply, the other checks still run, the icon turns
+  grey and the popup says "Some checks are off on this page", with the reason that the
+  organization's settings had not been read yet. The page keeps that notice until it is reloaded or
+  left, even after the policy arrives.
 - Within one browser session (for example when Chrome restarts the extension's background worker),
-  the last valid policy of that session is used until the next read finishes. A full browser
-  restart clears it.
-- A browser getting a policy for the first time does not wait: until the first read that returns a
-  policy key, the person's own settings apply, without a notice.
+  calls also wait up to about 2.5 seconds for the new read. The last valid policy of that session
+  is used only if that read is late. A full browser restart clears it.
+- A browser getting a policy for the first time waits at most a tenth of a second for the first
+  read: until a read returns a policy key, the person's own settings apply, without a notice.
 - Kill-switch sites are an exception: they stay in force across restarts (see
   [Kill-switch sites](#kill-switch-sites)).
 
@@ -408,9 +387,15 @@ Each key is checked on its own. A valid key applies even when another key is bro
   earlier value is kept for it (this acts like removing the key). Check `chrome://policy` for an
   error on it. How Chrome treats a wrong-typed item inside the `killSwitchSites` list is unverified.
 - A broken `killSwitchSites` list never switches back on a site that the organization already
-  switched off.
+  switched off. If `killSwitchSites` is missing while the policy sets other keys (for example
+  because Chrome dropped a value of the wrong JSON type), the sites already switched off stay off.
+  To switch them back on, set `killSwitchSites` to an empty list. If `killSwitchSites` was the only
+  key, Chrome dropping it looks like the whole policy being removed, and the sites are switched back
+  on: after every change, check chrome://policy for an error.
 - The log gets one "Organization policy read" row when what is in force changes, with the keys set
   and the problems (see [The log](#the-log)).
+- If the policy in force could not be saved for this browser session, Advanced, Policy says so: it
+  is used, but it may be read again later.
 
 ## Kill-switch sites
 
@@ -426,29 +411,38 @@ all. That rule stays installed across browser restarts.
 - An IPv4 address (in its usual dotted form, such as `192.0.2.1`) matches that address only. IPv6
   addresses are not accepted.
 - An entry such as `com` or `co.uk` (a public suffix) is accepted and covers every site under it.
-- At most 1,000 hosts, each at most 253 characters. Each host is listed once.
-- Hosts the policy adds are switched off at once. A host is taken out of the rule only after a read
-  of the policy that Chrome has confirmed: a change Chrome reports, or a read 60 seconds or more
-  into the browser session. A broken list never takes hosts out.
-- If a cloud policy reaches the browser later than 60 seconds after it started, the sites are
+- Each host is listed once (the limits are in the table under
+  [What an organization can set](#what-an-organization-can-set)).
+- Hosts the policy adds are switched off at once. A host is taken out of the rule only after a
+  confirmed read (see [When the browser starts](#when-the-browser-starts)). A broken list never
+  takes hosts out.
+- If `killSwitchSites` is missing while the policy sets other keys (for example because Chrome
+  dropped a value of the wrong JSON type), the sites already switched off stay off, and Advanced,
+  Policy says "These sites are still switched off from an earlier policy. To switch them back on,
+  set killSwitchSites to an empty list." If `killSwitchSites` was the only key, Chrome dropping it
+  looks like the whole policy being removed, and the sites are switched back on: after every
+  change, check chrome://policy for an error.
+- To switch every organization site back on while keeping the rest of the policy, set
+  `"killSwitchSites": []`. Removing the whole policy also switches them back on.
+- If a cloud policy reaches the browser after a read was already confirmed, the sites are
   switched back on from that point until Chrome delivers the policy, and switched off again as soon
   as it does.
 - If Chrome refuses the rule, the earlier rule stays, the dashboard and popup say the list could
   not be applied, the log says so once, and the extension tries again at its next sync.
 - Changes take effect when the site's pages reload.
 - The person cannot switch a host on that the organization covers, nor its subdomains. They can
-  still switch off any other host themselves (at most 4,990 of their own).
+  still switch off any other host themselves, up to the limit in [Limits](#limits).
 
 ## When the person's own choices are turned off
 
 With `disableUserOverride: true`:
 
 - the person's rules and their choices for a site (Don't ask me, Always ask, Block assistants) apply
-  only where they make a call stricter: a person's Block or Ask still counts, a person's Allow does
-  not;
-- earlier "Allow this tool on this site" choices of the browser session are not used, and an
-  approval window does not remember a choice: "Allow this tool on this site" allows that one call
-  and the window says the person will be asked again next time;
+  only where they make a call stricter: a person's Block or Ask still counts, unless an
+  organization rule matches the call; a person's Allow does not;
+- earlier "Allow this tool on this site" choices of the browser session are not used, and the
+  approval window does not offer "Allow this tool on this site" and says the person is asked each
+  time;
 - the rule editor, rules import and the site choices are greyed and say "Set by your organization";
 - an organization Allow rule cannot be tightened by the person's own rule (this holds without
   `disableUserOverride` too, because the organization's rules come first).
@@ -465,8 +459,11 @@ on this site" of the browser session does not answer them either. The reason giv
 "your organization blocks calls that would need approval". Calls from the site's own page scripts
 are only logged, as always.
 
-With `"ask"`, or with the key not set, such calls open an approval window. A window nobody answers
-denies the call after 2 minutes.
+With `"ask"`, or with the key not set, such calls open an approval window, unless an earlier
+"Allow this tool on this site" of the browser session answers them (this includes an organization
+`ask` rule when `disableUserOverride` is not `true`). A window nobody answers denies the call after
+2 minutes. Under `"deny"` the dashboard says, beside the protection level and in Sites, that such
+calls are blocked instead of asked.
 
 ## Sandboxed pages and frames
 
@@ -478,49 +475,51 @@ person's choice for a site does not apply to it.
   when that address is http or https, such as a page served with a CSP `sandbox` header or a
   sandboxed frame loaded from such an address.
 - A sandboxed inline frame (`about:srcdoc`, `data:` or `blob:`) has no such address. A rule for its
-  parent page's site does not cover it; only rules whose site pattern matches every site (such as
-  `*`) do.
+  parent page's site does not cover it; only rules whose site pattern matches its key (`opaque:`
+  and an id), such as `*` or `opaque:*`, do.
 - The kill switch applies to the page's host.
 
 ## What the person sees and keeps
 
 - A browser that has never had a policy shows nothing about an organization anywhere. A browser
   getting its first policy whose first read fails shows nothing until a read succeeds.
-- Under a policy, the popup and the dashboard show a short notice when part of the policy could not
-  be used. Simple mode lists what the organization sets. Advanced, Policy shows each key, its value
-  in plain words, its problems and the time of the last read.
+- Under a policy, the popup and the dashboard show a short notice when some or all of the policy
+  could not be used. When the read failed and no read has worked yet, Advanced, Policy says "The
+  policy has not been read successfully yet." Simple mode lists what the organization sets.
+  Advanced, Policy shows each key, its value in plain words, its problems and the time of the last
+  read.
 - The person's own stored settings are kept. When the policy stops setting a key, the person's own
   value applies again.
 - "Reset settings" resets the person's own settings only; it does not change what the organization
   sets, and the confirmation names the settings that stay.
-- A browser that once had a policy keeps a note of that until the extension is removed. After the
-  policy is removed, Advanced, Policy says "No organization policy is set for this browser.", and
-  the first decision after each browser start still waits briefly for Chrome's first read.
+- A browser that once had a policy keeps a note of that until a confirmed read finds no policy and
+  the log has its "No policy in force" row. From then on it counts as a browser that never had a
+  policy: the Policy section goes (a person on it is moved to Overview), and the first decision
+  after a browser start no longer waits for Chrome's first read.
 
 ## The log
 
 - One "Organization policy read" row each time what is in force changes (a value, a key set or
-  removed, a problem), one per browser session while a policy is in force, and, in a browser that
-  once had a policy, one "No policy in force" row per browser session after the policy is removed.
-- The row names the keys set and the problems found. It does not copy the values or the rules.
+  removed, a problem), one per browser session while a policy is in force, and one "No policy in
+  force" row once the removal of the policy is confirmed.
+- The row names the keys set and the problems found. It does not copy the values or the rules; a
+  problem's text may quote a short piece of the policy, such as a key name.
 - These rows are kept with the person's own decisions, which pages cannot push out of the log.
 - Calls decided by the organization show "Your organization" or "Your organization's rule" as who
   decided.
 - The person can export the log, including these rows, the decisions and the reasons (an
   organization rule's `note` included).
-- When `logRetentionDays` is set, the log is pruned to that many days once the policy is confirmed
-  (a change Chrome reports, or 60 seconds into the browser session), so a policy that arrives late
-  does not lose entries to the person's shorter setting first.
+- In a browser that has had a policy, the log is pruned at start only after a confirmed read (see
+  [When the browser starts](#when-the-browser-starts)), so a policy that arrives late does not lose
+  entries to the person's shorter setting first.
 
 ## Limits
 
+The limits of each key are in the table under
+[What an organization can set](#what-an-organization-can-set). Other limits:
+
 | What | Limit |
 | --- | --- |
-| `rules` text | 1,048,576 characters |
-| Rules in `rules` | 1,000 |
-| Hosts in `killSwitchSites` | 1,000 |
-| One host | 253 characters |
-| `logRetentionDays` | 1 to 365 |
 | Problems reported for one policy | 20 |
 | One problem's text | 300 characters |
 | The person's own kill switches | 4,990 |
@@ -530,17 +529,19 @@ person's choice for a site does not apply to it.
 The firewall is tamper-evident, not tamper-proof. A policy sets what the extension does; it does
 not stop a person who controls the extension.
 
-- A person with Developer mode on `chrome://extensions` can load a modified copy of the extension,
-  and can open the extension's developer tools and change its stored data. Block Developer mode
-  with the Chrome policy `ExtensionDeveloperModeSettings` (value `1`: not allowed), and consider
-  `DeveloperToolsAvailability`. See Google's
-  [Chrome Enterprise policy list](https://chromeenterprise.google/policies/) for their values.
+- A person with Developer mode on `chrome://extensions` can load a modified copy of the extension.
+  Block Developer mode with the Chrome policy `ExtensionDeveloperModeSettings` (value `1`: not
+  allowed; unverified for this extension).
+- A person who can open developer tools on the extension's pages can change its stored data;
+  invalid stored settings make the firewall fail open, organization rules and `greyCaseAction`
+  included (the kill-switch sites still apply). Force-install the extension and restrict developer
+  tools with `DeveloperToolsAvailability` (see Google's
+  [Chrome Enterprise policy list](https://chromeenterprise.google/policies/) for its values).
 - A person can turn off or remove an extension that was not force-installed. Force-install it with
   `ExtensionSettings` (installation mode `force_installed`) or `ExtensionInstallForcelist`; see
   Google's [App and extension policies](https://support.google.com/chrome/a/answer/7666985).
-- If the person's stored settings are invalid, the firewall fails open, visibly (the icon turns
-  grey and the page says it is not being checked), under a policy too. That includes the
-  organization's rules and `greyCaseAction: "deny"`.
+- Invalid stored settings fail open visibly: the icon turns grey and the page says it is not being
+  checked.
 - A hostile page can still make the firewall fail open in the ways the README lists under "Known
   limits"; a policy does not change that.
 - Calls from the site's own page scripts are only logged.
@@ -568,11 +569,10 @@ Tested:
   - a broken key keeps the last valid value of the browser session and shows a notice in the popup
     and the dashboard; the last valid value survives a restart of the background worker;
   - a browser that never had a policy shows nothing about an organization in the popup, every
-    dashboard section and an approval window; with a failed policy read, the popup was checked;
+    dashboard section and an approval window, also with a failed policy read;
   - at start, an empty first read is not taken as delivered, and the log is not pruned before the
     policy arrives (simulated with a worker restart);
   - removing the policy brings back the person's own protection level and log retention.
-- Chrome loads the extension's policy schema in every browser test.
 
 Not tested:
 

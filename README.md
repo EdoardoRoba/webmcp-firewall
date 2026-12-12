@@ -42,15 +42,16 @@ dashboard has a light theme only for now.
 - **Rules** (Advanced). Your own Allow, Ask and Block rules, by site, tool and optional conditions on
   the arguments. The first matching rule wins, and rules come before the protection level and before
   the choice on the Sites page. An Allow rule lets a call through even when the protection level
-  would block it; only your organization's rules, a called trap tool, or a call whose input could not
-  be read in full still stop it. The editor warns about wide Allow rules, refuses a site that can never
+  would block it. Only your organization's rules or a trap tool being called on the tab block it,
+  and a call whose input could not be read in full still asks you first. The editor warns about wide Allow rules, refuses a site that can never
   match (write a site as its host, with `:port` when the port is not the usual one, for example
   `localhost:5190`), and keeps unsaved changes when you switch sections. Rules do not apply to the
   site's own page scripts: their calls are only logged.
 - **Log** (Advanced). The audit log, filtered by tab, site (`shop.example`, `localhost:5190`, or a
   full address such as `http://localhost:5190` for that origin only), type, outcome and time. Each call opens
   its history: who called, the arguments, why the firewall decided as it did, who decided, and the
-  result. Settings sets how many days the log is kept (1 to 365, 30 by default).
+  result. How many days the log is kept (1 to 365, 30 by default) is set in Settings, or by your
+  organization.
 - **Scan** (Advanced). "Scan this site" in the popup (shown in Advanced mode only) opens this section
   for that tab; the scan runs
   when you press "Scan this tab". The report lists the page's tools, who added each one (from this
@@ -62,6 +63,10 @@ dashboard has a light theme only for now.
   the filter shown in the Log section.
 - **Settings.** Trap tools (Advanced), how long the log is kept, the tools you allowed for this browser
   session, and the tool versions the firewall remembers.
+- **Policy** (Advanced, only in a browser with an organization policy). What your organization sets,
+  in plain words: each key, any problem under it, and when the policy was last read. Settings the
+  organization sets are greyed elsewhere and say "Set by your organization". See
+  [docs/policy.md](docs/policy.md).
 
 Exported files hold text that web pages wrote: tool names, descriptions, arguments and outputs. Treat
 them as untrusted data and never open them as a web page. JSON exports say so in an `"untrusted": true`
@@ -108,6 +113,15 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
 
 ## Known limits
 
+- **Organization policy.** Details in [docs/policy.md](docs/policy.md): see
+  [When the browser starts](docs/policy.md#when-the-browser-starts), [Limits](docs/policy.md#limits)
+  and [What has been tested](docs/policy.md#what-has-been-tested). At browser start the policy may
+  not be handed over yet: the firewall waits up to about 2.5 seconds, then uses your own settings
+  and turns the icon grey until Chrome has delivered it. A browser never managed whose first policy
+  read fails shows nothing. The policy browser tests run locally only, not on CI. Corrupted stored
+  settings fail open, visibly, even under a policy. You can switch tools off yourself on at most
+  4,990 sites.
+
 - **Declarative forms with a JavaScript `submit` handler.** When an agent submits a declarative
   WebMCP form (`<form toolname=…>`), the firewall holds the submit before any of the page's own
   `submit` listeners run. If the call is allowed, the firewall submits the form with the browser's
@@ -144,8 +158,8 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   load. Past any of these, calls that would ask are blocked without a window. Past the per-load,
   per-minute and abandoned limits the icon also turns grey; past the 10 waiting windows it keeps
   showing their count.
-- **Audit log limits.** The log keeps at most 50,000 events, for 30 days by default (Settings changes
-  this). Per tab and page load, the
+- **Audit log limits.** The log keeps at most 50,000 events, for 30 days by default (set in Settings,
+  or by your organization). Per tab and page load, the
   page's own scripts, third-party scripts and outside callers get 2,000 events each and tool-lie
   reports 500; past their budget, asks and blocks of third-party scripts and outside callers are
   kept as up to 5,000 short records. After that, decisions are only counted, and the popup shows
@@ -153,7 +167,7 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
 - **Your own decisions in the log.** Your answers to approval windows, decisions you made,
   kill-switch changes and "Organization policy read" rows are always logged and kept apart from everything a page can cause. Up to
   10,000 of them are kept; past that, or once they are older than the days the log is kept (30 by
-  default, set in Settings), the oldest go. Nothing a page does can push them out.
+  default, set in Settings or by your organization), the oldest go. Nothing a page does can push them out.
 - **Warnings a page can cause.** Fail-open reports ("firewall inactive"), "log throttled" markers,
   approval requests, and approvals and decisions nobody answered are kept separately from ordinary
   events, up to 2,000 of them, the oldest going first. Only the first fail-open report of each kind
