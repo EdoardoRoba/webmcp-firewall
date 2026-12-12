@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { IMAGES_JSON, PROMO_FILE, PROMO_SIZE, PROMO_SVG, SCREENSHOT_SIZE, STORE_HOSTS, STORE_IMAGES_DIR, STORE_SHOTS } from '../../e2e/support/store-shots';
 import { decodePng, encodePngRgb } from '../../scripts/png';
-import { promoSvg } from '../../scripts/store-images';
+import { PROMO_TAGLINE, promoSvg } from '../../scripts/store-images';
 import { APP_ICON } from '../../src/ui/shared/app-icon';
 
 /** The a11y `words()` rule (tests/unit/a11y.test.tsx): tokens holding a letter or digit. */
@@ -88,6 +88,19 @@ describe('store images', () => {
     expect(png[25]).toBe(2);
     expect(decodePng(png)).toEqual({ width: 2, height: 2, rgba });
     expect(() => encodePngRgb(new Uint8Array([0, 0, 0, 254]), 1, 1)).toThrow(/not opaque/);
+  });
+
+  it('the captions and the promo tagline are the approved texts', () => {
+    expect(STORE_SHOTS.map((s) => [s.file, s.caption, s.dark ?? false])).toEqual([
+      ['screenshot-1-approval.png', 'Asks you before an AI assistant uses tools that look like payments', false],
+      ['screenshot-2-overview.png', 'Blocks requests that look like an attack, and says why', false],
+      ['screenshot-3-popup.png', 'See at a glance what the firewall did on this page', false],
+      ['screenshot-4-log.png', 'Every decision is logged on your device, with the details', false],
+      ['screenshot-5-scan-dark.png', 'Scan a site to see each tool and who added it', true],
+    ]);
+    expect(PROMO_TAGLINE).toEqual(['Allow, ask or block the', 'page tools AI assistants use']);
+    expect(promoSvg()).toContain('>Allow, ask or block the<');
+    expect(promoSvg()).toContain('>page tools AI assistants use<');
   });
 
   it('the captions are plain', () => {

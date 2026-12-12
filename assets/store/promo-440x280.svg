@@ -6,7 +6,7 @@
   </g>
   <g fill="#ffffff" font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Roboto, &quot;Noto Sans&quot;, &quot;Helvetica Neue&quot;, Arial, sans-serif">
     <text x="166" y="126" font-size="28" font-weight="700">WebMCP Firewall</text>
-    <text x="166" y="158" font-size="16" font-weight="400">Allow, ask or block what AI</text>
-    <text x="166" y="180" font-size="16" font-weight="400">assistants do on web pages</text>
+    <text x="166" y="158" font-size="16" font-weight="400">Allow, ask or block the</text>
+    <text x="166" y="180" font-size="16" font-weight="400">page tools AI assistants use</text>
   </g>
 </svg>

@@ -22,7 +22,7 @@ import { renderSvg } from './render-svg';
 export const PROMO_COLOURS = Object.freeze({ background: '#1d4fa8', text: '#ffffff' });
 export const PROMO_NAME = 'WebMCP Firewall';
 /** The tagline, as the two lines it is drawn on. */
-export const PROMO_TAGLINE = Object.freeze(['Allow, ask or block what AI', 'assistants do on web pages']);
+export const PROMO_TAGLINE = Object.freeze(['Allow, ask or block the', 'page tools AI assistants use']);
 const FONT = 'system-ui, -apple-system, &quot;Segoe UI&quot;, Roboto, &quot;Noto Sans&quot;, &quot;Helvetica Neue&quot;, Arial, sans-serif';
 
 /** The promo tile as a standalone SVG document. The shield is 120 px tall (APP_ICON's 100 on its 128 grid, times 1.2). */

@@ -25,8 +25,8 @@
  *
  * Composition: each page is captured at device scale factor 2 (CDP Emulation.setDeviceMetricsOverride)
  * and placed on a 1280 x 800 frame: the theme's --surface background, the caption at the top
- * (28 px, weight 600, system font stack), the image centred in at most 1200 x 660 CSS px, never
- * enlarged. The approval window and the popup are small, so they are shown at 1:1 over the Fake
+ * (28 px, weight 600, system font stack), the image centred across and starting at the same height
+ * in every shot, in at most 1200 x 660 CSS px, never enlarged. The approval window and the popup are small, so they are shown at 1:1 over the Fake
  * Shop page they belong to (the real page behind, the real window on top, a plain border; no
  * imitation of Chrome's own window frame or toolbar).
  */
@@ -114,22 +114,27 @@ async function capture(page: Page, size: { width: number; height: number }, clip
 }
 
 /** The page's own box of `locator` (CSS px from the top of the document). */
-async function box(locator: Locator): Promise<{ top: number; bottom: number }> {
+async function box(locator: Locator): Promise<{ top: number; bottom: number; left: number; right: number }> {
   return locator.evaluate((e) => {
     const r = e.getBoundingClientRect();
-    return { top: r.top + window.scrollY, bottom: r.bottom + window.scrollY };
+    return { top: r.top + window.scrollY, bottom: r.bottom + window.scrollY, left: r.left + window.scrollX, right: r.right + window.scrollX };
   });
 }
+
+/** Lays `page` out at the shots' width (as `band` captures it), so boxes measured next match the capture. */
+const atShotWidth = (page: Page): Promise<void> => page.setViewportSize({ width: IMAGE_BOX.width, height: 720 });
 
 /**
  * A band of the page from `top` to `bottom` (CSS px), the page's full width at IMAGE_BOX.width,
  * captured at 2x: the page is laid out as tall as itself so the band need not be in the window.
  */
-async function band(page: Page, top: number, bottom: number): Promise<Buffer> {
-  await page.setViewportSize({ width: IMAGE_BOX.width, height: 720 });
+async function band(page: Page, top: number, bottom: number, across?: { left: number; right: number }): Promise<Buffer> {
+  await atShotWidth(page);
   const full = await page.evaluate(() => document.documentElement.scrollHeight);
   const y = Math.max(0, Math.floor(top));
-  return capture(page, { width: IMAGE_BOX.width, height: Math.max(full, Math.ceil(bottom)) }, { x: 0, y, width: IMAGE_BOX.width, height: Math.ceil(bottom) - y });
+  const x = across ? Math.max(0, Math.floor(across.left)) : 0;
+  const width = across ? Math.min(IMAGE_BOX.width, Math.ceil(across.right)) - x : IMAGE_BOX.width;
+  return capture(page, { width: IMAGE_BOX.width, height: Math.max(full, Math.ceil(bottom)) }, { x, y, width, height: Math.ceil(bottom) - y });
 }
 
 const dataUrl = (png: Buffer): string => `data:image/png;base64,${png.toString('base64')}`;
@@ -170,7 +175,8 @@ async function overShop(page: Page, shopPng: Buffer, windowPng: Buffer, win: { w
 /**
  * Places `png` (captured at device scale factor 2) on a 1280 x 800 frame and writes it to `out` as an
  * RGB PNG without metadata: the theme's --surface background, `caption` at the top (28 px, 600,
- * system font stack), the image centred in at most 1200 x 660 CSS px and never enlarged past its
+ * system font stack), the image centred across and at the top of the image box (the same y in every
+ * shot), in at most 1200 x 660 CSS px and never enlarged past its
  * CSS size.
  */
 async function frameShot(page: Page, png: Buffer, caption: string, out: string, dark: boolean): Promise<void> {
@@ -184,7 +190,7 @@ async function frameShot(page: Page, png: Buffer, caption: string, out: string, 
     h1 { margin: 0; position: absolute; left: 40px; right: 40px; top: 34px; text-align: center; color: ${fg};
          font: 600 28px/36px system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial, sans-serif; }
     .box { position: absolute; left: 40px; top: 100px; width: ${IMAGE_BOX.width}px; height: ${IMAGE_BOX.height}px;
-           display: flex; align-items: center; justify-content: center; }
+           display: flex; align-items: flex-start; justify-content: center; }
     img { display: block; width: ${shown.width}px; height: ${shown.height}px; border: 1px solid ${line}; border-radius: 6px; box-sizing: content-box; }
   </style></head><body><h1></h1><div class="box"><img src="${dataUrl(png)}" alt=""></div></body></html>`;
   await page.setContent(html);
@@ -244,8 +250,11 @@ test('store screenshots from the Fake Shop, production build @store', async ({ c
   const approval = await approvals.next();
   await expect(approval.getByTestId('approval-site')).toHaveText(`${STORE_HOSTS.shop}:${SHOP_PORT}`);
   await expect(approval.getByTestId('approval-tool')).toContainText('send_payment');
+  // The countdown runs on the real clock (no seam in the production build): the shot is taken in
+  // its first two seconds, so it reads 2:00 or, on a slow run, 1:59.
+  await expect(approval.getByTestId('countdown')).toHaveText(/^(2:00|1:59)$/);
   const approvalPng = await capture(approval, APPROVAL_VIEW);
-  await frameShot(frame, await overShop(frame, shopPng, approvalPng, { ...APPROVAL_VIEW, top: 20 }), shotOf(1).caption, `${OUT_DIR}${shotOf(1).file}`, false);
+  await frameShot(frame, await overShop(frame, shopPng, approvalPng, { ...APPROVAL_VIEW, top: 20 }), shotOf(1).caption, `${OUT_DIR}${shotOf(1).file}`, shotOf(1).dark ?? false);
   await approvals.answer(approval, 'deny');
   await asked;
 
@@ -256,7 +265,10 @@ test('store screenshots from the Fake Shop, production build @store', async ({ c
   const dash = await dashboard.open();
   await expect(dash.getByTestId('mode-simple')).toBeChecked();
   await expect(dash.getByTestId('recent-tool').first()).toHaveText('send_payment_now');
-  await frameShot(frame, await capture(dash, IMAGE_BOX), shotOf(2).caption, `${OUT_DIR}${shotOf(2).file}`, false);
+  // To the end of the content (the footer), no blank band under it.
+  await atShotWidth(dash);
+  const footer = await box(dash.getByTestId('footer'));
+  await frameShot(frame, await band(dash, 0, Math.min(footer.bottom + 24, IMAGE_BOX.height)), shotOf(2).caption, `${OUT_DIR}${shotOf(2).file}`, shotOf(2).dark ?? false);
 
   // 3. The popup for the shop's tab, at its own width, over the shop.
   const popup = await context.newPage();
@@ -270,7 +282,7 @@ test('store screenshots from the Fake Shop, production build @store', async ({ c
   await popup.setViewportSize({ width: 360, height: 100 });
   const popupHeight = await popup.evaluate(() => document.documentElement.scrollHeight);
   const popupPng = await capture(popup, { width: 360, height: popupHeight });
-  await frameShot(frame, await overShop(frame, shopPopupPng, popupPng, { width: 360, height: popupHeight, top: 12 }, SHOP_VIEW_POPUP), shotOf(3).caption, `${OUT_DIR}${shotOf(3).file}`, false);
+  await frameShot(frame, await overShop(frame, shopPopupPng, popupPng, { width: 360, height: popupHeight, top: 12 }, SHOP_VIEW_POPUP), shotOf(3).caption, `${OUT_DIR}${shotOf(3).file}`, shotOf(3).dark ?? false);
   await popup.close();
 
   // 4. Advanced Log with the blocked call's trace open, cut below the filter row (native date fields).
@@ -281,11 +293,12 @@ test('store screenshots from the Fake Shop, production build @store', async ({ c
   await row.getByRole('button').click();
   await expect(dash.getByTestId('trace-decided-by')).toBeVisible();
   // The trace panel only: the filter row above it has date fields, which Chrome on macOS draws in the system's language.
+  await atShotWidth(dash);
   const trace = await box(dash.getByTestId('trace'));
   const filterBottom = await box(dash.getByTestId('log-apply'));
   const traceTop = Math.max(trace.top - 12, filterBottom.bottom + 2);
   expect(traceTop).toBeLessThanOrEqual(trace.top);
-  await frameShot(frame, await band(dash, traceTop, trace.bottom + 12), shotOf(4).caption, `${OUT_DIR}${shotOf(4).file}`, false);
+  await frameShot(frame, await band(dash, traceTop, trace.bottom + 12), shotOf(4).caption, `${OUT_DIR}${shotOf(4).file}`, shotOf(4).dark ?? false);
 
   // 5. The scan report for the shop's tab, dark theme.
   const scan = await dashboard.open(`?scan=${tabId}#scan`);
@@ -293,11 +306,13 @@ test('store screenshots from the Fake Shop, production build @store', async ({ c
   await scan.getByTestId('scan-run').click();
   await expect(scan.getByTestId('scan-report')).toBeVisible();
   await expect(scan.getByTestId('scan-tool')).toHaveCount(4);
-  // The report from its heading to the end of the look-alike's row: the site's own send_payment and
-  // the other website's send_payment_now side by side (the two read-only tools below are cut).
+  // The report card from its heading to the bottom edge of the look-alike's row, cut to the card's
+  // width: the site's own send_payment and the other website's send_payment_now (the two read-only
+  // tools below are cut at a row edge).
+  await atShotWidth(scan);
   const report = await box(scan.getByTestId('scan-report'));
   const lookalike = await box(scan.getByTestId('scan-tool').filter({ hasText: 'send_payment_now' }));
-  await frameShot(frame, await band(scan, report.top - 12, lookalike.bottom + 12), shotOf(5).caption, `${OUT_DIR}${shotOf(5).file}`, true);
+  await frameShot(frame, await band(scan, report.top - 12, lookalike.bottom, { left: report.left - 12, right: report.right + 12 }), shotOf(5).caption, `${OUT_DIR}${shotOf(5).file}`, shotOf(5).dark ?? false);
 
   const session = await context.newCDPSession(frame);
   const { product } = (await session.send('Browser.getVersion')) as { product: string };

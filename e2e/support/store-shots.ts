@@ -12,10 +12,10 @@ export const STORE_IMAGES_DIR = 'docs/store/images';
 
 /** The five screenshots, in store order, each with its caption (at most 12 words). */
 export const STORE_SHOTS: readonly { file: string; caption: string; dark?: boolean }[] = Object.freeze([
-  { file: 'screenshot-1-approval.png', caption: 'Asks you before an AI assistant moves money or sends something' },
+  { file: 'screenshot-1-approval.png', caption: 'Asks you before an AI assistant uses tools that look like payments' },
   { file: 'screenshot-2-overview.png', caption: 'Blocks requests that look like an attack, and says why' },
   { file: 'screenshot-3-popup.png', caption: 'See at a glance what the firewall did on this page' },
-  { file: 'screenshot-4-log.png', caption: 'A complete local log for people who want the details' },
+  { file: 'screenshot-4-log.png', caption: 'Every decision is logged on your device, with the details' },
   { file: 'screenshot-5-scan-dark.png', caption: 'Scan a site to see each tool and who added it', dark: true },
 ]);
 

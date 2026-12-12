@@ -1,10 +1,10 @@
 {
-  "promoSourceSha256": "50e2f2b1d7193f6d4af623cd65579a64e30fad1cc604f7aeeb7730437a8e0212",
+  "promoSourceSha256": "09d8e09f655ea1d3a078aa5124790cbc62da46432631a494577ab8d3679a5630",
   "takenOn": "2026-12-12",
   "shots": [
     {
       "file": "screenshot-1-approval.png",
-      "caption": "Asks you before an AI assistant moves money or sends something"
+      "caption": "Asks you before an AI assistant uses tools that look like payments"
     },
     {
       "file": "screenshot-2-overview.png",
@@ -16,7 +16,7 @@
     },
     {
       "file": "screenshot-4-log.png",
-      "caption": "A complete local log for people who want the details"
+      "caption": "Every decision is logged on your device, with the details"
     },
     {
       "file": "screenshot-5-scan-dark.png",
