@@ -881,6 +881,28 @@ describe('rules in the dashboard', () => {
     errors.mockRestore();
     expect(byId('boundary')!.textContent).toContain(BOUNDARY_TEXT.rules);
   });
+
+  it('a lead that throws too does not blank the section: the lead fails in its own boundary (final wave A1)', async () => {
+    const Thrower = (): null => {
+      throw new Error('boom');
+    };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await act(async () => {
+      render(
+        <div data-testid="section">
+          <Boundary failedText={BOUNDARY_TEXT.rules} lead={<Thrower />}>
+            <Thrower />
+          </Boundary>
+        </div>,
+        root,
+      );
+    });
+    errors.mockRestore();
+    const notices = all('boundary').map((b) => b.textContent ?? '');
+    expect(notices.some((t) => t.includes(BOUNDARY_TEXT.rules))).toBe(true);
+    expect(notices.some((t) => t.includes(BOUNDARY_TEXT.section))).toBe(true);
+    expect(byId('section')).not.toBeNull();
+  });
 });
 
 describe('under the organization policy (Task 6)', () => {

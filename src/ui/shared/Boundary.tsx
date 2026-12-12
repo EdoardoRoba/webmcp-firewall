@@ -22,7 +22,8 @@ interface State {
 
 /**
  * `failedText`: the notice (default: the log's). `lead`: what the part shows first and must not take
- * with it when it fails (the organization's summary under a section's heading): kept above the notice.
+ * with it when it fails (the organization's summary under a section's heading): kept above the notice,
+ * in a boundary of its own.
  */
 export class Boundary extends Component<{ children?: ComponentChildren; failedText?: string; lead?: ComponentChildren }, State> {
   state: State = { failed: false, round: 0 };
@@ -40,7 +41,8 @@ export class Boundary extends Component<{ children?: ComponentChildren; failedTe
     if (this.state.failed) {
       return (
         <>
-          {this.props.lead}
+          {/* The lead is page data too: if it throws, it fails in its own boundary, never taking the notice with it. */}
+          {this.props.lead != null && <Boundary failedText={BOUNDARY_TEXT.section}>{this.props.lead}</Boundary>}
           <div class="row" role="alert" data-testid="boundary">
             <p class="alert">
               <AlertText text={this.props.failedText ?? BOUNDARY_TEXT.failed} />
