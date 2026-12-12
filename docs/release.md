@@ -48,14 +48,12 @@ These are ordinary changes, made on a `feature/*` branch and merged into `develo
    workflow artifact, kept for 14 days. It has read-only rights.
 3. **By hand, by the owner.** Download the artifact `webmcp-firewall-package` from the workflow
    run. It holds `webmcp-firewall-<version>.zip` and `webmcp-firewall-<version>.zip.sha256`. The
-   log of the `npm run package` step prints the same sha256 and the Node version it used.
-4. **By hand, by the owner.** On your own machine, check out the same commit of `main`, use the
-   same Node version as the workflow run (its log shows it, for example `Node v22.x.y`), run
+   log of the `npm run package` step prints the same sha256.
+4. **By hand, by the owner.** On your own machine, check out the same commit of `main`, run
    `npm ci && npm run package`, and compare the sha256 it prints with the one from the workflow
    run. They must be equal; if they are not, stop and find out why before uploading anything.
-   The zip is the same byte for byte only with the same Node version: another Node version can
-   bring another zlib, which compresses the same files to other bytes, so the sha256 differs even
-   when the files inside are the same.
+   The zip stores its files uncompressed, so the same commit gives the same bytes on any machine
+   and any Node version.
 5. **By hand, by the owner.** Sign in to the Chrome Web Store developer dashboard with the
    developer account and upload the zip, following the store checklist in
    `docs/store/CHECKLIST.md` (it is written with the store texts). Submit it for review there.

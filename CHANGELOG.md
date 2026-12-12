@@ -30,7 +30,8 @@ Milestone 4: store readiness and visual design.
 - This changelog, the release steps in `docs/release.md`, and a release workflow that only builds
   and packages, runs only by hand and only on `main`.
 - `npm run package`: a fresh production build in a deterministic store zip,
-  `release/webmcp-firewall-<version>.zip`, with its sha256. The zip's own contents are checked
+  `release/webmcp-firewall-<version>.zip`, with its sha256. The zip stores its files uncompressed,
+  so the same commit gives the same sha256 on any machine. The zip's own contents are checked
   against a list of allowed files, the pinned manifest, test hooks and remote references.
 
 ### Changed
