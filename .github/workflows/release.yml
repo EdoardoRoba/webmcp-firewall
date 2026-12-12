@@ -1,0 +1,37 @@
+# Builds the extension from main for a person to download. It never publishes: no store API, no
+# secret, no push, no tag, no release. Uploading to the Chrome Web Store and tagging are done by
+# hand by the owner (docs/release.md).
+name: Release package (manual)
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    # Runs only when started by hand on main; on any other ref the job is skipped.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Refuse any ref but main
+        run: test "$GITHUB_REF" = "refs/heads/main" || { echo "Run this workflow on main only."; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      # PACKAGE STEP (Task 8b): `npm run package` goes here, and the upload below then takes
+      # release/*.zip instead of dist/.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webmcp-firewall-build
+          path: dist/
+          if-no-files-found: error
