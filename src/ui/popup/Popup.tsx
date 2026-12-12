@@ -331,7 +331,11 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
             </div>
           ))}
         </dl>
-        {dropped > 0 && <p class="explain">Some log entries were dropped ({dropped})</p>}
+        {dropped > 0 && (
+          <p class="explain" data-testid="log-dropped">
+            {dropped === 1 ? '1 log entry was not recorded.' : `${dropped} log entries were not recorded.`}
+          </p>
+        )}
       </section>
       {notApplied && (
         <p class="alert" id="kill-switch-not-applied" data-testid="kill-switch-not-applied">

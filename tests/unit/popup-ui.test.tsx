@@ -246,7 +246,11 @@ describe('Popup', () => {
     await mount(fakeApi(view({ cancelled: 2, logDropped: 5 })));
     expect(byId('count-cancelled')!.textContent).toBe('2');
     expect(byId('count-cancelled')!.previousElementSibling!.textContent).toBe('Cancelled');
-    expect(text()).toContain('Some log entries were dropped (5)');
+    // Final wave B6: the count in a sentence, singular for one.
+    expect(byId('log-dropped')!.textContent).toBe('5 log entries were not recorded.');
+    render(null, root);
+    await mount(fakeApi(view({ logDropped: 1 })));
+    expect(byId('log-dropped')!.textContent).toBe('1 log entry was not recorded.');
     render(null, root);
     await mount(fakeApi());
     expect(byId('count-cancelled')).toBeNull();
