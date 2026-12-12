@@ -25,6 +25,8 @@ export const CLOSED_TITLE = 'This request is closed';
 export const ANSWERED_TITLE = 'Answer sent';
 /** Clicks this soon after the request is shown are ignored. */
 export const CLICK_GUARD_MS = 500;
+/** Why "Allow this tool on this site" is not offered under the policy's `disableUserOverride`. */
+export const NO_GRANT_BY_POLICY = "Your organization's policy does not let the firewall remember a choice for this site, so you are asked each time.";
 const TICK_MS = 250;
 
 export interface ApprovalProps {
@@ -55,6 +57,8 @@ interface Shown {
   standIn: boolean;
   /** No session grant possible (stand-in or sandboxed frame): no "Allow this tool on this site". */
   noGrant: boolean;
+  /** No grant because the organization's policy turns the person's own choices off (not a sandboxed frame). */
+  noGrantByPolicy: boolean;
   expiresAt: number;
 }
 
@@ -115,7 +119,8 @@ function shownOf(req: ApprovalRequest): Shown | null {
       why: findings.map(findingText),
       diff,
       standIn: req.standIn === true,
-      noGrant: req.standIn === true || req.noGrant === true,
+      noGrant: req.standIn === true || req.noGrant === true || req.noGrantByPolicy === true,
+      noGrantByPolicy: req.noGrantByPolicy === true,
       expiresAt: req.expiresAt,
     };
   } catch {
@@ -229,7 +234,8 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
         <dd class="value">
           <span data-testid="approval-tool">{s.tool}</span>
           {s.standIn && <p class="warn">The firewall could not identify this tool.</p>}
-          {!s.standIn && s.noGrant && <p class="warn">This page or frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
+          {!s.standIn && s.noGrant && !s.noGrantByPolicy && <p class="warn">This page or frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
+          {!s.standIn && s.noGrantByPolicy && <p class="warn">{NO_GRANT_BY_POLICY}</p>}
         </dd>
         <dt>Requested by</dt>
         <dd class="value" data-testid="caller">

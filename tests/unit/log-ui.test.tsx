@@ -428,6 +428,15 @@ describe('trace', () => {
     expect(byId('trace-result')!.textContent).toBe(TRACE_TEXT.noResult);
   });
 
+  it('a block by the organization policy says so in the row and the trace (milestone 3, Task 4)', async () => {
+    const [call, ask] = lv07();
+    if (ask!.type !== 'verdict') throw new Error('fixture');
+    const blocked: Ev = { ...ask!, outcome: 'block', decidedBy: 'policy', reason: 'your organization blocks calls that would need approval' };
+    expect(rowSummary(blocked).outcome).toBe('Blocked (Your organization)');
+    await open([call!, blocked], { ok: true, items: [call!, blocked] });
+    expect(byId('trace-decided-by')!.textContent).toBe('Your organization (calls that need approval are blocked)');
+  });
+
   it('trace without pinned shows no diff', async () => {
     const [call, ask] = lv07();
     if (ask!.type !== 'verdict') throw new Error('fixture');

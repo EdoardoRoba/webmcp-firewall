@@ -77,7 +77,8 @@ export const TRACE_TEXT = Object.freeze({
     'fail-open': 'Fail-open (the firewall could not check)',
     'site-list': 'Site setting',
     decoy: 'Trap tool (one was used on this page)',
-  }) as Readonly<Record<DecidedBy, string>>,
+    policy: 'Your organization (calls that need approval are blocked)',
+  } satisfies Record<DecidedBy, string>) as Readonly<Record<DecidedBy, string>>,
   choices: Object.freeze({ deny: 'Deny', 'allow-once': 'Allow once', 'allow-site': 'Allow on this site', timeout: 'no answer', cancelled: 'cancelled by the page' }) as Readonly<Record<string, string>>,
   /** The approval caps' reasons, read as what they are. */
   capReasons: Object.freeze({

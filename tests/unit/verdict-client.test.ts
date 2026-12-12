@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { VerdictClient, type ClientResult, type VerdictClientDeps } from '../../src/hook/verdict-client';
-import { APPROVAL_TIMEOUT_MS, FAIL_OPEN_MS, MAX_MESSAGE_CHARS, TIMEOUT_REASON } from '../../src/shared/constants';
+import { APPROVAL_TIMEOUT_MS, FAIL_OPEN_MS, GREY_DENY_REASON, MAX_MESSAGE_CHARS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 
 const CALL = { kind: 'call', callId: 'c-1', regId: 'r-1', name: 'search', args: { q: 'x' }, caller: 'external', callerScript: null } as const;
@@ -61,6 +61,14 @@ describe('VerdictClient', () => {
       expect(await p).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: 'decoy tool called', decidedBy } });
       expect(vi.getTimerCount()).toBe(0);
     }
+  });
+
+  it('a block decided by the organization policy resolves as a block (milestone 3, Task 4)', async () => {
+    const { client } = harness();
+    const p = client.request(CALL);
+    client.onEngineMessage({ kind: 'verdict', callId: 'c-1', verdict: { outcome: 'block', reason: GREY_DENY_REASON, decidedBy: 'policy' } });
+    expect(await p).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: GREY_DENY_REASON, decidedBy: 'policy' } });
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('allow resolves', async () => {

@@ -170,8 +170,12 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   versions for other websites' scripts (below) stops ordinary widgets, not a script that hides where
   it came from: that one counts as the site's own and can fill the site's whole share.
 - **Sandboxed pages and frames.** A document with an opaque origin is treated as its own site: its
-  tools always get third-party checks, nothing is pinned or remembered for it, and site rules
-  written for its real host do not apply. The kill switch does apply to the page's host.
+  tools always get third-party checks, nothing is pinned or remembered for it, and your setting for
+  a site (Allow, Ask, Block) does not apply to it. Rules (yours and your organization's) written for
+  its host do apply when the document's address is an http or https address (a page served with a
+  CSP `sandbox` header, or a sandboxed frame loaded from such an address); for `about:srcdoc`,
+  `data:` and `blob:` documents only rules for every site (`*`) match. The kill switch does apply
+  to the page's host.
 - **Tool output.** Only text output is filtered (spotlight or strip), and text over 2,000,000
   characters is passed on unchanged. A text output over 8,388,608 characters is cut to that length
   before the assistant gets it. Taint checks read the first 65,536 characters of the last 50

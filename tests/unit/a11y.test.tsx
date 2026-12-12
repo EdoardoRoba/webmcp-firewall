@@ -810,6 +810,7 @@ const SCREENS: Screen[] = [
     simple: true,
     setup: () => approval(request({ findings: [{ kind: 'canary-echo', reason: 'marker' }, { kind: 'incomplete-input', reason: '' }], caller: 'page-first-party', noGrant: true, thirdParty: false })).then(() => undefined),
   },
+  { name: 'approval: no grant offered under the organization policy', simple: true, setup: () => approval(request({ noGrant: true, noGrantByPolicy: true })).then(() => undefined) },
   { name: 'approval: a stand-in tool, inline code', simple: true, setup: () => approval(request({ standIn: true, ownerScript: null })).then(() => undefined) },
 ];
 

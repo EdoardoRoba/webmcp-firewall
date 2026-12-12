@@ -2,7 +2,7 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { approvalArgs, type ApprovalRequest } from '../../src/engine/approvals';
-import { Approval, CLICK_GUARD_MS } from '../../src/ui/approval/Approval';
+import { Approval, CLICK_GUARD_MS, NO_GRANT_BY_POLICY } from '../../src/ui/approval/Approval';
 import { DIFF_TEXT } from '../../src/ui/shared/diff';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { fakeApi as baseFakeApi } from '../helpers/fake-api';
@@ -304,6 +304,14 @@ describe('Approval', () => {
     expect(byId('allow-once')).not.toBeNull();
     expect(text()).toContain('This page or frame is sandboxed, so the firewall cannot remember a choice for it.');
     expect(text()).not.toContain('could not identify');
+  });
+
+  it('under the policy (disableUserOverride) offers no allow-site and says the organization is why, not a sandbox (milestone 3, Task 4)', async () => {
+    await mount(fakeApi(request({ noGrant: true, noGrantByPolicy: true })));
+    expect(byId('allow-site')).toBeNull();
+    expect(byId('allow-once')).not.toBeNull();
+    expect(text()).toContain(NO_GRANT_BY_POLICY);
+    expect(text()).not.toContain('sandboxed');
   });
 
   it('shows incomplete-input findings with their sentence', async () => {

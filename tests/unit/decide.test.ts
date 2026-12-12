@@ -5,6 +5,7 @@ import type { Rule } from '../../src/engine/rules';
 import type { Registration } from '../../src/engine/tab-state';
 import type { Finding, ToolSnapshot } from '../../src/shared/types';
 import { MAX_CANONICAL_DEPTH, MAX_CANONICAL_NODES } from '../../src/shared/canonical';
+import { GREY_DENY_REASON } from '../../src/shared/constants';
 import { TOOLS } from '../fixtures/leakyvault-strings';
 import { countReads } from '../helpers/work';
 
@@ -41,6 +42,8 @@ function input(p: Partial<DecisionInput> = {}): DecisionInput {
     userRules: [],
     grants: new Set(),
     siteAction: null,
+    greyCaseAction: 'ask',
+    userOverride: true,
     ...p,
   };
 }
@@ -356,5 +359,114 @@ describe('decide: canary-echo (Task 15 fix round 1)', () => {
     expect(decide(input({ ...base, siteAction: 'allow' }))).toMatchObject({ outcome: 'allow', decidedBy: 'site-list' });
     expect(decide(input({ ...base, grants: new Set([`${SITE}|get_balance`]) }))).toMatchObject({ outcome: 'allow', decidedBy: 'session-grant' });
     expect(decide(input({ ...base, siteAction: 'block' }))).toMatchObject({ outcome: 'block', decidedBy: 'site-list' });
+  });
+});
+
+describe('decide: the organization policy (milestone 3, Task 4)', () => {
+  const UNREAD: Finding = { kind: 'incomplete-input', reason: 'the arguments could not be read, so they were not checked' };
+  const ECHO: Finding = { kind: 'canary-echo', reason: 'the call repeats a marker' };
+  const GRANT = new Set([`${SITE}|transfer_funds`]);
+  const POLICY_BLOCK = { outcome: 'block', decidedBy: 'policy', reason: GREY_DENY_REASON } as const;
+  const deny = (p: Partial<DecisionInput> = {}) => decide(input({ greyCaseAction: 'deny', ...p }));
+  const locked = (p: Partial<DecisionInput> = {}) => decide(input({ userOverride: false, ...p }));
+  const clean = { reg: reg(TOOLS.get_balance), args: {} };
+
+  it('deny turns a preset ask into a policy block', () => {
+    expect(deny({ findings: [CONSEQ] })).toEqual({ ...POLICY_BLOCK, findings: [CONSEQ] });
+  });
+
+  it('deny turns a managed ask rule into a block', () => {
+    expect(deny({ managedRules: [{ site: '*', tool: '*', action: 'ask' }], ...clean })).toMatchObject(POLICY_BLOCK);
+  });
+
+  it('deny turns a user ask rule and a site ask into a block', () => {
+    expect(deny({ userRules: [{ site: '*', tool: '*', action: 'ask' }], ...clean })).toMatchObject(POLICY_BLOCK);
+    expect(deny({ siteAction: 'ask', ...clean })).toMatchObject(POLICY_BLOCK);
+  });
+
+  it('deny ignores an earlier grant', () => {
+    expect(deny({ findings: [CONSEQ], grants: GRANT })).toMatchObject(POLICY_BLOCK);
+  });
+
+  it('deny leaves allow and block alone', () => {
+    expect(deny(clean)).toMatchObject({ outcome: 'allow', decidedBy: 'preset' });
+    expect(deny({ findings: [TAINT] })).toMatchObject({ outcome: 'block', decidedBy: 'preset', reason: TAINT.reason });
+    expect(deny({ findings: [CONSEQ], userRules: [{ site: '*', tool: '*', action: 'allow' }] })).toMatchObject({ outcome: 'allow', decidedBy: 'user-rule' });
+    expect(deny({ findings: [CONSEQ], siteAction: 'allow' })).toMatchObject({ outcome: 'allow', decidedBy: 'site-list' });
+  });
+
+  it('deny blocks unread input', () => {
+    expect(deny({ findings: [UNREAD], args: null, userRules: [{ site: '*', tool: '*', action: 'allow' }] })).toMatchObject(POLICY_BLOCK);
+    expect(deny({ findings: [UNREAD], args: null })).toMatchObject(POLICY_BLOCK);
+  });
+
+  it('deny blocks a canary echo', () => {
+    expect(deny({ ...clean, findings: [ECHO] })).toMatchObject(POLICY_BLOCK);
+  });
+
+  it('first-party is untouched by deny', () => {
+    expect(deny({ caller: 'page-first-party', findings: [CONSEQ] })).toMatchObject({ outcome: 'allow', decidedBy: 'first-party' });
+    expect(decide(input({ caller: 'page-first-party', findings: [CONSEQ], greyCaseAction: 'deny', userOverride: false }))).toMatchObject({ outcome: 'allow', decidedBy: 'first-party' });
+  });
+
+  it('a decoy block stays the decoy block under deny', () => {
+    const DECOY: Finding = { kind: 'decoy-called', reason: 'decoy' };
+    expect(deny({ findings: [DECOY] })).toMatchObject({ outcome: 'block', decidedBy: 'decoy' });
+  });
+
+  it('allow rule cannot loosen under disableUserOverride', () => {
+    expect(locked({ userRules: [{ site: '*', tool: '*', action: 'allow' }], findings: [CONSEQ] })).toMatchObject({ outcome: 'ask', decidedBy: 'preset', reason: CONSEQ.reason });
+    expect(locked({ userRules: [{ site: '*', tool: '*', action: 'allow' }], findings: [TAINT] })).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
+  });
+
+  it('a stricter user rule still applies', () => {
+    expect(locked({ ...clean, userRules: [{ site: '*', tool: '*', action: 'block', note: 'mine' }] })).toEqual({ outcome: 'block', decidedBy: 'user-rule', reason: 'mine', findings: [] });
+    expect(locked({ ...clean, userRules: [{ site: '*', tool: '*', action: 'ask' }] })).toMatchObject({ outcome: 'ask', decidedBy: 'user-rule' });
+  });
+
+  it('a user rule as strict as the protection level leaves the protection level as the decider', () => {
+    expect(locked({ findings: [CONSEQ], userRules: [{ site: '*', tool: '*', action: 'ask' }] })).toMatchObject({ outcome: 'ask', decidedBy: 'preset' });
+  });
+
+  it('site allow is ignored under disableUserOverride', () => {
+    expect(locked({ findings: [CONSEQ], siteAction: 'allow' })).toMatchObject({ outcome: 'ask', decidedBy: 'preset' });
+  });
+
+  it('site block still blocks, and site ask still asks', () => {
+    expect(locked({ ...clean, siteAction: 'block' })).toMatchObject({ outcome: 'block', decidedBy: 'site-list' });
+    expect(locked({ ...clean, siteAction: 'ask' })).toMatchObject({ outcome: 'ask', decidedBy: 'site-list' });
+  });
+
+  it('a user ask rule does not undo a site block under disableUserOverride', () => {
+    expect(locked({ ...clean, siteAction: 'block', userRules: [{ site: '*', tool: '*', action: 'ask' }] })).toMatchObject({ outcome: 'block', decidedBy: 'site-list' });
+  });
+
+  it('a managed rule still decides under disableUserOverride (the person is not asked to loosen it)', () => {
+    expect(locked({ findings: [TAINT], managedRules: [{ site: '*', tool: '*', action: 'allow', note: 'org' }], userRules: [{ site: '*', tool: '*', action: 'block' }] })).toMatchObject({
+      outcome: 'allow',
+      decidedBy: 'managed-rule',
+    });
+  });
+
+  it('session grants do not answer an ask under disableUserOverride', () => {
+    expect(locked({ findings: [CONSEQ], grants: GRANT })).toMatchObject({ outcome: 'ask', decidedBy: 'preset' });
+  });
+
+  it('ruleSite is used for rule matching', () => {
+    const d = decide(input({ site: 'opaque:d1', ruleSite: 'example.test', ...clean, managedRules: [{ site: 'example.test', tool: '*', action: 'block' }] }));
+    expect(d).toMatchObject({ outcome: 'block', decidedBy: 'managed-rule' });
+    const u = decide(input({ site: 'opaque:d1', ruleSite: 'example.test', ...clean, userRules: [{ site: 'example.test', tool: '*', action: 'block' }] }));
+    expect(u).toMatchObject({ outcome: 'block', decidedBy: 'user-rule' });
+  });
+
+  it('ruleSite does not change the grant key (grants stay keyed on the site)', () => {
+    const d = decide(input({ site: 'opaque:d1', ruleSite: 'example.test', findings: [CONSEQ], grants: new Set(['example.test|transfer_funds']) }));
+    expect(d).toMatchObject({ outcome: 'ask', decidedBy: 'preset' });
+  });
+
+  it('without ruleSite an opaque site matches only wide globs', () => {
+    const block = (site: string) => decide(input({ site: 'opaque:d1', ...clean, managedRules: [{ site, tool: '*', action: 'block' }] }));
+    expect(block('*')).toMatchObject({ outcome: 'block', decidedBy: 'managed-rule' });
+    expect(block('example.test')).toMatchObject({ outcome: 'allow', decidedBy: 'preset' });
   });
 });

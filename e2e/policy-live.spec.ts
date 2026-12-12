@@ -1,4 +1,4 @@
-import { BLOCK_PREFIX } from '../src/shared/constants';
+import { BLOCK_PREFIX, GREY_DENY_REASON } from '../src/shared/constants';
 import { CdpAgent, outputText } from './support/agent';
 import { expect, fixtureUrl, test } from './support/fixtures';
 
@@ -34,5 +34,27 @@ test('a managed policy applies live and its removal too, with no reload of the e
     [false, [], []],
     [true, ['preset'], []],
   ]);
+  await engine.setManaged(undefined);
+});
+
+// Task 4: greyCaseAction 'deny' turns asks into blocks with the organization's reason, and no
+// approval window opens; removing the field live asks again.
+test("greyCaseAction 'deny' blocks a call that would ask, without a window, and removing it asks again", async ({ context, engine, approvals }) => {
+  const page = await context.newPage();
+  const agent = await CdpAgent.attach(page);
+  await page.goto(fixtureUrl('tools.html'));
+  await agent.waitForTool('echo_tool');
+
+  await engine.setManaged({ preset: 'strict', greyCaseAction: 'deny' });
+  const blocked = outputText((await agent.invoke('echo_tool', { x: 'a' })).output);
+  expect(blocked.startsWith(BLOCK_PREFIX)).toBe(true);
+  expect(blocked).toContain(GREY_DENY_REASON);
+  await approvals.none(300);
+  expect((await engine.log(['verdict']))[0]).toMatchObject({ outcome: 'block', decidedBy: 'policy', reason: GREY_DENY_REASON });
+
+  await engine.setManaged({ preset: 'strict' });
+  const asked = agent.invoke('echo_tool', { x: 'b' });
+  await approvals.answer(await approvals.next(), 'allow-once');
+  expect(outputText((await asked).output)).toBe('echo:{"x":"b"}');
   await engine.setManaged(undefined);
 });

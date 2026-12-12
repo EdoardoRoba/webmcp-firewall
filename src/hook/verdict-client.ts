@@ -70,6 +70,7 @@ export function isDecidedBy(x: string): x is DecidedBy {
     case 'fail-open':
     case 'site-list':
     case 'decoy':
+    case 'policy':
       return true;
     default:
       return false;

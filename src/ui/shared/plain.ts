@@ -38,6 +38,8 @@ export const PLAIN_DECIDED_BY: Partial<Record<DecidedBy, string>> = Object.freez
   'user-rule': 'one of your rules',
   'site-list': 'your setting for this site',
   'managed-rule': "your organization's rule",
+  // greyCaseAction 'deny' (milestone 3): the call would have asked; the organization blocks those.
+  policy: 'your organization does not allow calls that need your approval',
   decoy: TRAP_USED,
 });
 

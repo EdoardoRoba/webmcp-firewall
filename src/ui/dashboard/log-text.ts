@@ -7,7 +7,7 @@
 import { siteOfOrigin, type LogEvent } from '../../engine/log';
 import { POLICY_FIELD_LABELS } from '../../engine/policy';
 import { CUT_MARK, headUnits } from '../../shared/args-text';
-import type { CallerKind, Outcome } from '../../shared/types';
+import type { CallerKind, DecidedBy, Outcome } from '../../shared/types';
 import { inactiveText, shownInline, visible, visibleInline } from '../shared/text';
 
 /** A log read that failed: never shown as an empty log. */
@@ -43,6 +43,9 @@ export const TYPE_LABELS: Record<LogEvent['type'], string> = Object.freeze({
 });
 
 export const OUTCOME_LABELS: Record<Outcome, string> = Object.freeze({ allow: 'Allowed', ask: 'Asked', block: 'Blocked' });
+
+/** Deciders the Decision row names next to its outcome (the trace names every decider). */
+export const DECIDED_BY_LABELS: Partial<Record<DecidedBy, string>> = Object.freeze({ policy: 'Your organization' });
 
 export const CHOICE_LABELS: Record<string, string> = Object.freeze({
   deny: 'Denied',
@@ -172,8 +175,11 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
       return { tool: '', outcome: out === '' ? 'Succeeded' : `Succeeded: ${out}` };
     }
     case 'verdict':
-    case 'verdict-compact':
-      return { tool: fieldText(e.tool), outcome: outcomeLabel(e.outcome) };
+    case 'verdict-compact': {
+      const by = own(DECIDED_BY_LABELS, e.decidedBy) ? DECIDED_BY_LABELS[e.decidedBy] : undefined;
+      const outcome = outcomeLabel(e.outcome);
+      return { tool: fieldText(e.tool), outcome: by === undefined || outcome === '' ? outcome : `${outcome} (${by})` };
+    }
     case 'approval-requested':
       return { tool: fieldText(e.tool), outcome: '' };
     case 'approval':

@@ -92,6 +92,7 @@ describe('decidedBy guards', () => {
     'fail-open': true,
     'site-list': true,
     decoy: true,
+    policy: true,
   };
 
   it('isEngineMessage accepts verdicts decided by site-list and decoy', () => {
@@ -100,6 +101,11 @@ describe('decidedBy guards', () => {
       expect(isEngineMessage({ kind: 'verdict', callId: 'c1', verdict: { outcome: 'allow', decidedBy } })).toBe(true);
     }
     expect(isEngineMessage({ kind: 'verdict', callId: 'c1', verdict: { outcome: 'block', reason: 'r', decidedBy: 'nobody' } })).toBe(false);
+  });
+
+  it('a block decided by the organization policy is accepted (milestone 3, Task 4)', () => {
+    expect(isEngineMessage({ kind: 'verdict', callId: 'c1', verdict: { outcome: 'block', reason: 'your organization blocks calls that would need approval', decidedBy: 'policy' } })).toBe(true);
+    expect(isDecidedBy('policy')).toBe(true);
   });
 
   it('the protocol list, the hook switch and the DecidedBy type do not drift apart', () => {

@@ -41,7 +41,7 @@ import { managedPolicySource, POLICY_NEVER_MANAGED_WAIT_MS, POLICY_READ_WAIT_MS 
 import { buildScanReport } from '../../src/engine/scan';
 import { memoryTabMemory, storedTabMemory } from '../../src/engine/tab-memory';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_TIMEOUT_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_TIMEOUT_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, GREY_DENY_REASON, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
@@ -657,6 +657,157 @@ describe('Engine: the organization policy (milestone 3)', () => {
     h.approvals.answer('a-1', 'deny');
     await flush();
     expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'block', reason: DENIED_REASON, decidedBy: 'person' });
+  });
+
+  describe('Task 4: the policy in decisions', () => {
+    const SANDBOXED: Sender = { tabId: 7, frameId: 0, documentId: 'doc-sbx', origin: 'opaque:doc-sbx', urlHost: 'example.test', urlSite: 'example.test' };
+    const blockRule = (site: string) => JSON.stringify({ format: 'webmcp-firewall.rules', version: 1, rules: [{ site, tool: '*', action: 'block', note: 'org block' }] });
+
+    it("greyCaseAction 'deny': a call that would ask is blocked by the policy, and no approval window opens", async () => {
+      const p = policyWorld();
+      p.set({ greyCaseAction: 'deny' });
+      const h = harness({ policy: p.source });
+      await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+      await h.send(call('c1', 'r', TRANSFER_ARGS));
+      await flush();
+      expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: GREY_DENY_REASON, decidedBy: 'policy' }]);
+      expect(h.opened).toEqual([]);
+      expect(await h.events('approval-requested')).toEqual([]);
+      expect(await h.events('verdict')).toMatchObject([{ outcome: 'block', decidedBy: 'policy', reason: GREY_DENY_REASON }]);
+    });
+
+    it("greyCaseAction 'deny': an earlier allow-on-this-site grant does not lift it; removing the field asks again", async () => {
+      const p = policyWorld();
+      const h = harness({ policy: p.source });
+      await h.deps.grants.add('localhost:5180|transfer_funds');
+      p.set({ greyCaseAction: 'deny' });
+      await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+      await h.send(call('c1', 'r', TRANSFER_ARGS));
+      await flush();
+      expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: GREY_DENY_REASON, decidedBy: 'policy' }]);
+      p.set({});
+      p.source.invalidate();
+      await h.send(call('c2', 'r', TRANSFER_ARGS));
+      await flush();
+      expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'session-grant' }]);
+    });
+
+    it("greyCaseAction 'deny': the site's own page call is still only logged", async () => {
+      const p = policyWorld();
+      p.set({ greyCaseAction: 'deny' });
+      const h = harness({ policy: p.source });
+      await h.send(register(TOOLS.transfer_funds, { regId: 'r', script: BANK_SCRIPT }));
+      await h.send(call('c1', 'r', TRANSFER_ARGS, { caller: 'page', callerScript: BANK_SCRIPT }));
+      await flush();
+      expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'first-party' }]);
+    });
+
+    it('a form submit that would ask is blocked by the policy too', async () => {
+      const p = policyWorld();
+      p.set({ greyCaseAction: 'deny', preset: 'strict' });
+      const h = harness({ policy: p.source });
+      await h.send(form());
+      await flush();
+      expect(h.verdicts('f1')).toEqual([{ outcome: 'block', reason: GREY_DENY_REASON, decidedBy: 'policy' }]);
+      expect(h.opened).toEqual([]);
+    });
+
+    it("an approval open when the policy turns to 'deny': the person's allow becomes the policy block", async () => {
+      const p = policyWorld();
+      const h = harness({ policy: p.source });
+      await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+      void h.send(call('c1', 'r', TRANSFER_ARGS));
+      await flush();
+      expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+      p.set({ greyCaseAction: 'deny' });
+      p.source.invalidate();
+      h.approvals.answer('a-1', 'allow-site');
+      await flush();
+      expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'block', reason: `${POLICY_CHANGED_REASON}: ${GREY_DENY_REASON}`, decidedBy: 'policy' });
+      expect(await h.deps.grants.has('localhost:5180|transfer_funds')).toBe(false);
+    });
+
+    it('disableUserOverride: an allow rule and a site allow do not loosen; no grant is used or offered, and the window says why', async () => {
+      const p = policyWorld();
+      p.set({ disableUserOverride: true });
+      const h = harness({ policy: p.source });
+      h.settings.value = {
+        ok: true,
+        settings: { ...DEFAULT_SETTINGS, userRules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: '*', action: 'allow' }] }, siteActions: [{ site: 'localhost:5180', action: 'allow' }] },
+      };
+      await h.deps.grants.add('localhost:5180|transfer_funds');
+      await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+      void h.send(call('c1', 'r', TRANSFER_ARGS));
+      await flush();
+      expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+      expect(h.approvals.get('a-1')).toMatchObject({ noGrant: true, noGrantByPolicy: true });
+      h.approvals.answer('a-1', 'allow-site');
+      await flush();
+      expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'allow', decidedBy: 'person' });
+      expect(await h.events('approval')).toMatchObject([{ choice: 'allow-once' }]);
+    });
+
+    it('disableUserOverride: the person\'s block still blocks', async () => {
+      const p = policyWorld();
+      p.set({ disableUserOverride: true });
+      const h = harness({ policy: p.source });
+      h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, userRules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: '*', action: 'block', note: 'mine' }] } } };
+      await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+      await h.send(call('c1', 'r', {}));
+      await flush();
+      expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: 'mine', decidedBy: 'user-rule' }]);
+    });
+
+    it('a CSP-sandboxed page matches rules for its host, and no pin is stored', async () => {
+      const p = policyWorld();
+      p.set({ rules: blockRule('example.test') });
+      const h = harness({ policy: p.source });
+      await h.send(register(TOOLS.get_balance, { regId: 'r' }), SANDBOXED);
+      await h.send(call('c1', 'r', {}), SANDBOXED);
+      await flush();
+      expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: 'org block', decidedBy: 'managed-rule' }]);
+      expect(await h.pins.get('example.test', 'get_balance')).toBeNull();
+      expect(await h.pins.get('opaque:doc-sbx', 'get_balance')).toBeNull();
+      // Without a URL site (an about:srcdoc or blob document) the host's rule does not apply.
+      const noUrl: Sender = { ...SANDBOXED };
+      delete noUrl.urlSite;
+      await h.send(register(TOOLS.get_balance, { regId: 'r2' }), { ...noUrl, documentId: 'doc-srcdoc', origin: 'opaque:doc-srcdoc' });
+      await h.send(call('c2', 'r2', {}), { ...noUrl, documentId: 'doc-srcdoc', origin: 'opaque:doc-srcdoc' });
+      await flush();
+      expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    });
+
+    it("a sandboxed page's form submit matches the person's rule for its host", async () => {
+      const h = harness();
+      h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, userRules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: 'example.test', tool: '*', action: 'block', note: 'mine' }] } } };
+      await h.send(form(), SANDBOXED);
+      await flush();
+      expect(h.verdicts('f1')).toEqual([{ outcome: 'block', reason: 'mine', decidedBy: 'user-rule' }]);
+    });
+
+    it('the engine passes greyCaseAction and userOverride from the policy state', async () => {
+      const p = policyWorld();
+      p.set({ greyCaseAction: 'deny', disableUserOverride: true });
+      const real = await vi.importActual<typeof import('../../src/engine/decide')>('../../src/engine/decide');
+      const decideMod = await import('../../src/engine/decide');
+      const seen: unknown[] = [];
+      const spy = vi.spyOn(decideMod, 'decide').mockImplementation((i) => (seen.push({ g: i.greyCaseAction, u: i.userOverride, r: i.ruleSite }), real.decide(i)));
+      try {
+        const h = harness({ policy: p.source });
+        await h.send(register(TOOLS.get_balance, { regId: 'r' }), SANDBOXED);
+        await h.send(call('c1', 'r', {}), SANDBOXED);
+        await flush();
+        await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+        await h.send(call('c2', 'r', {}));
+        await flush();
+      } finally {
+        spy.mockRestore();
+      }
+      expect(seen).toEqual([
+        { g: 'deny', u: false, r: 'example.test' },
+        { g: 'deny', u: false, r: undefined },
+      ]);
+    });
   });
 
   it('with the same policy the answer is not decided again (the person\'s own later changes do not undo it)', async () => {
@@ -1612,6 +1763,17 @@ describe('senderFrom', () => {
     expect(senderFrom({ ...base, origin: 'null', url: 'https://bank.test/frame' }, 'ext-id')).toMatchObject({ origin: 'opaque:D1', urlHost: 'bank.test' });
     expect(senderFrom({ ...base, origin: 'null', url: 'about:srcdoc' }, 'ext-id')?.urlHost).toBeUndefined();
     expect(senderFrom({ ...base, url: 'data:text/html,x' }, 'ext-id')?.urlHost).toBeUndefined();
+  });
+
+  it('an opaque sender with an http(s) URL carries that URL\'s site key for rules; blob, filesystem and other URLs do not (milestone 3, Task 4)', () => {
+    expect(senderFrom({ ...base, origin: 'null', url: 'https://example.test/app' }, 'ext-id')).toMatchObject({ origin: 'opaque:D1', urlSite: 'example.test' });
+    expect(senderFrom({ ...base, origin: 'null', url: 'http://localhost:5180/sandboxed' }, 'ext-id')?.urlSite).toBe('localhost:5180');
+    expect(senderFrom({ ...base, origin: 'null', url: 'https://example.test:443/x' }, 'ext-id')?.urlSite).toBe('example.test');
+    for (const url of ['blob:https://example.test/5d0f3c1e', 'filesystem:https://example.test/temporary/x', 'about:srcdoc', 'data:text/html,x', 'not a url', undefined]) {
+      expect(senderFrom({ ...base, origin: 'null', url }, 'ext-id')?.urlSite, String(url)).toBeUndefined();
+    }
+    // A document with a real origin needs none: its own site is the rules' site.
+    expect(senderFrom({ ...base, origin: 'https://example.test', url: 'https://example.test/a' }, 'ext-id')?.urlSite).toBeUndefined();
   });
 
   it('falls back to the URL origin when sender.origin is absent', () => {

@@ -8,6 +8,8 @@ export const APPROVAL_TIMEOUT_MS = 120_000;
 export const BLOCK_PREFIX = 'Blocked by WebMCP Firewall: ';
 /** The single reason text for an unanswered approval (engine timeout and hook cap). */
 export const TIMEOUT_REASON = 'no answer in 2 minutes';
+/** Block reason when the organization's policy sets `greyCaseAction: 'deny'` and the call would have asked. */
+export const GREY_DENY_REASON = 'your organization blocks calls that would need approval';
 /** Block reasons when a tab's approval caps are reached (engine.ts), or no approval could be asked. */
 export const TOO_MANY_PENDING = 'too many approvals are waiting on this tab';
 export const APPROVALS_CANCELLED_REASON = 'approvals on this page were cancelled repeatedly';

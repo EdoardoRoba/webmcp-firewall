@@ -61,6 +61,11 @@ export interface ApprovalRequest {
    * `allow-once`).
    */
   noGrant?: boolean;
+  /**
+   * With `noGrant`: no grant is offered because the organization's policy sets
+   * `disableUserOverride` (the person's choices never loosen a call), not because of the page.
+   */
+  noGrantByPolicy?: boolean;
   createdAt: number;
   expiresAt: number;
 }
