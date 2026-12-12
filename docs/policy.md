@@ -546,8 +546,8 @@ not stop a person who controls the extension.
   Google's [App and extension policies](https://support.google.com/chrome/a/answer/7666985).
 - Invalid stored settings fail open visibly: the icon turns grey and the page says it is not being
   checked.
-- A hostile page can still make the firewall fail open in the ways the README lists under "Known
-  limits"; a policy does not change that.
+- A hostile page can still make the firewall fail open in the ways [Known limits](limits.md) lists;
+  a policy does not change that.
 - Calls from the site's own page scripts are only logged.
 
 ## What has been tested

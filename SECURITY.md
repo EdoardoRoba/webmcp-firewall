@@ -42,8 +42,8 @@ is a page that gets past it without anyone being able to see it. Examples that c
 
 - A page that makes the firewall fail open visibly: the call goes ahead, the icon turns grey with
   "!", and the log records why. That is the designed behaviour, unless the page manages it silently.
-- The limits already documented in the [Known limits](README.md#known-limits) section of the README
-  and in [docs/policy.md](docs/policy.md), for example that a script can make its calls look like
+- The limits already documented in [docs/limits.md](docs/limits.md) and in
+  [docs/policy.md](docs/policy.md), for example that a script can make its calls look like
   the site's own, or that a tool is judged by the words in its name, description and inputs.
 - Problems that need a changed browser, another malicious extension, or control of the computer.
 - Problems in Chrome itself or in WebMCP; report those to the Chromium project.

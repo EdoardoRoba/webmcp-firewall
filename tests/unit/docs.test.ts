@@ -8,7 +8,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { parsePolicy, POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_LIMITS } from '../../src/engine/policy';
+import { parsePolicy, POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_LIMITS, POLICY_READ_WAIT_MS } from '../../src/engine/policy';
+import { APPROVAL_TIMEOUT_MS, FAIL_OPEN_MS, LOG_MAX_EVENTS, LOG_RETENTION_DAYS_DEFAULT } from '../../src/shared/constants';
 import { PRESETS } from '../../src/engine/presets';
 import { RULESET_LIMITS, validateRuleSet } from '../../src/engine/rules';
 import { LOG_RETENTION_MAX_DAYS, LOG_RETENTION_MIN_DAYS } from '../../src/engine/settings';
@@ -215,6 +216,34 @@ describe('docs/policy.md', () => {
 
   it('the README links the policy guide', () => {
     expect(readFileSync(join(ROOT, 'README.md'), 'utf8')).toContain('](docs/policy.md)');
+  });
+});
+
+/**
+ * Each time or number a doc states, built from the code's constant (preflight P5): a changed
+ * constant fails here until the doc says the new value.
+ */
+describe("time values in the docs are the code's", () => {
+  const fmt = (x: number): string => x.toLocaleString('en-US');
+  const VALUES: [file: string, phrase: string, constant: string][] = [
+    ['docs/policy.md', `${POLICY_READ_WAIT_MS / 1000} seconds`, 'POLICY_READ_WAIT_MS'],
+    ['docs/policy.md', `${APPROVAL_TIMEOUT_MS / 60_000} minutes`, 'APPROVAL_TIMEOUT_MS'],
+    ['docs/limits.md', `${POLICY_READ_WAIT_MS / 1000} seconds`, 'POLICY_READ_WAIT_MS'],
+    ['docs/limits.md', `${FAIL_OPEN_MS / 1000} seconds`, 'FAIL_OPEN_MS'],
+    ['docs/limits.md', `${LOG_RETENTION_DAYS_DEFAULT} days`, 'LOG_RETENTION_DAYS_DEFAULT'],
+    ['docs/limits.md', `${fmt(LOG_MAX_EVENTS)} events`, 'LOG_MAX_EVENTS'],
+  ];
+  it.each(VALUES)('%s states %s (%s)', (file, phrase) => {
+    const text = readFileSync(join(ROOT, file), 'utf8').replace(/\s+/g, ' ');
+    expect(text).toContain(phrase);
+  });
+
+  it('the README states the same values where it gives them', () => {
+    const readme = readFileSync(join(ROOT, 'README.md'), 'utf8').replace(/\s+/g, ' ');
+    expect(readme).toContain(`${APPROVAL_TIMEOUT_MS / 60_000} minutes`);
+    expect(readme).toContain(`${FAIL_OPEN_MS / 1000} seconds`);
+    expect(readme).toContain(`${fmt(LOG_MAX_EVENTS)} events`);
+    expect(readme).toContain(`${LOG_RETENTION_DAYS_DEFAULT} days by default`);
   });
 });
 

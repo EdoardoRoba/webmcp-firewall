@@ -22,8 +22,7 @@ WebMCP Firewall has one purpose: to check the calls that AI assistants and other
 
 Paste the text inside the block. Before pasting, replace the line `OWNER-TO-SUPPLY: repository URL`
 with the address of the public repository. The two files it names are
-[docs/policy.md](../policy.md) and the [Known limits](../../README.md#known-limits) section of the
-README.
+[docs/policy.md](../policy.md) and the [Known limits](../limits.md) page, docs/limits.md.
 
 ```text
 WebMCP Firewall checks the tools that web pages offer to AI assistants through WebMCP, and every call made to them. For each call it allows it, asks you, or blocks it, and it writes what happened to a log on your computer. It needs no AI model, no server and no account. Nothing leaves your browser.
@@ -66,7 +65,7 @@ Limits
 - Calls made by the site's own scripts are logged, not checked. Who called or added a tool is read from the page's JavaScript, and a script can disguise itself as the site's own.
 - Trap tools are off by default, and when on, every assistant and every script from another website on the page can see them.
 - The log keeps at most 50,000 entries, for 30 days by default; older entries are deleted.
-- The full list is in the Known limits section of README.md in the source code.
+- The full list is on the Known limits page, docs/limits.md, in the source code.
 ```
 
 ## Category
