@@ -1809,7 +1809,7 @@ export class Engine {
     if (standIn) this.markInactive(from.tabId, rec, from.origin, 'engine-error', 'unknown-registration');
 
     await this.restoredOrLate();
-    const { settings, managed } = await this.withHeartbeat(m.callId, send, this.loadInputs(from, rec));
+    const { settings, managed } = await this.withHeartbeat(key, m.callId, send, this.loadInputs(from, rec));
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
     const preset = PRESETS[settings.settings.preset];
     const grantKey = `${site}|${reg.tool.name}`;
@@ -1851,7 +1851,7 @@ export class Engine {
     this.log(from.tabId, rec, from.origin, { type: 'form-submit', toolName: cleanText(m.toolName, NAME_CHARS), agentInvoked: m.agentInvoked, tid }, budgetOf(caller));
 
     await this.restoredOrLate();
-    const { settings, managed } = await this.withHeartbeat(m.callId, send, this.loadInputs(from, rec));
+    const { settings, managed } = await this.withHeartbeat(key, m.callId, send, this.loadInputs(from, rec));
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
     const preset = PRESETS[settings.settings.preset];
     const grantKey = `${site}|${reg.tool.name}`;
@@ -1905,19 +1905,27 @@ export class Engine {
 
   /**
    * While a call's inputs load (the first read of the policy may be waited for, up to
-   * POLICY_READ_WAIT_MS), a `pending` every HEARTBEAT_MS re-arms the hook's FAIL_OPEN_MS timer, as
-   * during an approval, so the wait itself never makes the call fail open.
+   * POLICY_READ_WAIT_MS), `pending` goes out at once and then every HEARTBEAT_MS, to the call's
+   * port and to every port that joined it (a re-sent call on a reconnected port), re-arming the
+   * hook's FAIL_OPEN_MS timer as during an approval, so the wait itself never makes a call fail open.
    */
-  private async withHeartbeat<T>(callId: string, send: Reply, work: Promise<T>): Promise<T> {
+  private async withHeartbeat<T>(key: string, callId: string, send: Reply, work: Promise<T>): Promise<T> {
+    const dead = new Set<Reply>();
+    const beat = (): void => {
+      const joiners = this.attached.get(key)?.joiners ?? [];
+      for (const r of [send, ...joiners]) {
+        if (dead.has(r)) continue;
+        try {
+          if (r({ kind: 'pending', callId }) === false) dead.add(r);
+        } catch {
+          dead.add(r);
+        }
+      }
+    };
+    beat();
     let timer: ReturnType<typeof setInterval> | undefined;
     try {
-      timer = setInterval(() => {
-        try {
-          if (send({ kind: 'pending', callId }) === false) clearInterval(timer);
-        } catch {
-          clearInterval(timer);
-        }
-      }, HEARTBEAT_MS);
+      timer = setInterval(beat, HEARTBEAT_MS);
     } catch {
       timer = undefined;
     }

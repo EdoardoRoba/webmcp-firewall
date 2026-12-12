@@ -228,12 +228,13 @@ describe('Engine: calls', () => {
     expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
     await vi.advanceTimersByTimeAsync(HEARTBEAT_MS);
     await vi.advanceTimersByTimeAsync(HEARTBEAT_MS);
-    expect(h.replies.filter((r) => r.kind === 'pending' && r.callId === 'c1')).toHaveLength(2);
+    // One `pending` while the call was decided (sent at once), then one per second of the approval.
+    expect(h.replies.filter((r) => r.kind === 'pending' && r.callId === 'c1')).toHaveLength(3);
     expect(h.approvals.answer('a-1', 'deny')).toBe(true);
     await flush();
     expect(h.verdicts('c1').at(-1)).toMatchObject({ outcome: 'block', decidedBy: 'person' });
     await vi.advanceTimersByTimeAsync(5 * HEARTBEAT_MS);
-    expect(h.replies.filter((r) => r.kind === 'pending')).toHaveLength(2);
+    expect(h.replies.filter((r) => r.kind === 'pending')).toHaveLength(3);
     expect(await h.events('approval')).toMatchObject([{ approvalId: 'a-1', callId: 'c1', choice: 'deny' }]);
   });
 
@@ -745,6 +746,57 @@ describe('Engine: the organization policy (milestone 3)', () => {
     expect(await h.events('firewall_inactive')).toEqual([]);
   });
 
+  it('never managed with a slow chrome.storage.local: the call waits for its settings read and no more than the short bound after it; no grey', async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((go) => (open = go));
+    const local = fakeStorageArea();
+    const realGet = local.area.get.bind(local.area);
+    (local.area as { get: unknown }).get = (k: string) => gate.then(() => realGet(k));
+    const source = managedPolicySource({ read: () => new Promise(() => undefined), session: fakeStorageArea().area, local: local.area, now: () => Date.now() });
+    const settings = { ok: true as const, settings: { ...DEFAULT_SETTINGS, preset: 'relaxed' as const } };
+    const h = harness({ policy: source, settings: () => gate.then(() => settings) });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await vi.advanceTimersByTimeAsync(POLICY_READ_WAIT_MS);
+    expect(h.verdicts('c1')).toEqual([]);
+    open();
+    await flush();
+    await vi.advanceTimersByTimeAsync(POLICY_NEVER_MANAGED_WAIT_MS);
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(await h.events('firewall_inactive')).toEqual([]);
+  });
+
+  it('a call being decided gets one `pending` at once, before any heartbeat interval', async () => {
+    const source = managedPolicySource({ read: () => new Promise(() => undefined), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    const h = harness({ policy: source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.replies.filter((r) => r.kind === 'pending' && r.callId === 'c1')).toHaveLength(1);
+  });
+
+  it('a re-sent call on a reconnected port while the policy read is waited for gets the heartbeats too, then the verdict', async () => {
+    const reads: ((v: unknown) => void)[] = [];
+    const source = managedPolicySource({ read: () => new Promise((resolve) => reads.push(resolve)), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    const h = harness({ policy: source });
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'relaxed' } };
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    const first: EngineMessage[] = [];
+    const second: EngineMessage[] = [];
+    const c = call('c1', 'r', TRANSFER_ARGS);
+    void h.send(c, TOP, (m) => void first.push(m));
+    await flush();
+    void h.send(c, TOP, (m) => void second.push(m));
+    await flush();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS * 2);
+    expect(second.filter((m) => m.kind === 'pending')).toHaveLength(2);
+    for (const r of reads.splice(0)) r({});
+    await flush();
+    expect(second.at(-1)).toEqual({ kind: 'verdict', callId: 'c1', verdict: { outcome: 'allow', decidedBy: 'preset' } });
+    expect(first.at(-1)).toEqual(second.at(-1));
+  });
+
   it('ever managed and the read never answers: the call is decided after POLICY_READ_WAIT_MS, greyed once', async () => {
     const source = managedPolicySource({ read: () => new Promise(() => undefined), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
     const h = harness({ policy: source });
@@ -1230,7 +1282,8 @@ describe('Engine: approvals lifecycle (E7, E13)', () => {
     });
     await flush();
     await vi.advanceTimersByTimeAsync(2 * HEARTBEAT_MS);
-    expect(got.filter((m) => m.kind === 'pending')).toHaveLength(2);
+    // One `pending` while the call was decided (sent at once), then two of the approval.
+    expect(got.filter((m) => m.kind === 'pending')).toHaveLength(3);
     connected = false;
     await vi.advanceTimersByTimeAsync(5 * HEARTBEAT_MS);
     expect(vi.getTimerCount()).toBe(1); // only the approval's own timeout
@@ -1692,7 +1745,8 @@ describe('Engine: fix round 2', () => {
     const a = h.send(c, TOP, (m) => void first.push(m));
     const b = h.send(c, TOP, (m) => void second.push(m));
     await Promise.all([a, b]);
-    expect(first).toEqual([{ kind: 'verdict', callId: 'c1', verdict: { outcome: 'allow', decidedBy: 'preset' } }]);
+    // Both ports get the `pending` sent at once while the call is decided, then the one verdict.
+    expect(first).toEqual([{ kind: 'pending', callId: 'c1' }, { kind: 'verdict', callId: 'c1', verdict: { outcome: 'allow', decidedBy: 'preset' } }]);
     expect(second).toEqual(first);
     expect(await h.events('call')).toHaveLength(1);
   });
@@ -1934,7 +1988,7 @@ describe('Engine: fix round 3 (log budgets a page cannot exhaust)', () => {
     const b = h.send(c, TOP, (m) => void other.push(m));
     await Promise.all([a, b]);
     expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'fail-open' }]);
-    expect(other).toEqual([{ kind: 'verdict', callId: 'c1', verdict: { outcome: 'allow', decidedBy: 'fail-open' } }]);
+    expect(other).toEqual([{ kind: 'pending', callId: 'c1' }, { kind: 'verdict', callId: 'c1', verdict: { outcome: 'allow', decidedBy: 'fail-open' } }]);
     expect(await h.events('verdict')).toMatchObject([{ callId: 'c1', decidedBy: 'fail-open' }]);
     // nothing left attached: a later re-send is decided afresh
     h.settings.value = { ok: true, settings: structuredClone(DEFAULT_SETTINGS) };

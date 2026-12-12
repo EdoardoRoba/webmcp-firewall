@@ -1131,23 +1131,72 @@ describe('managedPolicySource', () => {
       expect((await b).everManaged).toBe(false);
     });
 
-    it('a flag read that hangs is bounded; its late true answer counts from then on', async () => {
-      const local = everLocal(true);
+    /** A local area whose `get` answers only when `go()` runs (a slow first read of a cold browser). */
+    const slowLocal = (v?: unknown) => {
+      const local = everLocal(v);
       const answers: (() => void)[] = [];
       const realGet = local.area.get.bind(local.area);
-      (local.area as { get: unknown }).get = (k: string) => new Promise((resolve) => answers.push(() => void realGet(k).then(resolve)));
-      const s = source({ local });
-      s.hold();
+      (local.area as { get: unknown }).get = (k: string) => new Promise((resolve, reject) => answers.push(() => void realGet(k).then(resolve, reject)));
+      return { local, go: () => answers.splice(0).forEach((a) => a()) };
+    };
+
+    it('cold start of a managed browser (session empty, slow local read, managed read pending): the first decision waits and gets the policy, never a silent unmanaged state', async () => {
+      const slow = slowLocal(true);
+      const s = source({ local: slow.local });
+      const held = s.hold();
       const first = s.src.getState();
       await flush();
       release(s, POLICY_NEVER_MANAGED_WAIT_MS);
+      expect(await settled(first)).toBe(false);
+      slow.go();
       await flush();
       release(s, POLICY_NEVER_MANAGED_WAIT_MS);
-      const st = await first;
-      expect(st.everManaged).toBe(false);
-      for (const go of answers) go();
+      expect(await settled(first)).toBe(false);
+      held[0]!.release({ preset: 'strict' });
+      expect(await first).toMatchObject({ managed: true, policy: { preset: 'strict' }, readError: null, everManaged: true });
+    });
+
+    it('cold start of a managed browser and the managed read hangs: past the long wait, not read yet and ever managed (the engine greys it)', async () => {
+      const slow = slowLocal(true);
+      const s = source({ local: slow.local });
+      s.hold();
+      const first = s.src.getState();
       await flush();
+      slow.go();
+      await flush();
+      release(s, POLICY_NEVER_MANAGED_WAIT_MS);
+      expect(await settled(first)).toBe(false);
+      release(s, POLICY_READ_WAIT_MS);
+      expect(await first).toMatchObject({ readError: POLICY_READ_TEXT.notReadYet, everManaged: true, lastValidFrom: 'none' });
+    });
+
+    it('never managed with a slow local read: no wait past the flag answer plus the short bound, and nothing marks it managed', async () => {
+      const slow = slowLocal();
+      const s = source({ local: slow.local });
+      s.hold();
+      const first = s.src.getState();
+      await flush();
+      slow.go();
+      await flush();
+      release(s, POLICY_NEVER_MANAGED_WAIT_MS);
+      expect(await first).toMatchObject({ readError: POLICY_READ_TEXT.notReadYet, everManaged: false });
+    });
+
+    it('a failed flag write is retried by the next read that returns a field; this worker counts as managed meanwhile', async () => {
+      const local = everLocal();
+      const realSet = local.area.set.bind(local.area);
+      let fail = true;
+      (local.area as { set: unknown }).set = (items: Record<string, unknown>) => (fail ? Promise.reject(new Error('quota')) : realSet(items));
+      const s = source({ local });
+      s.setManaged({ preset: 'strict' });
       expect((await s.src.getState()).everManaged).toBe(true);
+      await flush();
+      expect(local.data.has(STORAGE_KEYS.policyEverManaged)).toBe(false);
+      fail = false;
+      s.src.invalidate();
+      expect((await s.src.getState()).everManaged).toBe(true);
+      await flush();
+      expect(local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
     });
 
     it("the flag is never cleared by the source (only a profile's own storage reset removes it)", async () => {

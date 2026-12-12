@@ -334,7 +334,8 @@ export function effectiveSettings(loaded: LoadedSettings, p: ManagedPolicy): Loa
  * after a worker start, or after `invalidate`) in a browser profile that has had a policy
  * (`PolicyState.everManaged`). Chrome answered its first managed read after a browser start in about
  * 2 s on the test machine. Below FAIL_OPEN_MS (3 s), and the engine sends `pending` heartbeats while
- * a call waits, so the hook keeps waiting. Also the bound of a session read and of a write.
+ * a call waits, so the hook keeps waiting. Also the bound of the `policyEverManaged` flag read, of a
+ * session read and of a write.
  */
 export const POLICY_READ_WAIT_MS = 2500;
 /** The same wait in a profile that has never had a policy: a policy that is not there is not waited for. */
@@ -557,49 +558,60 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
 
   /** Known: the flag's value, or what this worker learnt since (a read that returned a field). */
   let ever: boolean | null = null;
-  /** The session copy's answer when the flag could not be read in time (a later flag answer wins). */
+  /** The session copy's answer when the flag could not be read (a later flag answer wins). */
   let assumedEver: boolean | null = null;
   let everRead: Promise<boolean> | null = null;
+  /** Whether the flag is known to be stored: a failed write is tried again by the next read that returns a field. */
+  let everSaved: 'no' | 'saving' | 'yes' = 'no';
+  const nonEmptyCopy = (): boolean => last.known && last.policy !== null && Object.keys(last.policy).length > 0;
   const markEver = (): void => {
-    if (ever === true) return;
     ever = true;
+    if (everSaved !== 'no') return;
+    everSaved = 'saving';
     try {
-      deps.local.set({ [EVER_KEY]: true }).catch(ignore);
+      deps.local.set({ [EVER_KEY]: true }).then(
+        () => {
+          everSaved = 'yes';
+        },
+        () => {
+          everSaved = 'no';
+        },
+      );
     } catch {
-      // known in memory for this worker; the next worker learns it again from its first read
+      everSaved = 'no'; // known in memory for this worker; tried again by the next read that returns a field
     }
   };
   /**
-   * Whether this profile has had a policy. The flag is read once, bounded by
-   * POLICY_NEVER_MANAGED_WAIT_MS. When it cannot be read in time (or at all), the session copy
-   * decides: a non-empty last valid policy of this browser session means a policy is in force, so
-   * the wait and the grey apply; with none, the profile counts as never managed (the case of nearly
-   * every browser: no long wait, no false grey). A flag that answers true later still counts.
+   * Whether this profile has had a policy, read once per worker. The flag read is waited for up to
+   * POLICY_READ_WAIT_MS: it runs beside the decision's own read of the stored settings on the same
+   * chrome.storage.local, so in a never-managed profile it adds no wait of its own. A non-empty last
+   * valid policy of this browser session answers at once (a policy is in force). When the flag read
+   * fails, or has not answered within the bound, the session copy decides: with none, the profile
+   * counts as never managed (the case of nearly every browser: no long wait, no false grey). A
+   * flag that answers true later counts from then on.
    */
   const everManaged = (): Promise<boolean> => {
     if (ever !== null) return Promise.resolve(ever);
     if (everRead !== null && assumedEver !== null) return Promise.resolve(assumedEver);
     everRead ??= (async () => {
-      let flag: boolean | null = null;
       const asked = (async () => {
         try {
           const got = (await deps.local.get(EVER_KEY)) as Record<string, unknown> | undefined;
-          flag = typeof got === 'object' && got !== null && got[EVER_KEY] === true;
-          if (flag && ever !== true) ever = true;
+          if (typeof got === 'object' && got !== null && got[EVER_KEY] === true) {
+            ever = true;
+            everSaved = 'yes';
+          } else ever ??= false;
         } catch {
-          flag = null;
+          // the session copy decides
         }
       })();
-      await Promise.race([asked, wait(POLICY_NEVER_MANAGED_WAIT_MS)]);
+      const copy = sessionGet().then(() => (nonEmptyCopy() ? undefined : new Promise<void>(ignore)), () => new Promise<void>(ignore));
+      await Promise.race([asked, copy, wait(POLICY_READ_WAIT_MS)]);
       if (ever !== null) return ever;
-      if (flag !== null) {
-        ever = flag;
-        return flag;
-      }
-      await Promise.race([sessionGet(), wait(POLICY_NEVER_MANAGED_WAIT_MS)]);
+      if (!last.known) await Promise.race([sessionGet(), wait(POLICY_NEVER_MANAGED_WAIT_MS)]);
       if (ever !== null) return ever;
       // Not stored in `ever`: a flag that answers later decides for the next reads.
-      assumedEver = last.known && last.policy !== null && Object.keys(last.policy).length > 0;
+      assumedEver = nonEmptyCopy();
       return assumedEver;
     })();
     return everRead;
@@ -670,15 +682,18 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
     });
     if (meanwhile !== null) entry.answer = Promise.resolve(meanwhile);
     else {
-      const timer = everManaged()
-        .then((was) => wait(was ? POLICY_READ_WAIT_MS : POLICY_NEVER_MANAGED_WAIT_MS))
-        .then(
-          () => {
-            entry.late = true;
-            return notReadYet();
-          },
-          notReadYet,
-        );
+      // `everManaged` is decided when the state is produced: a flag that turns true while this
+      // call waits extends its wait to the long bound, counted from the start.
+      const long = wait(POLICY_READ_WAIT_MS);
+      const timer = (async () => {
+        const was = await Promise.race([everManaged(), long.then(() => null)]);
+        if (was === false) {
+          await Promise.race([wait(POLICY_NEVER_MANAGED_WAIT_MS), long]);
+          if ((ever ?? assumedEver) === true) await long;
+        } else if (was === true) await long;
+        entry.late = true;
+        return notReadYet();
+      })().catch(notReadYet);
       entry.answer = Promise.race([loading.then((r) => r.state), timer]);
     }
     return entry;
