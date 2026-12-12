@@ -27,17 +27,30 @@ import type { SchemaFlag, ScanReport, ScanTool } from '../../engine/scan';
 import { headUnits } from '../../shared/args-text';
 import type { StatusView } from '../../engine/engine';
 import type { Finding, PresetName } from '../../shared/types';
+import { AlertText } from '../shared/AlertText';
+import { Icon } from '../shared/Icon';
 import { download as saveFile } from '../shared/download';
 import { SCAN_INCOMPLETE, scanJson, scanMarkdown, scanPartyText } from '../shared/export';
 import { cut, findingText, inactiveText, PARTIAL_HEADLINE, shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { READ_ONLY_NOTE } from './shell-text';
 import { StackCell } from '../shared/StackCell';
+import { EmptyState } from '../shared/EmptyState';
 
 /** Every page-written cell (and the `data-tool` name) is cut to this many characters. */
 export const SCAN_CELL_CHARS = 300;
 
 const plural = (n: number, one: string, many: string): string => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
+
+/**
+ * Findings that describe a tool rather than accuse it: a tool that may move money or change
+ * something (`consequential`, on any ordinary shop) and input the firewall could not read in full
+ * (`incomplete-input`). They keep their icon and words in the text's own weight and colour; every
+ * other kind (a lookalike, a hidden form, a page directive, a liar, a changed outside tool, a decoy
+ * call, tainted data or an echoed canary) is a red warning.
+ */
+const CALM_FINDINGS: ReadonlySet<string> = new Set(['consequential', 'incomplete-input']);
+const calmFinding = (f: Finding): boolean => CALM_FINDINGS.has(f.kind);
 
 export const SCAN_TEXT = Object.freeze({
   title: 'Scan',
@@ -86,7 +99,7 @@ export const SCAN_TEXT = Object.freeze({
     'consequential-fields': 'Has inputs named like payments, payees or passwords',
     'uri-field': 'Takes a web address as input',
     'url-shaped': 'Looks like it sends or fetches data (by its name, description or inputs)',
-    'read-only-claim': 'The page says it only reads data (a claim the firewall does not check)',
+    'read-only-claim': 'The page says it only reads data (the firewall watches whether it writes or sends data while it runs)',
     'schema-unavailable': 'Its inputs could not be read',
   } as Readonly<Record<SchemaFlag, string>>,
   directiveStripped: 'Its description held instructions aimed at AI assistants; the firewall removed them',
@@ -113,6 +126,8 @@ export const SCAN_TEXT = Object.freeze({
   downloadFailed: 'The file could not be saved.',
   historyTitle: 'Earlier scans of this site',
   historyNoReport: 'Scan a tab, or choose a site above, to list its earlier scans.',
+  /** The same place when no site has saved scans, so no picker is shown above (Task 7 fix round 1, M6). */
+  historyNoSites: 'Earlier scans of a site are listed here after you scan it.',
   sitesLabel: 'Saved scans for',
   sitesChoose: 'Choose a site',
   sitesLoading: 'Loading…',
@@ -158,6 +173,11 @@ const str = (x: unknown): string => (typeof x === 'string' ? x : x === undefined
 const arr = (x: unknown): unknown[] => (Array.isArray(x) ? x : []);
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
 const cell = (x: unknown): string => shownInline(str(x), SCAN_CELL_CHARS);
+/** A script URL with a break chance after each `/` (text unchanged): it wraps between its parts, not mid-word. */
+const urlCell = (x: unknown) =>
+  cell(x)
+    .split(/(?<=\/)/)
+    .map((part, i) => (i === 0 ? part : [<wbr key={i} />, part]));
 const own = <V,>(table: Readonly<Record<string, V>>, key: unknown): V | undefined => (typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : undefined);
 
 type ScanError = 'no-answer' | 'no-page' | 'inactive' | 'settings' | 'storage' | 'failed';
@@ -225,7 +245,7 @@ function ToolRow({ t, site }: { t: unknown; site: unknown }) {
         {party}
         {t.frame === 'subframe' && <div class="explain">{T.subframe}</div>}
       </StackCell>
-      <StackCell label={T.columns[3]}>{t.ownerScript === null || t.ownerScript === undefined ? T.unknownScript : cell(t.ownerScript)}</StackCell>
+      <StackCell label={T.columns[3]}>{t.ownerScript === null || t.ownerScript === undefined ? T.unknownScript : urlCell(t.ownerScript)}</StackCell>
       <StackCell label={T.columns[4]}>
         {flags.length === 0 ? (
           T.noFlags
@@ -243,7 +263,8 @@ function ToolRow({ t, site }: { t: unknown; site: unknown }) {
         ) : (
           <ul class="plain">
             {findings.map((f, i) => (
-              <li key={i} data-testid="scan-finding">
+              <li key={i} class={calmFinding(f) ? 'finding-calm' : 'warn'} data-testid="scan-finding">
+                <Icon name="alert" />
                 {findingText({ ...f, reason: cut(str(f.reason), SCAN_CELL_CHARS) })}
               </li>
             ))}
@@ -283,16 +304,18 @@ function Report({ r, saved, headingRef, onBack, backText }: { r: ScanReport; sav
   const forms = arr(o.forms).map((f) => (isObj(f) ? `${cell(f.name)}${f.guarded === true ? ` (${T.guarded})` : ''}` : cell(f)));
   const notes = arr(o.notes).map((x) => shown(str(x), SCAN_CELL_CHARS * 2));
   return (
-    <div data-testid="scan-report">
+    <div class="panel" data-testid="scan-report">
       <div data-testid="scan-header">
-        <h3 id="scan-heading" data-testid="scan-heading" tabIndex={-1} ref={headingRef}>
-          {saved ? T.saved(time) : T.latest(site)}
-        </h3>
-        {onBack !== null && (
-          <button type="button" data-testid="scan-back" onClick={onBack}>
-            {backText}
-          </button>
-        )}
+        <div class="row panel-head">
+          <h3 id="scan-heading" data-testid="scan-heading" tabIndex={-1} ref={headingRef}>
+            {saved ? T.saved(time) : T.latest(site)}
+          </h3>
+          {onBack !== null && (
+            <button type="button" data-testid="scan-back" onClick={onBack}>
+              {backText}
+            </button>
+          )}
+        </div>
         <ul class="plain">
           {saved && <li>{T.site(site)}</li>}
           <li>{T.scannedAt(time)}</li>
@@ -303,7 +326,7 @@ function Report({ r, saved, headingRef, onBack, backText }: { r: ScanReport; sav
       </div>
       {o.truncated === true && (
         <p class="alert" data-testid="scan-incomplete">
-          {T.showing(tools.length)} {T.incomplete}
+          <AlertText text={`${T.showing(tools.length)} ${T.incomplete}`} whole />
         </p>
       )}
       {notes.length > 0 && <NameList id="scan-notes" title={T.notesTitle} names={notes} />}
@@ -344,7 +367,7 @@ async function ask<A>(f: () => Promise<A>): Promise<A | undefined> {
   }
 }
 
-export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
+export function ScanView({ api, readOnly, scanTab, download, lead }: SectionProps) {
   const save = download ?? saveFile;
   const [latest, setLatest] = useState<ScanReport | null>(null);
   const [savedShown, setSavedShown] = useState<HistoryItem | null>(null);
@@ -490,12 +513,15 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
     } else void loadHistory(site);
   };
 
+  /** The scan ran but its report was not kept in the history: a partial failure. */
+  const statusFailed = status.endsWith(T.notStored);
   const historySite =
     savedShown !== null ? str(savedShown.report.site) : latest !== null ? str(latest.site) : sites.phase === 'ok' && pickedSite !== '' ? (sites.items[Number(pickedSite)] ?? null) : null;
 
   return (
     <section aria-labelledby="section-title" data-testid="scan">
       <h2 id="section-title">{T.title}</h2>
+      {lead}
       {readOnly && (
         <p class="notice" data-testid="read-only">
           {READ_ONLY_NOTE}
@@ -503,31 +529,34 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
       )}
       <p class="explain">{T.intro}</p>
       {scanTab === null ? (
-        <p data-testid="scan-no-tab">{T.noTab}</p>
+        <EmptyState testid="scan-no-tab" title={T.noTab} />
       ) : (
-        <div class="row">
+        <div class="row main-actions">
           {latest === null && <p>{T.ready}</p>}
-          <button type="button" data-testid="scan-run" disabled={readOnly || running} onClick={() => void run()}>
+          <button type="button" class="primary" data-testid="scan-run" disabled={readOnly || running} onClick={() => void run()}>
             {latest === null ? T.scan : T.again}
           </button>
         </div>
       )}
-      <p class="notice" role="status" aria-live="polite" data-testid="scan-status">
-        {status}
+      {/* A quiet status line; a scan that finished but was not saved says so as an alert. */}
+      <p class={statusFailed ? 'alert' : 'explain'} role="status" aria-live="polite" data-testid="scan-status">
+        {statusFailed ? <AlertText text={status} whole /> : status}
       </p>
       {error !== null && (
         <div class="alert" role="alert">
-          <p data-testid="scan-error">{error.text}</p>
+          <p data-testid="scan-error">
+            <AlertText text={error.text} />
+          </p>
           {error.keptTime !== null && <p data-testid="scan-kept">{T.kept(error.keptTime)}</p>}
         </div>
       )}
       {shownReport === null && latest === null && (
         <div data-testid="scan-saved-sites">
-          {sites.phase === 'loading' && <p class="notice">{T.sitesLoading}</p>}
+          {sites.phase === 'loading' && <p class="explain">{T.sitesLoading}</p>}
           {sites.phase === 'failed' && (
             <div class="row">
               <p class="alert" role="alert" data-testid="scan-sites-error">
-                {T.sitesFailed}
+                <AlertText text={T.sitesFailed} />
               </p>
               <button type="button" data-testid="scan-sites-retry" onClick={() => void loadSites()}>
                 {T.tryAgain}
@@ -536,7 +565,7 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
           )}
           {sites.phase === 'ok' &&
             (sites.items.length === 0 ? (
-              <p>{T.sitesEmpty}</p>
+              <EmptyState title={T.sitesEmpty} />
             ) : (
               <>
                 <label>
@@ -580,20 +609,22 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
           </div>
           {downloadFailed && (
             <p class="alert" role="alert" data-testid="scan-download-error">
-              {T.downloadFailed}
+              <AlertText text={T.downloadFailed} />
             </p>
           )}
         </>
       )}
       <div data-testid="scan-history">
         <h3>{T.historyTitle}</h3>
-        {history.phase === 'none' && <p class="explain">{T.historyNoReport}</p>}
-        {history.phase === 'loading' && <p class="notice">{T.historyLoading}</p>}
-        {history.phase === 'invalid' && <p class="notice">{T.historyInvalid}</p>}
+        {history.phase === 'none' && <p class="explain">{sites.phase === 'ok' && sites.items.length > 0 ? T.historyNoReport : T.historyNoSites}</p>}
+        {history.phase === 'loading' && <p class="explain">{T.historyLoading}</p>}
+        {history.phase === 'invalid' && (
+          <p class="explain">{T.historyInvalid}</p>
+        )}
         {history.phase === 'failed' && (
           <div class="row">
             <p class="alert" role="alert" data-testid="scan-history-error">
-              {T.historyFailed}
+              <AlertText text={T.historyFailed} />
             </p>
             {historySite !== null && (
               <button type="button" data-testid="scan-history-retry" onClick={() => void loadHistory(historySite)}>
@@ -604,7 +635,7 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
         )}
         {history.phase === 'ok' &&
           (history.items.length === 0 ? (
-            <p>{T.historyEmpty}</p>
+            <EmptyState title={T.historyEmpty} />
           ) : (
             <>
               <ul class="plain">

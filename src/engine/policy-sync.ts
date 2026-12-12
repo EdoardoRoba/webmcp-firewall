@@ -13,7 +13,8 @@
  *   MAX_STALE_RESYNCS times in a row). Otherwise:
  *   1. a state not read yet (`POLICY_READ_TEXT.notReadYet`) is not acted on: it is synced again a
  *      little later (at most MAX_NOT_READ_RESYNCS times);
- *   2. confirmation (see below), then the gated log prune (`startPrune`: only for a confirmed,
+ *   2. confirmation (see below), then `onConfirmed` for a confirmed or managed readable state
+ *      (the "not read yet" grey heals), then the gated log prune (`startPrune`: only for a confirmed,
  *      readable policy, with the effective retention), then the organization's kill-switch rule
  *      (`applyKillSwitch`): hosts the policy adds are installed at once; a host is taken out of the
  *      installed rule only when `mayUndoPolicyEffects` holds for this state (current generation,
@@ -92,6 +93,12 @@ export interface PolicySyncDeps {
   session: chrome.storage.StorageArea;
   /** Tells open extension pages the policy changed (sw.ts: `chrome.runtime.sendMessage(POLICY_CHANGED)`, its rejection ignored). */
   broadcast(): void;
+  /**
+   * The policy in force is known (sw.ts: `engine.healPolicyNotRead()`, which clears the "policy not
+   * read yet" partial grey on open tabs): called after every sync whose state is current, read
+   * (`readError` null) and confirmed or managed. Its throw is ignored. Absent: nothing to heal.
+   */
+  onConfirmed?(): void;
   now(): number;
   /** Runs `fn` after `ms` (sw.ts: `setTimeout`); tests pass one they control. */
   later(fn: () => void, ms: number): void;
@@ -263,6 +270,14 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
         confirmed = true;
       }
       lastReadable = readFp;
+      // The policy in force is known now: a "not read yet" grey on an open tab is no longer true.
+      if ((confirmed || state.managed) && deps.policy.isCurrent(state)) {
+        try {
+          deps.onConfirmed?.();
+        } catch {
+          // a failed heal leaves the grey, which is still shown truthfully in the past tense
+        }
+      }
     }
     if (deps.policy.isCurrent(state)) await deps.stored.startPrune();
     const applied = await applyKillSwitch(state, confirmed);

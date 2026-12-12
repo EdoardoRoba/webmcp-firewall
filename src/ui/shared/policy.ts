@@ -27,11 +27,6 @@ export function policyShown(p: PolicyState | null | undefined): p is PolicyState
 
 const issuesOf = (p: PolicyState): PolicyState['issues'] => (Array.isArray(p.issues) ? p.issues.filter((i) => typeof i === 'object' && i !== null && typeof i.error === 'string') : []);
 
-/** The worker's read of the policy has not answered yet (it reads again shortly): not a problem, nothing failed. */
-export function policyBeingRead(p: PolicyState | null | undefined): boolean {
-  return policyShown(p) && p.readError === POLICY_READ_TEXT.notReadYet;
-}
-
 /**
  * Issues that are not about the organization's policy: a read still out, and a copy of the policy
  * that could not be saved for this browser session (the policy read is in use all the same).
@@ -39,15 +34,27 @@ export function policyBeingRead(p: PolicyState | null | undefined): boolean {
 const NOT_A_PROBLEM: ReadonlySet<string> = new Set([POLICY_READ_TEXT.notReadYet, POLICY_READ_TEXT.notSaved]);
 const problemIssues = (p: PolicyState): PolicyState['issues'] => issuesOf(p).filter((i) => !NOT_A_PROBLEM.has(i.error));
 
+/**
+ * The worker's read of the policy has not answered yet (it reads again shortly), or, in a profile
+ * that has had a policy, it answered empty and that is not confirmed yet (at browser start Chrome
+ * may answer {} before it hands the policy over; the engine greys a tab's calls meanwhile): not a
+ * problem, nothing failed. An empty unconfirmed read that also has a real problem shows the problem.
+ */
+export function policyBeingRead(p: PolicyState | null | undefined): boolean {
+  if (!policyShown(p)) return false;
+  if (p.readError === POLICY_READ_TEXT.notReadYet) return true;
+  return p.everManaged === true && !p.managed && p.readError === null && p.confirmed !== true && problemIssues(p).length === 0;
+}
+
 /** Something in the policy could not be used (an issue, or the last read failed), in a browser that is or was managed. A read still out, or a copy not saved, is not one. */
 export function policyHasProblem(p: PolicyState | null | undefined): boolean {
   if (!policyShown(p)) return false;
   return problemIssues(p).length > 0 || (typeof p.readError === 'string' && p.readError !== '' && p.readError !== POLICY_READ_TEXT.notReadYet);
 }
 
-/** No policy is set, and nothing about one failed: the calm case of a browser that was managed. */
+/** No policy is set, nothing about one failed, and the empty read is confirmed: the calm case of a browser that was managed. */
 export function policyNoneSet(p: PolicyState | null | undefined): boolean {
-  return policyShown(p) && !p.managed && problemIssues(p).length === 0 && p.readError === null;
+  return policyShown(p) && !p.managed && problemIssues(p).length === 0 && p.readError === null && p.confirmed === true;
 }
 
 /** A policy is in force, but its copy for this browser session could not be saved (it may be read again later). */

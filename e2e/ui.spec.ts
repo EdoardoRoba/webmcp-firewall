@@ -42,7 +42,8 @@ test('popup shows the fixture tab\'s status and tool count', async ({ context, e
   const popup = await context.newPage();
   await popup.goto(`chrome-extension://${extensionId}/popup.html?tab=${tabId}`);
   await expect(popup.getByTestId('status')).toHaveText('Active');
-  await expect(popup.getByTestId('counts')).toHaveText(/^1 tools \/ 0 allowed \/ 0 asked \/ 0 blocked$/);
+  for (const [id, n] of [['count-tools', '1'], ['count-allowed', '0'], ['count-asked', '0'], ['count-blocked', '0']] as const) await expect(popup.getByTestId(id)).toHaveText(n);
+  await expect(popup.getByTestId('count-cancelled')).toHaveCount(0);
   await expect(popup.getByTestId('footer')).toContainText('tamper-evident');
 });
 

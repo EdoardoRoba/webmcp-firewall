@@ -9,7 +9,7 @@ export function DiffView({ diff, testId }: { diff: DescriptionDiff; testId: stri
   const notes = diffNotes(diff);
   return (
     <>
-      <p class="notice">{DIFF_TEXT.legend}</p>
+      <p class="explain">{DIFF_TEXT.legend}</p>
       <pre class="value diff" data-testid={testId}>
         {diff.lines.map((l, i) => (
           <span key={i} class={l.op === '-' ? 'del' : l.op === '+' ? 'add' : 'same'}>{`${l.op} ${l.text}\n`}</span>

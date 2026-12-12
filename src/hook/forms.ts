@@ -13,7 +13,7 @@ import type { ClientResult, VerdictClient } from './verdict-client';
  * promise through `respondWith`, asks the engine through the same VerdictClient.request as tool
  * calls, and then either submits with the pristine HTMLFormElement.prototype.submit (allow,
  * fail-open) or resolves with the block string and resets the form (block). For an autosubmit
- * navigation the agent's result is `[]`, not ''. Known limit (README): the page's own `submit`
+ * navigation the agent's result is `[]`, not ''. Known limit (docs/limits.md): the page's own `submit`
  * listeners never run for an agent-invoked submit, so a form that relies on a JS handler
  * navigates through the pristine submit() on allow instead.
  *

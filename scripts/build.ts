@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { build } from 'vite';
 import { contentScriptConfig, pagesConfig, type BuildOptions } from '../vite.config';
-import { writeExtensionFiles } from './extension-files';
+import { packageVersion, writeExtensionFiles } from './extension-files';
+import { remoteAssetProblems } from './remote-assets-check';
 import { filesWithTestHooks, TEST_HOOKS_MARKERS } from './test-hooks-check';
 
 const test = process.argv.includes('--test');
@@ -26,6 +27,10 @@ if (!test) {
   if (leaked.length > 0) throw new Error(`production build contains test hooks (${TEST_HOOKS_MARKERS.join(', ')}): ${leaked.join(', ')}`);
 }
 
-const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };
-writeExtensionFiles(options.outDir, pkg.version);
+// Nothing leaves the browser: no built page or stylesheet loads anything from outside the extension.
+const remote = remoteAssetProblems(options.outDir);
+if (remote.length > 0) throw new Error(`built pages or stylesheets load something remote: ${remote.join(', ')}`);
+
+// The version comes from package.json only (manifestVersion checks it is one Chrome takes).
+writeExtensionFiles(options.outDir, packageVersion());
 console.warn(`Built ${options.outDir}/ (test hooks ${test ? 'on' : 'off'})`);

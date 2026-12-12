@@ -1,0 +1,40 @@
+# Builds and packages the extension from main for a person to download. It never publishes: no
+# store API, no secret, no push, no tag, no release. Uploading to the Chrome Web Store and tagging
+# are done by hand by the owner (docs/release.md).
+name: Release package (manual)
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    # Runs only when started by hand on main; on any other ref the job is skipped.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Refuse any ref but main
+        run: test "$GITHUB_REF" = "refs/heads/main" || { echo "Run this workflow on main only."; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # No dependency cache: the release installs from the lock with nothing restored from other runs.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      # A fresh production build, then the store zip: checked on its own contents, written to
+      # release/ with its sha256 (both printed in this step's log, with the Node version).
+      - run: npm run package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webmcp-firewall-package
+          path: |
+            release/*.zip
+            release/*.zip.sha256
+          if-no-files-found: error
+          retention-days: 14

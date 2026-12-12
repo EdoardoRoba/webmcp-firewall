@@ -11,12 +11,16 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ApprovalRequest, Choice } from '../../engine/approvals';
 import type { ApprovalNote } from '../../engine/engine';
+import { headUnits } from '../../shared/args-text';
 import type { PageResponses } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
 import { policyShown, userOverrideOff } from '../shared/policy';
 import { descriptionDiff, type DescriptionDiff } from '../shared/diff';
 import { DiffView } from '../shared/DiffView';
-import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible } from '../shared/text';
+import { Icon } from '../shared/Icon';
+import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown, cut, CUT_MARK, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible, visibleInline } from '../shared/text';
+import { PLAIN_FINDING } from '../shared/plain';
+import type { Finding, FindingKind } from '../../shared/types';
 
 /** A defensive bound on the worker's rendering, which is already bounded (APPROVAL_ARGS_MAX_BYTES). */
 const ARGS_VIEW_CHARS = 262_144;
@@ -40,6 +44,21 @@ export const APPROVAL_NOTE_TEXT: Readonly<Record<ApprovalNote, string>> = Object
   'not-remembered': "Allowed once. Your organization's policy does not let the firewall remember a choice for this site, so you will be asked again next time.",
 });
 export const CLOSE_WINDOW = 'Close';
+/** The Why list when the call has no finding: it is asked by the level (Strict), a rule or a site setting. */
+export const WHY_NONE = 'The firewall found nothing unusual. Your protection level, a rule or a site setting asks about calls like this one.';
+
+/**
+ * One Why line. A known finding shows its fixed plain sentence (PLAIN_FINDING), with no page-derived
+ * text: the engine's reasons splice in the page-chosen tool name, which could read as the firewall's
+ * own words; the Tool row above names the tool. An unknown kind falls back to its reason, on one line.
+ */
+function whyText(f: Finding): string {
+  if (typeof f.kind === 'string' && Object.hasOwn(PLAIN_FINDING, f.kind)) {
+    const t = PLAIN_FINDING[f.kind as FindingKind];
+    return `${t.charAt(0).toUpperCase()}${t.slice(1)}.`;
+  }
+  return visibleInline(findingText(f));
+}
 const TICK_MS = 250;
 
 export interface ApprovalProps {
@@ -57,7 +76,8 @@ interface Shown {
   site: string;
   tool: string;
   description: string;
-  ownerScript: string | null;
+  /** The registering script's address: its origin in full and the rest cut by length, or the whole value (`rest` null). */
+  ownerScript: Address | null;
   badge: string;
   /** Who started the call. */
   caller: string;
@@ -67,7 +87,8 @@ interface Shown {
   argsIncomplete: boolean;
   /** The worker cut the arguments before sending them (`ApprovalRequest.argsTruncated`). */
   argsTruncated: boolean;
-  why: string[];
+  /** The reasons; `changed`: the tool's definition changed since it was first seen (said in weight). */
+  why: { text: string; changed: boolean }[];
   diff: DescriptionDiff | null;
   standIn: boolean;
   /** No session grant possible (stand-in or sandboxed frame): no "Allow this tool on this site". */
@@ -78,6 +99,70 @@ interface Shown {
 }
 
 const str = (x: unknown): string => (typeof x === 'string' ? x : '');
+
+/** A page-written script address cut for the window: the path, query and fragment are cut to this length. */
+const ADDRESS_REST_CHARS = 80;
+/** A host longer than DNS allows (253) is cut in the middle: its first 40 and last 213 characters stay. */
+const HOST_CHARS = 253;
+const HOST_HEAD_CHARS = 40;
+interface Address {
+  origin: string;
+  rest: string | null;
+}
+
+/** The middle of `s` cut out with the cut mark when it is over HOST_CHARS: the end (the registrable domain) stays. */
+function middleCut(s: string): string {
+  if (s.length <= HOST_CHARS) return s;
+  // Hosts the URL parser returns are ASCII; a raw value may not be, so no surrogate pair is split.
+  const head = headUnits(s, HOST_HEAD_CHARS);
+  let start = s.length - (HOST_CHARS - HOST_HEAD_CHARS);
+  const c = s.charCodeAt(start);
+  if (c >= 0xdc00 && c <= 0xdfff) start += 1;
+  return `${head}${CUT_MARK}${s.slice(start)}`;
+}
+
+/** An http(s) origin with a very long host bounded (scheme and port kept); any other origin as it is. */
+function boundedOrigin(u: URL): string {
+  return u.hostname.length > HOST_CHARS ? `${u.protocol}//${middleCut(u.hostname)}${u.port === '' ? '' : `:${u.port}`}` : u.origin;
+}
+
+/**
+ * A caller origin as the worker sent it (page-written): in full, hidden characters as tokens, unless
+ * its host is over HOST_CHARS, which is cut in the middle (the parsed form when it parses, else the
+ * raw value after its scheme).
+ */
+function callerOriginText(raw: string): string {
+  try {
+    const u = new URL(raw);
+    if ((u.protocol === 'http:' || u.protocol === 'https:') && u.hostname.length > HOST_CHARS) return visibleInline(boundedOrigin(u));
+  } catch {
+    // not an address: bounded as raw text below
+  }
+  const at = raw.indexOf('://');
+  const scheme = at === -1 ? '' : raw.slice(0, at + 3);
+  return visibleInline(`${scheme}${middleCut(raw.slice(scheme.length))}`);
+}
+
+/**
+ * An http(s) address as its origin (scheme, host in punycode, port), in full up to a host of
+ * HOST_CHARS (a longer host is cut in the middle, keeping its end), and the rest
+ * cut by length, so the real domain can never be cut off or hidden in a box that scrolls. Anything
+ * else (blob:, data:, opaque, unparseable) is the whole value, cut at the usual limit.
+ */
+function address(raw: string): Address {
+  try {
+    const u = new URL(raw);
+    if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin !== 'null') {
+      // The rest as the page gave it when the value starts with its origin (so hidden characters
+      // show as tokens), else as the URL parser reads it (an IDN host given in Unicode).
+      const raw0 = raw.slice(0, u.origin.length).toLowerCase() === u.origin.toLowerCase() ? raw.slice(u.origin.length) : `${u.pathname}${u.search}${u.hash}`;
+      return { origin: visibleInline(boundedOrigin(u)), rest: safeInline(raw0, ADDRESS_REST_CHARS) };
+    }
+  } catch {
+    // not an address: shown whole below
+  }
+  return { origin: safeInline(raw), rest: null };
+}
 
 /** Who started the call, in words (final review 3): not the tool's owner, which has its own row. */
 export const CALLER_TEXT: Record<string, string> = {
@@ -111,8 +196,9 @@ function shownOf(req: ApprovalRequest): Shown | null {
     if (typeof req !== 'object' || req === null || typeof req.expiresAt !== 'number') return null;
     const tool = (typeof req.tool === 'object' && req.tool !== null ? req.tool : {}) as Partial<ApprovalRequest['tool']>;
     const findings = Array.isArray(req.findings) ? req.findings.filter((f) => typeof f === 'object' && f !== null) : [];
-    const ownerScript = typeof req.ownerScript === 'string' ? safeInline(req.ownerScript) : null;
-    const pinFinding = findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party');
+    const ownerScript = typeof req.ownerScript === 'string' ? address(req.ownerScript) : null;
+    const isPinFinding = (f: { kind?: unknown }): boolean => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party';
+    const pinFinding = findings.some(isPinFinding);
     const pinned = req.pinned;
     const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? pinnedDiff(str(pinned.description), str(tool.description), req.pinnedDescriptionBytes, req.pinnedCut === true || typeof req.pinnedDescriptionBytes === 'number') : null;
     // Rendered by the worker (shared argsText); shown again through `visible`, and anything else
@@ -127,11 +213,11 @@ function shownOf(req: ApprovalRequest): Shown | null {
       ownerScript,
       badge: ownerScript === null ? 'inline or bundled code' : req.thirdParty === true ? OWNER_BADGE.thirdParty : OWNER_BADGE.firstParty,
       caller: callerText(req.caller),
-      callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? safeInline(req.callerOrigin) : null,
+      callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? callerOriginText(req.callerOrigin) : null,
       args: args.text,
       argsIncomplete: args.incomplete || req.argsTruncated === true,
       argsTruncated: req.argsTruncated === true,
-      why: findings.map(findingText),
+      why: findings.map((f) => ({ text: whyText(f), changed: isPinFinding(f) })),
       diff,
       standIn: req.standIn === true,
       noGrant: req.standIn === true || req.noGrant === true || req.noGrantByPolicy === true,
@@ -228,8 +314,9 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
     return () => clearInterval(t);
   }, [shown, expired]);
 
+  // preventScroll: Deny sits in the sticky answer bar, and the window must open on the site and the tool.
   useEffect(() => {
-    if (shown !== null) denyRef.current?.focus();
+    if (shown !== null) denyRef.current?.focus({ preventScroll: true });
   }, [shown]);
 
   // The guard also restarts whenever the window gains focus or becomes visible again.
@@ -276,27 +363,36 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
     );
   };
 
-  // Every phase has the page's one h1, saying the phase.
-  const title = <h1>{APPROVAL_TITLE}</h1>;
+  // Every phase has the page's one h1, saying the phase, beside the firewall's shield.
+  const title = <Head title={APPROVAL_TITLE} />;
   if (phase.kind === 'loading') return <main class="approval">{title}<p>Loading…</p></main>;
-  if (phase.kind === 'expired') return <main class="approval"><h1>{CLOSED_TITLE}</h1><p class="notice" data-testid="notice">{EXPIRED}</p></main>;
-  if (phase.kind === 'not-responding') return <main class="approval">{title}<p class="notice" data-testid="notice">{NOT_RESPONDING}</p></main>;
-  if (phase.kind === 'answered') return <main class="approval"><h1>{ANSWERED_TITLE}</h1></main>;
+  if (phase.kind === 'expired') return <main class="approval"><Head title={CLOSED_TITLE} /><p class="notice" data-testid="notice">{EXPIRED}</p></main>;
+  if (phase.kind === 'not-responding') return <main class="approval">{title}<p class="grey-box" data-testid="notice">{NOT_RESPONDING}</p></main>;
+  if (phase.kind === 'answered') return <main class="approval"><Head title={ANSWERED_TITLE} /></main>;
   if (phase.kind === 'answered-note') return <AnsweredNote note={phase.note} close={close} closeRef={closeRef} />;
 
+  // The order (milestone 4, Task 5): who and what, why the firewall asks, the arguments, the
+  // page-written description, what changed, then the choices in a bar that stays in view. The
+  // site and the tool are isolated left to right (dir, unicode-bidi), wrap anywhere and clip what
+  // they draw to their row, so page text cannot reorder, overflow or stack over the firewall's words.
   const s = phase.shown;
   return (
     <main class="approval">
-      {expired ? <h1>{CLOSED_TITLE}</h1> : title}
+      {expired ? <Head title={CLOSED_TITLE} /> : title}
       <dl class="facts">
         <dt>Site</dt>
-        <dd class="value" data-testid="approval-site">{s.site}</dd>
+        <dd class="value identity" dir="ltr" data-testid="approval-site">{s.site}</dd>
         <dt>Tool</dt>
-        <dd class="value">
+        <dd class="value identity" dir="ltr">
           <span data-testid="approval-tool">{s.tool}</span>
           {s.standIn && <p class="warn">The firewall could not identify this tool.</p>}
-          {!s.standIn && s.noGrant && !s.noGrantByPolicy && <p class="warn">This page or frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
-          {!s.standIn && (s.noGrantByPolicy || (lockedNow && !s.noGrant)) && <p class="warn" data-testid="no-grant-by-policy">{NO_GRANT_BY_POLICY}</p>}
+          {!s.standIn && s.noGrant && !s.noGrantByPolicy && <p class="note">This page or frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
+          {!s.standIn && (s.noGrantByPolicy || (lockedNow && !s.noGrant)) && (
+            <p class="note" data-testid="no-grant-by-policy">
+              <Icon name="lock" />
+              {NO_GRANT_BY_POLICY}
+            </p>
+          )}
         </dd>
         <dt>Requested by</dt>
         <dd class="value" data-testid="caller">
@@ -304,22 +400,31 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
           {s.callerOrigin !== null && (
             <>
               {' '}
-              <code data-testid="caller-origin">{s.callerOrigin}</code>
+              <code dir="ltr" data-testid="caller-origin">{s.callerOrigin}</code>
             </>
           )}
         </dd>
         <dt>Tool registered by</dt>
         <dd class="value">
-          {s.ownerScript !== null && <code data-testid="owner-script">{s.ownerScript}</code>}{' '}
+          {s.ownerScript !== null &&
+            (s.ownerScript.rest === null ? (
+              <code dir="ltr" data-testid="owner-script">{s.ownerScript.origin}</code>
+            ) : (
+              <span class="address" dir="ltr" data-testid="owner-script">
+                <code class="origin" dir="ltr">{s.ownerScript.origin}</code>
+                <code class="rest" dir="ltr">{s.ownerScript.rest}</code>
+              </span>
+            ))}{' '}
           <span class={s.badge === OWNER_BADGE.thirdParty ? 'badge third-party' : 'badge'} data-testid="owner-badge">{s.badge}</span>
         </dd>
       </dl>
-      {s.description !== '' && (
-        <>
-          <h2>Description (written by the page)</h2>
-          <div class="value boxed description" data-testid="description">{s.description}</div>
-        </>
-      )}
+      <h2>Why</h2>
+      <ul class="value notice" data-testid="why">
+        {s.why.map((w, i) => (
+          <li key={i}>{w.changed ? <strong>{w.text}</strong> : w.text}</li>
+        ))}
+        {s.why.length === 0 && <li data-testid="why-none">{WHY_NONE}</li>}
+      </ul>
       <h2>Arguments (sent by the caller)</h2>
       {s.argsIncomplete && (
         <p class="warn" data-testid="args-warning">
@@ -329,40 +434,52 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
         </p>
       )}
       <pre class="value" data-testid="args">{s.args}</pre>
-      <h2>Why</h2>
-      <ul class="value" data-testid="why">
-        {s.why.map((w, i) => (
-          <li key={i}>{w}</li>
-        ))}
-      </ul>
+      {s.description !== '' && (
+        <>
+          <h2>Description (written by the page)</h2>
+          <div class="value boxed description" data-testid="description">{s.description}</div>
+        </>
+      )}
       {s.diff !== null && (
         <>
           <h2>What changed in the description</h2>
           <DiffView diff={s.diff} testId="pin-diff" />
         </>
       )}
-      <p class="countdown">
-        Denied automatically in <span data-testid="countdown">{countdown(left)}</span>
-      </p>
-      {/* Always in the page, so the note is announced when a policy change puts it there. */}
-      <div role="status" data-testid="approval-policy-status">
-        {policyChanged && !expired && <p class="notice" data-testid="approval-policy-changed">{APPROVAL_POLICY_CHANGED}</p>}
-      </div>
-      {expired ? (
-        <p class="notice" data-testid="notice">{EXPIRED}</p>
-      ) : (
-        <div class="buttons answers">
-          <button type="button" class="deny" ref={denyRef} data-testid="deny" disabled={sent} onClick={answer('deny')}>Deny</button>
-          <button type="button" ref={allowOnceRef} data-testid="allow-once" disabled={sent} onClick={answer('allow-once')}>Allow once</button>
-          {!s.noGrant && !lockedNow && (
-            <button type="button" ref={allowSiteRef} data-testid="allow-site" disabled={sent} onClick={answer('allow-site')}>
-              Allow this tool on this site
-              <span class="sub">until you close the browser</span>
-            </button>
-          )}
+      <div class="answer-bar">
+        <p class="countdown">
+          Denied automatically in <span data-testid="countdown">{countdown(left)}</span>
+        </p>
+        {/* Always in the page, so the note is announced when a policy change puts it there. */}
+        <div role="status" data-testid="approval-policy-status">
+          {policyChanged && !expired && <p class="notice" data-testid="approval-policy-changed">{APPROVAL_POLICY_CHANGED}</p>}
         </div>
-      )}
+        {expired ? (
+          <p class="notice" data-testid="notice">{EXPIRED}</p>
+        ) : (
+          <div class="buttons answers">
+            <button type="button" class="primary deny" ref={denyRef} data-testid="deny" disabled={sent} onClick={answer('deny')}>Deny</button>
+            <button type="button" ref={allowOnceRef} data-testid="allow-once" disabled={sent} onClick={answer('allow-once')}>Allow once</button>
+            {!s.noGrant && !lockedNow && (
+              <button type="button" ref={allowSiteRef} data-testid="allow-site" disabled={sent} onClick={answer('allow-site')}>
+                Allow this tool on this site
+                <span class="sub">until you close the browser</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     </main>
+  );
+}
+
+/** The window's header: the firewall's shield (decorative: the heading says it all) and the one h1. */
+function Head({ title }: { title: string }) {
+  return (
+    <header class="approval-head">
+      <Icon name="shield" size={24} />
+      <h1>{title}</h1>
+    </header>
   );
 }
 
@@ -373,7 +490,7 @@ function AnsweredNote({ note, close, closeRef }: { note: ApprovalNote; close(): 
   }, []);
   return (
     <main class="approval">
-      <h1>{ANSWERED_TITLE}</h1>
+      <Head title={ANSWERED_TITLE} />
       {/* Focus goes to Close at once, so the note is its description: a status mounted with its text is not announced. */}
       <p class="notice" id="answer-note" data-testid="answer-note">
         {APPROVAL_NOTE_TEXT[note]}

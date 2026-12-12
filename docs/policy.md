@@ -347,8 +347,9 @@ read.
 - After a full browser restart, if the policy has not been read by then, or the read is empty and
   not confirmed yet, the person's own settings apply, the other checks still run, the icon turns
   grey and the popup says "Some checks are off on this page", with the reason that the
-  organization's settings had not been read yet. The page keeps that notice until it is reloaded or
-  left, even after the policy arrives.
+  organization's settings had not been read yet. The notice clears on its own once the read is
+  confirmed (when the policy arrives, or about 60 seconds into the browser session), unless
+  something else keeps the page grey; reloading or leaving the page also clears it.
 - Within one browser session (for example when Chrome restarts the extension's background worker),
   calls also wait up to about 2.5 seconds for the new read. The last valid policy of that session
   is used only if that read is late. A full browser restart clears it.
@@ -545,8 +546,8 @@ not stop a person who controls the extension.
   Google's [App and extension policies](https://support.google.com/chrome/a/answer/7666985).
 - Invalid stored settings fail open visibly: the icon turns grey and the page says it is not being
   checked.
-- A hostile page can still make the firewall fail open in the ways the README lists under "Known
-  limits"; a policy does not change that.
+- A hostile page can still make the firewall fail open in the ways [Known limits](limits.md) lists;
+  a policy does not change that.
 - Calls from the site's own page scripts are only logged.
 
 ## What has been tested

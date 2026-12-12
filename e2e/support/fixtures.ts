@@ -121,6 +121,10 @@ interface ExtensionFixtures {
 interface Launched extends ExtensionFixtures {
   /** Option (`test.use({ bfcache: true })`): launch with the back/forward cache enabled. */
   bfcache: boolean;
+  /** Option (`test.use({ extraArgs: [...] })`): browser arguments added after the usual ones (the store spec's host mapping). */
+  extraArgs: string[];
+  /** Option (`test.use({ extDir })`): the extension folder to load; the test build (`EXT_DIR`) unless a spec names another. */
+  extDir: string;
   launched: ExtensionFixtures;
   approvals: Approvals;
   engine: Engine;
@@ -128,7 +132,8 @@ interface Launched extends ExtensionFixtures {
   dashboard: DashboardFixture;
 }
 
-function approvalsFor(context: BrowserContext, extensionId: string): Approvals {
+/** The approval windows of a context. Only pages and clicks, no test hook: it also drives a production build (e2e/package.spec.ts). */
+export function approvalsFor(context: BrowserContext, extensionId: string): Approvals {
   const prefix = `chrome-extension://${extensionId}/approval.html`;
   const taken = new WeakSet<Page>();
   const open = (): Page[] => context.pages().filter((p) => !p.isClosed() && p.url().startsWith(prefix));
@@ -295,8 +300,10 @@ function dashboardFor(context: BrowserContext, extensionId: string): DashboardFi
 /** Each test gets a fresh profile with the extension loaded. */
 export const test = base.extend<Launched>({
   bfcache: [false, { option: true }],
-  launched: async ({ bfcache }, use) => {
-    const launched = await launchWithExtension(EXT_DIR, { bfcache });
+  extraArgs: [[] as string[], { option: true }],
+  extDir: [EXT_DIR, { option: true }],
+  launched: async ({ bfcache, extraArgs, extDir }, use) => {
+    const launched = await launchWithExtension(extDir, { bfcache, extraArgs });
     await use(launched);
     await launched.context.close();
   },

@@ -9,10 +9,10 @@ import { ADVANCED_SECTIONS, BEING_READ_CHECKS, BEING_READ_RECHECK_MS, Dashboard,
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { download } from '../../src/ui/shared/download';
 import { fakeApi } from '../helpers/fake-api';
-import { BEING_READ, BROKEN, MANAGED, NEVER_MANAGED_WITH_ISSUE, ONCE_MANAGED, READ_FAILED } from '../helpers/policy-states';
+import { BEING_READ, BROKEN, EMPTY_UNCONFIRMED, MANAGED, NEVER_MANAGED_WITH_ISSUE, ONCE_MANAGED, READ_FAILED } from '../helpers/policy-states';
 import { POLICY_TEXT } from '../../src/ui/dashboard/PolicyView';
 
-const WORKER_ERROR = 'The firewall is not responding. Your sites keep working; try again in a moment.';
+const WORKER_ERROR = 'The firewall is not responding. Tool calls may run without its checks until it answers. Your sites keep working; try again in a moment.';
 const CONFLICT = 'Settings changed elsewhere; showing the latest. Try again.';
 const INVALID = 'The firewall could not read your settings, so it is not checking tool calls right now.';
 const POLICY = 'Some settings could not be read, so changes are paused. Your sites keep working; try again in a moment.';
@@ -108,6 +108,15 @@ describe('Dashboard', () => {
     expect(heading()).toBe('Overview');
     expect(byId('preset')).not.toBeNull();
     expect(byId('footer')!.textContent).toContain('tamper-evident');
+  });
+
+  it('the footer links to the welcome page in a new tab, a fixed link (Task 7, preflight P33)', async () => {
+    await mount(fakeApi({ settingsGet: getter(ok()) }));
+    const link = byId('open-welcome')!;
+    expect(link.tagName).toBe('A');
+    expect(link.closest('footer')).toBe(byId('footer'));
+    expect(link.textContent).toBe('What the firewall does');
+    expect([link.getAttribute('href'), link.getAttribute('target'), link.getAttribute('rel')]).toEqual(['welcome.html', '_blank', 'noopener']);
   });
 
   it('advanced mode shows all seven sections (no Policy in a browser never managed)', async () => {
@@ -209,6 +218,9 @@ describe('Dashboard', () => {
     await mount(fakeApi({ settingsGet, settingsWrite: vi.fn<FirewallApi['settingsWrite']>(() => Promise.resolve(undefined)) }));
     await click(byId('mode-advanced'));
     expect(byId('dashboard-error')!.textContent).toContain(WORKER_ERROR);
+    // Final wave B7: the state the popup shows grey (no answer from the worker) is the grey box here too.
+    expect(byId('dashboard-error')!.className).toBe('grey-box');
+    expect(byId('dashboard-error')!.getAttribute('role')).toBe('alert');
     await click(root.querySelector<HTMLElement>('[data-testid="dashboard-error"] button'));
     expect(settingsGet).toHaveBeenCalledTimes(2);
     expect(byId('dashboard-error')).toBeNull();
@@ -520,6 +532,21 @@ describe('settings not ready', () => {
     expect(props.view).toBeNull();
   });
 
+  it('a section that fails to render keeps the organization summary above its notice (Task 6 fix 1, M4)', async () => {
+    const api = fakeApi({ settingsGet: getter(undefined) });
+    // A view that is not settings-shaped: the Settings section throws while rendering it.
+    const broken = { settings: null, locks: null } as unknown as SectionProps['view'];
+    const props: SectionProps = { api, view: broken, refresh: () => Promise.resolve(), write: () => Promise.resolve({ ok: false, error: 'storage' }), readOnly: false, scanTab: null, policy: null, lead: <p data-testid="lead-probe">lead</p> };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await act(async () => {
+      render(<SectionView section="settings" {...props} />, root);
+    });
+    errors.mockRestore();
+    expect(byId('boundary')).not.toBeNull();
+    expect(byId('lead-probe')).not.toBeNull();
+    expect(byId('lead-probe')!.compareDocumentPosition(byId('boundary')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('no write is sent while settings are not ready', async () => {
     const api = fakeApi({ settingsGet: getter(invalid()) });
     await mount(api);
@@ -769,6 +796,29 @@ describe('the organization policy in the shell (Task 6)', () => {
         await flush();
       }
       expect(settingsGet).toHaveBeenCalledTimes(1 + BEING_READ_CHECKS);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('P15: an empty unconfirmed read on a once-managed profile: the shell shows the being-read state, not the problem notice; the bounded re-read still applies', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const settingsGet = vi.fn(() => Promise.resolve(managed({}, EMPTY_UNCONFIRMED)));
+      await mount(fakeApi({ settingsGet }));
+      expect(byId('policy-notice')).toBeNull();
+      expect(byId('policy-simple')!.textContent).toBe(POLICY_TEXT.beingRead);
+      expect(text()).not.toContain(POLICY_TEXT.none);
+      expect(settingsGet).toHaveBeenCalledTimes(1);
+      for (let i = 0; i < BEING_READ_CHECKS + 3; i++) {
+        await act(async () => {
+          vi.advanceTimersByTime(BEING_READ_RECHECK_MS);
+        });
+        await flush();
+      }
+      expect(settingsGet).toHaveBeenCalledTimes(1 + BEING_READ_CHECKS);
+      expect(byId('policy-simple')!.textContent).toBe(`${POLICY_TEXT.beingRead} ${POLICY_TEXT.reloadToCheck}`);
+      expect(byId('policy-notice')).toBeNull();
     } finally {
       vi.useRealTimers();
     }

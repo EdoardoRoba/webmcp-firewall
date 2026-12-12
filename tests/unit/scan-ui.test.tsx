@@ -13,7 +13,7 @@ import { SCAN_CELL_CHARS, SCAN_TEXT, scanTimeText } from '../../src/ui/dashboard
 import { READ_ONLY_NOTE } from '../../src/ui/dashboard/shell-text';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import type { download as saveFile } from '../../src/ui/shared/download';
-import { mdText, scanJson, scanMarkdown, scanPartyText } from '../../src/ui/shared/export';
+import { SCAN_INCOMPLETE, mdText, scanJson, scanMarkdown, scanPartyText } from '../../src/ui/shared/export';
 import { CUT_MARK, findingText, inactiveText } from '../../src/ui/shared/text';
 import { LV04_DESCRIPTION, TOOLS, TRANSFER_SCHEMA } from '../fixtures/leakyvault-strings';
 import { fakeApi, statusView } from '../helpers/fake-api';
@@ -276,6 +276,8 @@ describe('scan section', () => {
     const flags = rowOf('unpinned_tool')!.textContent!;
     for (const f of ['read-only-claim', 'consequential-fields', 'uri-field', 'url-shaped', 'schema-unavailable'] as const) expect(flags).toContain(SCAN_TEXT.flags[f]);
     expect(SCAN_TEXT.flags['read-only-claim']).toMatch(/says/);
+    // Final wave B3: the firewall does check the claim (the side-effect watch, src/hook/side-effects.ts).
+    expect(SCAN_TEXT.flags['read-only-claim']).toBe('The page says it only reads data (the firewall watches whether it writes or sends data while it runs)');
     expect(flags).toContain(SCAN_TEXT.directiveStripped);
     expect(all('scan-decoy')).toHaveLength(1);
     expect(rowOf('trap_tool')!.querySelector('[data-testid="scan-decoy"]')!.textContent).toBe('Trap tool');
@@ -365,7 +367,8 @@ describe('scan section', () => {
     const { dl } = await mount(api);
     // No history before a report: it is listed per site, and the site comes from the report.
     expect(api.scanHistory).not.toHaveBeenCalled();
-    expect(byId('scan-history')!.textContent).toContain(SCAN_TEXT.historyNoReport);
+    // No site has saved scans here, so no picker is above: the line does not point to one (Task 7 fix round 1, M6).
+    expect(byId('scan-history')!.textContent).toContain(SCAN_TEXT.historyNoSites);
     await click(byId('scan-run'));
     expect(api.scanHistory).toHaveBeenCalledWith('localhost:5180');
     const items = all('scan-history-item');
@@ -384,6 +387,39 @@ describe('scan section', () => {
     expect(byId('scan-back')).toBeNull();
   });
 
+  it('a site whose history cannot be kept says so quietly: a property of the page, not a failure (Task 6 fix 1)', async () => {
+    const api = fakeApi({
+      scanNow: vi.fn<FirewallApi['scanNow']>(() => Promise.resolve(okScan(lv04Report()))),
+      scanHistory: vi.fn<FirewallApi['scanHistory']>(() => Promise.resolve({ ok: false, error: 'invalid' })),
+    });
+    await mount(api);
+    await click(byId('scan-run'));
+    const line = [...byId('scan-history')!.querySelectorAll('p')].find((p) => p.textContent === SCAN_TEXT.historyInvalid)!;
+    expect(line.className).toBe('explain');
+    expect(line.querySelector('svg')).toBeNull();
+    expect(byId('scan-history-error')).toBeNull();
+  });
+
+  it('a consequential tool is described calmly, a real danger is a red warning; both keep icon and words (Task 6 fix 1)', async () => {
+    const r = report([tool({ name: 'pay', findings: [{ kind: 'consequential', reason: 'pay looks consequential' }, { kind: 'third-party-lookalike', reason: 'looks like another tool' }, { kind: 'incomplete-input', reason: '' }] })]);
+    await mount(scanApi([okScan(r)]));
+    await click(byId('scan-run'));
+    const f = [...root.querySelectorAll('[data-testid="scan-finding"]')];
+    expect(f.map((x) => x.className)).toEqual(['finding-calm', 'warn', 'finding-calm']);
+    for (const x of f) expect(x.firstElementChild?.matches('svg.icon')).toBe(true);
+    expect(f[0]!.textContent).toBe('pay looks consequential');
+  });
+
+  it('an owner script URL may break only after a slash; its text is unchanged (Task 6 fix 1)', async () => {
+    await mount(scanApi([okScan(report([tool({ ownerScript: 'https://cdn.example.test/assets/bank.js' })]))]));
+    await click(byId('scan-run'));
+    const cellEl = [...root.querySelectorAll('td')].find((td) => td.textContent?.includes('cdn.example.test'))!;
+    expect(cellEl.textContent).toContain('https://cdn.example.test/assets/bank.js');
+    const wbrs = [...cellEl.querySelectorAll('wbr')];
+    expect(wbrs.length).toBe(4);
+    for (const w of wbrs) expect(w.previousSibling?.textContent?.endsWith('/')).toBe(true);
+  });
+
   it('a failed history read is not an empty history', async () => {
     const api = fakeApi({
       scanNow: vi.fn<FirewallApi['scanNow']>(() => Promise.resolve(okScan(lv04Report()))),
@@ -396,6 +432,7 @@ describe('scan section', () => {
     expect(text()).not.toContain(SCAN_TEXT.historyEmpty);
     await click(byId('scan-history-retry'));
     expect(text()).toContain(SCAN_TEXT.historyEmpty);
+    expect(byId('scan-history')!.querySelector('div.empty-state > p.empty-title')!.textContent).toBe(SCAN_TEXT.historyEmpty);
     expect(byId('scan-history-error')).toBeNull();
   });
 
@@ -659,6 +696,10 @@ describe('scan section', () => {
     await mount(scanApi([okScan(lv04Report(), false)]));
     await click(byId('scan-run'));
     expect(byId('scan-status')!.textContent).toBe(`${SCAN_TEXT.done} This scan was not saved to the history.`);
+    // The failure is the bold headline, not the plain half.
+    expect(byId('scan-status')!.className).toBe('alert');
+    expect(byId('scan-status')!.querySelector('strong > svg')).not.toBeNull();
+    expect(byId('scan-status')!.querySelector('strong')!.textContent).toContain(SCAN_TEXT.notStored);
   });
 
   it('a cut report never looks complete', async () => {
@@ -668,6 +709,7 @@ describe('scan section', () => {
     const cut = byId('scan-incomplete')!;
     expect(cut.textContent).toContain(SCAN_TEXT.showing(2));
     expect(cut.textContent).toContain('This report is not complete.');
+    expect(cut.querySelector('strong')!.textContent).toContain(SCAN_INCOMPLETE);
     expect(SCAN_TEXT.incomplete).toBe('This report is not complete.');
     expect(byId('scan-notes')!.textContent).toContain('3 more tools left out');
     render(null, root);

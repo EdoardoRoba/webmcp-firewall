@@ -19,6 +19,7 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { LOG_RETENTION_MAX_DAYS, LOG_RETENTION_MIN_DAYS } from '../../engine/settings';
 import type { PinView, SettingsView as View } from '../../shared/page-api';
+import { AlertText } from '../shared/AlertText';
 import { Locked } from '../shared/Locked';
 import { greyDenied, userOverrideOff } from '../shared/policy';
 import { LIST_FAILED } from '../shared/plain';
@@ -27,6 +28,7 @@ import type { SectionProps } from './Dashboard';
 import { PinSites } from './PinSites';
 import { DRAFT_LOCKED, NOT_USED_TEXT } from './shell-text';
 import { StackCell } from '../shared/StackCell';
+import { EMPTY_HELP, EmptyState } from '../shared/EmptyState';
 
 /** Rows rendered per list at most. */
 export const MAX_ROWS_SHOWN = 200;
@@ -168,6 +170,7 @@ function Retention({ view, write, readOnly }: Pick<SectionProps, 'write' | 'read
     // Other refusals: the shell shows its notice.
   };
 
+  const failed = message !== null && message.text !== T.saved;
   return (
     <div class="field" data-testid="retention">
       <Locked locked={view.locks.logRetentionDays === true}>
@@ -202,8 +205,9 @@ function Retention({ view, write, readOnly }: Pick<SectionProps, 'write' | 'read
           {T.retentionHelp}
         </p>
       </Locked>
-      <p id="log-retention-message" role="status" class="notice" data-testid="log-retention-message">
-        {message?.text ?? ''}
+      {/* Saved is a note; a number refused, or a typed number the organization now sets, is an alert. */}
+      <p id="log-retention-message" role="status" class={failed ? 'alert' : 'notice'} data-testid="log-retention-message">
+        {failed && message !== null ? <AlertText text={message.text} /> : (message?.text ?? '')}
       </p>
     </div>
   );
@@ -226,6 +230,8 @@ function ActionList<I>(props: {
   title: string;
   help: ComponentChildren;
   empty: string;
+  /** What will appear in the empty list, under `empty` (Task 7). */
+  emptyHelp?: string;
   rowId: string;
   buttonId: string;
   button: string;
@@ -306,18 +312,22 @@ function ActionList<I>(props: {
           {props.buttonHelp}
         </p>
       )}
-      {list.kind === 'loading' && <p class="notice">{T.loading}</p>}
+      {list.kind === 'loading' && <p class="explain">{T.loading}</p>}
       {list.kind === 'failed' && (
         <div class="row">
           <p class="alert" role="alert" data-testid={`${props.id}-error`}>
-            {T.failed}
+            <AlertText text={T.failed} />
           </p>
           <button type="button" data-testid={`${props.id}-retry`} onClick={() => void load()}>
             {T.retry}
           </button>
         </div>
       )}
-      {list.kind === 'ready' && list.items.length === 0 && <p>{props.empty}</p>}
+      {list.kind === 'ready' && list.items.length === 0 && (
+        <EmptyState testid={`${props.id}-empty`} title={props.empty}>
+          {props.emptyHelp}
+        </EmptyState>
+      )}
       {cut && (
         <p class="notice" data-testid={`${props.id}-truncated`}>
           {T.truncated(shownItems.length)}
@@ -355,8 +365,8 @@ function ActionList<I>(props: {
                       {props.button}
                     </button>
                     {rowError === s.key && (
-                      <p class="notice" role="alert" data-testid="row-error">
-                        {props.failedAction}
+                      <p class="alert" role="alert" data-testid="row-error">
+                        <AlertText text={props.failedAction} />
                       </p>
                     )}
                   </td>
@@ -370,7 +380,7 @@ function ActionList<I>(props: {
   );
 }
 
-export function SettingsView({ api, view, write, readOnly, policy }: Omit<SectionProps, 'view'> & { view: View }) {
+export function SettingsView({ api, view, write, readOnly, policy, lead }: Omit<SectionProps, 'view'> & { view: View }) {
   // disableUserOverride, or greyCaseAction 'deny': session allows are still listed (and can be removed) but are not used.
   const shownPolicy = view.policy ?? policy;
   const grantsNote = greyDenied(shownPolicy) ? NOT_USED_TEXT.grantDeny : userOverrideOff(shownPolicy) ? NOT_USED_TEXT.grant : null;
@@ -381,6 +391,7 @@ export function SettingsView({ api, view, write, readOnly, policy }: Omit<Sectio
   return (
     <section aria-labelledby="section-title" data-testid="settings">
       <h2 id="section-title">{T.title}</h2>
+      {lead}
       {advanced && <DecoySwitch view={view} write={write} readOnly={readOnly} />}
       {!advanced && view.settings.decoys === true && (
         <p class="explain" data-testid="decoys-simple">
@@ -393,6 +404,7 @@ export function SettingsView({ api, view, write, readOnly, policy }: Omit<Sectio
         title={T.grantsTitle}
         help={T.grantsHelp}
         empty={T.grantsEmpty}
+        emptyHelp={EMPTY_HELP.grants}
         rowId="grant-row"
         buttonId="grant-revoke"
         button={T.remove}

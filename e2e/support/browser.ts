@@ -27,6 +27,7 @@ export function browserPath(): string | null {
  * `bfcache: true` drops Playwright's default `--disable-back-forward-cache`, for the spec that
  * needs a real back/forward cache restore. `executablePath` overrides the browser (the optional
  * real-policy spec passes its sandbox wrapper); `extraArgs` are added after the usual ones.
+ * Always English (`locale` and `--lang`), so native controls and dates are not localised.
  */
 export async function launchWithExtension(
   extDir: string,
@@ -39,7 +40,12 @@ export async function launchWithExtension(
     headless: opts?.headless ?? !process.env.HEADED,
     ...(executablePath ? { executablePath } : { channel: 'chromium' }),
     ...(opts?.bfcache ? { ignoreDefaultArgs: ['--disable-back-forward-cache'] } : {}),
-    args: ['--enable-features=WebMCP', `--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, ...(opts?.extraArgs ?? [])],
+    // An English browser whatever the machine's language: native controls ("Choose file", date
+    // fields) and dates read the same in every run and in the store screenshots.
+    locale: 'en-US',
+    // (Chrome on macOS takes its own interface language from the system, not from --lang: there the
+    // file chooser and date fields still follow the machine's language.)
+    args: ['--enable-features=WebMCP', '--lang=en-US', `--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, ...(opts?.extraArgs ?? [])],
   });
   context.on('close', () => removeProfile(userDataDir));
   const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));

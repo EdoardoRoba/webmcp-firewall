@@ -9,9 +9,11 @@
  * problem is said under that field. A browser that was managed and has no policy now gets one calm
  * line. Nothing here changes anything.
  */
-import { POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_NOT_SET_HINT, POLICY_NOT_SET_TEXT, type ManagedPolicy, type PolicyField } from '../../engine/policy';
+import { KILL_SWITCH_NOT_APPLIED, POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_NOT_SET_HINT, POLICY_NOT_SET_TEXT, type ManagedPolicy, type PolicyField } from '../../engine/policy';
 import type { PolicyState } from '../../engine/policy-state';
 import type { PresetName } from '../../shared/types';
+import { AlertText } from '../shared/AlertText';
+import { Icon } from '../shared/Icon';
 import { fieldIssues, ISSUE_CHARS, killSwitchNotApplied, policyBeingRead, policyNoneSet, policyNotSaved, policyShown, wholeProblem } from '../shared/policy';
 import { shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
@@ -42,6 +44,8 @@ export const POLICY_TEXT = Object.freeze({
   readError: 'The policy could not be read the last time the firewall tried.',
   keptLast: 'The last valid value from this browser session is used instead.',
   keptNone: 'No earlier valid value is known, so this is not set.',
+  /** A broken kill-switch list with no earlier valid value, while the installed rule keeps an earlier policy's sites off (listed). */
+  keptInstalled: 'The sites listed above stay switched off from an earlier policy until a valid list arrives or the policy is removed.',
   /** `Could not be used: <error>.` (the error is the policy model's text). */
   issue: (error: string) => `Could not be used: ${error.replace(/[.\s]+$/u, '')}.`,
   /** Before the chrome://policy hint (Advanced only). */
@@ -129,7 +133,9 @@ function Whole({ p }: { p: PolicyState }) {
   }
   return (
     <div class="alert" data-testid="policy-whole">
-      <p>{typeof p.readError === 'string' && p.readError !== '' ? T.readError : T.wholeUnusable}</p>
+      <p>
+        <AlertText text={typeof p.readError === 'string' && p.readError !== '' ? T.readError : T.wholeUnusable} />
+      </p>
       <p>{whole.someApplied ? T.wholeSomeApplied : whole.keptLast ? T.wholeKeptLast : T.wholeKeptNone}</p>
       <p class="value" data-testid="policy-whole-reason">
         {T.reason(shown(whole.reason, ISSUE_CHARS))}
@@ -138,18 +144,27 @@ function Whole({ p }: { p: PolicyState }) {
   );
 }
 
+/**
+ * A broken kill-switch list with no earlier valid value, while sites are still listed: the policy
+ * sets no list then, so the listed sites are the ones the installed rule holds
+ * (`withKillSwitchInstalled`), and the sync never removes hosts for a broken list, so they really
+ * stay off. Not the "could not be applied" issue (its listed hosts are the policy's, not installed ones).
+ */
+const keptInstalled = (f: PolicyField, issue: PolicyState['issues'][number], hosts: string[] | null): boolean =>
+  f === 'killSwitchSites' && issue.kept === 'unset' && issue.error !== KILL_SWITCH_NOT_APPLIED && hosts !== null && hosts.length > 0;
+
 /** The organization's kill-switch list could not be installed. */
 function KillSwitchFailed({ p }: { p: PolicyState }) {
   if (!killSwitchNotApplied(p)) return null;
   const kept = p.issues.some((i) => i.field === 'killSwitchSites' && i.kept === 'last-valid');
   return (
     <p class="alert" data-testid="policy-kill-switch-failed">
-      {T.killSwitchNotApplied} {kept ? T.killSwitchKept : T.killSwitchNone}
+      <AlertText text={`${T.killSwitchNotApplied} ${kept ? T.killSwitchKept : T.killSwitchNone}`} />
     </p>
   );
 }
 
-export function PolicyView({ policy, checksDone = false }: Pick<SectionProps, 'policy'> & { /** The page stopped reading the policy again while it is still being read. */ checksDone?: boolean }) {
+export function PolicyView({ policy, checksDone = false, lead }: Pick<SectionProps, 'policy' | 'lead'> & { /** The page stopped reading the policy again while it is still being read. */ checksDone?: boolean }) {
   if (!policyShown(policy)) return null;
   const p = policy;
   const issues = fieldIssues(p);
@@ -158,8 +173,9 @@ export function PolicyView({ policy, checksDone = false }: Pick<SectionProps, 'p
   return (
     <section aria-labelledby="section-title" data-testid="policy">
       <h2 id="section-title">{T.title}</h2>
+      {lead}
       <p data-testid="policy-summary">{reading ? (checksDone ? `${T.beingRead} ${T.reloadToCheck}` : T.beingRead) : p.managed ? T.managed : policyNoneSet(p) ? T.none : T.notUsable}</p>
-      {typeof p.readAt === 'number' ? (
+      {typeof p.readAt === 'number' && !(reading && !p.managed) ? (
         <p class="explain" data-testid="policy-read">
           {failed ? T.lastReadOk(localTime(p.readAt)) : T.lastRead(localTime(p.readAt))}
         </p>
@@ -172,7 +188,7 @@ export function PolicyView({ policy, checksDone = false }: Pick<SectionProps, 'p
       )}
       <Whole p={p} />
       {policyNotSaved(p) && (
-        <p class="notice" data-testid="policy-not-saved">
+        <p class="explain" data-testid="policy-not-saved">
           {T.notSaved}
         </p>
       )}
@@ -196,7 +212,7 @@ export function PolicyView({ policy, checksDone = false }: Pick<SectionProps, 'p
                     )}
                     {issue !== undefined && (
                       <p class="alert" data-testid="policy-issue">
-                        {T.issue(shown(issue.error, ISSUE_CHARS))} {issue.kept === 'last-valid' ? T.keptLast : T.keptNone}
+                        <AlertText text={`${T.issue(shown(issue.error, ISSUE_CHARS))} ${issue.kept === 'last-valid' ? T.keptLast : keptInstalled(f, issue, hosts) ? T.keptInstalled : T.keptNone}`} />
                       </p>
                     )}
                   </dd>
@@ -251,7 +267,10 @@ export function PolicySimple({ policy, reachable = true, checksDone = false }: {
   const last = parts.filter((x): x is string => x !== null).join(' ');
   return (
     <div class="notice" data-testid="policy-simple">
-      <p>{T.simpleSets}</p>
+      <p>
+        <Icon name="lock" />
+        {T.simpleSets}
+      </p>
       <ul>
         {items.map(({ f, text }) => (
           <li key={f}>

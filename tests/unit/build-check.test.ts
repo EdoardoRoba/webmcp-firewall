@@ -28,7 +28,14 @@ describe('production build check (final review 11)', () => {
     writeFileSync(join(dir, 'other.js'), 'h.realManaged();');
     writeFileSync(join(dir, 'clean.js'), 'const managed = 1;');
     expect(filesWithTestHooks(dir).sort()).toEqual(['other.js', 'sw.js']);
-    expect(TEST_HOOKS_MARKERS).toEqual(['__fwTest', '__fwTest.managed', 'setManaged', 'realManaged', 'appendLog']);
+    expect(TEST_HOOKS_MARKERS).toEqual(['__fwTest', '__fwTest.managed', 'setManaged', 'realManaged', 'appendLog', '__fwInstalls']);
+  });
+
+  it('lists a file that names the install seam (__fwInstalls); the word "installs" in prose is clean (final wave A4)', () => {
+    dir = mkdtempSync(join(tmpdir(), 'fw-build-'));
+    writeFileSync(join(dir, 'sw.js'), 'const h = { __fwInstalls: [] };');
+    writeFileSync(join(dir, 'clean.js'), '// Chrome installs the rule. const installs = 1;');
+    expect(filesWithTestHooks(dir)).toEqual(['sw.js']);
   });
 
   it('lists files that name the log seam (appendLog) or the managed override', () => {

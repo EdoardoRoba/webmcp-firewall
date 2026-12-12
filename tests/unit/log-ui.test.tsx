@@ -14,6 +14,7 @@ import { LOG_TEXT, LOG_UI_MAX_ROWS, LOG_UI_PAGE, parseLocalDate, parseSite, pars
 import { ENTRY_TEXT, TRACE_TEXT, traceView } from '../../src/ui/dashboard/Trace';
 import { NOT_REMEMBERED_TEXT } from '../../src/ui/dashboard/log-text';
 import { BOUNDARY_TEXT, Boundary } from '../../src/ui/shared/Boundary';
+import { EMPTY_HELP } from '../../src/ui/shared/EmptyState';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { DIFF_MAX_CHARS, DIFF_MAX_LINES, DIFF_TEXT, lineDiff } from '../../src/ui/shared/diff';
 import { CUT_MARK, FAIL_OPEN, FAIL_OPEN_PAST, inactiveText } from '../../src/ui/shared/text';
@@ -114,6 +115,25 @@ describe('log viewer', () => {
     expect(root.querySelector('section h2')!.textContent).toBe('Log');
     expect(text()).toContain(LOG_TEXT.timeZone);
     expect(byId('log-status')!.textContent).toBe(LOG_TEXT.empty);
+    // An empty log with no filter: nothing to widen or clear, so no hint (Task 7).
+    expect(byId('log-empty-help')).toBeNull();
+  });
+
+  it('a filter that matches nothing says what to try, under the status line (Task 7)', async () => {
+    await mount();
+    await type('log-filter-outcome', 'block');
+    await click(byId('log-apply'));
+    expect(byId('log-status')!.textContent).toBe(LOG_TEXT.empty);
+    expect(byId('log-empty-help')!.textContent).toBe(EMPTY_HELP.logFiltered);
+    expect(byId('log-status')!.nextElementSibling).toBe(byId('log-empty-help'));
+    // One look for every empty state (Task 6 fix 1): the EmptyState markup, the status line its title,
+    // and the same element as before (a live region is never remounted).
+    const line = byId('log-status')!;
+    expect(line.className).toBe('empty-title');
+    expect(line.parentElement!.className).toBe('empty-state');
+    await type('log-filter-outcome', '');
+    await click(byId('log-apply'));
+    expect(byId('log-status')).toBe(line);
   });
 
   it('shows rows in a real table with header cells and named row buttons', async () => {
@@ -490,6 +510,8 @@ describe('trace', () => {
     expect(byId('trace-owner')!.textContent).toBe("Inline or bundled code (the site's own script)");
     expect(byId('trace-caller')!.textContent).toBe(TRACE_TEXT.callers['page-first-party']);
     expect(byId('trace-verdict')!.textContent).toBe(`Blocked: ${TRACE_TEXT.capReasons[APPROVALS_RATE_REASON]}`);
+    // Final wave B5: the label is "Decision" (the test id keeps its name).
+    expect(byId('trace-verdict')!.previousElementSibling!.textContent).toBe('Decision');
     expect(byId('trace-args')!.textContent).toBe('{"a":"… (cut, 30000 bytes)');
   });
 
@@ -786,6 +808,8 @@ describe('fail-open history', () => {
     expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.intro(7));
     expect(FAIL_OPEN_TEXT.intro(7)).toContain('in the last 7 days');
     expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.empty(7));
+    // One look for every empty state (Task 6 fix 1): the EmptyState markup, its sentence the title.
+    expect(byId('fail-open')!.querySelector('div.empty-state > p.empty-title')!.textContent).toBe(FAIL_OPEN_TEXT.empty(7));
     const since = failOpenHistory.mock.calls[0]![0];
     expect(since).toBeGreaterThanOrEqual(before - 7 * 86_400_000);
     expect(since).toBeLessThan(before - 6 * 86_400_000);

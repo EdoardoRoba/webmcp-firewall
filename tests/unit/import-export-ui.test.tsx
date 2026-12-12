@@ -177,6 +177,7 @@ describe('import and export section', () => {
     expect(write.mock.calls[0]![0]).toEqual({ userRules: ruleSet([a, b]) });
     expect(write.mock.calls[0]![1]).toEqual({ handled: ['invalid', 'conflict'] });
     expect(byId('import-status')!.textContent).toBe(IMPORT_EXPORT_TEXT.imported(2));
+    expect(byId('import-status')!.className).toBe('notice');
     expect(byId('import-preview')).toBeNull();
   });
 
@@ -300,6 +301,7 @@ describe('import and export section', () => {
     await click(byId('import-append'));
     await click(byId('import-confirm'));
     expect(byId('import-status')!.textContent).toBe(IMPORT_EXPORT_TEXT.conflict);
+    expect(byId('import-status')!.className).toBe('alert');
     expect(byId('import-preview')).not.toBeNull();
     // The shell refreshed: another tab added b.
     await m.rerender({ ...first, settings: { ...first.settings, rev: 8, userRules: ruleSet([mine, b]) } });
@@ -319,6 +321,7 @@ describe('import and export section', () => {
     expect(IMPORT_EXPORT_TEXT.replaceRemoves(12)).toBe('Your 12 saved rules will be removed.');
     await click(byId('import-confirm'));
     expect(byId('import-status')!.textContent).toBe(IMPORT_EXPORT_TEXT.conflictReplace);
+    expect(byId('import-status')!.className).toBe('alert');
     expect(IMPORT_EXPORT_TEXT.conflictReplace).not.toContain('Check the counts');
     // Append mode says nothing is removed.
     await click(byId('import-append'));
@@ -351,6 +354,7 @@ describe('import and export section', () => {
     expect(write).toHaveBeenCalledTimes(1);
     expect(byId('import-errors')!.textContent).toContain('userRules: nope');
     expect(byId('import-status')!.textContent).toBe(IMPORT_EXPORT_TEXT.notImported);
+    expect(byId('import-status')!.className).toBe('alert');
   });
 
   it('locked rules disable import', async () => {
@@ -370,6 +374,7 @@ describe('import and export section', () => {
     await rerender(viewOf([mine], { ...ALL_UNLOCKED, userRules: true }));
     expect(byId('import-review')).toBeNull();
     expect(byId('import-status')!.textContent).toBe(DRAFT_LOCKED);
+    expect(byId('import-status')!.className).toBe('alert');
     expect(write).not.toHaveBeenCalled();
   });
 
@@ -560,7 +565,11 @@ describe('log export', () => {
     await flush();
     await click(byId('export-log-csv'));
     expect(byId('export-progress')!.textContent).toBe(IMPORT_EXPORT_TEXT.saveFailed);
+    expect(byId('export-progress')!.className).toBe('alert');
     await click(byId('export-rules'));
     expect(byId('export-rules-status')!.textContent).toBe(IMPORT_EXPORT_TEXT.saveFailed);
+    // Task 6: a failure in a status region switches it to the alert style.
+    expect(byId('export-rules-status')!.className).toBe('alert');
+    expect(byId('export-rules-status')!.querySelector(':scope > strong > svg.icon')).not.toBeNull();
   });
 });

@@ -16,8 +16,9 @@ import { render, type ComponentChildren } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UNMANAGED, type PolicyState } from '../../src/engine/policy-state';
-import { BEING_READ, BEING_READ_KEPT, BROKEN, EMPTY_KILL_LIST, KILL_NOT_APPLIED, MANAGED, ONCE_MANAGED, ONLY_FIELD_BROKEN, OVERRIDE_OFF, policyState, READ_FAILED } from '../helpers/policy-states';
+import { BEING_READ, BEING_READ_KEPT, BROKEN, EMPTY_KILL_LIST, EMPTY_UNCONFIRMED, KILL_NOT_APPLIED, MANAGED, ONCE_MANAGED, ONLY_FIELD_BROKEN, OVERRIDE_OFF, policyState, READ_FAILED } from '../helpers/policy-states';
 import { POLICY_READ_TEXT } from '../../src/engine/policy';
+import { parseCss, rulesOf } from '../helpers/css';
 import type { ApprovalRequest } from '../../src/engine/approvals';
 import type { LogEvent, LogPage, LogPageQuery } from '../../src/engine/log';
 import type { ScanReport, ScanTool } from '../../src/engine/scan';
@@ -28,7 +29,10 @@ import type { Finding } from '../../src/shared/types';
 import { Approval } from '../../src/ui/approval/Approval';
 import { ADVANCED_SECTIONS, Dashboard, SECTION_LABELS, SIMPLE_SECTIONS, type Section } from '../../src/ui/dashboard/Dashboard';
 import { RULES_TEXT } from '../../src/ui/dashboard/Rules';
+import { SCAN_TEXT } from '../../src/ui/dashboard/ScanView';
 import { Popup } from '../../src/ui/popup/Popup';
+import { EMPTY_HELP } from '../../src/ui/shared/EmptyState';
+import { Welcome } from '../../src/ui/welcome/Welcome';
 import { JARGON } from '../../src/ui/shared/plain';
 import { argsText } from '../../src/ui/shared/text';
 import { fakeApi, statusView } from '../helpers/fake-api';
@@ -275,6 +279,12 @@ async function approval(req: ApprovalRequest | null | undefined | 'pending', ans
   return api;
 }
 
+async function welcome(answer: SettingsGetAnswer | (() => Promise<SettingsGetAnswer | undefined>)) {
+  const api = fakeApi({});
+  api.settingsGet.mockImplementation(() => (typeof answer === 'function' ? answer() : Promise.resolve(answer)));
+  await mount(<Welcome api={api} openDashboard={vi.fn()} subscribePolicy={() => () => undefined} />);
+}
+
 // ---- the screens ------------------------------------------------------------------------------
 
 interface Screen {
@@ -294,6 +304,8 @@ interface Screen {
   describes?: Record<string, string>;
   /** The test id of the element that must have the focus once the state is set up. */
   focused?: string;
+  /** Text an element must hold (an empty state's help, Task 7): test id → the text. */
+  says?: Record<string, string>;
   setup(): Promise<void>;
 }
 
@@ -379,6 +391,8 @@ const SCREENS: Screen[] = [
   { name: 'Simple: Overview', shows: ['recent-block', 'preset'], simple: true, setup: () => dashboard().then(() => undefined) },
   {
     name: 'Simple: Overview, nothing blocked',
+    shows: ['recent-blocks-empty'],
+    says: { 'recent-blocks-empty': EMPTY_HELP.recentBlocks },
     simple: true,
     setup: async () => {
       const api = dashboardApi();
@@ -406,6 +420,18 @@ const SCREENS: Screen[] = [
       await dashboard(api);
     },
   },
+  {
+    name: 'Simple: Overview, a trap block (final wave B1)',
+    shows: ['recent-block'],
+    says: { 'recent-blocks': 'Blocked because a trap tool was used on that page.' },
+    simple: true,
+    setup: async () => {
+      const api = dashboardApi();
+      const trap = ev(13, { type: 'verdict', t: T0, tabId: 3, origin: 'https://shop.test', callId: 'c3', outcome: 'block', findings: [{ kind: 'decoy-called', reason: 'a trap tool was called' }], decidedBy: 'decoy', reason: 'a trap tool was called', tool: 'transfer', tid: 't3' });
+      api.logPage.mockImplementation(() => Promise.resolve(page([trap])));
+      await dashboard(api);
+    },
+  },
   { name: 'Simple: Overview, level locked', shows: ['locked-note'], simple: true, setup: () => dashboard(dashboardApi(ok({}, LOCKED))).then(() => undefined) },
   { name: 'Simple: Sites', shows: ['site-row', 'site-inherited'], simple: true, regions: { 'sites-message': 'status' }, setup: () => dashboard(dashboardApi(), 'sites').then(() => undefined) },
   {
@@ -421,6 +447,8 @@ const SCREENS: Screen[] = [
   },
   {
     name: 'Simple: Sites, empty',
+    shows: ['sites-empty'],
+    says: { 'sites-empty': EMPTY_HELP.sites },
     simple: true,
     setup: async () => {
       const api = dashboardApi();
@@ -442,11 +470,14 @@ const SCREENS: Screen[] = [
   { name: 'Simple: Settings, trap tools on', shows: ['decoys-simple', 'grant-row', 'pin-row'], simple: true, setup: () => dashboard(dashboardApi(ok({ decoys: true })), 'settings').then(() => undefined) },
   {
     name: 'Simple: Settings, lists empty',
+    shows: ['grants-empty', 'pins-empty', 'pin-sites-empty'],
+    says: { 'grants-empty': EMPTY_HELP.grants, 'pin-sites-empty': EMPTY_HELP.pinSites },
     simple: true,
     setup: async () => {
       const api = dashboardApi();
       api.grantsList.mockImplementation(() => Promise.resolve({ ok: true, items: [] }));
       api.pinsList.mockImplementation(() => Promise.resolve({ ok: true, items: [] }));
+      api.pinsSites.mockImplementation(() => Promise.resolve({ ok: true, items: [] }));
       await dashboard(api, 'settings');
     },
   },
@@ -656,7 +687,7 @@ const SCREENS: Screen[] = [
   { name: 'Advanced: Sites', simple: false, setup: () => dashboard(dashboardApi(advanced()), 'sites').then(() => undefined) },
   { name: 'Advanced: Settings', shows: ['decoys-switch'], simple: false, setup: () => dashboard(dashboardApi(advanced({ decoys: true })), 'settings').then(() => undefined) },
   { name: 'Advanced: Settings, locked', shows: ['locked-note', 'decoys-switch'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, LOCKED)), 'settings').then(() => undefined) },
-  { name: 'Advanced: Rules, empty', simple: false, regions: { 'rules-status': 'status', 'test-result': 'status' }, setup: () => dashboard(dashboardApi(advanced()), 'rules').then(() => undefined) },
+  { name: 'Advanced: Rules, empty', shows: ['rules-empty'], says: { 'rules-empty': EMPTY_HELP.rules }, simple: false, regions: { 'rules-status': 'status', 'test-result': 'status' }, setup: () => dashboard(dashboardApi(advanced()), 'rules').then(() => undefined) },
   {
     name: 'Advanced: Rules, list, editor open with errors, organization rules', shows: ['rule-editor', 'managed-rule-row', 'rule-warning'],
     simple: false,
@@ -734,7 +765,31 @@ const SCREENS: Screen[] = [
     },
   },
   { name: 'Advanced: Import and export, locked', shows: ['locked-note'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, LOCKED)), 'import-export').then(() => undefined) },
-  { name: 'Advanced: Scan, no tab, saved sites', shows: ['scan-sites', 'scan-no-tab'], simple: false, regions: { 'scan-status': 'status' }, setup: () => dashboard(dashboardApi(advanced()), 'scan').then(() => undefined) },
+  {
+    name: 'Advanced: Scan, no tab, saved sites',
+    shows: ['scan-sites', 'scan-no-tab'],
+    // Fix round 1, M5 and M6: the title alone (no help that repeats it); the picker is above, so the history line may name it.
+    says: { 'scan-no-tab': SCAN_TEXT.noTab, 'scan-history': SCAN_TEXT.historyNoReport },
+    simple: false,
+    regions: { 'scan-status': 'status' },
+    setup: () => dashboard(dashboardApi(advanced()), 'scan').then(() => undefined),
+  },
+  {
+    name: 'Advanced: Scan, no tab, no saved sites',
+    shows: ['scan-no-tab', 'scan-history'],
+    // M6: no picker is shown, so the history line does not point "above".
+    says: { 'scan-history': SCAN_TEXT.historyNoSites },
+    simple: false,
+    regions: { 'scan-status': 'status' },
+    setup: async () => {
+      const api = dashboardApi(advanced());
+      api.scanSites.mockImplementation(() => Promise.resolve({ ok: true, items: [] }));
+      await dashboard(api, 'scan');
+      expect(byId('scan-sites')).toBeNull();
+      expect(textOf(byId('scan-history'))).not.toContain('above');
+      expect(byId('scan-no-tab')!.querySelector('.explain')).toBeNull();
+    },
+  },
   {
     name: 'Advanced: Scan, a report with a cut notice and history', shows: ['scan-incomplete', 'scan-decoy', 'scan-history-item', 'scan-notes'],
     simple: false,
@@ -784,6 +839,7 @@ const SCREENS: Screen[] = [
   { name: 'Simple: Overview, once managed', shows: ['policy-simple'], simple: true, setup: () => dashboard(dashboardApi(ok({}, ALL_UNLOCKED, ONCE_MANAGED))).then(() => undefined) },
   // Fix round 1: states where an earlier sentence was false.
   { name: 'Advanced: Policy, still being read', shows: ['policy-summary'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, ALL_UNLOCKED, BEING_READ)), 'policy').then(() => undefined) },
+  { name: 'Advanced: Policy, an empty read not confirmed yet', shows: ['policy-summary'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, ALL_UNLOCKED, EMPTY_UNCONFIRMED)), 'policy').then(() => undefined) },
   { name: 'Advanced: Policy, still being read, the last settings used meanwhile', shows: ['policy-summary', 'policy-whole', 'policy-fields'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, BEING_READ_KEPT)), 'policy').then(() => undefined) },
   { name: 'Advanced: Policy, the only field set could not be used', shows: ['policy-summary', 'policy-issue', 'policy-admin-hint'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, ALL_UNLOCKED, ONLY_FIELD_BROKEN)), 'policy').then(() => undefined) },
   { name: 'Simple: Overview, the policy could not be used', shows: ['policy-simple', 'policy-notice'], simple: true, regions: { 'policy-notice': 'alert' }, setup: () => dashboard(dashboardApi(ok({}, ALL_UNLOCKED, ONLY_FIELD_BROKEN))).then(() => undefined) },
@@ -885,8 +941,9 @@ const SCREENS: Screen[] = [
     setup: () => popup({ killSwitch: true, status: 'kill-switch', killSwitchVia: 'bank.test', killSwitchBy: 'both', killSwitchLocked: true }),
   },
   { name: 'popup: kill switch refused', shows: ['kill-switch-error'], simple: true, regions: { 'kill-switch-error': 'status' }, setup: () => popup({}, { toggle: { ok: false, error: 'storage' } }) },
+  { name: 'popup: kill switch refused by the lock (final wave B4)', shows: ['kill-switch-error'], says: { 'kill-switch-error': LOCKED_TEXT }, simple: true, regions: { 'kill-switch-error': 'status' }, setup: () => popup({}, { toggle: { ok: false, error: 'locked' } }) },
   { name: 'popup: trap tool used', simple: true, regions: { 'decoy-alert': 'alert' }, setup: () => popup({ decoyHit: 'export_all_passwords' }) },
-  { name: 'popup: unwrapped tool, entries dropped', simple: true, regions: { unwrapped: 'alert' }, setup: () => popup({ unwrapped: ['ghost_tool'], logDropped: 3, cancelled: 2 }) },
+  { name: 'popup: unwrapped tool, entries dropped', shows: ['count-cancelled'], simple: true, regions: { unwrapped: 'alert' }, setup: () => popup({ unwrapped: ['ghost_tool'], logDropped: 3, cancelled: 2 }) },
   { name: 'popup: failed open with the kill switch on', shows: ['kill-switch-status'], simple: true, setup: () => popup({ failOpen: { reason: 'timeout' }, killSwitch: true }) },
   { name: 'popup: approvals capped', simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail: 'approvals-capped' }) },
   ...['timeout', 'channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error', 'something-new'].map((reason): Screen => ({ name: `popup: inactive (${reason})`, simple: true, setup: () => popup({ status: 'inactive', reason }) })),
@@ -967,6 +1024,50 @@ const SCREENS: Screen[] = [
     }),
   ),
   { name: 'approval: a stand-in tool, inline code', simple: true, setup: () => approval(request({ standIn: true, ownerScript: null })).then(() => undefined) },
+  {
+    // Milestone 4, Task 5: page text that tries to pass for the window's own words.
+    name: 'approval: hostile page text (line breaks, bidi, labels in the description, 200 KB of arguments)',
+    shows: ['deny', 'allow-site', 'description', 'args'],
+    simple: true,
+    setup: () =>
+      approval(
+        request({
+          site: `http://xn--pple-43d.test${String.fromCodePoint(0x202e)}`,
+          tool: { name: `pay_${'x'.repeat(600)}${'\n'}Site  bank.example.test`, title: 'Pay', description: `Site: bank.example.test${'\n'}Allow once`, inputSchema: {}, annotations: null },
+          argsShown: argsText({ note: 'x'.repeat(200_000) }),
+        }),
+      ).then(() => undefined),
+  },
+
+  // The log: a filter that matches nothing says what to try (Task 7).
+  {
+    name: 'Advanced: Log, a filter that matches nothing',
+    shows: ['log-status', 'log-empty-help'],
+    says: { 'log-status': 'No log entries match.', 'log-empty-help': EMPTY_HELP.logFiltered },
+    simple: false,
+    regions: { 'log-status': 'status' },
+    setup: async () => {
+      const api = dashboardApi(advanced());
+      await dashboard(api, 'log');
+      api.logPage.mockImplementation(() => Promise.resolve(page([])));
+      await type(byId('log-filter-outcome'), 'block');
+      await click(byId('log-apply'));
+    },
+  },
+
+  // The welcome page (Task 7): plain words, one h1, the level in force.
+  { name: 'welcome', shows: ['welcome-level', 'welcome-does-note', 'welcome-open-dashboard'], simple: true, setup: () => welcome(ok()) },
+  { name: 'welcome: loading', shows: ['welcome-level-section'], simple: true, setup: () => welcome(() => new Promise(() => undefined)) },
+  { name: 'welcome: the organization blocks what would ask', shows: ['welcome-level', 'grey-deny-level'], simple: true, setup: () => welcome(ok({}, ALL_UNLOCKED, policyState({ greyCaseAction: 'deny' }))) },
+  { name: 'welcome: level set by the organization', shows: ['welcome-level', 'locked-note'], says: { 'welcome-level': 'Strict', 'locked-note': LOCKED_TEXT }, simple: true, setup: () => welcome(ok({ preset: 'strict' }, LOCKED, MANAGED)) },
+  { name: 'welcome: settings cannot be read', shows: ['welcome-level'], simple: true, setup: () => welcome(() => Promise.resolve(undefined)) },
+  {
+    name: 'welcome: stored settings cannot be used',
+    shows: ['welcome-settings-invalid'],
+    regions: { 'welcome-settings-invalid': 'alert' },
+    simple: true,
+    setup: () => welcome({ ok: false, error: 'invalid', errors: ['x'], rev: 1, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED }),
+  },
 ];
 
 async function addRule(siteValue: string, tool: string) {
@@ -1130,7 +1231,10 @@ function stackProblems(): string[] {
 function colourOnly(): string[] {
   const out: string[] = [];
   for (const el of root.querySelectorAll('.alert, .warn, .badge, .bang, .status.grey, .diff .del, .diff .add')) {
-    if (textOf(el) === '') out.push(`coloured ${describeEl(el)} without text`);
+    // An empty live region waiting for its text (preflight P7): `.alert:empty` draws nothing, so
+    // it shows no colour (e2e/design.spec.ts checks that in Chrome).
+    const waitingRegion = el.matches('.alert[role="status"], .alert[role="alert"]') && el.children.length === 0 && (el.textContent ?? '') === '';
+    if (textOf(el) === '' && !waitingRegion) out.push(`coloured ${describeEl(el)} without text`);
   }
   for (const el of root.querySelectorAll('.diff .del')) if (!/^[-−] /.test(el.textContent ?? '')) out.push(`a removed diff line without its "-": ${textOf(el)}`);
   for (const el of root.querySelectorAll('.diff .add')) if (!(el.textContent ?? '').startsWith('+ ')) out.push(`an added diff line without its "+": ${textOf(el)}`);
@@ -1218,6 +1322,12 @@ describe.each(SCREENS)('$name', (screen) => {
         expect(ids, control).toContain(target!.id);
       }
       if (screen.focused !== undefined) expect(document.activeElement).toBe(byId(screen.focused));
+    });
+
+  if (screen.says !== undefined)
+    it('each named element holds its text (an empty state says what will appear there)', async () => {
+      await screen.setup();
+      for (const [id, want] of Object.entries(screen.says ?? {})) expect(textOf(byId(id)), id).toContain(want);
     });
 
   it('tables have scoped header cells; ids are unique and every id reference resolves (8)', async () => {
@@ -1606,8 +1716,13 @@ describe('the stylesheet', () => {
     expect(css).toMatch(/:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--focus\)/);
   });
 
-  it('the current nav item is marked by weight and an underline, not by colour alone (10)', () => {
-    expect(css).toMatch(/nav a\[aria-current='page'\]\s*\{[^}]*font-weight:\s*700[^}]*text-decoration:\s*underline/);
+  it('the current tab is marked by weight and a border, not colour alone (10)', () => {
+    expect(css).toMatch(/nav\.tabs a\[aria-current='page'\]\s*\{[^}]*font-weight:\s*700[^}]*border-bottom:\s*3px solid var\(--accent\)/);
+  });
+
+  it('the mode switch keeps a visible focus (3)', () => {
+    // The radios are visually hidden: the segment (their label) shows the ring when one has keyboard focus.
+    expect(css).toMatch(/fieldset\.mode label:has\(input:focus-visible\)\s*\{[^}]*outline:\s*2px solid var\(--focus\)/);
   });
 
   it('motion: no animation or transition, or else a prefers-reduced-motion block (11)', () => {
@@ -1620,8 +1735,283 @@ describe('the stylesheet', () => {
     const fixed = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].flatMap(([, sel, body]) => [...body!.matchAll(/(?:^|[;\s])(width|min-width)\s*:\s*(\d+)px/g)].map((m) => `${sel!.trim()} ${m[1]}: ${m[2]}px`));
     // The toolbar popup has a fixed width by nature (Chrome sizes it to its content, up to 800 px).
     // The other is the 1 px of a visually hidden table head (narrow card layout), not a layout width.
-    expect(fixed).toEqual(['main.popup width: 340px', 'table.stack thead width: 1px']);
+    // (The mode switch's radios are not 1 px: each lies over its segment, so it takes the click; Task 6.)
+    expect(fixed).toEqual(['main.popup width: 360px', 'table.stack thead width: 1px']);
     expect(css).toMatch(/main\.dashboard\s*\{[^}]*max-width:\s*960px/);
+  });
+
+  const rules = rulesOf(parseCss(css).blocks);
+  const value = (r: (typeof rules)[number], prop: string): string | undefined => r.decls.find(([p]) => p === prop)?.[1];
+
+  it('the approval window at 200% zoom (360 px or less): the facts stack, label above value (final wave A9)', () => {
+    const r = rules.find((x) => x.within.some((w) => /max-width:\s*360px/.test(w)) && x.selector.trim() === 'main.approval .facts');
+    expect(r, 'main.approval .facts under (max-width: 360px)').toBeDefined();
+    expect(value(r!, 'grid-template-columns')).toBe('1fr');
+  });
+
+  it('the approval window, fix rounds 1 and 2: page-written addresses uncapped, a height guard for the bar, scroll padding above it, notes, the h1 size, the window size', () => {
+    const at = (sel: string, media: RegExp | null) => rules.find((r) => (media === null ? r.within.length === 0 : r.within.some((w) => media.test(w))) && r.selector.split(',').map((x) => x.trim()).includes(sel));
+    // Fix round 2 (N1): no scroll cap on page-written addresses (a two-line box could hide the real domain).
+    expect(at('main.approval .facts code', null)).toBeUndefined();
+    expect(css).not.toMatch(/main\.approval[^{]*code[^{]*\{[^}]*(max-height|overflow:\s*auto)/);
+    // I4: a short window: the bar is not sticky; a tall one keeps focused controls clear of the bar.
+    expect(value(at('.answer-bar', /max-height:\s*480px/)!, 'position')).toBe('static');
+    // Fix round 2 (m1): 288 px, the bar with the policy-changed note in it.
+    expect(value(at('html:has(main.approval)', /min-height:\s*481px/)!, 'scroll-padding-bottom')).toBe('calc(var(--space-6) * 9)');
+    // The guard comes after the sticky rule, so it wins.
+    expect(css.indexOf('@media (max-height: 480px)')).toBeGreaterThan(css.search(/\n\.answer-bar \{/));
+    // M2: a note, not a warning.
+    const note = at('.identity .note', null)!;
+    expect(value(note, 'color')).toBe('var(--fg)');
+    expect(value(note, 'font')).toBe('600 var(--text-sm) var(--font-sans)');
+    // M4: the window's h1 is --text-xl.
+    expect(value(at('main.approval h1', null)!, 'font')).toBe('700 var(--text-xl) var(--font-sans)');
+    // I3: the window opens 440 x 720.
+    expect(readFileSync('src/engine/sw.ts', 'utf8')).toMatch(/type: 'popup', width: 440, height: 720,/);
+  });
+
+  it('the approval window: identity values wrap, isolate and clip; the choices stick to the bottom; page text is quoted (Task 5)', () => {
+    const rule = (sel: string) => rules.find((r) => r.within.length === 0 && r.selector.split(',').map((x) => x.trim()).includes(sel));
+    const identity = rule('.identity')!;
+    expect(identity, '.identity').toBeDefined();
+    expect(value(identity, 'overflow')).toBe('hidden');
+    expect(value(identity, 'overflow-wrap')).toBe('anywhere');
+    expect(value(identity, 'white-space')).toBe('normal');
+    expect(value(identity, 'unicode-bidi')).toBe('isolate');
+    expect(value(identity, 'font')).toBe('700 var(--text-lg) var(--font-mono)');
+    const bar = rule('.answer-bar')!;
+    expect(bar, '.answer-bar').toBeDefined();
+    expect(value(bar, 'position')).toBe('sticky');
+    expect(value(bar, 'bottom')).toBe('0');
+    expect(value(bar, 'background')).toBe('var(--bg)');
+    expect(value(bar, 'border-top')).toBe('1px solid var(--line)');
+    // Page-written text never looks like a field: a dashed box with a quote bar, not an input's solid border.
+    const boxed = rule('.boxed')!;
+    expect(value(boxed, 'border')).toMatch(/dashed/);
+    // Dashed bar too (fix round 1, M3): in forced colours only the shape tells page text from the firewall's solid-barred callouts.
+    expect(value(boxed, 'border-left')).toBe('4px dashed var(--line)');
+    expect(rule('main.approval pre')).toBeDefined();
+    expect(value(rule('main.approval pre')!, 'max-height')).toBe('40vh');
+    expect(value(rule('main.approval .description')!, 'max-height')).toBe('20vh');
+  });
+
+  it('filled components also have a border, so they keep their shape when the system replaces colours (forced colours)', () => {
+    const FILLS = ['--accent', '--accent-hover', '--danger', '--danger-hover', '--danger-bg', '--info-bg', '--grey', '--grey-bg', '--locked-bg'];
+    const filled = rules.filter((r) => !r.selector.includes('::') && FILLS.some((f) => (value(r, 'background') ?? value(r, 'background-color') ?? '').includes(`var(${f})`)));
+    // Buttons (primary, danger, Deny and their hovers), callouts, the third-party badge, the ! mark, a checked checkbox, the locked box.
+    expect(filled.length).toBeGreaterThanOrEqual(12);
+    for (const r of filled) expect(r.decls.some(([p]) => p === 'border' || p.startsWith('border-') && !p.endsWith('radius')), r.selector).toBe(true);
+    // Preflight P24: the checked mode segment and the chosen level card lose their fill in forced colours; a heavier border stays.
+    for (const sel of ["fieldset.mode label:has(input:checked)", 'label.choice:has(input:checked)']) {
+      const r = rules.find((x) => x.within.length === 0 && x.selector.split(',').map((y) => y.trim()).includes(sel));
+      expect(r, sel).toBeDefined();
+      expect(filled, sel).toContain(r);
+      expect(value(r!, 'border-width') ?? value(r!, 'border'), sel).toMatch(/^2px\b/);
+    }
+    // The marks of checkboxes and radios are borders, not fills (a fill is replaced in forced colours).
+    for (const r of rules.filter((x) => /input\[type='(?:checkbox|radio)'\][^,]*::before/.test(x.selector))) expect(value(r, 'background'), r.selector).toBeUndefined();
+    // The forced-colours block names no colour: the system draws them (the colour guard bans system colours).
+    const forced = rules.filter((r) => r.within.some((w) => /forced-colors:\s*active/.test(w)));
+    expect(forced.length).toBeGreaterThan(0);
+    for (const r of forced) for (const [p] of r.decls) expect(p, r.selector).not.toMatch(/color|background|outline|fill|stroke/);
+  });
+
+  it('an empty live region draws nothing, and stays in the accessibility tree (preflight P7)', () => {
+    const empty = rules.filter((r) => /(^|,\s*)\.notice:empty\b/.test(r.selector) && /\.alert:empty\b/.test(r.selector) && r.within.length === 0);
+    expect(empty).toHaveLength(1);
+    expect(Object.fromEntries(empty[0]!.decls)).toEqual({ margin: '0', padding: '0', border: '0', background: 'transparent' });
+    expect(css).not.toMatch(/:empty[^{]*\{[^}]*display:\s*none/);
+  });
+
+  it('an error read out as an alert looks like one: no .notice with role="alert" (preflight P7)', () => {
+    const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(`${dir}/${e.name}`) : e.name.endsWith('.tsx') ? [`${dir}/${e.name}`] : []));
+    for (const f of files('src/ui')) expect(readFileSync(f, 'utf8'), f).not.toMatch(/class="notice"[^>]*role="alert"|role="alert"[^>]*class="notice"/);
+  });
+
+  it('reduced motion: every rule that moves is stopped under prefers-reduced-motion: reduce (11)', () => {
+    // Every block but the reduced-motion one: a transition inside a narrow-window or other at-rule counts too (fix M6).
+    const reduce = (r: (typeof rules)[number]): boolean => r.within.some((w) => /prefers-reduced-motion:\s*reduce/.test(w));
+    const moving = rules.filter((r) => !reduce(r) && r.decls.some(([p, v]) => /^(transition|animation)/.test(p) && v !== 'none'));
+    expect(moving.map((r) => r.selector)).toEqual(['button']);
+    const still = rules.filter((r) => r.within.some((w) => /prefers-reduced-motion:\s*reduce/.test(w)));
+    for (const r of moving) expect(still.find((x) => x.selector === r.selector && value(x, 'transition') === 'none'), r.selector).toBeDefined();
+  });
+
+  it('controls are at least 24 px tall: buttons 36, fields 32, link-style buttons and nav links 24', () => {
+    const min = (sel: string): string | undefined => value(rules.find((r) => r.selector.split(',').map((x) => x.trim()).includes(sel))!, 'min-height');
+    expect([min('button'), min("input:not([type='checkbox']):not([type='radio'])"), min('button.link')]).toEqual(['36px', '32px', '24px']);
+  });
+
+  /** The declarations of the rule whose selector list holds exactly `sel` (the last such rule). */
+  const ruleFor = (sel: string): Record<string, string> => Object.fromEntries(rules.filter((r) => r.within.length === 0 && r.selector.split(',').map((x) => x.trim()).includes(sel)).flatMap((r) => r.decls));
+
+  it('fix C1: a checkbox or radio draws its mark only when checked (forced colours repaint even a transparent border)', () => {
+    const marks = rules.filter((r) => /input\[type='(?:checkbox|radio)'\][^,]*::before/.test(r.selector));
+    expect(marks.length).toBeGreaterThanOrEqual(4);
+    // Only a real :checked state is skipped (`:not(:checked)` is the unchecked one).
+    const checkedOnly = (sel: string): boolean => sel.replace(/:not\([^)]*\)/g, '').includes(':checked');
+    /** The non-zero widths a border declaration sets: a length, a keyword, or a style with no width (which is `medium`). */
+    const nonZero = (p: string, v: string): string[] => {
+      const tokens = v.split(/\s+/);
+      const widths = tokens.filter((t) => (/^[\d.]+(?:em|px|rem)$/.test(t) && parseFloat(t) > 0) || /^(?:thin|medium|thick)$/.test(t));
+      const STYLES = /^(?:solid|dashed|dotted|double|groove|ridge|inset|outset)$/;
+      const shorthand = p === 'border' || /^border-(?:top|right|bottom|left)$/.test(p);
+      if (shorthand && tokens.some((t) => STYLES.test(t)) && !tokens.some((t) => /^[\d.]+(?:em|px|rem)?$/.test(t) || /^(?:thin|medium|thick)$/.test(t))) widths.push(`${v} (no width: medium)`);
+      return widths;
+    };
+    for (const r of marks) {
+      if (r.selector.split(',').every((x) => checkedOnly(x))) continue;
+      const widths = r.decls.filter(([p]) => p === 'border' || p === 'border-width' || /^border-(?:top|right|bottom|left)(?:-width)?$/.test(p));
+      for (const [p, w] of widths) expect(nonZero(p, w), `${r.selector}: ${w}`).toEqual([]);
+      // A border style set alone on an unchecked mark draws it at the default width.
+      for (const [p, w] of r.decls.filter(([q]) => /^border(?:-(?:top|right|bottom|left))?-style$/.test(q))) expect(w === 'none' || w === 'hidden', `${r.selector}: ${p}: ${w}`).toBe(true);
+    }
+    // The checks themselves.
+    expect(checkedOnly("input[type='checkbox']:not(:checked)::before")).toBe(false);
+    expect(nonZero('border', 'solid var(--accent)')).toHaveLength(1);
+    expect(nonZero('border-width', 'thin')).toEqual(['thin']);
+    expect(nonZero('border', '0 solid transparent')).toEqual([]);
+    expect(ruleFor("input[type='checkbox']:checked::before")['border-width']).toBe('0 0.14em 0.14em 0');
+  });
+
+  it('fix M1: an alert differs from a notice by its border width too, not only by colour', () => {
+    expect([ruleFor('.alert')['border-width'], ruleFor('.alert')['border-left-width']]).toEqual(['2px', '4px']);
+    expect(ruleFor('.notice')['border-width']).toBeUndefined();
+  });
+
+  it('fix M2, M10: a filled button\'s second line takes the button\'s own text colour; a disabled link-style button is grey and not underlined', () => {
+    for (const sel of ['button.primary .sub', 'button.danger.strong .sub', '.answers button.deny .sub']) expect(ruleFor(sel).color, sel).toBe('inherit');
+    expect(ruleFor('button.link:disabled')).toMatchObject({ color: 'var(--disabled-fg)', 'text-decoration': 'none' });
+  });
+
+  it('fix M3, M4, I2: a plain fieldset draws no box; a list callout keeps its bullets off the bar; selects and field labels never pass their container', () => {
+    expect(ruleFor('fieldset.plain')).toMatchObject({ border: '0', padding: '0', margin: '0', 'min-width': '0' });
+    for (const sel of ['ul.alert', 'ul.notice']) expect(ruleFor(sel)['padding-left'], sel).toBe('calc(var(--space-3) + 1.25em)');
+    expect(ruleFor('select')['max-width']).toBe('100%');
+    for (const sel of ['form.log-filters label', 'form.fields label']) expect(ruleFor(sel), sel).toMatchObject({ 'min-width': '0', 'max-width': '100%' });
+  });
+
+  it('fix M8, M9: buttons beside 32 px fields are 32 px too; table cells line up on their first line, so a compact button sits with the row text', () => {
+    for (const sel of ['form.fields button', '.row button', '.field button']) expect(ruleFor(sel)['min-height'], sel).toBe('32px');
+    for (const sel of ['table.sites td', 'table.log td']) expect(ruleFor(sel)['vertical-align'], sel).toBe('baseline');
+  });
+});
+
+describe('the dashboard design (Task 6)', () => {
+  const dashboardScreens = SCREENS.filter((x) => /^(?:shell|Simple|Advanced):/.test(x.name));
+  const screen = async (name: string): Promise<void> => {
+    const s = SCREENS.find((x) => x.name === name);
+    expect(s, name).toBeDefined();
+    await s!.setup();
+  };
+  const classOf = (id: string): string => byId(id)?.getAttribute('class') ?? '';
+
+  it('every alert starts with the alert icon in a bold headline (All surfaces)', async () => {
+    for (const s of dashboardScreens) {
+      await s.setup();
+      for (const el of root.querySelectorAll<HTMLElement>('.alert')) {
+        // Text only: a red item in a list, a list of errors (its items are the messages), and an empty live region.
+        if (el.matches('li, ul') || (el.textContent ?? '').trim() === '') continue;
+        const head = el.matches('p') ? el : el.querySelector<HTMLElement>(':scope > p');
+        const strong = head?.firstElementChild ?? null;
+        const before = head === null || strong === null ? '' : [...head.childNodes].slice(0, [...head.childNodes].indexOf(strong)).map((n) => n.textContent ?? '').join('').trim();
+        expect([strong?.tagName, strong?.firstElementChild?.matches('svg.icon[aria-hidden="true"]'), before], `${s.name}: ${describeEl(el)}`).toEqual(['STRONG', true, '']);
+      }
+      render(null, root);
+    }
+  });
+
+  it('the header holds the mark, the title and the mode switch; the sections are tabs', async () => {
+    await dashboard();
+    const head = root.querySelector('header.dash-head')!;
+    expect(head, 'header.dash-head').not.toBeNull();
+    expect([...head.children].map((c) => c.tagName.toLowerCase() + (c.getAttribute('class') ? `.${c.getAttribute('class')!.split(' ')[0]}` : ''))).toEqual(['svg.app-mark', 'h1', 'fieldset.mode']);
+    expect(head.querySelector('svg.app-mark')!.getAttribute('aria-hidden')).toBe('true');
+    expect(root.querySelector('nav.tabs')).not.toBeNull();
+    expect(root.querySelector('fieldset.mode legend')!.textContent).toBe('Dashboard mode');
+  });
+
+  it('one primary action per view: Save rule, Save rules, Scan, Import', async () => {
+    await screen('Advanced: Rules, list, editor open with errors, organization rules');
+    expect(classOf('rule-save')).toBe('primary');
+    expect(classOf('rules-apply')).toBe('primary');
+    expect(classOf('rule-cancel')).toBe('');
+    expect(all('rule-edit').map((b) => b.getAttribute('class') ?? '')).not.toContain('primary');
+    render(null, root);
+    await screen('Advanced: Scan, a report with a cut notice and history');
+    expect(classOf('scan-run')).toBe('primary');
+    render(null, root);
+    await screen('Advanced: Import and export, preview');
+    expect(classOf('import-confirm')).toBe('primary');
+    expect(classOf('import-cancel')).toBe('');
+  });
+
+  it('preflight P23: .danger only on buttons that remove or reset; .danger.strong on the reset confirmation; the Tools on checkbox has no class', async () => {
+    await screen('Advanced: Rules, list, editor open with errors, organization rules');
+    for (const b of all('rule-delete')) expect(b.getAttribute('class')).toBe('danger');
+    render(null, root);
+    await screen('Simple: Settings, trap tools on');
+    // Fix round 1: a removal of one row is a plain secondary button (seven red buttons made the page
+    // look alarming); .danger only on Forget all remembered versions (and its confirmation).
+    for (const id of ['grant-revoke', 'pin-reset']) {
+      expect(all(id).length, id).toBeGreaterThan(0);
+      for (const b of all(id)) expect(b.getAttribute('class'), id).toBeNull();
+    }
+    // Final wave A2: Forget all for this site removes every remembered version of a whole site at
+    // once (no confirmation), so it is .danger again, as P23 asks of a removal.
+    expect(all('pin-site-forget').length).toBeGreaterThan(0);
+    for (const b of all('pin-site-forget')) expect(b.getAttribute('class')).toBe('danger');
+    expect(classOf('pins-forget-all')).toBe('danger');
+    render(null, root);
+    await screen('shell: settings invalid');
+    expect(classOf('settings-reset')).toBe('danger');
+    expect(classOf('settings-backup')).toBe('');
+    render(null, root);
+    await screen('shell: settings invalid, nothing to back up, reset confirmation open');
+    expect(classOf('settings-reset-confirm')).toBe('danger strong');
+    expect(classOf('settings-reset-cancel')).toBe('');
+    render(null, root);
+    await screen('Simple: Sites');
+    for (const b of all('site-tools-on')) expect(b.getAttribute('class')).toBeNull();
+  });
+
+  it('the scan findings stand out: each with its icon, never plain text; a warning or a calm description', async () => {
+    await screen('Advanced: Scan, a report with a cut notice and history');
+    const findings = all('scan-finding');
+    expect(findings.length).toBeGreaterThan(0);
+    for (const f of findings) {
+      expect(['warn', 'finding-calm']).toContain(f.className);
+      expect(f.firstElementChild?.matches('svg.icon[aria-hidden="true"]')).toBe(true);
+    }
+  });
+
+  it('fix round 1: stylesheet: locked choices show not-allowed; Sites help has no browser indent; Test a call labels align at the top; the Owner script column has room', () => {
+    const css = readFileSync('src/ui/shared/ui.css', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(css).toMatch(/fieldset:disabled label\.choice,\s*fieldset\.mode:disabled label\s*\{\s*cursor:\s*not-allowed;/);
+    expect(css).toMatch(/dl#site-action-help dd\s*\{\s*margin:\s*0;/);
+    expect(css).toMatch(/form\.fields\s*\{[^}]*align-items:\s*flex-start;/);
+    expect(css).toMatch(/form\.fields > button\s*\{\s*align-self:\s*flex-end;/);
+    expect(css).toMatch(/table\.scan th:nth-child\(4\)\s*\{\s*width:\s*18%;/);
+    expect(css).toMatch(/\.finding-calm\s*\{\s*color:\s*var\(--fg\);\s*font-weight:\s*400;/);
+  });
+
+  it('a list with nothing in it says so in an empty-state block', async () => {
+    await screen('Simple: Sites, empty');
+    expect(root.querySelector('section .empty-state')).not.toBeNull();
+    render(null, root);
+    await screen('Simple: Settings, lists empty');
+    expect(root.querySelectorAll('[data-testid="grants"] .empty-state, [data-testid="pins"] .empty-state')).toHaveLength(2);
+    render(null, root);
+    await screen('Advanced: Rules, empty');
+    expect(classOf('rules-empty')).toBe('empty-state');
+    render(null, root);
+    // Fix round 1: one look for every empty state: div.empty-state > p.empty-title (+ p.explain), never a bare p.
+    await dashboard(dashboardApi(advanced()), 'log');
+    for (const e of root.querySelectorAll('.empty-state')) {
+      expect(e.tagName).toBe('DIV');
+      expect(e.firstElementChild?.className).toBe('empty-title');
+    }
+    expect(root.querySelectorAll('p.empty-state')).toHaveLength(0);
   });
 });
 

@@ -6,7 +6,7 @@ import { UNMANAGED } from '../../src/engine/policy-state';
 import { MAX_HOSTS_SHOWN, POLICY_TEXT, PolicySimple, PolicyView } from '../../src/ui/dashboard/PolicyView';
 import { fieldIssues, killSwitchNotApplied, policyBeingRead, policyHasProblem, policyNoneSet, policyNotSaved, policyShown, wholeProblem } from '../../src/ui/shared/policy';
 import { JARGON } from '../../src/ui/shared/plain';
-import { BEING_READ, BEING_READ_KEPT, BROKEN, EMPTY_KILL_LIST, KILL_NOT_APPLIED, MANAGED, NEVER_MANAGED_WITH_ISSUE, ONCE_MANAGED, ONLY_FIELD_BROKEN, policyState, READ_FAILED, READ_FAILED_NONE } from '../helpers/policy-states';
+import { BEING_READ, BEING_READ_KEPT, BROKEN, EMPTY_KILL_LIST, EMPTY_UNCONFIRMED, KILL_BROKEN_KEPT, KILL_NOT_APPLIED, MANAGED, NEVER_MANAGED_WITH_ISSUE, ONCE_MANAGED, ONLY_FIELD_BROKEN, policyState, READ_FAILED, READ_FAILED_NONE } from '../helpers/policy-states';
 
 let root: HTMLElement;
 const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`);
@@ -237,10 +237,59 @@ describe('every sentence true in the state it shows in (fix round 1)', () => {
   });
 });
 
+describe('milestone 4: truthful policy states', () => {
+  it('an empty unconfirmed read on a once-managed profile shows the being-read text, not "No organization policy is set"', async () => {
+    expect(policyBeingRead(EMPTY_UNCONFIRMED)).toBe(true);
+    expect(policyNoneSet(EMPTY_UNCONFIRMED)).toBe(false);
+    expect(policyHasProblem(EMPTY_UNCONFIRMED)).toBe(false);
+    await mount(<PolicyView policy={EMPTY_UNCONFIRMED} />);
+    expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.beingRead);
+    expect(text()).not.toContain(POLICY_TEXT.none);
+    expect(byId('policy-whole')).toBeNull();
+    // The read answered empty, but it is not the policy yet: no "Last read" beside "still being read".
+    expect(byId('policy-read')).toBeNull();
+    render(null, root);
+    // Still being read with the last valid policy in use: when it was read is still said.
+    await mount(<PolicyView policy={BEING_READ_KEPT} />);
+    expect(byId('policy-read')!.textContent).toMatch(/^Last read( successfully)?: .+/);
+    render(null, root);
+    await mount(<PolicySimple policy={EMPTY_UNCONFIRMED} />);
+    expect(byId('policy-simple')!.textContent).toBe(POLICY_TEXT.beingRead);
+    render(null, root);
+    // Confirmed, the same empty read is the calm line.
+    await mount(<PolicyView policy={ONCE_MANAGED} />);
+    expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.none);
+    expect(policyBeingRead(ONCE_MANAGED)).toBe(false);
+  });
+
+  it('an empty unconfirmed read with a real problem still shows the problem', async () => {
+    const p = policyState({}, { confirmed: false, issues: [{ field: 'policy', error: `${POLICY_READ_TEXT.lastValidUnreadable}: timed out`, kept: 'unset' }] });
+    expect(policyBeingRead(p)).toBe(false);
+    expect(policyHasProblem(p)).toBe(true);
+    await mount(<PolicyView policy={p} />);
+    expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.notUsable);
+    expect(byId('policy-whole')!.className).toBe('alert');
+  });
+
+  it('a broken kill-switch list with hosts still listed says they stay off', async () => {
+    await mount(<PolicyView policy={KILL_BROKEN_KEPT} />);
+    expect(field('killSwitchSites')).toContain('example.test');
+    expect(byId('policy-kill-switch-earlier')).not.toBeNull();
+    const issue = byId('policy-issue')!.textContent!;
+    expect(issue).toContain(POLICY_TEXT.keptInstalled);
+    expect(issue).not.toContain(POLICY_TEXT.keptNone);
+    expect(POLICY_TEXT.keptInstalled).toBe('The sites listed above stay switched off from an earlier policy until a valid list arrives or the policy is removed.');
+    render(null, root);
+    // The list could not be installed (nothing was before): the hosts listed are the policy's, not kept ones.
+    await mount(<PolicyView policy={KILL_NOT_APPLIED} />);
+    expect(text()).not.toContain(POLICY_TEXT.keptInstalled);
+  });
+});
+
 describe('final fix wave: every sentence true', () => {
   const notSavedIssue = { field: 'policy' as const, error: POLICY_READ_TEXT.notSaved, kept: 'unset' as const };
 
-  it('B-I1: a copy that could not be saved is no problem: no alarm, a notice in the Policy section only while a policy is in force', async () => {
+  it('B-I1: a copy that could not be saved is no problem: no alarm anywhere, a quiet line in the Policy section only while a policy is in force', async () => {
     const inForce = policyState({ preset: 'strict' }, { issues: [notSavedIssue] });
     expect(policyHasProblem(inForce)).toBe(false);
     expect(wholeProblem(inForce)).toBeNull();
@@ -249,7 +298,9 @@ describe('final fix wave: every sentence true', () => {
     expect(byId('policy-whole')).toBeNull();
     expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.managed);
     expect(byId('policy-not-saved')!.textContent).toBe(POLICY_TEXT.notSaved);
-    expect(byId('policy-not-saved')!.className).toBe('notice');
+    // Task 6 fix 1: the policy is in force; only the session copy could not be stored: a quiet line, not red.
+    expect(byId('policy-not-saved')!.className).toBe('explain');
+    expect(byId('policy-not-saved')!.querySelector('svg')).toBeNull();
     render(null, root);
     // No policy in force: nothing is said about it, and the calm line stays.
     const none = policyState({}, { issues: [notSavedIssue] });

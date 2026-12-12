@@ -30,6 +30,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { RULESET_LIMITS, validateRuleSet, type Rule } from '../../engine/rules';
 import type { SettingsView } from '../../shared/page-api';
 import type { Outcome } from '../../shared/types';
+import { AlertText } from '../shared/AlertText';
 import { Boundary, BOUNDARY_TEXT } from '../shared/Boundary';
 import { Locked } from '../shared/Locked';
 import { policyShown, userOverrideOff } from '../shared/policy';
@@ -38,6 +39,7 @@ import { shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { NOT_USED_TEXT, READ_ONLY_NOTE, USER_OVERRIDE_OFF } from './shell-text';
 import { StackCell } from '../shared/StackCell';
+import { EMPTY_HELP, EmptyState } from '../shared/EmptyState';
 
 const MAX_RULES = RULESET_LIMITS.maxRules;
 const MAX_CHARS = RULESET_LIMITS.maxStringChars;
@@ -197,7 +199,7 @@ function RuleCells({ t, n }: { t: RowText; n: number }) {
       <StackCell label={RULES_TEXT.columns[1]} class="value">
         {t.site}
         {t.portNote !== null && (
-          <p class="notice" data-testid="rule-port-note">
+          <p class="explain" data-testid="rule-port-note">
             {t.portNote}
           </p>
         )}
@@ -238,12 +240,12 @@ function RuleBody({ t, n, testid, children, notUsed = false, managed = true }: {
             )}
             {t.never && (
               <p class="alert" data-testid="rule-never">
-                {RULES_TEXT.neverMatches}
+                <AlertText text={RULES_TEXT.neverMatches} />
               </p>
             )}
             {t.warning !== null && (
               <p class="alert" data-testid="rule-warning">
-                {warningForBrowser(t.warning, managed)}
+                <AlertText text={warningForBrowser(t.warning, managed) ?? ''} />
               </p>
             )}
           </td>
@@ -315,7 +317,7 @@ function fieldOf(error: string): Field | null {
   return null;
 }
 
-export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
+export function Rules({ view, write, readOnly, rulesDraft, policy, lead }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
   const overrideOff = userOverrideOff(view.policy ?? policy);
   const managedOnce = policyShown(view.policy ?? policy);
   const stored = storedRulesOf(view);
@@ -336,7 +338,8 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
   const [saveErrors, setSaveErrors] = useState<string[]>([]);
   const [lockDropped, setLockDropped] = useState(false);
   const [test, setTest] = useState({ site: '', tool: '', args: '' });
-  const [testResult, setTestResult] = useState('');
+  /** The test's answer; `failed`: the test could not run (it then looks like an alert). */
+  const [testResult, setTestResult] = useState<{ text: string; failed: boolean }>({ text: '', failed: false });
   const sectionRef = useRef<HTMLElement>(null);
   const focusNext = useRef<Focus | null>(null);
 
@@ -490,16 +493,19 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
     const tool = test.tool;
     if (managed.length > 0) {
       const m = testRule(managed, site, tool, test.args);
-      if (!m.ok) return setTestResult(RULES_TEXT.testError(m.error));
-      if (m.match >= 0) return setTestResult(RULES_TEXT.matchManaged(m.match + 1, ACTION_LABEL[m.action!]));
+      if (!m.ok) return setTestResult({ text: RULES_TEXT.testError(m.error), failed: true });
+      if (m.match >= 0) return setTestResult({ text: RULES_TEXT.matchManaged(m.match + 1, ACTION_LABEL[m.action!]), failed: false });
     }
     const u = testRule(working, site, tool, test.args);
-    if (!u.ok) return setTestResult(RULES_TEXT.testError(u.error));
-    setTestResult(u.match < 0 ? RULES_TEXT.noMatch : RULES_TEXT.matchUser(u.match + 1, ACTION_LABEL[u.action!]));
+    if (!u.ok) return setTestResult({ text: RULES_TEXT.testError(u.error), failed: true });
+    setTestResult({ text: u.match < 0 ? RULES_TEXT.noMatch : RULES_TEXT.matchUser(u.match + 1, ACTION_LABEL[u.action!]), failed: false });
   };
 
   const draftErrors = editing !== null && editing.touched && check !== null && !check.ok ? check.errors : [];
-  const shownErrors = [...draftErrors, ...saveErrors, ...(listCheck.ok ? [] : listCheck.errors)].slice(0, MAX_ERRORS);
+  // The open rule's own errors, in the editor next to its fields; the whole list's (save errors, the
+  // list check) under the list, where they stay while the editor opens and closes (never re-announced).
+  const draftShown = draftErrors.slice(0, MAX_ERRORS);
+  const listShown = [...saveErrors, ...(listCheck.ok ? [] : listCheck.errors)].slice(0, MAX_ERRORS);
   const invalid = new Set(draftErrors.map(fieldOf));
   /** aria attributes of an editor input: invalid and described by the errors when an error is about it. */
   const aria = (f: Field) => (invalid.has(f) ? { 'aria-invalid': 'true' as const, 'aria-describedby': f === 'when' ? 'rule-errors rule-when-help' : 'rule-errors' } : f === 'when' ? { 'aria-describedby': 'rule-when-help' } : {});
@@ -507,10 +513,21 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
   const draftWarning = check?.ok === true ? warningForBrowser(ruleWarning(check.rule), managedOnce) : null;
   const full = working.length >= MAX_RULES;
   const editingAt = editing?.target == null ? -1 : working.indexOf(editing.target);
+  const statusText = status === 'saved' ? RULES_TEXT.saved : status === 'not-saved' ? RULES_TEXT.notSaved : status === 'confirm' ? RULES_TEXT.confirmReplace : status === 'edit-gone' ? RULES_TEXT.editGone : '';
+  const statusFailed = status === 'not-saved' || status === 'edit-gone';
+  const errorList = (id: 'rule-errors' | 'rule-list-errors', errors: readonly string[]) =>
+    errors.length > 0 ? (
+      <ul class="alert" role="alert" id={id} data-testid={id}>
+        {errors.map((e, i) => (
+          <li key={i}>{shown(e)}</li>
+        ))}
+      </ul>
+    ) : null;
 
   return (
     <section aria-labelledby="section-title" data-testid="rules" ref={sectionRef}>
       <h2 id="section-title">{RULES_TEXT.title}</h2>
+      {lead}
       {readOnly && (
         <p class="notice" data-testid="read-only">
           {READ_ONLY_NOTE}
@@ -533,7 +550,7 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
           <h3 id="managed-title">{RULES_TEXT.managedTitle}</h3>
           <p class="notice">{RULES_TEXT.managedNote}</p>
           <Boundary failedText={BOUNDARY_TEXT.rules}>
-            <table class="log stack">
+            <table class="log stack rules">
               <Head />
               {managed.map((r, i) => (
                 <RuleBody key={i} t={rowTextOf(r)} n={i + 1} testid="managed-rule-row">
@@ -554,56 +571,62 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
       <p class="explain">{RULES_TEXT.syntax}</p>
       {!stored.readable && (
         <p class="alert" role="alert" data-testid="rules-unreadable">
-          {RULES_TEXT.storedUnreadable}
+          <AlertText text={RULES_TEXT.storedUnreadable} />
         </p>
       )}
       {lockDropped && locked && (
         <p class="alert" role="alert" data-testid="rules-lock-dropped">
-          {RULES_TEXT.lockDropped}
+          <AlertText text={RULES_TEXT.lockDropped} />
         </p>
       )}
       <Locked locked={locked} describedBy={overrideOff ? 'rules-user-override-off' : undefined}>
         <fieldset class="plain" disabled={readOnly || busy}>
           {working.length === 0 ? (
-            <p data-testid="rules-empty">{RULES_TEXT.empty}</p>
+            <EmptyState testid="rules-empty" title={RULES_TEXT.empty}>
+              {EMPTY_HELP.rules}
+            </EmptyState>
           ) : (
             <Boundary failedText={BOUNDARY_TEXT.rules}>
-              <table class="log stack" aria-labelledby="rules-yours" data-testid="rules-list">
+              <table class="log stack rules" aria-labelledby="rules-yours" data-testid="rules-list">
                 <Head />
                 {working.map((r, i) => (
                   <RuleBody key={i} t={rowTextOf(r)} n={i + 1} testid="rule-row" notUsed={overrideOff && isObj(r) && r.action === 'allow'} managed={managedOnce}>
                     <StackCell label={RULES_TEXT.columns[6]} class="actions">
-                      <button type="button" data-testid="rule-edit" aria-label={`${RULES_TEXT.edit} rule ${i + 1}`} disabled={rowsLocked} onClick={() => startEdit(r)}>
-                        {RULES_TEXT.edit}
-                      </button>{' '}
-                      <button
-                        type="button"
-                        data-testid="rule-delete"
-                        aria-label={`${RULES_TEXT.delete} rule ${i + 1}`}
-                        disabled={rowsLocked}
-                        // Focus goes to an Edit button, never to the next Delete: holding Enter deletes one rule.
-                        onClick={() => change(working.filter((_, j) => j !== i), working.length === 1 ? { testid: 'rule-add' } : { testid: 'rule-edit', index: Math.min(i, working.length - 2) })}
-                      >
-                        {RULES_TEXT.delete}
-                      </button>{' '}
-                      <button
-                        type="button"
-                        data-testid="rule-up"
-                        aria-label={`${RULES_TEXT.up}: rule ${i + 1}`}
-                        disabled={rowsLocked || i === 0}
-                        onClick={() => change(moveRule(working, i, i - 1), { testid: 'rule-up', index: i - 1 })}
-                      >
-                        {RULES_TEXT.up}
-                      </button>{' '}
-                      <button
-                        type="button"
-                        data-testid="rule-down"
-                        aria-label={`${RULES_TEXT.down}: rule ${i + 1}`}
-                        disabled={rowsLocked || i === working.length - 1}
-                        onClick={() => change(moveRule(working, i, i + 1), { testid: 'rule-down', index: i + 1 })}
-                      >
-                        {RULES_TEXT.down}
-                      </button>
+                      {/* Two compact rows at wide widths: Edit and Delete, then the moves; one wrapped row in the cards. */}
+                      <div class="rule-actions">
+                        <button type="button" data-testid="rule-edit" aria-label={`${RULES_TEXT.edit} rule ${i + 1}`} disabled={rowsLocked} onClick={() => startEdit(r)}>
+                          {RULES_TEXT.edit}
+                        </button>{' '}
+                        <button
+                          type="button"
+                          class="danger"
+                          data-testid="rule-delete"
+                          aria-label={`${RULES_TEXT.delete} rule ${i + 1}`}
+                          disabled={rowsLocked}
+                          // Focus goes to an Edit button, never to the next Delete: holding Enter deletes one rule.
+                          onClick={() => change(working.filter((_, j) => j !== i), working.length === 1 ? { testid: 'rule-add' } : { testid: 'rule-edit', index: Math.min(i, working.length - 2) })}
+                        >
+                          {RULES_TEXT.delete}
+                        </button>{' '}
+                        <button
+                          type="button"
+                          data-testid="rule-up"
+                          aria-label={`${RULES_TEXT.up}: rule ${i + 1}`}
+                          disabled={rowsLocked || i === 0}
+                          onClick={() => change(moveRule(working, i, i - 1), { testid: 'rule-up', index: i - 1 })}
+                        >
+                          {RULES_TEXT.up}
+                        </button>{' '}
+                        <button
+                          type="button"
+                          data-testid="rule-down"
+                          aria-label={`${RULES_TEXT.down}: rule ${i + 1}`}
+                          disabled={rowsLocked || i === working.length - 1}
+                          onClick={() => change(moveRule(working, i, i + 1), { testid: 'rule-down', index: i + 1 })}
+                        >
+                          {RULES_TEXT.down}
+                        </button>
+                      </div>
                     </StackCell>
                   </RuleBody>
                 ))}
@@ -636,7 +659,7 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
                 {RULES_TEXT.site} <input type="text" data-testid="rule-site" maxLength={MAX_CHARS} value={editing.draft.site} onInput={setDraft('site')} {...aria('site')} />
               </label>
               {check?.ok === true && defaultPortNote(check.rule.site) !== null && (
-                <p class="notice" data-testid="rule-draft-port">
+                <p class="explain" data-testid="rule-draft-port">
                   {defaultPortNote(check.rule.site)}
                 </p>
               )}
@@ -662,15 +685,16 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
               <label>
                 {RULES_TEXT.note} <input type="text" data-testid="rule-note" maxLength={MAX_CHARS} value={editing.draft.note} onInput={setDraft('note')} {...aria('note')} />
               </label>
+              {errorList('rule-errors', draftShown)}
               <div role="status" aria-live="polite" data-testid="rule-draft-live">
                 {draftWarning !== null && (
                   <p class="alert" data-testid="rule-draft-warning">
-                    {draftWarning}
+                    <AlertText text={draftWarning} />
                   </p>
                 )}
               </div>
               <div class="row">
-                <button type="submit" data-testid="rule-save" disabled={blocked || check === null || !check.ok}>
+                <button type="submit" class="primary" data-testid="rule-save" disabled={blocked || check === null || !check.ok}>
                   {RULES_TEXT.saveRule}
                 </button>
                 <button type="button" data-testid="rule-cancel" onClick={cancelEdit}>
@@ -680,21 +704,15 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
             </form>
           )}
 
-          {shownErrors.length > 0 && (
-            <ul class="alert" role="alert" id="rule-errors" data-testid="rule-errors">
-              {shownErrors.map((e, i) => (
-                <li key={i}>{shown(e)}</li>
-              ))}
-            </ul>
-          )}
+          {errorList('rule-list-errors', listShown)}
           {stale && !readOnly && !locked && (
             <p class="alert" role="alert" data-testid="rules-stale">
-              {RULES_TEXT.stale}
+              <AlertText text={RULES_TEXT.stale} />
             </p>
           )}
           {!stale && d.conflicted && (
             <p class="alert" role="alert" data-testid="rules-conflict">
-              {RULES_TEXT.conflictOther}
+              <AlertText text={RULES_TEXT.conflictOther} />
             </p>
           )}
           {editing !== null && (
@@ -702,8 +720,8 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
               {RULES_TEXT.finishEditing}
             </p>
           )}
-          <div class="row">
-            <button type="button" data-testid="rules-apply" disabled={blocked || editing !== null || !dirty || !listCheck.ok} onClick={() => void apply()}>
+          <div class="row main-actions">
+            <button type="button" class="primary" data-testid="rules-apply" disabled={blocked || editing !== null || !dirty || !listCheck.ok} onClick={() => void apply()}>
               {RULES_TEXT.apply}
             </button>
             <button type="button" data-testid="rules-discard" disabled={blocked || (!dirty && editing === null)} onClick={discard}>
@@ -712,16 +730,9 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
           </div>
         </fieldset>
       </Locked>
-      <p class="notice" role="status" aria-live="polite" data-testid="rules-status">
-        {status === 'saved'
-          ? RULES_TEXT.saved
-          : status === 'not-saved'
-            ? RULES_TEXT.notSaved
-            : status === 'confirm'
-              ? RULES_TEXT.confirmReplace
-              : status === 'edit-gone'
-                ? RULES_TEXT.editGone
-                : ''}
+      {/* One live region for every outcome: a failure (nothing saved, an edit dropped) looks like an alert. */}
+      <p class={statusFailed ? 'alert' : 'notice'} role="status" aria-live="polite" data-testid="rules-status">
+        {statusFailed ? <AlertText text={statusText} /> : statusText}
       </p>
 
       <section aria-labelledby="rule-test-title" data-testid="rule-test">
@@ -755,8 +766,8 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
             {RULES_TEXT.testRun}
           </button>
         </form>
-        <p class="notice" role="status" aria-live="polite" data-testid="test-result">
-          {testResult}
+        <p class={testResult.failed ? 'alert' : 'notice'} role="status" aria-live="polite" data-testid="test-result">
+          {testResult.failed ? <AlertText text={testResult.text} /> : testResult.text}
         </p>
       </section>
     </section>

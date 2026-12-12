@@ -10,10 +10,12 @@
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { PinSiteSummary } from '../../shared/page-api';
+import { AlertText } from '../shared/AlertText';
 import type { FirewallApi } from '../shared/api';
 import { LIST_FAILED } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import { StackCell } from '../shared/StackCell';
+import { EMPTY_HELP, EmptyState } from '../shared/EmptyState';
 
 /** Rows rendered at most. */
 export const MAX_SITE_ROWS = 200;
@@ -159,18 +161,23 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
           <input type="search" data-testid="pin-sites-filter" value={filter} maxLength={200} onInput={(e) => onFilter((e.currentTarget as HTMLInputElement).value)} />
         </label>
       </div>
-      {list.kind === 'loading' && <p class="notice">{T.loading}</p>}
+      {list.kind === 'loading' && <p class="explain">{T.loading}</p>}
       {list.kind === 'failed' && (
         <div class="row">
           <p class="alert" role="alert" data-testid="pin-sites-error">
-            {T.failed}
+            <AlertText text={T.failed} />
           </p>
           <button type="button" data-testid="pin-sites-retry" onClick={() => void load()}>
             {T.retry}
           </button>
         </div>
       )}
-      {list.kind === 'ready' && shown.length === 0 && <p data-testid="pin-sites-empty">{q === '' ? T.empty : T.noMatch}</p>}
+      {list.kind === 'ready' && shown.length === 0 && (
+        // A search that matches nothing is not an empty list: no help then.
+        <EmptyState testid="pin-sites-empty" title={q === '' ? T.empty : T.noMatch}>
+          {q === '' ? EMPTY_HELP.pinSites : undefined}
+        </EmptyState>
+      )}
       {cut && (
         <p class="notice" data-testid="pin-sites-truncated">
           {T.truncated(shown.length)}
@@ -199,9 +206,10 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
                   <td>
                     <button
                       type="button"
+                      class="danger"
                       id={`pin-sites-button-${i}`}
                       data-testid="pin-site-forget"
-                      disabled={busy || readOnly}
+                      disabled={busy || readOnly || s.count === 0}
                       aria-labelledby={`pin-sites-button-${i} ${nameId}`}
                       aria-describedby="pin-sites-forget-help"
                       onClick={() => void forgetSite(s.site)}
@@ -209,8 +217,8 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
                       {T.forgetSite}
                     </button>
                     {rowError === s.site && (
-                      <p class="notice" role="alert" data-testid="pin-site-error">
-                        {T.forgetSiteFailed}
+                      <p class="alert" role="alert" data-testid="pin-site-error">
+                        <AlertText text={T.forgetSiteFailed} />
                       </p>
                     )}
                   </td>
@@ -222,7 +230,7 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
       )}
       {!confirming && (
         <div class="row">
-          <button type="button" ref={forgetAllButton} data-testid="pins-forget-all" disabled={busy || readOnly} onClick={() => (setAllResult(null), setConfirming(true))}>
+          <button type="button" class="danger" ref={forgetAllButton} data-testid="pins-forget-all" disabled={busy || readOnly} onClick={() => (setAllResult(null), setConfirming(true))}>
             {T.forgetAll}
           </button>
         </div>
@@ -230,7 +238,7 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
       {confirming && (
         <div class="row" role="group" aria-labelledby="pins-forget-all-confirm-text" data-testid="pins-forget-all-confirmation">
           <p id="pins-forget-all-confirm-text">{T.confirm}</p>
-          <button type="button" data-testid="pins-forget-all-confirm" disabled={busy || readOnly} onClick={() => void forgetAll()}>
+          <button type="button" class="danger strong" data-testid="pins-forget-all-confirm" disabled={busy || readOnly} onClick={() => void forgetAll()}>
             {T.confirmYes}
           </button>
           <button type="button" ref={confirmNo} data-testid="pins-forget-all-cancel" disabled={busy} onClick={() => setConfirming(false)}>
@@ -248,7 +256,7 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
       </div>
       {allResult !== null && !allResult.ok && (
         <p class="alert" role="alert" data-testid="pins-forget-all-result">
-          {T.forgetAllFailed}
+          <AlertText text={T.forgetAllFailed} />
         </p>
       )}
     </div>

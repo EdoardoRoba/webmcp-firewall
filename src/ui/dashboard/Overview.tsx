@@ -16,12 +16,14 @@ import type { LogCursor, LogEvent, LogPage, LogPageQuery } from '../../engine/lo
 import { siteKey } from '../../engine/rules';
 import type { SettingsView } from '../../shared/page-api';
 import type { PresetName } from '../../shared/types';
+import { AlertText } from '../shared/AlertText';
 import { Locked } from '../shared/Locked';
 import { greyDenied } from '../shared/policy';
 import { LIST_FAILED, plainBlock } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { GREY_DENY_NOTICE } from './shell-text';
+import { EMPTY_HELP, EmptyState } from '../shared/EmptyState';
 
 /** Every string Overview shows (checked against the jargon list). */
 export const OVERVIEW_TEXT = Object.freeze({
@@ -127,7 +129,7 @@ function ProtectionLevel({ view, write, readOnly, policy }: { view: SettingsView
   };
   return (
     <Locked locked={locked}>
-      <fieldset data-testid="preset" disabled={readOnly || busy}>
+      <fieldset class="levels" data-testid="preset" disabled={readOnly || busy}>
         <legend>{OVERVIEW_TEXT.level}</legend>
         {LEVELS.map((p) => (
           <label key={p} class="choice">
@@ -180,19 +182,23 @@ function RecentBlocks({ api }: Pick<SectionProps, 'api'>) {
   return (
     <div>
       <h3 id="recent-title">{OVERVIEW_TEXT.recent}</h3>
-      {recent.kind === 'loading' && <p class="notice">{OVERVIEW_TEXT.loading}</p>}
+      {recent.kind === 'loading' && <p class="explain">{OVERVIEW_TEXT.loading}</p>}
       {recent.kind === 'failed' && (
         <div class="row">
           <p class="alert" role="alert" data-testid="recent-error">
-            {OVERVIEW_TEXT.failed}
+            <AlertText text={OVERVIEW_TEXT.failed} />
           </p>
           <button type="button" data-testid="recent-retry" onClick={() => void load()}>
             {OVERVIEW_TEXT.retry}
           </button>
         </div>
       )}
-      {recent.kind === 'ready' && rows.length === 0 && !partial && <p>{OVERVIEW_TEXT.empty}</p>}
-      <ul aria-labelledby="recent-title" data-testid="recent-blocks">
+      {recent.kind === 'ready' && rows.length === 0 && !partial && (
+        <EmptyState testid="recent-blocks-empty" title={OVERVIEW_TEXT.empty}>
+          {EMPTY_HELP.recentBlocks}
+        </EmptyState>
+      )}
+      <ul class="recent" aria-labelledby="recent-title" data-testid="recent-blocks">
         {rows.map((e) => {
           const t = when(e.t);
           return (
@@ -205,7 +211,7 @@ function RecentBlocks({ api }: Pick<SectionProps, 'api'>) {
       </ul>
       {recent.kind === 'ready' && recent.moreFailed && (
         <p class="alert" role="alert" data-testid="recent-error">
-          {OVERVIEW_TEXT.failed}
+          <AlertText text={OVERVIEW_TEXT.failed} />
         </p>
       )}
       {/* Always in the page, so the note is announced when a read stops short. */}
@@ -227,10 +233,11 @@ function RecentBlocks({ api }: Pick<SectionProps, 'api'>) {
   );
 }
 
-export function Overview({ api, view, write, readOnly, policy }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
+export function Overview({ api, view, write, readOnly, policy, lead }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
   return (
     <section aria-labelledby="section-title">
       <h2 id="section-title">{OVERVIEW_TEXT.title}</h2>
+      {lead}
       <p data-testid="intro">{OVERVIEW_TEXT.intro}</p>
       <ProtectionLevel view={view} write={write} readOnly={readOnly} policy={policy} />
       <RecentBlocks api={api} />

@@ -19,12 +19,14 @@ import { MAX_SITE_ACTIONS, type SiteAction, type SiteSetting } from '../../engin
 import { headUnits } from '../../shared/args-text';
 import { LOCKED_TEXT } from '../../shared/locks';
 import type { PageResponses, SettingsView, SiteSummary } from '../../shared/page-api';
+import { AlertText } from '../shared/AlertText';
 import { Locked } from '../shared/Locked';
 import { greyDenied, killSwitchNotApplied, userOverrideOff } from '../shared/policy';
 import { LIST_FAILED } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { GREY_DENY_NOTICE, NOT_USED_TEXT, USER_OVERRIDE_OFF } from './shell-text';
+import { EMPTY_HELP, EmptyState } from '../shared/EmptyState';
 
 /** `data-site` holds at most this many characters of the site key. */
 const DATA_SITE_CHARS = 300;
@@ -80,10 +82,17 @@ const isChoice = (v: string): v is ActionChoice => (CHOICES as readonly string[]
 type List = { kind: 'loading' } | { kind: 'failed' } | { kind: 'ready'; items: SiteSummary[]; truncated: boolean };
 type KillAnswer = PageResponses['kill-switch-host'] | undefined;
 
-function killMessage(host: string, r: KillAnswer): string {
+/** What the status line says, and whether it reports a failure (then it looks like an alert). */
+interface Message {
+  text: string;
+  failed: boolean;
+}
+const NO_MESSAGE: Message = { text: '', failed: false };
+
+function killMessage(host: string, r: KillAnswer): Message {
   const shown = shownInline(host);
-  if (typeof r !== 'object' || r === null) return `${shown}: ${SITES_TEXT.killNoAnswer}`;
-  if (r.ok === true) return `${shown}: ${SITES_TEXT.saved}`;
+  if (typeof r !== 'object' || r === null) return { text: `${shown}: ${SITES_TEXT.killNoAnswer}`, failed: true };
+  if (r.ok === true) return { text: `${shown}: ${SITES_TEXT.saved}`, failed: false };
   const text =
     r.error === 'locked'
       ? SITES_TEXT.killLocked
@@ -94,7 +103,8 @@ function killMessage(host: string, r: KillAnswer): string {
           : r.error === 'full'
             ? SITES_TEXT.killFull
             : SITES_TEXT.killStorage;
-  return `${shown}: ${text}`;
+  // The organization's lock is not a failure: its sentence has one style everywhere (a note).
+  return { text: `${shown}: ${text}`, failed: r.error !== 'locked' };
 }
 
 /** The new site-action list: the site's entry replaced in place, added at the end, or removed (Normal). */
@@ -107,14 +117,14 @@ export function withSiteAction(current: readonly SiteSetting[], site: string, ac
   return [...rest.slice(0, at), { site, action }, ...rest.slice(at)];
 }
 
-export function Sites({ api, view, write, readOnly, policy }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
+export function Sites({ api, view, write, readOnly, policy, lead }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
   const overrideOff = userOverrideOff(view.policy ?? policy);
   /** The worker reports that the organization's rule could not be installed (the only time "could not be applied" is said). */
   const applyFailed = killSwitchNotApplied(view.policy ?? policy);
   const denied = greyDenied(view.policy ?? policy);
   const orgRules = Array.isArray(view.managedRules) && view.managedRules.length > 0;
   const [list, setList] = useState<List>({ kind: 'loading' });
-  const [message, setMessage] = useState('');
+  const [message, setMessage] = useState<Message>(NO_MESSAGE);
   const [busy, setBusy] = useState(false);
 
   const load = async (): Promise<void> => {
@@ -165,14 +175,14 @@ export function Sites({ api, view, write, readOnly, policy }: Omit<SectionProps,
     const adding = value !== '' && !current.some((a) => a.site === s.site);
     setBusy(true);
     if (adding && current.length >= MAX_SITE_ACTIONS) {
-      setMessage(SITES_TEXT.full(MAX_SITE_ACTIONS));
+      setMessage({ text: SITES_TEXT.full(MAX_SITE_ACTIONS), failed: true });
       // Re-rendering puts the select back to Normal.
       setBusy(false);
       return;
     }
-    setMessage('');
+    setMessage(NO_MESSAGE);
     const r = await write({ siteActions: withSiteAction(current, s.site, value === '' ? null : value) }, { handled: ['invalid'] });
-    if (!r.ok && r.error === 'invalid') setMessage(SITES_TEXT.choiceInvalid);
+    if (!r.ok && r.error === 'invalid') setMessage({ text: SITES_TEXT.choiceInvalid, failed: true });
     // Re-rendering puts the select back to the stored choice when the write was refused.
     setBusy(false);
   };
@@ -180,6 +190,7 @@ export function Sites({ api, view, write, readOnly, policy }: Omit<SectionProps,
   return (
     <section aria-labelledby="section-title" data-testid="sites">
       <h2 id="section-title">{SITES_TEXT.title}</h2>
+      {lead}
       {overrideOff && (
         <p class="notice" id="sites-user-override-off" data-testid="user-override-off">
           {USER_OVERRIDE_OFF}
@@ -198,21 +209,26 @@ export function Sites({ api, view, write, readOnly, policy }: Omit<SectionProps,
           {GREY_DENY_NOTICE}
         </p>
       )}
-      <p role="status" class="notice" data-testid="sites-message">
-        {message}
+      {/* One live region: a refusal or failure looks like an alert, a saved change like a note. */}
+      <p role="status" class={message.failed ? 'alert' : 'notice'} data-testid="sites-message">
+        {message.failed ? <AlertText text={message.text} /> : message.text}
       </p>
-      {list.kind === 'loading' && <p class="notice">{SITES_TEXT.loading}</p>}
+      {list.kind === 'loading' && <p class="explain">{SITES_TEXT.loading}</p>}
       {list.kind === 'failed' && (
         <div class="row">
           <p class="alert" role="alert" data-testid="sites-error">
-            {SITES_TEXT.failed}
+            <AlertText text={SITES_TEXT.failed} />
           </p>
           <button type="button" data-testid="sites-retry" onClick={() => void load()}>
             {SITES_TEXT.retry}
           </button>
         </div>
       )}
-      {list.kind === 'ready' && list.items.length === 0 && <p>{SITES_TEXT.empty}</p>}
+      {list.kind === 'ready' && list.items.length === 0 && (
+        <EmptyState testid="sites-empty" title={SITES_TEXT.empty}>
+          {EMPTY_HELP.sites}
+        </EmptyState>
+      )}
       {list.kind === 'ready' && list.truncated && (
         <p class="notice" data-testid="sites-truncated">
           {SITES_TEXT.truncated(list.items.length)}
@@ -265,7 +281,7 @@ export function Sites({ api, view, write, readOnly, policy }: Omit<SectionProps,
                       )}
                       {notApplied && (
                         <p id={`kill-not-applied-${i}`} class="alert" data-testid="site-org-not-applied">
-                          {s.killSwitch === true ? SITES_TEXT.orgNotAppliedOff : SITES_TEXT.orgNotApplied}
+                          <AlertText text={s.killSwitch === true ? SITES_TEXT.orgNotAppliedOff : SITES_TEXT.orgNotApplied} />
                         </p>
                       )}
                       {s.killSwitchBy === 'both' && (

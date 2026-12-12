@@ -14,6 +14,8 @@ import { LOCKED_TEXT } from '../../shared/locks';
 import type { PolicyState } from '../../engine/policy-state';
 import type { PageResponses } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
+import { AppMark } from '../shared/AppMark';
+import { Icon, type IconName } from '../shared/Icon';
 import { killSwitchNotApplied, policyHasProblem } from '../shared/policy';
 import { FOOTER_TEXT, inactiveText, POPUP_NOT_RESPONDING, shown, shownInline } from '../shared/text';
 
@@ -107,6 +109,35 @@ function statusLine(v: StatusView): { text: string; explain?: string; bang: bool
   return { text: 'Active', bang: false };
 }
 
+/** What the status block shows: its `data-state`, its icon, and whether it is a grey box. */
+type BlockState = 'active' | 'idle' | 'inactive' | 'kill-switch';
+const BLOCK_ICON: Readonly<Record<BlockState, IconName>> = Object.freeze({ active: 'check', idle: 'info', inactive: 'off', 'kill-switch': 'off' });
+
+/** The block follows the line it shows: a grey `!` line is inactive, whatever else greyed the tab. */
+function blockState(v: StatusView, line: ReturnType<typeof statusLine>): BlockState {
+  if (line.bang) return 'inactive';
+  if (line.text === KILL_SWITCH_ON) return 'kill-switch';
+  return v.status === 'idle' ? 'idle' : 'active';
+}
+
+/**
+ * An alert's words: its first sentence bold, after the alert icon (so an error looks unlike a note
+ * without colour), then the rest. The text is unchanged: the bold part is the sentence as written.
+ */
+function AlertText({ text }: { text: string }) {
+  const end = text.indexOf('. ');
+  const head = end < 0 ? text : text.slice(0, end + 1);
+  return (
+    <>
+      <strong>
+        <Icon name="alert" />
+        {head}
+      </strong>
+      {end < 0 ? '' : text.slice(end + 1)}
+    </>
+  );
+}
+
 /** The parent host whose switch covers this tab's host, or null. */
 const viaOf = (v: StatusView): string | null => (v.killSwitch === true && typeof v.killSwitchVia === 'string' && v.killSwitchVia !== '' ? v.killSwitchVia : null);
 /** The organization's installed rule switches this site off (not only the person's own switch). */
@@ -187,28 +218,34 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
     setBusy(false);
   };
 
-  const footer = (
+  const heading = (
+    <h1 class="brand">
+      <AppMark />
+      WebMCP Firewall
+    </h1>
+  );
+  const dashboardButtons = (
     <>
-      <div class="buttons">
-        {advanced && tabId !== null && (
-          <button type="button" data-testid="scan-site" onClick={() => openScan(tabId)}>
-            Scan this site
-          </button>
-        )}
-        <button type="button" data-testid="open-dashboard" onClick={openDashboard}>
-          Open dashboard
+      <button type="button" data-testid="open-dashboard" onClick={openDashboard}>
+        Open dashboard
+      </button>
+      {advanced && tabId !== null && (
+        <button type="button" data-testid="scan-site" onClick={() => openScan(tabId)}>
+          Scan this site
         </button>
-      </div>
-      <footer data-testid="footer">{FOOTER_TEXT}</footer>
+      )}
     </>
   );
+  const footer = <footer data-testid="footer">{FOOTER_TEXT}</footer>;
 
   if (state.kind !== 'ready') {
     const text = state.kind === 'loading' ? 'Loading…' : state.kind === 'no-tab' ? 'No tab to show.' : POPUP_NOT_RESPONDING;
     return (
       <main class="popup">
-        <h1>WebMCP Firewall</h1>
-        <p class="notice">{text}</p>
+        {heading}
+        {/* Not responding is a fail-open state: the grey box, never a calm note. */}
+        <p class={state.kind === 'not-responding' ? 'grey-box' : 'notice'}>{text}</p>
+        <div class="buttons">{dashboardButtons}</div>
         {footer}
       </main>
     );
@@ -219,7 +256,14 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
   const unwrapped = Array.isArray(v.unwrapped) ? v.unwrapped.slice(0, MAX_NAMES).map((n) => shown(String(n))) : [];
   const cancelled = count(v.cancelled);
   const dropped = count(v.logDropped);
-  const counts = `${count(v.tools)} tools / ${count(v.allowed)} allowed / ${count(v.asked)} asked / ${count(v.blocked)} blocked${cancelled > 0 ? ` / ${cancelled} cancelled` : ''}`;
+  const stats: [id: string, label: string, n: number][] = [
+    ['count-tools', 'Tools', count(v.tools)],
+    ['count-allowed', 'Allowed', count(v.allowed)],
+    ['count-asked', 'Asked', count(v.asked)],
+    ['count-blocked', 'Blocked', count(v.blocked)],
+    ...(cancelled > 0 ? [['count-cancelled', 'Cancelled', cancelled] as [string, string, number]] : []),
+  ];
+  const block = blockState(v, line);
   const on = v.killSwitch === true;
   const unknown = v.killSwitchUnknown === true;
   // Nothing about who switched it off while the switch could not be checked.
@@ -233,33 +277,18 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
 
   return (
     <main class="popup">
-      <h1>WebMCP Firewall</h1>
-      <p class={line.bang ? 'status grey' : 'status'} data-testid="status">
-        {line.bang && <span class="bang">!</span>}
-        {line.bang && ' '}
-        {line.text}
-      </p>
-      {line.explain !== undefined && <p class="explain">{line.explain}</p>}
-      {v.status === 'idle' && !line.bang && v.killSwitch !== true && (
-        <p class="explain" data-testid="intro">
-          {POPUP_IDLE_INTRO}
-        </p>
-      )}
-      {line.alsoKillSwitch === true && (
-        <p class="status" data-testid="kill-switch-status">
-          {KILL_SWITCH_ON}
-        </p>
-      )}
-      <p data-testid="counts">{counts}</p>
-      {dropped > 0 && <p class="explain">Some log entries were dropped ({dropped})</p>}
+      {heading}
+      {/* Red alerts first: a trap hit, a bypassed tool or an unusable policy outranks the status card. */}
       {typeof v.decoyHit === 'string' && v.decoyHit !== '' && (
         <p class="alert" role="alert" data-testid="decoy-alert">
-          {DECOY_ALERT}
+          <AlertText text={DECOY_ALERT} />
         </p>
       )}
       {unwrapped.length > 0 && (
         <div class="alert" role="alert" data-testid="unwrapped">
-          <p>{UNWRAPPED_ALERT}</p>
+          <p>
+            <AlertText text={UNWRAPPED_ALERT} />
+          </p>
           <ul class="value">
             {unwrapped.map((n, i) => (
               <li key={i}>{n}</li>
@@ -269,12 +298,48 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
       )}
       {policyHasProblem(policy) && (
         <p class="alert" role="alert" data-testid="policy-notice">
-          {POPUP_POLICY_NOTICE}
+          <AlertText text={POPUP_POLICY_NOTICE} />
         </p>
       )}
+      <section class={block === 'inactive' || block === 'kill-switch' ? 'status-block grey-box' : 'status-block'} data-state={block} aria-labelledby="status">
+        <div class="status-head">
+          <span class="status-icon">
+            <Icon name={BLOCK_ICON[block]} size={20} />
+          </span>
+          <p class={line.bang ? 'status grey' : 'status'} id="status" data-testid="status">
+            {line.bang && <span class="bang">!</span>}
+            {line.bang && ' '}
+            {line.text}
+          </p>
+        </div>
+        {line.explain !== undefined && <p class="explain">{line.explain}</p>}
+        {v.status === 'idle' && !line.bang && v.killSwitch !== true && (
+          <p class="explain" data-testid="intro">
+            {POPUP_IDLE_INTRO}
+          </p>
+        )}
+        {line.alsoKillSwitch === true && (
+          <p class="status" data-testid="kill-switch-status">
+            {KILL_SWITCH_ON}
+          </p>
+        )}
+        <dl class="stats" data-testid="counts">
+          {stats.map(([id, label, n]) => (
+            <div key={id}>
+              <dt>{label}</dt>
+              <dd data-testid={id}>{n}</dd>
+            </div>
+          ))}
+        </dl>
+        {dropped > 0 && (
+          <p class="explain" data-testid="log-dropped">
+            {dropped === 1 ? '1 log entry was not recorded.' : `${dropped} log entries were not recorded.`}
+          </p>
+        )}
+      </section>
       {notApplied && (
         <p class="alert" id="kill-switch-not-applied" data-testid="kill-switch-not-applied">
-          {POPUP_KILL_SWITCH_NOT_APPLIED} {on ? POPUP_KILL_SWITCH_NOT_APPLIED_YOURS : POPUP_KILL_SWITCH_NOT_APPLIED_ON}
+          <AlertText text={`${POPUP_KILL_SWITCH_NOT_APPLIED} ${on ? POPUP_KILL_SWITCH_NOT_APPLIED_YOURS : POPUP_KILL_SWITCH_NOT_APPLIED_ON}`} />
         </p>
       )}
       {needsReload && (
@@ -282,24 +347,30 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
           {POPUP_RELOAD_HINT}
         </p>
       )}
+      {/* Not known whether the site is switched off: a state the firewall could not check, grey. */}
       {unknown && line.text !== KILL_SWITCH_UNKNOWN && (
-        <p class="notice" data-testid="kill-switch-unknown">
+        <p class="grey-box" data-testid="kill-switch-unknown">
           {KILL_SWITCH_UNKNOWN}
         </p>
       )}
-      {!unknown && (
-        <button
-          type="button"
-          data-testid="kill-switch"
-          disabled={busy || via !== null || locked || yoursRefused}
-          aria-describedby={yoursRefused ? 'kill-switch-not-applied' : locked ? 'kill-switch-locked' : via !== null ? 'kill-switch-via' : undefined}
-          onClick={() => void toggle()}
-        >
-          {on ? 'Turn kill switch off' : 'Kill switch for this site'}
-        </button>
-      )}
+      <div class="buttons">
+        {dashboardButtons}
+        {!unknown && (
+          <button
+            type="button"
+            class="danger"
+            data-testid="kill-switch"
+            disabled={busy || via !== null || locked || yoursRefused}
+            aria-describedby={yoursRefused ? 'kill-switch-not-applied' : locked ? 'kill-switch-locked' : via !== null ? 'kill-switch-via' : undefined}
+            onClick={() => void toggle()}
+          >
+            {on ? 'Turn kill switch off' : 'Kill switch for this site'}
+          </button>
+        )}
+      </div>
       {locked && (
-        <p id="kill-switch-locked" data-testid="kill-switch-locked">
+        <p class="notice" id="kill-switch-locked" data-testid="kill-switch-locked">
+          <Icon name="lock" />
           {LOCKED_TEXT}
         </p>
       )}
@@ -308,9 +379,19 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
           {KILL_SWITCH_ALSO_YOURS}
         </p>
       )}
-      {/* Always there (empty until a toggle is refused), so screen readers hear the text when it comes. */}
-      <p class="notice" role="status" data-testid="kill-switch-error">
-        {error ?? ''}
+      {/* Always there (empty until a toggle is refused), so screen readers hear the text when it comes. An empty .alert draws nothing.
+          A refusal by the organization's lock is a note with the lock icon, as the lock is everywhere else; any other refusal is an alert. */}
+      <p class={error === LOCKED_TEXT ? 'notice' : 'alert'} role="status" data-testid="kill-switch-error">
+        {error === null ? (
+          ''
+        ) : error === LOCKED_TEXT ? (
+          <>
+            <Icon name="lock" />
+            {LOCKED_TEXT}
+          </>
+        ) : (
+          <AlertText text={error} />
+        )}
       </p>
       {via !== null && (
         <p class="explain" id="kill-switch-via" data-testid="kill-switch-via">

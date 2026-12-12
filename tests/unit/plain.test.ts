@@ -63,7 +63,7 @@ describe('plain text', () => {
       'site-list': 'your setting for this site',
       'managed-rule': "your organization's rule",
       policy: 'your organization does not allow calls that need your approval',
-      decoy: "a trap tool was used on this page, so the firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it",
+      decoy: 'a trap tool was used on that page',
     });
   });
 
@@ -104,7 +104,8 @@ describe('plainBlock', () => {
     // Under the lock the reason carries the note; the site setting still names itself.
     expect(plainBlock(verdict({ decidedBy: 'site-list', reason: `${SITE_LIST_REASON}; ${USER_OVERRIDE_NOTE}` }))).toBe('Blocked because your setting for this site.');
     expect(plainBlock(verdict({ decidedBy: 'policy', reason: `${GREY_DENY_REASON}; ${USER_OVERRIDE_NOTE}` }))).toBe('Blocked because your organization does not allow calls that need your approval.');
-    expect(plainBlock(verdict({ decidedBy: 'decoy', findings: [finding('decoy-called')] }))).toBe("Blocked because a trap tool was used on this page, so the firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it.");
+    // Final wave B1: history, so past tense and short; the block on the tab may have ended (a reload).
+    expect(plainBlock(verdict({ decidedBy: 'decoy', findings: [finding('decoy-called')] }))).toBe('Blocked because a trap tool was used on that page.');
     // M1: the finding says the same (true for a third-party script caller too), never "the assistant used".
     expect(PLAIN_FINDING['decoy-called']).toBe(PLAIN_DECIDED_BY.decoy);
   });

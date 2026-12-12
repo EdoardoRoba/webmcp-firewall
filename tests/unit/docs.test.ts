@@ -8,11 +8,13 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { parsePolicy, POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_LIMITS } from '../../src/engine/policy';
+import { parsePolicy, POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_LIMITS, POLICY_READ_WAIT_MS } from '../../src/engine/policy';
+import { APPROVAL_TIMEOUT_MS, FAIL_OPEN_MS, LOG_MAX_EVENTS, LOG_RETENTION_DAYS_DEFAULT } from '../../src/shared/constants';
 import { PRESETS } from '../../src/engine/presets';
 import { RULESET_LIMITS, validateRuleSet } from '../../src/engine/rules';
 import { LOG_RETENTION_MAX_DAYS, LOG_RETENTION_MIN_DAYS } from '../../src/engine/settings';
 import { MAX_PERSON_KILL_SWITCHES } from '../../src/engine/killswitch';
+import { POLICY_CONFIRM_AFTER_MS } from '../../src/engine/policy-sync';
 
 const ROOT = resolve(__dirname, '../..');
 const DOC_PATH = join(ROOT, 'docs/policy.md');
@@ -215,5 +217,137 @@ describe('docs/policy.md', () => {
 
   it('the README links the policy guide', () => {
     expect(readFileSync(join(ROOT, 'README.md'), 'utf8')).toContain('](docs/policy.md)');
+  });
+});
+
+/**
+ * Each time or number a doc states, built from the code's constant (preflight P5): a changed
+ * constant fails here until the doc says the new value.
+ */
+describe("time values in the docs are the code's", () => {
+  const fmt = (x: number): string => x.toLocaleString('en-US');
+  // Each phrase is the words around the number in its sentence, so every place a doc states the value is tied.
+  const VALUES: [file: string, phrase: string, constant: string][] = [
+    ['docs/policy.md', `start, up to about ${POLICY_READ_WAIT_MS / 1000} seconds`, 'POLICY_READ_WAIT_MS'],
+    ['docs/policy.md', `calls also wait up to about ${POLICY_READ_WAIT_MS / 1000} seconds for the new read`, 'POLICY_READ_WAIT_MS'],
+    ['docs/policy.md', `denies the call after ${APPROVAL_TIMEOUT_MS / 60_000} minutes`, 'APPROVAL_TIMEOUT_MS'],
+    ['docs/limits.md', `the firewall waits up to about ${POLICY_READ_WAIT_MS / 1000} seconds`, 'POLICY_READ_WAIT_MS'],
+    ['docs/store/CHECKLIST.md', `usually about ${POLICY_CONFIRM_AFTER_MS / 1000} seconds into the browser session`, 'POLICY_CONFIRM_AFTER_MS'],
+    ['docs/limits.md', `does not answer within ${FAIL_OPEN_MS / 1000} seconds`, 'FAIL_OPEN_MS'],
+    ['docs/limits.md', `then run unchecked after ${FAIL_OPEN_MS / 1000} seconds`, 'FAIL_OPEN_MS'],
+    ['docs/limits.md', `at most ${fmt(LOG_MAX_EVENTS)} events, for ${LOG_RETENTION_DAYS_DEFAULT} days by default`, 'LOG_MAX_EVENTS, LOG_RETENTION_DAYS_DEFAULT'],
+    ['docs/limits.md', `older than the days the log is kept (${LOG_RETENTION_DAYS_DEFAULT} by default`, 'LOG_RETENTION_DAYS_DEFAULT'],
+    ['README.md', `If nobody answers within ${APPROVAL_TIMEOUT_MS / 60_000} minutes`, 'APPROVAL_TIMEOUT_MS'],
+    ['README.md', `does not answer within ${FAIL_OPEN_MS / 1000} seconds`, 'FAIL_OPEN_MS'],
+    ['README.md', `at most ${fmt(LOG_MAX_EVENTS)} entries, for ${LOG_RETENTION_DAYS_DEFAULT} days by default`, 'LOG_MAX_EVENTS, LOG_RETENTION_DAYS_DEFAULT'],
+    ['README.md', `(1 to 365, ${LOG_RETENTION_DAYS_DEFAULT} days by default)`, 'LOG_RETENTION_DAYS_DEFAULT'],
+  ];
+  it.each(VALUES)('%s states %s (%s)', (file, phrase) => {
+    const text = readFileSync(join(ROOT, file), 'utf8').replace(/\s+/g, ' ');
+    expect(text).toContain(phrase);
+  });
+
+  it('the README counts log items as "entries", as the listing does', () => {
+    const readme = readFileSync(join(ROOT, 'README.md'), 'utf8').replace(/\s+/g, ' ');
+    expect(readme).not.toMatch(/\d events\b/);
+  });
+});
+
+/** No em dash, no home path, no address, no placeholder words: the rules for every doc. */
+function cleanProblems(text: string): string[] {
+  const out: string[] = [];
+  if (text.includes(String.fromCodePoint(0x2014))) out.push('an em dash');
+  if (/\/(Users|home)\/[a-z]/.test(text)) out.push('a home path');
+  if (/[\w.+-]+@[\w-]+\.[\w.]+/.test(text)) out.push('an email address');
+  if (/\bTODO\b|\bTBD\b/.test(text)) out.push('a TODO');
+  return out;
+}
+
+type Version = { version: string; note: string };
+const versionsOf = (changelog: string): Version[] => [...changelog.matchAll(/^## (\S+) \((.+)\)$/gm)].map((m) => ({ version: m[1]!, note: m[2]! }));
+/** The milestones, last in the file, each with its note (they were never published). */
+const MILESTONES = ['0.3.0', '0.2.0', '0.1.0'];
+
+/**
+ * What is wrong with the CHANGELOG's version headings (final wave A5: no hard-coded list of releases):
+ * the first is package.json's version, `not yet released` or a date; the last three are the
+ * milestones with their note; any heading between is a release, dated `YYYY-MM-DD`.
+ */
+function versionProblems(changelog: string, pkgVersion: string): string[] {
+  const out: string[] = [];
+  const vs = versionsOf(changelog);
+  if (vs.length < MILESTONES.length + 1) return [`${vs.length} version headings, fewer than ${MILESTONES.length + 1}`];
+  if (vs[0]!.version !== pkgVersion) out.push(`first heading ${vs[0]!.version} is not package.json's ${pkgVersion}`);
+  if (!/^(not yet released|\d{4}-\d{2}-\d{2})$/.test(vs[0]!.note)) out.push(`first heading's note "${vs[0]!.note}"`);
+  const tail = vs.slice(-MILESTONES.length);
+  tail.forEach((v, i) => {
+    if (v.version !== MILESTONES[i]) out.push(`heading ${v.version} where ${MILESTONES[i]} belongs`);
+    if (v.note !== `development milestone ${MILESTONES.length - i}, never published`) out.push(`${v.version}'s note "${v.note}"`);
+  });
+  for (const v of vs.slice(1, -MILESTONES.length)) if (!/^\d{4}-\d{2}-\d{2}$/.test(v.note)) out.push(`${v.version} is not dated: "${v.note}"`);
+  // Every `## ` heading is a version heading.
+  if ((changelog.match(/^## /gm) ?? []).length !== vs.length) out.push('a `## ` heading that is not a version heading');
+  return out;
+}
+
+describe('CHANGELOG.md', () => {
+  const changelog = readFileSync(join(ROOT, 'CHANGELOG.md'), 'utf8');
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string };
+  const versions = versionsOf(changelog);
+
+  it("the CHANGELOG's first version is package.json's", () => {
+    expect(versions[0]!.version).toBe(pkg.version);
+    // Until the store publishes it; then the date it did (docs/release.md, last step).
+    expect(versions[0]!.note).toMatch(/^(not yet released|\d{4}-\d{2}-\d{2})$/);
+  });
+
+  it('ends with the milestones as never published; any release between the first and them is dated', () => {
+    expect(versionProblems(changelog, pkg.version)).toEqual([]);
+  });
+
+  it('the heading rule, probed: a later release on top of a dated one passes; an undated one between, a lost milestone or another version fails', () => {
+    const ms = '## 0.3.0 (development milestone 3, never published)\n\n## 0.2.0 (development milestone 2, never published)\n\n## 0.1.0 (development milestone 1, never published)\n';
+    expect(versionProblems(`# Changelog\n\n## 0.4.1 (not yet released)\n\n## 0.4.0 (2027-01-15)\n\n${ms}`, '0.4.1')).toEqual([]);
+    expect(versionProblems(`## 0.4.1 (2027-02-01)\n\n## 0.4.0 (2027-01-15)\n\n${ms}`, '0.4.1')).toEqual([]);
+    expect(versionProblems(`## 0.4.1 (not yet released)\n\n## 0.4.0 (not yet released)\n\n${ms}`, '0.4.1')).toEqual(['0.4.0 is not dated: "not yet released"']);
+    expect(versionProblems(`## 0.4.1 (not yet released)\n\n${ms}`, '0.4.2')).toEqual(["first heading 0.4.1 is not package.json's 0.4.2"]);
+    expect(versionProblems(`## 0.4.0 (soon)\n\n${ms.replace('0.2.0 (development milestone 2', '0.2.0 (development milestone 9')}`, '0.4.0')).toEqual(['first heading\'s note "soon"', '0.2.0\'s note "development milestone 9, never published"']);
+    expect(versionProblems(`## 0.4.0 (not yet released)\n\n## Notes\n\n${ms}`, '0.4.0')).toEqual(['a `## ` heading that is not a version heading']);
+  });
+
+  it('makes no claim about the store', () => {
+    expect(changelog).not.toMatch(/available (on|in|from)|now on the Chrome Web Store|published on|released on/i);
+    for (const m of changelog.matchAll(/\bpublished\b/gi)) expect(changelog.slice(Math.max(0, m.index - 10), m.index), 'only "never published", "not published" or "not been published"').toMatch(/(never|not|not been) $/);
+    expect(cleanProblems(changelog)).toEqual([]);
+  });
+});
+
+describe('docs/release.md', () => {
+  const path = join(ROOT, 'docs/release.md');
+  const release = readFileSync(path, 'utf8');
+  /** Numbered steps, each with its continuation lines. */
+  const steps = release.split(/\n(?=\d+\. )/).filter((s) => /^\d+\. /.test(s));
+
+  it('every step that touches the store, the developer account, main, a tag or publishing is a human step', () => {
+    expect(steps.length).toBeGreaterThanOrEqual(6);
+    const sensitive = steps.filter((s) => /\b(store|developer account|main|tag|publish|upload)/i.test(s));
+    expect(sensitive.length).toBeGreaterThanOrEqual(4);
+    for (const s of sensitive) expect(s, s.slice(0, 80)).toMatch(/^\d+\. \*\*By hand, by the owner\.\*\*/);
+  });
+
+  it('says that nothing publishes by itself, and how the workflow runs', () => {
+    expect(release).toContain('Nothing in this repository publishes by itself.');
+    expect(release).toContain('Release package (manual)');
+    expect(release).toContain('.github/workflows/release.yml');
+    expect(release).toContain('`main`');
+    expect(release).toContain('sha256');
+    expect(release).toContain('`v<version>`');
+    expect(release).toContain('docs/store/CHECKLIST.md');
+  });
+
+  it('is clean, and its relative links resolve', () => {
+    expect(cleanProblems(release)).toEqual([]);
+    const links = [...release.matchAll(/\]\(([^)\s]+)\)/g)].map((m) => m[1]!).filter((l) => !/^(https?:|#)/.test(l));
+    for (const l of links) expect(existsSync(resolve(dirname(path), l.split('#')[0]!)), l).toBe(true);
   });
 });

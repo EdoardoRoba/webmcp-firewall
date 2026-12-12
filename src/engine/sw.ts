@@ -13,9 +13,10 @@ import { PORT_NAME, STORAGE_KEYS } from '../shared/constants';
 import { POLICY_CHANGED } from '../shared/page-api';
 import { isHookMessage, type EngineMessage } from '../shared/protocol';
 import { ApprovalManager } from './approvals';
-import type { Badge } from './badge';
+import { badgeSetter, type Badge, type IconOutcome } from './badge';
 import { Engine, RECONNECT, senderFrom } from './engine';
 import { dnrKillSwitch } from './killswitch';
+import { onInstalledHandler } from './install';
 import { idbLogStore, idbScanStore, type LogEvent } from './log';
 import { pageMessageListener } from './page-api';
 import type { ScanReport } from './scan';
@@ -32,8 +33,40 @@ const ignore = (): void => undefined;
  * Test hooks (e2e fixtures read them with `worker.evaluate`, see `__fwTest` below); null in the
  * production bundle, where `__TEST_HOOKS__` is false and everything that reads them is folded away.
  * `managed`: the e2e policy seam's override of the managed read (null: the real read).
+ * `icons`: per tab, the last toolbar icon this worker instance set and how the set ended.
  */
-const testHooks: { stallMs: number; managed: { fail: boolean; value: unknown } | null } | null = __TEST_HOOKS__ ? { stallMs: 0, managed: null } : null;
+const testHooks: { stallMs: number; managed: { fail: boolean; value: unknown } | null; icons: Record<number, { grey: boolean } & IconOutcome>; __fwInstalls: string[] } | null = __TEST_HOOKS__
+  ? { stallMs: 0, managed: null, icons: {}, __fwInstalls: [] }
+  : null;
+
+// ---- the welcome page, on a person's own first install -------------------------------------------
+
+/**
+ * Opens welcome.html in a new tab when Chrome reports reason `install` and the extension was not
+ * force-installed by an administrator (install.ts). `management.getSelf` needs no permission; a
+ * failure to read it, or to open the tab, is ignored and never reaches the engine. The tab is
+ * opened without focusing any window (`tabs.create` only makes it the active tab of its window).
+ *
+ * Test build: the e2e fixtures load the unpacked build (install type `development`, reason
+ * `install` in every fresh profile), so opening the tab would add a page to every spec. There the
+ * listener only records the reason (`__fwTest.__fwInstalls`), and `__fwTest.onInstalled(reason)` runs
+ * this same handler with these same chrome.* calls when a test asks for it.
+ */
+const welcomeOnInstalled = onInstalledHandler({
+  openTab: (url) => chrome.tabs.create({ url: chrome.runtime.getURL(url) }).then(() => undefined),
+  installType: async () => {
+    try {
+      return (await chrome.management.getSelf()).installType;
+    } catch {
+      return null;
+    }
+  },
+});
+// Registered synchronously at the top level (MV3: the worker woken for the event must find it).
+chrome.runtime.onInstalled.addListener((d) => {
+  if (__TEST_HOOKS__ && testHooks) testHooks.__fwInstalls.push(d.reason);
+  else void welcomeOnInstalled(d);
+});
 
 // ---- settings, cached until they change ---------------------------------------------------------
 
@@ -85,55 +118,15 @@ const settingsWritten = stored.written;
 
 // ---- badge and icon -----------------------------------------------------------------------------
 
-const ICON_SIZE = 32;
-const icons = new Map<boolean, ImageData | null>();
-
-/** A 32×32 shield, blue or grey. Null if it cannot be drawn (the default icon stays). */
-function iconFor(grey: boolean): ImageData | null {
-  if (icons.has(grey)) return icons.get(grey)!;
-  let data: ImageData | null = null;
-  try {
-    const canvas = new OffscreenCanvas(ICON_SIZE, ICON_SIZE);
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.fillStyle = grey ? '#9e9e9e' : '#1a73e8';
-      ctx.beginPath();
-      ctx.moveTo(16, 2);
-      ctx.lineTo(29, 7);
-      ctx.lineTo(29, 15);
-      ctx.quadraticCurveTo(29, 26, 16, 30);
-      ctx.quadraticCurveTo(3, 26, 3, 15);
-      ctx.lineTo(3, 7);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(10, 14, 12, 3);
-      data = ctx.getImageData(0, 0, ICON_SIZE, ICON_SIZE);
-    }
-  } catch {
-    data = null;
-  }
-  icons.set(grey, data);
-  return data;
-}
-
-function setBadge(tabId: number | null, b: Badge): void {
-  const target = tabId === null ? {} : { tabId };
-  try {
-    chrome.action.setBadgeText({ ...target, text: b.text }).catch(ignore);
-    chrome.action.setBadgeBackgroundColor({ ...target, color: b.color }).catch(ignore);
-    const icon = iconFor(b.grey);
-    if (icon) chrome.action.setIcon({ ...target, imageData: { [ICON_SIZE]: icon } }).catch(ignore);
-  } catch {
-    // the tab is gone
-  }
-}
+/** The toolbar per tab (badge.ts `badgeSetter`: icon changes serialised per tab, the latest wins). */
+const toolbar = badgeSetter(chrome.action, __TEST_HOOKS__ && testHooks ? (tabId, grey, o) => void (tabId !== null && (testHooks.icons[tabId] = { grey, ...o })) : undefined);
+const setBadge = (tabId: number | null, b: Badge): void => toolbar.set(tabId, b);
 
 // ---- approvals ----------------------------------------------------------------------------------
 
 /** Opens the approval window; resolves undefined if it cannot (the approval then times out: deny). */
 async function openApprovalWindow(approvalId: string): Promise<number | undefined> {
-  const w = await chrome.windows.create({ url: `approval.html?id=${encodeURIComponent(approvalId)}`, type: 'popup', width: 440, height: 600, focused: true });
+  const w = await chrome.windows.create({ url: `approval.html?id=${encodeURIComponent(approvalId)}`, type: 'popup', width: 440, height: 720, focused: true });
   return w?.id;
 }
 
@@ -204,6 +197,8 @@ const sync = policySync({
     // Reaches this extension's own pages only (never a content script); no page open is no error.
     chrome.runtime.sendMessage(POLICY_CHANGED).catch(ignore);
   },
+  // The policy in force is known: the "not read yet" grey clears from open tabs (as a stale frame's does).
+  onConfirmed: () => engine.healPolicyNotRead(),
   now: () => Date.now(),
   later: (fn, ms) => void setTimeout(fn, ms),
   wait: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
@@ -240,6 +235,8 @@ if (__TEST_HOOKS__ && testHooks) {
     realManaged: () => chrome.storage.managed.get(null),
     /** Appends a row to the log as the worker would (e2e seeds old rows to see what a prune removes). */
     appendLog: (e: LogEvent) => log.append(e),
+    /** Runs the production `onInstalled` handler (welcome page) for `reason`, with the real chrome.* calls. */
+    onInstalled: (reason: string) => welcomeOnInstalled({ reason }),
   });
 }
 
@@ -332,6 +329,7 @@ chrome.runtime.onMessage.addListener(
 );
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  toolbar.forget(tabId);
   try {
     engine.onTabRemoved(tabId);
   } catch {

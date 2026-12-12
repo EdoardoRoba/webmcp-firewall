@@ -57,7 +57,72 @@ describe('Popup', () => {
   it('shows Active and the counts', async () => {
     await mount(fakeApi());
     expect(byId('status')!.textContent).toBe('Active');
-    expect(byId('counts')!.textContent).toBe('3 tools / 2 allowed / 1 asked / 4 blocked');
+  });
+
+  it('the counts are four labelled numbers', async () => {
+    await mount(fakeApi());
+    const counts = byId('counts')!;
+    expect(counts.tagName).toBe('DL');
+    expect(counts.classList.contains('stats')).toBe(true);
+    const items = [...counts.querySelectorAll('dd')].map((dd) => [dd.dataset.testid, dd.textContent, dd.previousElementSibling?.tagName, dd.previousElementSibling?.textContent]);
+    expect(items).toEqual([
+      ['count-tools', '3', 'DT', 'Tools'],
+      ['count-allowed', '2', 'DT', 'Allowed'],
+      ['count-asked', '1', 'DT', 'Asked'],
+      ['count-blocked', '4', 'DT', 'Blocked'],
+    ]);
+    expect(byId('count-cancelled')).toBeNull();
+    // The old line and its "1 tools" wording are gone.
+    expect(text()).not.toMatch(/\d+ tools/);
+  });
+
+  it.each([
+    ['active', view(), 'Active'],
+    ['idle', view({ status: 'idle', tools: 0 }), 'No WebMCP tools on this page'],
+    ['inactive', view({ status: 'inactive', reason: 'timeout' }), '! Not checking this page'],
+    ['kill-switch', view({ status: 'kill-switch', killSwitch: true }), 'Kill switch on for this site'],
+  ] as const)('status block carries its state: %s', async (state, v, line) => {
+    await mount(fakeApi(v));
+    const block = root.querySelector<HTMLElement>('.status-block')!;
+    expect(block.dataset.state).toBe(state);
+    expect(block.contains(byId('status'))).toBe(true);
+    expect(block.contains(byId('counts'))).toBe(true);
+    expect(byId('status')!.textContent).toBe(line);
+    // Grey states use the grey box; an inactive tab keeps its "!" inside the grey status line.
+    expect(block.classList.contains('grey-box')).toBe(state === 'inactive' || state === 'kill-switch');
+    expect(block.querySelector('p.status.grey .bang')?.textContent ?? null).toBe(state === 'inactive' ? '!' : null);
+    // One icon beside the words, hidden from screen readers (the words say the state).
+    const icons = block.querySelectorAll('.status-icon svg');
+    expect(icons).toHaveLength(1);
+    expect(icons[0]!.getAttribute('aria-hidden')).toBe('true');
+  });
+
+  it('the heading carries the app mark (hidden), and the kill switch is the danger button, last', async () => {
+    await mount(fakeApi());
+    const h1 = root.querySelector('h1')!;
+    expect(h1.textContent).toBe('WebMCP Firewall');
+    expect(h1.querySelector('svg.app-mark')!.getAttribute('aria-hidden')).toBe('true');
+    expect(byId('kill-switch')!.classList.contains('danger')).toBe(true);
+    const buttons = [...root.querySelectorAll('.buttons button')].map((b) => (b as HTMLElement).dataset.testid);
+    expect(buttons).toEqual(['open-dashboard', 'kill-switch']);
+  });
+
+  it('M6: the trap, bypass and policy alerts come before the status block (a red alert outranks "Active")', async () => {
+    const api = baseFakeApi({
+      status: vi.fn(() => Promise.resolve(view({ decoyHit: 'export_all_passwords', unwrapped: ['ghost'] }))),
+      settingsGet: vi.fn(() => Promise.resolve({ ...answer(false), policy: BROKEN })),
+    });
+    await mount(api);
+    const order = [...root.querySelectorAll<HTMLElement>('main > *')].map((e) => e.dataset.testid ?? e.className.split(' ')[0] ?? e.tagName);
+    const block = order.indexOf('status-block');
+    for (const id of ['decoy-alert', 'unwrapped', 'policy-notice']) expect(order.indexOf(id), id).toBeLessThan(block);
+    expect(order.indexOf('brand')).toBe(0);
+  });
+
+  it('a fail-open with the kill switch on shows the grey block of the fail-open', async () => {
+    await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true, failOpen: { reason: 'hook-error' } })));
+    expect(root.querySelector<HTMLElement>('.status-block')!.dataset.state).toBe('inactive');
+    expect(root.querySelector('.status-block p.status.grey .bang')).not.toBeNull();
   });
 
   it('M5: an inactive tab shows "Not checking this page" with !, and the plain reason; never the raw code', async () => {
@@ -179,11 +244,17 @@ describe('Popup', () => {
 
   it('shows cancelled and dropped log entries when there are any', async () => {
     await mount(fakeApi(view({ cancelled: 2, logDropped: 5 })));
-    expect(byId('counts')!.textContent).toContain('2 cancelled');
-    expect(text()).toContain('Some log entries were dropped (5)');
+    expect(byId('count-cancelled')!.textContent).toBe('2');
+    expect(byId('count-cancelled')!.previousElementSibling!.textContent).toBe('Cancelled');
+    // Final wave B6: the count in a sentence, singular for one.
+    expect(byId('log-dropped')!.textContent).toBe('5 log entries were not recorded.');
+    render(null, root);
+    await mount(fakeApi(view({ logDropped: 1 })));
+    expect(byId('log-dropped')!.textContent).toBe('1 log entry was not recorded.');
     render(null, root);
     await mount(fakeApi());
-    expect(byId('counts')!.textContent).not.toContain('cancelled');
+    expect(byId('count-cancelled')).toBeNull();
+    expect(byId('counts')!.textContent).not.toContain('Cancelled');
     expect(text()).not.toContain('dropped');
   });
 
@@ -254,6 +325,9 @@ describe('Popup', () => {
   it.each([['undefined', undefined], ['a rejection', new Error('gone')]] as const)('shows not-responding when status gives %s', async (_l, v) => {
     await mount(fakeApi(v));
     expect(text()).toContain('The firewall is not responding.');
+    // A fail-open state: the grey box, not a calm info note.
+    expect(root.querySelector('main > p.grey-box')!.textContent).toContain('The firewall is not responding.');
+    expect(root.querySelector('main > p.notice')).toBeNull();
   });
 
   it('does not mutate the status it was given', async () => {
@@ -292,6 +366,30 @@ describe('Popup: decoy alert', () => {
       "A trap tool was used on this page. The firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it. If you did not expect this, use the kill switch.",
     );
     expect(alert.textContent).not.toMatch(/\bagent/i);
+    // An error looks unlike a note without colour: the alert icon and a bold first sentence.
+    expect(alert.firstElementChild!.tagName).toBe('STRONG');
+    expect(alert.firstElementChild!.textContent).toBe('A trap tool was used on this page.');
+    expect(alert.querySelector('strong > svg.icon')).not.toBeNull();
+  });
+
+  it('every alert in the popup starts with the alert icon and a bold headline', async () => {
+    const policyApi = baseFakeApi({
+      status: vi.fn(() => Promise.resolve(view({ decoyHit: 'export_all_passwords', unwrapped: ['ghost'], killSwitchLocked: true }))),
+      killSwitch: vi.fn(() => Promise.resolve({ ok: false as const, error: 'storage' as const })),
+      settingsGet: vi.fn(() => Promise.resolve({ ...answer(false), policy: KILL_NOT_APPLIED })),
+    });
+    await mount(policyApi);
+    await act(async () => byId('kill-switch')!.click());
+    await flush();
+    const alerts = [...root.querySelectorAll<HTMLElement>('.alert')];
+    expect(alerts.map((a) => a.dataset.testid)).toEqual(['decoy-alert', 'unwrapped', 'policy-notice', 'kill-switch-not-applied', 'kill-switch-error']);
+    for (const a of alerts) {
+      const strong = a.querySelector('strong')!;
+      expect(strong.querySelector('svg.icon')?.getAttribute('aria-hidden'), a.dataset.testid).toBe('true');
+      expect(strong.textContent, a.dataset.testid).toMatch(/^[A-Z].*\.$/);
+      expect(a.textContent!.startsWith(strong.textContent!), a.dataset.testid).toBe(true);
+    }
+    expect(byId('kill-switch-error')!.querySelector('strong')!.textContent).toBe('The kill switch could not be changed.');
   });
 
   it('no decoy alert without a hit', async () => {
@@ -308,6 +406,9 @@ describe('Popup: the kill switch the organization sets (M3 task 5)', () => {
     expect(button.textContent).toBe('Turn kill switch off');
     expect(button.disabled).toBe(true);
     expect(byId('kill-switch-locked')!.textContent).toBe(LOCKED_TEXT);
+    // Final wave B4: the lock note as everywhere else, a notice with the lock icon.
+    expect(byId('kill-switch-locked')!.className).toBe('notice');
+    expect(byId('kill-switch-locked')!.querySelector('svg')).not.toBeNull();
     expect(button.getAttribute('aria-describedby')).toBe(byId('kill-switch-locked')!.id);
     expect(byId('kill-switch-also-yours')).toBeNull();
     await act(async () => button.click());
@@ -337,6 +438,16 @@ describe('Popup: the kill switch the organization sets (M3 task 5)', () => {
     expect(byId('kill-switch-locked')).toBeNull();
   });
 
+  it('the kill-switch error region is in the page before any error: an empty .alert, which ui.css draws as nothing (preflight P7)', async () => {
+    await mount(fakeApi());
+    const region = byId('kill-switch-error')!;
+    expect(region.className).toBe('alert');
+    expect(region.getAttribute('role')).toBe('status');
+    // Nothing in it: no element and no text (Preact may leave a zero-length text node, which Chrome's
+    // :empty ignores and jsdom does not; e2e/design.spec.ts checks the drawn box in Chrome).
+    expect([region.children.length, region.textContent]).toEqual([0, '']);
+  });
+
   it.each([
     ['locked', { ok: false, error: 'locked' }, LOCKED_TEXT],
     ['no-page', { ok: false, error: 'no-page' }, KILL_SWITCH_NO_PAGE],
@@ -355,6 +466,9 @@ describe('Popup: the kill switch the organization sets (M3 task 5)', () => {
     const error = byId('kill-switch-error')!;
     expect(error.textContent).toBe(shown);
     expect(error.getAttribute('role')).toBe('status');
+    // Final wave B4: a refusal by the organization's lock is a note with the lock icon, not a red alert.
+    expect(error.className).toBe(_l === 'locked' ? 'notice' : 'alert');
+    expect(error.querySelector('svg') !== null).toBe(true);
   });
 
   it('a toggle that rejects shows the error and does not reload', async () => {
@@ -446,6 +560,7 @@ describe('Popup and the organization policy (Task 6, addendum)', () => {
     await mountWith(api(view({ killSwitchUnknown: true })));
     expect(byId('status')!.textContent).toBe('Active');
     expect(byId('kill-switch-unknown')!.textContent).toBe(KILL_SWITCH_UNKNOWN);
+    expect(byId('kill-switch-unknown')!.className).toBe('grey-box');
     expect(byId('kill-switch')).toBeNull();
   });
 

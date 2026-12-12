@@ -11,3 +11,4 @@ dist-test/
 e2e/.profiles/
 .claude/
 e2e/.artifacts/
+release/

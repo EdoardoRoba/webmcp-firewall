@@ -285,10 +285,10 @@ describe('Engine: calls', () => {
     void h.send(call('c1', 'r', TRANSFER_ARGS));
     void h.send(call('c2', 'r', TRANSFER_ARGS));
     await flush();
-    expect(h.badges.at(-1)).toEqual([7, { text: '2', color: '#b3261e', grey: false }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '2', color: '#d33a2f', textColor: '#ffffff', grey: false }]);
     h.approvals.answer('a-1', 'deny');
     await flush();
-    expect(h.badges.at(-1)).toEqual([7, { text: '1', color: '#b3261e', grey: false }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '1', color: '#d33a2f', textColor: '#ffffff', grey: false }]);
   });
 
   it('malformed settings: allow, tab inactive (rules), firewall_inactive logged', async () => {
@@ -300,7 +300,7 @@ describe('Engine: calls', () => {
     const status = await h.engine.status(7);
     expect(status).toMatchObject({ status: 'inactive', reason: 'rules' });
     expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'rules' }]);
-    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#777777', grey: true }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#6f767e', textColor: '#ffffff', grey: true }]);
   });
 
   it('first-party page caller with LV-01 taint is allowed (first-party); an agent is blocked', async () => {
@@ -1264,6 +1264,96 @@ describe('Engine: the organization policy (milestone 3)', () => {
     expect(await h.events('firewall_inactive')).toEqual([]);
   });
 
+  it('a confirmed policy heals the not-read grey', async () => {
+    const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    const h = harness({ policy: source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(await h.engine.status(TOP.tabId)).toMatchObject({ status: 'inactive', detail: POLICY_NOT_READ_DETAIL, failOpen: null });
+    const scanned = await h.engine.scanInput(TOP.tabId);
+    expect(scanned.ok && scanned.input.checksOff).toEqual([POLICY_NOT_READ_DETAIL]);
+    const rows = (await h.events()).length;
+    source.confirm();
+    h.engine.healPolicyNotRead();
+    await flush();
+    const status = await h.engine.status(TOP.tabId);
+    expect(status.status).not.toBe('inactive');
+    expect(status.detail).toBeUndefined();
+    const healed = await h.engine.scanInput(TOP.tabId);
+    expect(healed.ok && healed.input.checksOff).toEqual([]);
+    expect(h.badges.at(-1)?.[1].grey).toBe(false);
+    expect(await h.events()).toHaveLength(rows);
+  });
+
+  it('a call that read the unconfirmed state before a heal, and greys after it, heals at once (the log row stays)', async () => {
+    const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    let open!: () => void;
+    const gate = new Promise<void>((go) => (open = go));
+    let held = false;
+    const settings = { ok: true as const, settings: structuredClone(DEFAULT_SETTINGS) };
+    const h = harness({ policy: source, settings: () => (held ? gate.then(() => settings) : Promise.resolve(settings)) });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    await flush();
+    held = true;
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    // The call's policy read answered (unconfirmed, empty); its settings read is still out.
+    source.confirm();
+    h.engine.healPolicyNotRead();
+    open();
+    await flush();
+    expect(h.verdicts('c1')).toHaveLength(1);
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'engine-error', detail: POLICY_NOT_READ_DETAIL }]);
+    const status = await h.engine.status(TOP.tabId);
+    expect(status.status).not.toBe('inactive');
+    expect(h.badges.at(-1)?.[1].grey).toBe(false);
+  });
+
+  it('healing keeps other partials', async () => {
+    const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    const h = harness({ policy: source, pins: { ...memoryPinStore(), put: async () => 'site-full' } });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    await flush();
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    const before = await h.engine.scanInput(TOP.tabId);
+    expect(before.ok && [...(before.input.checksOff ?? [])].sort()).toEqual([PINS_FULL_DETAIL, POLICY_NOT_READ_DETAIL].sort());
+    h.engine.healPolicyNotRead();
+    await flush();
+    const after = await h.engine.scanInput(TOP.tabId);
+    expect(after.ok && after.input.checksOff).toEqual([PINS_FULL_DETAIL]);
+    expect(await h.engine.status(TOP.tabId)).toMatchObject({ status: 'inactive', detail: PINS_FULL_DETAIL, failOpen: null });
+    expect(h.badges.at(-1)?.[1].grey).toBe(true);
+  });
+
+  it('healing the not-read grey leaves a tab that also fails open grey, with the fail-open cause', async () => {
+    const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    const h = harness({ policy: source });
+    h.settings.value = { ok: false, error: 'preset: must be relaxed, balanced or strict' };
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(await h.engine.status(TOP.tabId)).toMatchObject({ status: 'inactive', detail: POLICY_NOT_READ_DETAIL, failOpen: { reason: 'rules' } });
+    h.engine.healPolicyNotRead();
+    await flush();
+    const status = await h.engine.status(TOP.tabId);
+    expect(status).toMatchObject({ status: 'inactive', reason: 'rules', failOpen: { reason: 'rules' } });
+    expect(status.detail).not.toBe(POLICY_NOT_READ_DETAIL);
+    expect(h.badges.at(-1)?.[1].grey).toBe(true);
+  });
+
+  it('healing the not-read grey never clears a different grey', async () => {
+    const h = harness({ pins: { ...memoryPinStore(), put: async () => 'site-full' } });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    await flush();
+    const badges = h.badges.length;
+    h.engine.healPolicyNotRead();
+    await flush();
+    expect(await h.engine.status(TOP.tabId)).toMatchObject({ status: 'inactive', detail: PINS_FULL_DETAIL });
+    expect(h.badges.length).toBe(badges);
+  });
+
   it('A-I2: a profile that never had a policy is not greyed by an empty read', async () => {
     const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: fakeStorageArea().area, now: () => Date.now() });
     const h = harness({ policy: source });
@@ -1384,6 +1474,15 @@ describe('Engine: reconciliation', () => {
     expect((await h.engine.status(7)).unwrapped).toEqual(['sneaky']);
   });
 
+  it('M2: a bypassed tool puts ! on the badge in the active colour, over a pending count; resolved, it goes', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    await h.send(reconcile(['get_balance', 'sneaky']));
+    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#d33a2f', textColor: '#ffffff', grey: false }]);
+    await h.send(reconcile(['get_balance']));
+    expect(h.badges.at(-1)).toEqual([7, { text: '', color: '#d33a2f', textColor: '#ffffff', grey: false }]);
+  });
+
   it('frame-realm registration on the parent raises no unwrapped alert', async () => {
     const h = harness();
     await h.send(register(TOOLS.get_balance), FRAME);
@@ -1497,7 +1596,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.deps.killSwitch.set('shop.example.test', true);
     expect(await h.engine.setKillSwitch(7, false)).toEqual({ ok: true });
     const badge = h.badges.at(-1);
-    expect(badge).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
+    expect(badge).toEqual([7, { text: 'off', color: '#6f767e', textColor: '#ffffff', grey: true }]);
     expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, killSwitchVia: 'example.test', status: 'kill-switch' });
     const scan = await h.engine.scanInput(7);
     expect(scan.ok && scan.input.killSwitchVia).toBe('example.test');
@@ -1517,7 +1616,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.engine.setKillSwitch(7, true);
     expect(await h.deps.killSwitch.isOn('localhost')).toBe(true);
     expect(await h.events('kill-switch')).toMatchObject([{ site: 'localhost', on: true }]);
-    expect(h.badges.at(-1)).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: 'off', color: '#6f767e', textColor: '#ffffff', grey: true }]);
     await h.engine.setKillSwitch(7, false);
     expect(await h.deps.killSwitch.isOn('localhost')).toBe(false);
   });
@@ -1568,7 +1667,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     expect(await h.engine.status(7, { locked: ['localhost'] })).toMatchObject({ status: 'active', killSwitch: false, killSwitchBy: null, killSwitchLocked: true });
     await h.deps.killSwitch.setPolicyHosts(['localhost'], () => true);
     expect(await h.engine.status(7)).toMatchObject({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'organization', killSwitchLocked: true });
-    expect(h.badges.at(-1)).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: 'off', color: '#6f767e', textColor: '#ffffff', grey: true }]);
     await h.deps.killSwitch.setPolicyHosts([], () => true);
     expect(await h.engine.status(7)).toMatchObject({ status: 'active', killSwitch: false, killSwitchBy: null, killSwitchLocked: false });
   });
@@ -1580,7 +1679,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     const [e] = await h.events('firewall_inactive');
     expect(e?.type === 'firewall_inactive' && e.detail).toMatch(/^bad\[31my+…$/);
     expect(e?.type === 'firewall_inactive' && e.detail!.length).toBeLessThanOrEqual(257);
-    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#777777', grey: true }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#6f767e', textColor: '#ffffff', grey: true }]);
   });
 
   it('status carries the inactive detail for the popup to explain', async () => {
@@ -1596,7 +1695,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send(reconcile(['get_balance', 'x']));
     h.engine.onTopNavigation(7, 'doc-2');
     expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false, killSwitchVia: null, killSwitchBy: null, killSwitchLocked: false, logDropped: 0, decoyHit: null, failOpen: null });
-    expect(h.badges.at(-1)).toEqual([7, { text: '', color: '#b3261e', grey: false }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '', color: '#d33a2f', textColor: '#ffffff', grey: false }]);
   });
 
   it('a message from a new top document is a top navigation', async () => {
@@ -3380,7 +3479,7 @@ describe('Engine: M2 task 1 (hardening from the M1 backlog)', () => {
     await h.send({ kind: 'inactive', reason: 'timeout' });
     expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'timeout' });
     expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'timeout' }]);
-    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#777777', grey: true }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#6f767e', textColor: '#ffffff', grey: true }]);
   });
 
   it('LV-08: 500 never-returning third-party calls from a sandboxed frame cannot evict an agent\'s call', async () => {

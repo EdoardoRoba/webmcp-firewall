@@ -15,6 +15,7 @@ import { draftOf, RULE_EDIT_TEXT, rulesKey, warningForBrowser } from '../../src/
 import { fakeApi } from '../helpers/fake-api';
 import { MANAGED, OVERRIDE_OFF } from '../helpers/policy-states';
 import { NOT_USED_TEXT, USER_OVERRIDE_OFF } from '../../src/ui/dashboard/shell-text';
+import { EMPTY_HELP } from '../../src/ui/shared/EmptyState';
 
 /** The warnings as a browser never managed shows them (no clause about an organization's rules). */
 const W = Object.fromEntries(Object.entries(RULE_EDIT_TEXT.warnings).map(([k, v]) => [k, warningForBrowser(v, false)!])) as Record<keyof typeof RULE_EDIT_TEXT.warnings, string>;
@@ -118,7 +119,9 @@ describe('rule editor', () => {
     expect(text()).not.toMatch(/organization/i);
     expect(RULES_TEXT.managedFacts).toContain("Your organization's rules, if any, are checked first.");
     expect(RULES_TEXT.facts).toContain('An Allow rule lets a call through even when the protection level would block it.');
-    expect(byId('rules-empty')!.textContent).toBe(RULES_TEXT.empty);
+    // The empty state: the list's sentence as its title, then what a rule does (Task 7).
+    expect(byId('rules-empty')!.querySelector('.empty-title')!.textContent).toBe(RULES_TEXT.empty);
+    expect(byId('rules-empty')!.querySelector('.explain')!.textContent).toBe(EMPTY_HELP.rules);
     expect(byId('managed-rules')).toBeNull();
   });
 
@@ -162,6 +165,7 @@ describe('rule editor', () => {
     const status = byId('rules-status')!;
     expect(status.getAttribute('role')).toBe('status');
     expect(status.textContent).toBe('Rules saved.');
+    expect(status.className).toBe('notice');
   });
 
   it('invalid draft shows errors and Save rule is disabled', async () => {
@@ -290,9 +294,11 @@ describe('rule editor', () => {
     await mount(viewOf([cap]), { write });
     await click(inRow(0, 'rule-delete'));
     await click(byId('rules-apply'));
-    expect(byId('rule-errors')!.textContent).toContain('user rules: rules[1].site: <b>bad</b>');
-    expect(byId('rule-errors')!.querySelector('b')).toBeNull();
+    expect(byId('rule-list-errors')!.textContent).toContain('user rules: rules[1].site: <b>bad</b>');
+    expect(byId('rule-list-errors')!.querySelector('b')).toBeNull();
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.notSaved);
+    expect(byId('rules-status')!.className).toBe('alert');
+    expect(byId('rules-status')!.querySelector('strong > svg')).not.toBeNull();
     expect(all('rule-row')).toHaveLength(0);
     expect(disabled('rules-apply')).toBe(false);
   });
@@ -303,6 +309,7 @@ describe('rule editor', () => {
     await click(inRow(0, 'rule-delete'));
     await click(byId('rules-apply'));
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.notSaved);
+    expect(byId('rules-status')!.className).toBe('alert');
     expect(all('rule-row')).toHaveLength(0);
   });
 
@@ -333,11 +340,19 @@ describe('rule editor', () => {
     expect(rowText(0)).toContain(RULES_TEXT.unreadableRule);
     expect(rowText(3)).toContain('transfer_test');
     // The list cannot be saved as it is: the validator's errors say why.
-    expect(byId('rule-errors')!.textContent).toContain('rules[0]: must be an object');
-    await click(inRow(0, 'rule-delete'));
-    await click(inRow(0, 'rule-delete'));
-    await click(inRow(0, 'rule-delete'));
+    expect(byId('rule-list-errors')!.textContent).toContain('rules[0]: must be an object');
+    // Task 6 fix 1: the editor shows only its own rule's errors; the list's stay under the list, the same node.
+    const listErrors = byId('rule-list-errors');
+    await click(byId('rule-add'));
+    expect(byId('rule-editor')).not.toBeNull();
     expect(byId('rule-errors')).toBeNull();
+    expect(byId('rule-list-errors')).toBe(listErrors);
+    await click(byId('rule-cancel'));
+    expect(byId('rule-list-errors')).toBe(listErrors);
+    await click(inRow(0, 'rule-delete'));
+    await click(inRow(0, 'rule-delete'));
+    await click(inRow(0, 'rule-delete'));
+    expect(byId('rule-list-errors')).toBeNull();
     expect(disabled('rules-apply')).toBe(false);
   });
 
@@ -400,6 +415,7 @@ describe('fix round 1', () => {
     await click(byId('rules-apply'));
     expect(write).not.toHaveBeenCalled();
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.confirmReplace);
+    expect(byId('rules-status')!.className).toBe('notice');
     await click(byId('rules-apply'));
     expect(write).toHaveBeenCalledTimes(1);
     expect(write.mock.calls[0]![0]).toEqual({ userRules: ruleSet([A, { ...B, note: 'B2' }]) });
@@ -554,6 +570,7 @@ describe('fix round 2', () => {
     await flush();
     await click(byId('rule-save'));
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.editGone);
+    expect(byId('rules-status')!.className).toBe('alert');
     expect(byId('rule-site')).toBeNull();
     expect(all('rule-row')).toHaveLength(1);
     expect(rowText(0)).toContain('a.test');
@@ -590,6 +607,9 @@ describe('rule tester', () => {
     await type('test-tool', 'get_balance');
     await click(byId('test-run'));
     expect(byId('test-result')!.textContent).toBe(RULES_TEXT.testError(RULES_TEXT.testSiteError));
+    // Could not test: an alert with its icon in a bold headline.
+    expect(byId('test-result')!.className).toBe('alert');
+    expect(byId('test-result')!.querySelector('strong > svg')).not.toBeNull();
     await type('test-site', 'localhost:5190');
     await type('test-args', '{');
     await click(byId('test-run'));
@@ -647,6 +667,7 @@ describe('rules in the dashboard', () => {
     expect(all('rule-row')).toHaveLength(0);
     expect(byId('rules-stale')!.textContent).toBe('The rules changed elsewhere. Your unsaved changes are still here; saving will replace the stored rules.');
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.notSaved);
+    expect(byId('rules-status')!.className).toBe('alert');
     expect(byId('conflict-notice')).toBeNull();
     expect(text()).not.toContain(CONFLICT_NOTICE);
     await click(byId('rules-apply'));
@@ -745,6 +766,7 @@ describe('rules in the dashboard', () => {
     await click(byId('rules-apply'));
     expect(settingsWrite.mock.calls.length).toBe(writes);
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.confirmReplace);
+    expect(byId('rules-status')!.className).toBe('notice');
     await click(byId('rules-apply'));
     expect(settingsWrite).toHaveBeenLastCalledWith(9, { userRules: ruleSet([reads]) });
   });
@@ -858,6 +880,28 @@ describe('rules in the dashboard', () => {
     });
     errors.mockRestore();
     expect(byId('boundary')!.textContent).toContain(BOUNDARY_TEXT.rules);
+  });
+
+  it('a lead that throws too does not blank the section: the lead fails in its own boundary (final wave A1)', async () => {
+    const Thrower = (): null => {
+      throw new Error('boom');
+    };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await act(async () => {
+      render(
+        <div data-testid="section">
+          <Boundary failedText={BOUNDARY_TEXT.rules} lead={<Thrower />}>
+            <Thrower />
+          </Boundary>
+        </div>,
+        root,
+      );
+    });
+    errors.mockRestore();
+    const notices = all('boundary').map((b) => b.textContent ?? '');
+    expect(notices.some((t) => t.includes(BOUNDARY_TEXT.rules))).toBe(true);
+    expect(notices.some((t) => t.includes(BOUNDARY_TEXT.section))).toBe(true);
+    expect(byId('section')).not.toBeNull();
   });
 });
 

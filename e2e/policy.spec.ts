@@ -15,7 +15,7 @@ import type { BrowserContext, Page } from '@playwright/test';
 import { POLICY_KILL_SWITCH_RULE_ID } from '../src/engine/killswitch';
 import { POLICY_READ_TEXT } from '../src/engine/policy';
 import { DEFAULT_SETTINGS } from '../src/engine/settings';
-import { BLOCK_PREFIX, GREY_DENY_REASON } from '../src/shared/constants';
+import { BLOCK_PREFIX, GREY_DENY_REASON, POLICY_NOT_READ_DETAIL, STORAGE_KEYS } from '../src/shared/constants';
 import { LOCKED_TEXT } from '../src/shared/locks';
 import { POLICY_NOTICE, USER_OVERRIDE_OFF } from '../src/ui/dashboard/shell-text';
 import { DECIDED_BY_LABELS } from '../src/ui/dashboard/log-text';
@@ -244,6 +244,31 @@ test('the start window: a policy that arrives after an empty first read decides,
   // The control: removed, the person's 7 days apply and the row goes (so it was prunable all along).
   await engine.setManaged({});
   await expect.poll(hasOld).toBe(false);
+  await engine.setManaged(undefined);
+});
+
+test('the start-up grey heals without a reload once the policy arrives (the worker wires the heal) @policy', async ({ context, engine, worker }) => {
+  // A profile that has had a policy (the flag the worker keeps), then a new worker of this browser
+  // session whose first read is the real, empty managed area: not confirmed yet.
+  await worker.evaluate(([key]) => chrome.storage.local.set({ [key]: true }), [STORAGE_KEYS.policyEverManaged] as const);
+  const { page, agent } = await toolsPage(context);
+  await engine.killWorker(page);
+  const first = await until(async () => {
+    const s = await engine.policy();
+    return s.readError === null ? s : undefined;
+  }, 'the restarted worker has read the managed area');
+  expect(first).toMatchObject({ managed: false, confirmed: false, everManaged: true });
+
+  // A tool call in that window: the person's settings apply and the tab greys as some checks off.
+  expect(await call(agent, 'echo_tool', { x: 'a' })).toBe('echo:{"x":"a"}');
+  const tabId = await engine.tabId(fixtureUrl('tools.html'));
+  expect(await engine.status(tabId)).toMatchObject({ status: 'inactive', detail: POLICY_NOT_READ_DETAIL, failOpen: null });
+
+  // The policy arrives: the grey clears on its own, with no reload.
+  await engine.setManaged({ preset: 'relaxed' });
+  await expect.poll(async () => (await engine.status(tabId)).status).not.toBe('inactive');
+  expect((await engine.status(tabId)).detail).toBeUndefined();
+  expect(await engine.badge(fixtureUrl('tools.html'))).not.toBe('!');
   await engine.setManaged(undefined);
 });
 
