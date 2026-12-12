@@ -120,4 +120,9 @@ describe('npm run package', () => {
     expect(readFileSync('vite.config.ts', 'utf8')).toMatch(/emptyOutDir: true/);
     expect(readFileSync('.gitignore', 'utf8').split('\n')).toContain('release/');
   });
+
+  it('git converts no line endings, so a checkout on any machine builds the same zip (final wave A6)', () => {
+    expect(existsSync('.gitattributes'), '.gitattributes').toBe(true);
+    expect(readFileSync('.gitattributes', 'utf8').split('\n').filter((l) => l.trim() !== '' && !l.startsWith('#'))).toEqual(['* -text']);
+  });
 });
