@@ -7,8 +7,8 @@
  *
  *   FIREWALL_SCREENS=1 npm run e2e:native -- e2e/screens.spec.ts
  *
- * Not shot: the locked state ("Set by your organization"). In milestone 2 locks come only from
- * managed policy, which the extension does not read yet, and no test-only path sets them.
+ * The locked state ("Set by your organization") and the Policy section come from a policy set
+ * through the test seam (`engine.setManaged`), as in e2e/policy-ui.spec.ts.
  */
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -36,6 +36,8 @@ async function shot(page: Page, name: string, width?: number): Promise<void> {
     await page.setViewportSize({ width: w, height: before.height });
     const height = await page.evaluate(() => document.documentElement.scrollHeight);
     await page.setViewportSize({ width: w, height: Math.max(before.height, height) });
+    // The buttons' colour transition (120 ms) would catch them half-way to the new theme.
+    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => undefined))));
     await page.screenshot({ path: `${DIR}${name}${colorScheme === 'dark' ? '-dark' : ''}.png` });
   }
   await page.emulateMedia({ colorScheme: 'light' });
@@ -191,4 +193,20 @@ test('screens: dashboard in Advanced mode @screens', async ({ context, engine, a
   await shot(scan, 'advanced-scan-report');
   await narrowShot(scan, 'advanced-scan-report-320');
   await cardShot(scan, 'advanced-scan-report-400');
+});
+
+test('screens: a policy in force, the locked level and the Policy section @screens', async ({ dashboard, engine }) => {
+  const dash = await dashboard.open();
+  await engine.setManaged({ preset: 'strict', greyCaseAction: 'deny', killSwitchSites: ['example.test'], decoys: true });
+  await expect(dash.getByTestId('preset-strict')).toBeDisabled();
+  await expect(dash.getByTestId('locked-note').first()).toHaveText('Set by your organization');
+  await shot(dash, 'policy-locked-level');
+  await cardShot(dash, 'policy-locked-level-400');
+  await section(dash, 'settings');
+  await shot(dash, 'policy-locked-settings');
+  await advanced(dash);
+  await section(dash, 'policy');
+  await expect(dash.getByTestId('policy-field-preset')).toContainText('Strict');
+  await shot(dash, 'policy-section');
+  await cardShot(dash, 'policy-section-400');
 });
