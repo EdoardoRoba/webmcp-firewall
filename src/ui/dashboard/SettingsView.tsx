@@ -23,6 +23,7 @@ import { Locked } from '../shared/Locked';
 import { LIST_FAILED } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
+import { PinSites } from './PinSites';
 
 /** Rows rendered per list at most. */
 export const MAX_ROWS_SHOWN = 200;
@@ -201,6 +202,8 @@ function ActionList<I>(props: {
   read(): Promise<{ ok: true; items: I[]; truncated?: true } | { ok: false } | undefined>;
   spec(item: I): RowSpec;
   act(item: I): Promise<boolean>;
+  /** Told after an action took (so a related list can read again). */
+  onActed?(): void;
 }) {
   const [list, setList] = useState<ListState<I>>({ kind: 'loading' });
   const [busy, setBusy] = useState(false);
@@ -241,6 +244,7 @@ function ActionList<I>(props: {
       return;
     }
     setRowError(null);
+    props.onActed?.();
     await load();
     setFocusAt((f) => ({ index, round: (f?.round ?? 0) + 1 }));
     setBusy(false);
@@ -328,6 +332,9 @@ function ActionList<I>(props: {
 
 export function SettingsView({ api, view, write, readOnly }: Omit<SectionProps, 'view'> & { view: View }) {
   const advanced = view.settings.advanced === true;
+  /** Bumped when versions were forgotten in one pin list, so the other reads again. */
+  const [sitesRound, setSitesRound] = useState(0);
+  const [toolsRound, setToolsRound] = useState(0);
   return (
     <section aria-labelledby="section-title" data-testid="settings">
       <h2 id="section-title">{T.title}</h2>
@@ -356,7 +363,9 @@ export function SettingsView({ api, view, write, readOnly }: Omit<SectionProps, 
         spec={(key) => ({ key, ...grantParts(key) })}
         act={async (key) => (await api.grantsRevoke(key))?.ok === true}
       />
+      <PinSites api={api} readOnly={readOnly} round={sitesRound} onChanged={() => setToolsRound((r) => r + 1)} />
       <ActionList<PinView>
+        key={`pins-${toolsRound}`}
         id="pins"
         title={T.pinsTitle}
         help={T.pinsHelp}
@@ -375,6 +384,7 @@ export function SettingsView({ api, view, write, readOnly }: Omit<SectionProps, 
         }}
         spec={(p) => ({ key: `${p.site}|${p.tool}`, site: p.site, tool: p.tool })}
         act={async (p) => (await api.pinsReset(p.site, p.tool))?.ok === true}
+        onActed={() => setSitesRound((r) => r + 1)}
       />
     </section>
   );

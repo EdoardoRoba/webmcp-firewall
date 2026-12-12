@@ -4,12 +4,16 @@
  * origin of the script that registered it, so a redeploy with new hashed bundle names keeps the pin.
  *
  * Store layout (milestone 3): one `chrome.storage` entry per site (`pins.v2:<site>`, a map tool ->
- * PinnedDef) and one small index (`pins.v2.index`, per site its pin count, the JSON length of its
- * entry and its latest `pinnedAt`). A call reads only its own site's entry. The store is capped
- * per site, per registrable domain (eTLD+1, so one website cannot take the store through its
- * subdomains) and in all (PIN_LIMITS). Past a cap a new pin is not stored (`put` answers
- * `site-full` or `store-full`); an existing pin is never dropped to make room, so a page can only
- * fill its own site's and its own domain's share.
+ * PinnedDef) and one small index (`pins.v2.index`, per site its pin count, the UTF-8 size of its
+ * entry's JSON, its latest `pinnedAt`, and the count and size of the pins third-party scripts
+ * registered). A call reads only its own site's entry.
+ *
+ * Caps (PIN_LIMITS, sizes in UTF-8 bytes of JSON): per pin (a larger definition is stored cut, with
+ * the hash of the whole one, so a change is still noticed); per site; per registrable domain
+ * (eTLD+1, so one website cannot take the store through its subdomains); in all; and a quarter of a
+ * site's and a domain's share for tools that third-party scripts registered, so a script from
+ * another website cannot use up the share of the site's own tools. Past a cap a new pin is not
+ * stored (`put` says which cap); an existing pin is never dropped to make room.
  *
  * Store calls never throw synchronously: a storage failure is a rejected promise, which the engine
  * turns into fail-open for that call. A failure is never remembered: the next call tries again.
@@ -17,14 +21,29 @@
 import { markedCanonicalJson } from '../shared/canonical';
 import { STORAGE_KEYS } from '../shared/constants';
 import type { ToolSnapshot } from '../shared/types';
+import { utf8Length } from '../shared/utf8';
+import { LOG_FIELD_HEAD_CHARS } from './log';
 import { plainSiteKey } from './rules';
 import { registrableDomain } from './site';
 
+/** The full UTF-8 size of each part of a definition that was stored cut (description, title: a head; schema, annotations: null). */
+export interface PinCut {
+  description?: number;
+  title?: number;
+  inputSchema?: number;
+  annotations?: number;
+}
+
 export interface PinnedDef {
   hash: string;
+  /** The definition as stored: whole, or cut (`cut`) when it was over PIN_LIMITS.perPinBytes. */
   tool: ToolSnapshot;
   ownerOrigin: string | null;
   pinnedAt: number;
+  /** The tool was registered by a script from another site (counts against the third-party share). */
+  thirdParty?: true;
+  /** Parts stored cut; `hash` is always the hash of the whole definition. */
+  cut?: PinCut;
 }
 
 /** A pin as an extension page lists it: no definition, no hash. `tool` and `ownerOrigin` come from pages. */
@@ -36,39 +55,54 @@ export interface PinView {
 }
 
 /**
- * The caps. `perSiteChars`, `perDomainChars` and `totalChars` count the JSON length of the site
- * entries. A registrable domain (eTLD+1; an IP address or `localhost` is its own) holds at most
- * `perDomainSites` sites, `perDomainPins` pins and `perDomainChars` characters, so one domain takes
- * at most 5% of the sites and 10% of the pins of the whole store.
+ * The caps; every size is UTF-8 bytes of JSON. A registrable domain (eTLD+1; an IP address or
+ * `localhost` is its own) holds at most `perDomainSites` sites and `perDomainPins` pins, so one
+ * domain takes at most 5% of the sites and 10% of the pins of the whole store. Pins registered by
+ * third-party scripts may use at most a quarter of a site's and of a domain's share.
  */
 export interface PinLimits {
+  readonly perPinBytes: number;
   readonly perSite: number;
-  readonly perSiteChars: number;
+  readonly perSiteBytes: number;
+  readonly perSiteThirdParty: number;
+  readonly perSiteThirdPartyBytes: number;
   readonly perDomainSites: number;
   readonly perDomainPins: number;
-  readonly perDomainChars: number;
+  readonly perDomainBytes: number;
+  readonly perDomainThirdParty: number;
+  readonly perDomainThirdPartyBytes: number;
   readonly sites: number;
   readonly total: number;
-  readonly totalChars: number;
+  readonly totalBytes: number;
 }
 
 export const PIN_LIMITS: PinLimits = Object.freeze({
+  perPinBytes: 65_536,
   perSite: 200,
-  perSiteChars: 1_048_576,
+  perSiteBytes: 1_048_576,
+  perSiteThirdParty: 50,
+  perSiteThirdPartyBytes: 262_144,
   perDomainSites: 100,
   perDomainPins: 1000,
-  perDomainChars: 4_194_304,
+  perDomainBytes: 4_194_304,
+  perDomainThirdParty: 250,
+  perDomainThirdPartyBytes: 1_048_576,
   sites: 2000,
   total: 10_000,
-  totalChars: 33_554_432,
+  totalBytes: 33_554_432,
 });
 
-/** `site-full`: the site's or its registrable domain's share is used up; `store-full`: the whole store's. */
-export type PutResult = 'stored' | 'site-full' | 'store-full';
+/**
+ * Which cap kept a pin out: the site's share (`site-full`), the third-party share of the site or its
+ * domain (`third-party-full`), the registrable domain's share (`domain-full`), the whole store's (`store-full`).
+ */
+export type PutResult = 'stored' | 'site-full' | 'third-party-full' | 'domain-full' | 'store-full';
 
 export interface PinSiteSummary {
   site: string;
   count: number;
+  /** UTF-8 size of the site's entry. */
+  bytes: number;
   lastPinnedAt: number;
 }
 
@@ -81,7 +115,7 @@ export interface PinStore {
    * site not asked for answers null). For work over many tools (a scan).
    */
   snapshot(sites: readonly string[]): Promise<(site: string, tool: string) => PinnedDef | null>;
-  /** Stores the pin unless a cap is reached; an existing pin of the tool is replaced. */
+  /** Stores the pin (cut to PIN_LIMITS.perPinBytes) unless a cap is reached; an existing pin of the tool is replaced. */
   put(site: string, tool: string, p: PinnedDef): Promise<PutResult>;
   /** The pins of `site` (every site when not given), sorted by site then tool, at most `limit`. */
   list(site?: string, limit?: number): Promise<PinView[]>;
@@ -90,7 +124,9 @@ export interface PinStore {
    * many were removed. The tool's next registration is pinned again (trust on first use).
    */
   remove(site: string, tool?: string): Promise<number>;
-  /** Per site, how many pins and the latest `pinnedAt`: from the index only, sorted by site, at most `limit`. */
+  /** Removes every pin of every site; resolves to how many were removed. */
+  removeAll(): Promise<number>;
+  /** Per site, how many pins, their size and the latest `pinnedAt`: from the index only, sorted by site, at most `limit`. */
   sites(limit?: number): Promise<PinSiteSummary[]>;
 }
 
@@ -167,10 +203,50 @@ function isPinnedDef(v: unknown): v is PinnedDef {
 }
 
 const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isThirdParty = (v: unknown): boolean => isPinnedDef(v) && v.thirdParty === true;
 
-/** A stored pin with the owner reduced to its origin, so stored pins never hold a script path. */
-function normalised(p: PinnedDef): PinnedDef {
-  return { ...p, ownerOrigin: toOrigin(p.ownerOrigin) };
+/** UTF-8 size of the JSON of `v`; Infinity when it has none (too deep, not JSON). */
+function jsonBytes(v: unknown): number {
+  try {
+    const text = JSON.stringify(v);
+    return text === undefined ? 0 : utf8Length(text);
+  } catch {
+    return Infinity;
+  }
+}
+
+/** A cut description or title keeps its first this many characters (the log's cut copies keep as many, so they compare). */
+export const PIN_HEAD_CHARS = LOG_FIELD_HEAD_CHARS;
+
+/**
+ * The pin as stored: the owner reduced to its origin (never a script path), `thirdParty` only when
+ * true, and the definition cut when the pair (name, pin) is over `perPinBytes`: first the schema,
+ * then the annotations, the title and the description, until it fits. The name is never cut (it is
+ * the key), so a pin with a name over the cap is stored larger, and counted at its real size.
+ */
+function storedPin(tool: string, p: PinnedDef, perPinBytes: number): PinnedDef {
+  const { thirdParty, ...rest } = p;
+  delete rest.cut;
+  const base: PinnedDef = { ...rest, ownerOrigin: toOrigin(p.ownerOrigin), ...(thirdParty === true ? { thirdParty: true as const } : {}) };
+  if (pairBytes(tool, base) <= perPinBytes) return base;
+  const t: ToolSnapshot = { ...base.tool };
+  const cut: PinCut = {};
+  const fits = (): boolean => pairBytes(tool, { ...base, tool: t, cut }) <= perPinBytes;
+  if (t.inputSchema !== null && t.inputSchema !== undefined) {
+    cut.inputSchema = jsonBytes(t.inputSchema);
+    t.inputSchema = null;
+  }
+  if (!fits() && t.annotations !== null && t.annotations !== undefined) {
+    cut.annotations = jsonBytes(t.annotations);
+    t.annotations = null;
+  }
+  for (const field of ['title', 'description'] as const) {
+    const text = t[field];
+    if (fits() || typeof text !== 'string' || text.length <= PIN_HEAD_CHARS) continue;
+    cut[field] = utf8Length(text);
+    t[field] = text.slice(0, PIN_HEAD_CHARS);
+  }
+  return { ...base, tool: t, cut };
 }
 
 /** One site's pins, tool -> stored value. A Map, so a tool named `__proto__` is an ordinary key. */
@@ -196,26 +272,40 @@ function pinIn(entry: Entry | undefined, tool: string): PinnedDef | null {
 
 // ---- counting -------------------------------------------------------------------------------------
 
-/** What the index keeps per site. `chars`: the JSON length of the site's entry. */
+/**
+ * What the index keeps per site: pins `n`, the UTF-8 size of the entry's JSON `bytes`, the latest
+ * `pinnedAt`, and of the pins third-party scripts registered their count `tn` and size `tb` (the
+ * size of their (name, pin) pairs).
+ */
 interface SiteCount {
   n: number;
-  chars: number;
+  bytes: number;
   last: number;
+  tn: number;
+  tb: number;
 }
 
-/** The JSON length one (tool, pin) pair adds inside its entry, without the comma between pairs. */
-const pairChars = (tool: string, value: unknown): number => JSON.stringify(tool).length + 1 + (JSON.stringify(value)?.length ?? 0);
+const ZERO: SiteCount = Object.freeze({ n: 0, bytes: 0, last: 0, tn: 0, tb: 0 });
+const sameCount = (a: SiteCount | undefined, b: SiteCount | null): boolean =>
+  a === undefined ? b === null : b !== null && a.n === b.n && a.bytes === b.bytes && a.last === b.last && a.tn === b.tn && a.tb === b.tb;
 
-/** The count of a whole entry (when the index has to be rebuilt). */
-function measure(entry: Entry): SiteCount {
-  let chars = 2;
-  let last = 0;
+/** The UTF-8 size one (tool, pin) pair adds inside its entry, without the comma between pairs. */
+const pairBytes = (tool: string, value: unknown): number => jsonBytes(tool) + 1 + jsonBytes(value);
+
+/** The count of a whole entry (an empty one: null). */
+function measure(entry: Entry): SiteCount | null {
+  if (entry.size === 0) return null;
+  const c: SiteCount = { n: entry.size, bytes: 2 + entry.size - 1, last: 0, tn: 0, tb: 0 };
   for (const [tool, v] of entry) {
-    chars += pairChars(tool, v);
-    if (isPinnedDef(v)) last = Math.max(last, v.pinnedAt);
+    const pair = pairBytes(tool, v);
+    c.bytes += pair;
+    if (isPinnedDef(v)) c.last = Math.max(c.last, v.pinnedAt);
+    if (isThirdParty(v)) {
+      c.tn++;
+      c.tb += pair;
+    }
   }
-  if (entry.size > 1) chars += entry.size - 1;
-  return { n: entry.size, chars: entry.size === 0 ? 0 : chars, last };
+  return c;
 }
 
 /** The domain a site counts against: its registrable domain (eTLD+1), or the site's host itself. */
@@ -228,8 +318,12 @@ export function pinDomain(site: string): string {
 interface Totals {
   sites: number;
   n: number;
-  chars: number;
+  bytes: number;
+  tn: number;
+  tb: number;
 }
+
+const zeroTotals = (): Totals => ({ sites: 0, n: 0, bytes: 0, tn: 0, tb: 0 });
 
 /**
  * The index in memory: per site its count, and the per-domain and whole-store totals derived from
@@ -240,7 +334,7 @@ class Ledger {
   readonly bySite = new Map<string, SiteCount>();
   private readonly domains = new Map<string, Totals>();
   private readonly domainOf = new Map<string, string>();
-  private readonly all: Totals = { sites: 0, n: 0, chars: 0 };
+  private readonly all: Totals = zeroTotals();
 
   constructor(readonly limits: PinLimits) {}
 
@@ -254,6 +348,11 @@ class Ledger {
     return this.bySite.get(site);
   }
 
+  /** Pins counted in all. */
+  get pins(): number {
+    return this.all.n;
+  }
+
   private domain(site: string): string {
     let d = this.domainOf.get(site);
     if (d === undefined) {
@@ -265,15 +364,19 @@ class Ledger {
 
   admit(site: string, next: SiteCount): PutResult {
     const lim = this.limits;
-    const before = this.bySite.get(site) ?? { n: 0, chars: 0, last: 0 };
+    const before = this.bySite.get(site) ?? ZERO;
     const newSite = this.bySite.has(site) ? 0 : 1;
     const dn = next.n - before.n;
-    const dc = next.chars - before.chars;
+    const db = next.bytes - before.bytes;
+    const dtn = next.tn - before.tn;
+    const dtb = next.tb - before.tb;
     const over = (value: number, delta: number, cap: number): boolean => delta > 0 && value + delta > cap;
-    const dom = this.domains.get(this.domain(site)) ?? { sites: 0, n: 0, chars: 0 };
-    if (over(before.n, dn, lim.perSite) || over(before.chars, dc, lim.perSiteChars)) return 'site-full';
-    if (over(dom.sites, newSite, lim.perDomainSites) || over(dom.n, dn, lim.perDomainPins) || over(dom.chars, dc, lim.perDomainChars)) return 'site-full';
-    if (over(this.all.sites, newSite, lim.sites) || over(this.all.n, dn, lim.total) || over(this.all.chars, dc, lim.totalChars)) return 'store-full';
+    const dom = this.domains.get(this.domain(site)) ?? zeroTotals();
+    if (over(before.tn, dtn, lim.perSiteThirdParty) || over(before.tb, dtb, lim.perSiteThirdPartyBytes)) return 'third-party-full';
+    if (over(dom.tn, dtn, lim.perDomainThirdParty) || over(dom.tb, dtb, lim.perDomainThirdPartyBytes)) return 'third-party-full';
+    if (over(before.n, dn, lim.perSite) || over(before.bytes, db, lim.perSiteBytes)) return 'site-full';
+    if (over(dom.sites, newSite, lim.perDomainSites) || over(dom.n, dn, lim.perDomainPins) || over(dom.bytes, db, lim.perDomainBytes)) return 'domain-full';
+    if (over(this.all.sites, newSite, lim.sites) || over(this.all.n, dn, lim.total) || over(this.all.bytes, db, lim.totalBytes)) return 'store-full';
     return 'stored';
   }
 
@@ -281,12 +384,14 @@ class Ledger {
   set(site: string, next: SiteCount | null): void {
     const before = this.bySite.get(site);
     const d = this.domain(site);
-    const dom = this.domains.get(d) ?? { sites: 0, n: 0, chars: 0 };
+    const dom = this.domains.get(d) ?? zeroTotals();
     const add = (c: SiteCount, sign: 1 | -1): void => {
       for (const t of [dom, this.all]) {
         t.sites += sign;
         t.n += sign * c.n;
-        t.chars += sign * c.chars;
+        t.bytes += sign * c.bytes;
+        t.tn += sign * c.tn;
+        t.tb += sign * c.tb;
       }
     };
     if (before !== undefined) add(before, -1);
@@ -299,9 +404,13 @@ class Ledger {
     else this.domains.set(d, dom);
   }
 
+  clear(): void {
+    for (const site of [...this.bySite.keys()]) this.set(site, null);
+  }
+
   /** The stored form of the index. */
   toIndex(): Record<string, SiteCount> {
-    return Object.fromEntries([...this.bySite].map(([s, c]) => [s, { n: c.n, chars: c.chars, last: c.last }]));
+    return Object.fromEntries([...this.bySite].map(([s, c]) => [s, { n: c.n, bytes: c.bytes, last: c.last, tn: c.tn, tb: c.tb }]));
   }
 
   summaries(limit: number | undefined): PinSiteSummary[] {
@@ -309,7 +418,7 @@ class Ledger {
     const max = limit === undefined ? sites.length : Number.isSafeInteger(limit) && limit > 0 ? limit : 0;
     return sites.slice(0, max).map((site) => {
       const c = this.bySite.get(site)!;
-      return { site, count: c.n, lastPinnedAt: c.last };
+      return { site, count: c.n, bytes: c.bytes, lastPinnedAt: c.last };
     });
   }
 }
@@ -317,7 +426,7 @@ class Ledger {
 const isCount = (v: unknown): v is SiteCount => {
   if (!isMap(v)) return false;
   const ok = (x: unknown): boolean => typeof x === 'number' && Number.isFinite(x) && x >= 0;
-  return ok(v.n) && ok(v.chars) && ok(v.last);
+  return ok(v.n) && ok(v.bytes) && ok(v.last) && ok(v.tn) && ok(v.tb);
 };
 
 /** The stored index as a ledger, or null when it is not a well-formed index. */
@@ -326,28 +435,36 @@ function parseIndex(raw: unknown, limits: PinLimits): Ledger | null {
   const l = new Ledger(limits);
   for (const [site, c] of Object.entries(raw)) {
     if (!isCount(c)) return null;
-    l.set(site, { n: c.n, chars: c.chars, last: c.last });
+    l.set(site, { n: c.n, bytes: c.bytes, last: c.last, tn: c.tn, tb: c.tb });
   }
   return l;
 }
 
 /**
- * The new count of a site after putting (tool, pin) into `entry` (absent: an empty entry), with
- * `before` the site's count in the ledger.
+ * The new count of a site after putting (tool, value) into `entry`, with `before` the site's count
+ * in the ledger. A site with no entry starts from zero, whatever the ledger says (a stale row).
  */
 function countAfterPut(before: SiteCount | undefined, entry: Entry | undefined, tool: string, value: PinnedDef): SiteCount {
-  const base = before ?? (entry !== undefined && entry.size > 0 ? measure(entry) : { n: 0, chars: 0, last: 0 });
-  const pair = pairChars(tool, value);
-  const last = Math.max(base.last, value.pinnedAt);
-  if (entry !== undefined && entry.has(tool)) return { n: base.n, chars: base.chars + pair - pairChars(tool, entry.get(tool)), last };
-  return { n: base.n + 1, chars: base.n === 0 ? 2 + pair : base.chars + 1 + pair, last };
+  const base = entry === undefined || entry.size === 0 ? ZERO : (before ?? measure(entry) ?? ZERO);
+  const old = entry !== undefined && entry.has(tool) ? entry.get(tool) : undefined;
+  const pair = pairBytes(tool, value);
+  const oldPair = old === undefined ? 0 : pairBytes(tool, old);
+  const tp = value.thirdParty === true;
+  const oldTp = isThirdParty(old);
+  return {
+    n: base.n + (old === undefined ? 1 : 0),
+    bytes: old !== undefined ? base.bytes + pair - oldPair : base.n === 0 ? 2 + pair : base.bytes + 1 + pair,
+    last: Math.max(base.last, value.pinnedAt),
+    tn: base.tn - (oldTp ? 1 : 0) + (tp ? 1 : 0),
+    tb: base.tb - (oldTp ? oldPair : 0) + (tp ? pair : 0),
+  };
 }
 
 /** The new count of a site after removing `tool` from it (entry as before the removal). Null: the site is empty. */
 function countAfterRemove(entry: Entry, tool: string): SiteCount | null {
   const rest = new Map(entry);
   rest.delete(tool);
-  return rest.size === 0 ? null : measure(rest);
+  return measure(rest);
 }
 
 // ---- stores ---------------------------------------------------------------------------------------
@@ -355,6 +472,21 @@ function countAfterRemove(entry: Entry, tool: string): SiteCount | null {
 const v2Key = (site: string): string => STORAGE_KEYS.pinSitePrefix + site;
 /** Site entries read per `area.get` when many are read (rebuild, migration, list of every site). */
 const READ_CHUNK = 100;
+/** Migration items worked through between yields to the event loop (so calls are not starved). */
+const MIGRATION_SLICE = 500;
+/** One turn of the event loop (a message, not a timer: it runs as soon as the queue allows). */
+const yieldNow = (): Promise<void> =>
+  new Promise((resolve) => {
+    if (typeof MessageChannel !== 'function') return void setTimeout(resolve, 0);
+    const ch = new MessageChannel();
+    ch.port1.onmessage = () => {
+      ch.port1.close();
+      resolve();
+    };
+    ch.port2.postMessage(null);
+  });
+/** Sites whose index row is checked against their entry on first use after start, remembered at most (then checked again). */
+const MAX_CHECKED_SITES = 4096;
 
 /** The single-entry store's key as (site, tool), a dotted host (before `siteKey` dropped the dot) joining the plain site. */
 function splitV1Key(key: string): { site: string; tool: string; legacy: boolean } | null {
@@ -371,6 +503,11 @@ function splitV1Key(key: string): { site: string; tool: string; legacy: boolean 
  * `migrate()`, which moves the single-entry store of earlier versions (`pins.v1`) over: only a
  * successful migration is remembered; a failed one is tried again by the next operation.
  * `onMigrated` is told the result of the migration that succeeded (once per store).
+ *
+ * The index can only ever count too much (a write that failed after another site's write carried
+ * its reservation, a removal cut short): it heals at start (rows of sites with no entry are dropped,
+ * entries with no row are counted) and on a site's first use after start (its row is counted again
+ * from the entry actually read).
  */
 export function storagePinStore(
   area: chrome.storage.StorageArea,
@@ -382,9 +519,13 @@ export function storagePinStore(
   let migration: Promise<MigrationResult> | null = null;
   /** Per-site chains: writes of one site run one at a time; sites do not wait for each other. */
   const chains = new Map<string, Promise<unknown>>();
+  /** `removeAll` runs alone: every site's work waits for it, and it waits for every site's work. */
+  let barrier: Promise<unknown> = Promise.resolve();
+  /** Sites whose row was checked against their entry since start. */
+  const checked = new Set<string>();
 
   const onSite = <T>(site: string, work: () => Promise<T>): Promise<T> => {
-    const next = (chains.get(site) ?? Promise.resolve()).then(work);
+    const next = Promise.all([chains.get(site), barrier]).then(work);
     const tail = next.catch(() => undefined);
     chains.set(site, tail);
     void tail.then(() => {
@@ -419,22 +560,38 @@ export function storagePinStore(
     return entryOf(((await area.get(key)) as Record<string, unknown>)[key]);
   };
 
-  /** The index, read once; a missing or malformed one is rebuilt from the site entries (and written). */
+  /** The stored site keys, as sites. */
+  const storedSites = async (): Promise<string[]> =>
+    (await area.getKeys()).filter((k) => k.startsWith(STORAGE_KEYS.pinSitePrefix)).map((k) => k.slice(STORAGE_KEYS.pinSitePrefix.length));
+
+  /**
+   * The index, read once and checked against the stored site keys: a missing or malformed index is
+   * rebuilt from the entries, a row with no entry is dropped and an entry with no row is counted
+   * (an unreadable entry counts as a site with no pins: its key stays, and `get` on it fails open).
+   * Written back when it changed.
+   */
   const loadIndex = (): Promise<Ledger> => {
     if (ledger !== null) return Promise.resolve(ledger);
     loading ??= (async () => {
       try {
         const raw = ((await area.get(STORAGE_KEYS.pinIndex)) as Record<string, unknown>)[STORAGE_KEYS.pinIndex];
-        let l = parseIndex(raw, limits);
-        if (l === null) {
-          l = new Ledger(limits);
-          const sites = (await area.getKeys()).filter((k) => k.startsWith(STORAGE_KEYS.pinSitePrefix)).map((k) => k.slice(STORAGE_KEYS.pinSitePrefix.length));
-          for (const [site, e] of await readEntries(sites)) {
-            // An unreadable entry counts as a site with no pins (its key stays; `get` on it fails open).
-            l.set(site, e === 'bad' ? { n: 0, chars: 0, last: 0 } : measure(e));
+        const sites = await storedSites();
+        const parsed = parseIndex(raw, limits);
+        const l = parsed ?? new Ledger(limits);
+        let changed = parsed === null && (raw !== undefined || sites.length > 0);
+        const present = new Set(sites);
+        for (const site of [...l.bySite.keys()]) {
+          if (!present.has(site)) {
+            l.set(site, null);
+            changed = true;
           }
-          if (raw !== undefined || sites.length > 0) await area.set({ [STORAGE_KEYS.pinIndex]: l.toIndex() });
         }
+        const uncounted = sites.filter((s) => l.get(s) === undefined);
+        for (const [site, e] of await readEntries(uncounted)) {
+          l.set(site, e === 'bad' ? { ...ZERO } : (measure(e) ?? { ...ZERO }));
+          changed = true;
+        }
+        if (changed) await area.set({ [STORAGE_KEYS.pinIndex]: l.toIndex() });
         ledger = l;
         return l;
       } finally {
@@ -442,6 +599,15 @@ export function storagePinStore(
       }
     })();
     return loading;
+  };
+
+  /** On a site's first use after start, its row is set from the entry just read (a row left counting too much heals). */
+  const reconcile = (l: Ledger, site: string, entry: Entry | undefined): void => {
+    if (checked.has(site)) return;
+    if (checked.size >= MAX_CHECKED_SITES) checked.clear();
+    checked.add(site);
+    const real = entry === undefined ? null : (measure(entry) ?? null);
+    if (!sameCount(l.get(site), real)) l.set(site, real);
   };
 
   const runMigration = async (): Promise<MigrationResult> => {
@@ -453,8 +619,13 @@ export function storagePinStore(
       return { migrated: 0, dropped: 0, discarded: true };
     }
     let dropped = 0;
+    let steps = 0;
+    const pause = async (): Promise<void> => {
+      if (++steps % MIGRATION_SLICE === 0) await yieldNow();
+    };
     const best = new Map<string, { site: string; tool: string; p: PinnedDef; legacy: boolean }>();
     for (const [key, value] of Object.entries(v1)) {
+      await pause();
       const at = splitV1Key(key);
       if (at === null || !isPinnedDef(value)) {
         dropped++;
@@ -464,7 +635,7 @@ export function storagePinStore(
       const had = best.get(id);
       // The plain key wins over its dotted twin; the twin is the same pin, not a lost one.
       if (had !== undefined && (!had.legacy || at.legacy)) continue;
-      best.set(id, { site: at.site, tool: at.tool, p: normalised(value), legacy: at.legacy });
+      best.set(id, { site: at.site, tool: at.tool, p: storedPin(at.tool, value, limits.perPinBytes), legacy: at.legacy });
     }
     const l = (await loadIndex()).clone();
     const existing = await readEntries([...new Set([...best.values()].map((c) => c.site))]);
@@ -473,6 +644,7 @@ export function storagePinStore(
     const changed = new Map<string, Entry>();
     let migrated = 0;
     for (const c of order) {
+      await pause();
       const had = existing.get(c.site);
       if (had === 'bad') {
         dropped++;
@@ -523,6 +695,8 @@ export function storagePinStore(
     return run;
   };
 
+  const writeIndex = (l: Ledger): Promise<void> => area.set({ [STORAGE_KEYS.pinIndex]: l.toIndex() });
+
   return {
     migrate,
     async get(site, tool) {
@@ -549,7 +723,8 @@ export function storagePinStore(
         await migrate();
         const l = await loadIndex();
         const entry = await readEntry(site);
-        const value = normalised(p);
+        reconcile(l, site, entry);
+        const value = storedPin(tool, p, limits.perPinBytes);
         const before = l.get(site);
         const next = countAfterPut(before, entry, tool, value);
         const answer = l.admit(site, next);
@@ -592,7 +767,15 @@ export function storagePinStore(
         await migrate();
         const l = await loadIndex();
         const entry = await readEntry(site);
-        if (entry === undefined || entry.size === 0) return 0;
+        if (entry === undefined || entry.size === 0) {
+          // A row left for a site with no entry (a removal cut short) is dropped now.
+          if (l.get(site) !== undefined) {
+            l.set(site, null);
+            await writeIndex(l);
+          }
+          return 0;
+        }
+        reconcile(l, site, entry);
         const gone = tool === undefined ? entry.size : entry.has(tool) ? 1 : 0;
         if (gone === 0) return 0;
         const next = tool === undefined ? null : countAfterRemove(entry, tool);
@@ -601,7 +784,7 @@ export function storagePinStore(
           // The entry first: a failure after it leaves the index counting too much, never too little.
           await area.remove(v2Key(site));
           l.set(site, null);
-          await area.set({ [STORAGE_KEYS.pinIndex]: l.toIndex() });
+          await writeIndex(l);
         } else {
           const rest = new Map(entry);
           rest.delete(tool!);
@@ -616,6 +799,20 @@ export function storagePinStore(
         return gone;
       });
     },
+    removeAll() {
+      const run = Promise.all([...chains.values(), barrier]).then(async (): Promise<number> => {
+        await migrate();
+        const l = await loadIndex();
+        const sites = [...new Set([...l.bySite.keys(), ...(await storedSites())])];
+        const removed = l.pins;
+        for (let i = 0; i < sites.length; i += READ_CHUNK) await area.remove(sites.slice(i, i + READ_CHUNK).map(v2Key));
+        l.clear();
+        await writeIndex(l);
+        return removed;
+      });
+      barrier = run.catch(() => undefined);
+      return run;
+    },
     async sites(limit) {
       await migrate();
       return (await loadIndex()).summaries(limit);
@@ -623,7 +820,7 @@ export function storagePinStore(
   };
 }
 
-/** Pins in memory, with the same caps (chars: the JSON length of each site's entry). */
+/** Pins in memory, with the same caps and the same cut (sizes: UTF-8 bytes of each site's entry's JSON). */
 export function memoryPinStore(limits: PinLimits = PIN_LIMITS): PinStore {
   const entries = new Map<string, Map<string, PinnedDef>>();
   const ledger = new Ledger(limits);
@@ -637,7 +834,7 @@ export function memoryPinStore(limits: PinLimits = PIN_LIMITS): PinStore {
       return (site, tool) => copy.get(site)?.get(tool) ?? null;
     },
     async put(site, tool, p) {
-      const value = structuredClone(normalised(p));
+      const value = structuredClone(storedPin(tool, p, limits.perPinBytes));
       const entry = entries.get(site);
       const next = countAfterPut(ledger.get(site), entry, tool, value);
       const answer = ledger.admit(site, next);
@@ -661,6 +858,12 @@ export function memoryPinStore(limits: PinLimits = PIN_LIMITS): PinStore {
       else entry.delete(tool!);
       ledger.set(site, next);
       return gone;
+    },
+    async removeAll() {
+      const removed = ledger.pins;
+      entries.clear();
+      ledger.clear();
+      return removed;
     },
     async sites(limit) {
       return ledger.summaries(limit);

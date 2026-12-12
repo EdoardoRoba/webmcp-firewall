@@ -24,6 +24,8 @@ export interface FirewallApi {
   sitesList(): Answer<'sites-list'>;
   pinsList(site?: string): Answer<'pins-list'>;
   pinsReset(site: string, tool?: string): Answer<'pins-reset'>;
+  pinsSites(): Answer<'pins-sites'>;
+  pinsResetAll(): Answer<'pins-reset-all'>;
   grantsList(): Answer<'grants-list'>;
   grantsRevoke(key: string): Answer<'grants-revoke'>;
   logPage(query: LogPageQuery): Answer<'log-page'>;
@@ -47,6 +49,8 @@ export const api: FirewallApi = {
   // An absent optional field is left out: the worker refuses a request with an undefined-valued key.
   pinsList: (site) => sendPage(site === undefined ? { kind: 'pins-list' } : { kind: 'pins-list', site }),
   pinsReset: (site, tool) => sendPage(tool === undefined ? { kind: 'pins-reset', site } : { kind: 'pins-reset', site, tool }),
+  pinsSites: () => sendPage({ kind: 'pins-sites' }),
+  pinsResetAll: () => sendPage({ kind: 'pins-reset-all' }),
   grantsList: () => sendPage({ kind: 'grants-list' }),
   grantsRevoke: (key) => sendPage({ kind: 'grants-revoke', key }),
   logPage: (query) => sendPage({ kind: 'log-page', query }),

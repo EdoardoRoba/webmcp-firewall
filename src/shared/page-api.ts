@@ -15,14 +15,14 @@
 import type { ApprovalRequest, Choice } from '../engine/approvals';
 import type { StatusView } from '../engine/engine';
 import type { LogEvent, LogPage, LogPageQuery } from '../engine/log';
-import type { PinView } from '../engine/pins';
+import type { PinSiteSummary, PinView } from '../engine/pins';
 import type { ScanReport } from '../engine/scan';
 import type { Rule } from '../engine/rules';
 import type { Settings, SettingsPatch, SiteAction, WriteResult } from '../engine/settings';
 import type { Locks } from './locks';
 import type { InactiveReason, Outcome } from './types';
 
-export type { PinView };
+export type { PinSiteSummary, PinView };
 
 export type PageRequest =
   | { kind: 'status'; tabId: number }
@@ -36,6 +36,10 @@ export type PageRequest =
   | { kind: 'sites-list' }
   | { kind: 'pins-list'; site?: string }
   | { kind: 'pins-reset'; site: string; tool?: string }
+  /** Per site: how many tool versions are remembered and their size (the pin index). */
+  | { kind: 'pins-sites' }
+  /** Forgets every remembered tool version of every site (logged as a person's action). */
+  | { kind: 'pins-reset-all' }
   | { kind: 'grants-list' }
   | { kind: 'grants-revoke'; key: string }
   | { kind: 'log-page'; query: LogPageQuery }
@@ -125,6 +129,8 @@ export interface PageResponses {
   'sites-list': ListAnswer<SiteSummary, 'storage' | 'policy'>;
   'pins-list': ListAnswer<PinView>;
   'pins-reset': { ok: boolean; removed: number };
+  'pins-sites': ListAnswer<PinSiteSummary>;
+  'pins-reset-all': { ok: boolean; removed: number };
   'grants-list': ListAnswer<string>;
   'grants-revoke': { ok: boolean };
   'log-page': LogPage | null;
@@ -233,6 +239,8 @@ const SHAPES: Record<PageKind, { required: Record<string, Guard>; optional?: Rec
   'sites-list': { required: {} },
   'pins-list': { required: {}, optional: { site: str(MAX_REQUEST_STRING) } },
   'pins-reset': { required: { site: str(MAX_REQUEST_STRING) }, optional: { tool: str(MAX_REQUEST_STRING) } },
+  'pins-sites': { required: {} },
+  'pins-reset-all': { required: {} },
   'grants-list': { required: {} },
   'grants-revoke': { required: { key: str(MAX_REQUEST_STRING) } },
   'log-page': { required: { query: logQuery } },

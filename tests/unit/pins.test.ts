@@ -3,6 +3,7 @@ import { canonicalJson, MAX_CANONICAL_NODES } from '../../src/shared/canonical';
 import { STORAGE_KEYS } from '../../src/shared/constants';
 import type { ToolSnapshot } from '../../src/shared/types';
 import {
+  PIN_HEAD_CHARS,
   PIN_LIMITS,
   PIN_MAX_DEPTH,
   PIN_STORE_CORRUPTED,
@@ -315,17 +316,28 @@ function counting(area: chrome.storage.StorageArea) {
   };
 }
 
+const utf8Bytes = (t: string): number => new TextEncoder().encode(t).length;
+const tp = (p: PinnedDef): PinnedDef => ({ ...p, thirdParty: true });
+
 const LIMITS = (over: Partial<PinLimits>): PinLimits => ({
+  perPinBytes: 1e6,
   perSite: 3,
-  perSiteChars: 1e6,
+  perSiteBytes: 1e6,
+  perSiteThirdParty: 100,
+  perSiteThirdPartyBytes: 1e7,
   perDomainSites: 100,
   perDomainPins: 100,
-  perDomainChars: 1e7,
+  perDomainBytes: 1e7,
+  perDomainThirdParty: 100,
+  perDomainThirdPartyBytes: 1e7,
   sites: 100,
   total: 100,
-  totalChars: 1e7,
+  totalBytes: 1e7,
   ...over,
 });
+
+/** Site summaries without their sizes. */
+const brief = (xs: { site: string; count: number; lastPinnedAt: number }[]) => xs.map(({ site, count, lastPinnedAt }) => ({ site, count, lastPinnedAt }));
 
 describe('pin store caps (both stores)', () => {
   describe.each([
@@ -343,12 +355,95 @@ describe('pin store caps (both stores)', () => {
       expect(await store.put('b.test', 'a', small())).toBe('stored');
     });
 
-    it('site char cap: pins of 300,000-character descriptions, the 4th answers site-full', async () => {
+    it.each([
+      ['ASCII', 'plain text'],
+      ['CJK (3 bytes a character)', '漢字'.repeat(40)],
+      ['astral (4 bytes, two UTF-16 units)', String.fromCodePoint(0x1f600).repeat(40)],
+    ])('site size cap counts UTF-8 bytes (%s): at the cap stores, one byte over refuses', async (_label, text) => {
+      const a = small(1, text);
+      const b = small(2, text);
+      const exact = utf8Bytes(JSON.stringify({ a, b }));
+      const at = make(LIMITS({ perSiteBytes: exact }));
+      expect(await at.put('a.test', 'a', a)).toBe('stored');
+      expect(await at.put('a.test', 'b', b)).toBe('stored');
+      expect(brief(await at.sites())).toEqual([{ site: 'a.test', count: 2, lastPinnedAt: 2 }]);
+      expect((await at.sites())[0]!.bytes).toBe(exact);
+      const under = make(LIMITS({ perSiteBytes: exact - 1 }));
+      expect(await under.put('a.test', 'a', a)).toBe('stored');
+      expect(await under.put('a.test', 'b', b)).toBe('site-full');
+    });
+
+    it('a pin at the per-pin cap is stored whole; one byte over, its schema is cut first and the hash kept', async () => {
+      const base = small(1, 'short description');
+      const p = { ...base, tool: { ...base.tool, inputSchema: { type: 'object', properties: { x: { type: 'string', description: 'y'.repeat(500) } } } } };
+      const exact = utf8Bytes(JSON.stringify('t')) + 1 + utf8Bytes(JSON.stringify(p));
+      const at = make(LIMITS({ perPinBytes: exact }));
+      await at.put('a.test', 't', p);
+      expect(await at.get('a.test', 't')).toEqual(p);
+      const over = make(LIMITS({ perPinBytes: exact - 1 }));
+      await over.put('a.test', 't', p);
+      const got = (await over.get('a.test', 't'))!;
+      expect(got.hash).toBe(p.hash);
+      expect(got.tool.description).toBe('short description');
+      expect(got.tool.inputSchema).toBeNull();
+      expect(got.cut).toEqual({ inputSchema: utf8Bytes(JSON.stringify(p.tool.inputSchema)) });
+    });
+
+    it('a definition over 64 KiB is stored cut (its description to a head) with the hash of the whole', async () => {
+      const store = make();
+      const description = `${'漢'.repeat(30_000)} tail`;
+      const p = small(1, description);
+      expect(await store.put('a.test', 't', p)).toBe('stored');
+      const got = (await store.get('a.test', 't'))!;
+      expect(got.hash).toBe(p.hash);
+      expect(got.tool.description).toBe(description.slice(0, PIN_HEAD_CHARS));
+      expect(got.cut?.description).toBe(utf8Bytes(description));
+      const [site] = await store.sites();
+      expect(site!.bytes).toBeLessThanOrEqual(PIN_LIMITS.perPinBytes + 2);
+    });
+
+    it('many huge definitions fit the site: each is cut, so 200 of them are all remembered', async () => {
       const store = make();
       const big = 'x'.repeat(300_000);
-      for (const t of ['a', 'b', 'c']) expect(await store.put('a.test', t, small(1, big))).toBe('stored');
-      expect(await store.put('a.test', 'd', small(1, big))).toBe('site-full');
-      expect(await store.put('a.test', 'e', small())).toBe('stored');
+      for (let i = 0; i < PIN_LIMITS.perSite; i++) expect(await store.put('a.test', `t${i}`, small(1, big))).toBe('stored');
+      expect(await store.put('a.test', 'one-more', small())).toBe('site-full');
+    });
+
+    it('third-party scripts may fill only their share of a site: the site\'s own tools are still stored', async () => {
+      const store = make(LIMITS({ perSite: 5, perSiteThirdParty: 2 }));
+      expect(await store.put('a.test', 'x1', tp(small()))).toBe('stored');
+      expect(await store.put('a.test', 'x2', tp(small()))).toBe('stored');
+      expect(await store.put('a.test', 'x3', tp(small()))).toBe('third-party-full');
+      for (const t of ['a', 'b', 'c']) expect(await store.put('a.test', t, small())).toBe('stored');
+      expect(await store.put('a.test', 'd', small())).toBe('site-full');
+      // Forgetting a third-party pin frees its share.
+      expect(await store.remove('a.test', 'x1')).toBe(1);
+      expect(await store.put('a.test', 'x3', tp(small()))).toBe('stored');
+    });
+
+    it('the third-party share counts bytes too, and holds across a domain', async () => {
+      const one = utf8Bytes(JSON.stringify('x1')) + 1 + utf8Bytes(JSON.stringify(tp(small())));
+      const bytes = make(LIMITS({ perSiteThirdPartyBytes: one }));
+      expect(await bytes.put('a.test', 'x1', tp(small()))).toBe('stored');
+      expect(await bytes.put('a.test', 'x2', tp(small()))).toBe('third-party-full');
+      expect(await bytes.put('a.test', 'own', small())).toBe('stored');
+      const domain = make(LIMITS({ perDomainThirdParty: 2 }));
+      expect(await domain.put('a.example.test', 'x', tp(small()))).toBe('stored');
+      expect(await domain.put('b.example.test', 'x', tp(small()))).toBe('stored');
+      expect(await domain.put('c.example.test', 'x', tp(small()))).toBe('third-party-full');
+      expect(await domain.put('c.example.test', 'own', small())).toBe('stored');
+    });
+
+    it('removeAll forgets every site', async () => {
+      const store = make();
+      await store.put('a.test', 'x', small());
+      await store.put('a.test', 'y', small());
+      await store.put('b.test', 'x', small());
+      expect(await store.removeAll()).toBe(3);
+      expect(await store.sites()).toEqual([]);
+      expect(await store.list()).toEqual([]);
+      expect(await store.get('a.test', 'x')).toBeNull();
+      expect(await store.put('a.test', 'x', small())).toBe('stored');
     });
 
     it('site count cap of the whole store answers store-full', async () => {
@@ -368,7 +463,7 @@ describe('pin store caps (both stores)', () => {
     });
 
     it('total char cap answers store-full', async () => {
-      const store = make(LIMITS({ perSiteChars: 1e6, totalChars: 1000 }));
+      const store = make(LIMITS({ perSiteBytes: 1e6, totalBytes: 1000 }));
       expect(await store.put('a.test', 'x', small(1, 'y'.repeat(600)))).toBe('stored');
       expect(await store.put('b.test', 'x', small(1, 'y'.repeat(600)))).toBe('store-full');
     });
@@ -381,17 +476,17 @@ describe('pin store caps (both stores)', () => {
       const store = make(LIMITS({ perSite: 3, perDomainSites: 2, perDomainPins: 4 }));
       expect(await store.put('x.example.test', 'a', small())).toBe('stored');
       expect(await store.put('y.example.test', 'a', small())).toBe('stored');
-      expect(await store.put('z.example.test', 'a', small())).toBe('site-full');
+      expect(await store.put('z.example.test', 'a', small())).toBe('domain-full');
       expect(await store.put('other.test', 'a', small())).toBe('stored');
       for (const t of ['b', 'c']) expect(await store.put('x.example.test', t, small())).toBe('stored');
-      expect(await store.put('y.example.test', 'b', small())).toBe('site-full');
+      expect(await store.put('y.example.test', 'b', small())).toBe('domain-full');
       expect(await store.put('other.test', 'b', small())).toBe('stored');
     });
 
-    it('domain char cap answers site-full', async () => {
-      const store = make(LIMITS({ perDomainChars: 1000 }));
+    it('domain size cap answers domain-full', async () => {
+      const store = make(LIMITS({ perDomainBytes: 1000 }));
       expect(await store.put('x.example.test', 'a', small(1, 'y'.repeat(600)))).toBe('stored');
-      expect(await store.put('y.example.test', 'a', small(1, 'y'.repeat(600)))).toBe('site-full');
+      expect(await store.put('y.example.test', 'a', small(1, 'y'.repeat(600)))).toBe('domain-full');
       expect(await store.put('z.other.test', 'a', small(1, 'y'.repeat(600)))).toBe('stored');
     });
 
@@ -399,12 +494,12 @@ describe('pin store caps (both stores)', () => {
       const store = make(LIMITS({ perSite: 3, sites: 2 }));
       for (const t of ['a', 'b']) await store.put('a.test', t, small(t === 'a' ? 5 : 9));
       await store.put('b.test', 'a', small(7));
-      expect(await store.sites()).toEqual([
+      expect(brief(await store.sites())).toEqual([
         { site: 'a.test', count: 2, lastPinnedAt: 9 },
         { site: 'b.test', count: 1, lastPinnedAt: 7 },
       ]);
       expect(await store.remove('a.test', 'b')).toBe(1);
-      expect(await store.sites()).toEqual([
+      expect(brief(await store.sites())).toEqual([
         { site: 'a.test', count: 1, lastPinnedAt: 5 },
         { site: 'b.test', count: 1, lastPinnedAt: 7 },
       ]);
@@ -412,7 +507,7 @@ describe('pin store caps (both stores)', () => {
       expect(await store.remove('b.test')).toBe(1);
       expect((await store.sites()).map((s) => s.site)).toEqual(['a.test']);
       expect(await store.put('c.test', 'a', small())).toBe('stored');
-      expect(await store.sites(1)).toEqual([{ site: 'a.test', count: 1, lastPinnedAt: 5 }]);
+      expect(brief(await store.sites(1))).toEqual([{ site: 'a.test', count: 1, lastPinnedAt: 5 }]);
     });
 
     it('snapshot answers only the sites asked for', async () => {
@@ -446,10 +541,10 @@ describe('storagePinStore: one entry per site', () => {
     expect([...fake.data.keys()].sort()).toEqual([INDEX, v2('localhost:5180')]);
     const entry = { transfer_funds: p };
     expect(fake.data.get(v2('localhost:5180'))).toEqual(entry);
-    expect(fake.data.get(INDEX)).toEqual({ 'localhost:5180': { n: 1, chars: JSON.stringify(entry).length, last: p.pinnedAt } });
+    expect(fake.data.get(INDEX)).toEqual({ 'localhost:5180': { n: 1, bytes: JSON.stringify(entry).length, last: p.pinnedAt, tn: 0, tb: 0 } });
   });
 
-  it('the index chars stay the JSON length of the entry through puts, replacements and removals', async () => {
+  it('the index bytes stay the UTF-8 size of the entry\'s JSON through puts, replacements and removals', async () => {
     const fake = fakeStorageArea();
     const store = storagePinStore(fake.area);
     await store.put('a.test', 'x', small(1, 'one'));
@@ -457,8 +552,8 @@ describe('storagePinStore: one entry per site', () => {
     await store.put('a.test', 'x', small(3, 'replaced, longer'));
     await store.remove('a.test', 'y');
     await store.put('a.test', 'zé"', small(4));
-    const index = fake.data.get(INDEX) as Record<string, { chars: number; n: number }>;
-    expect(index['a.test']).toEqual({ n: 2, chars: JSON.stringify(fake.data.get(v2('a.test'))).length, last: 4 });
+    const index = fake.data.get(INDEX) as Record<string, unknown>;
+    expect(index['a.test']).toEqual({ n: 2, bytes: new TextEncoder().encode(JSON.stringify(fake.data.get(v2('a.test')))).length, last: 4, tn: 0, tb: 0 });
   });
 
   it('get reads only the site\'s key', async () => {
@@ -516,7 +611,7 @@ describe('storagePinStore: one entry per site', () => {
     await expect(store.put('a.test', 'x', small())).rejects.toThrow('quota');
     failSet = false;
     expect(await store.put('b.test', 'x', small())).toBe('stored');
-    expect(await store.sites()).toEqual([{ site: 'b.test', count: 1, lastPinnedAt: 1 }]);
+    expect(brief(await store.sites())).toEqual([{ site: 'b.test', count: 1, lastPinnedAt: 1 }]);
   });
 
   it('list skips malformed pins; get, list and remove reject on a corrupted site entry or a storage failure', async () => {
@@ -590,14 +685,14 @@ describe('storagePinStore: one entry per site', () => {
     const index = fake.data.get(INDEX);
     fake.data.delete(INDEX);
     const second = storagePinStore(fake.area, LIMITS({ perSite: 3 }));
-    expect(await second.sites()).toEqual([
+    expect(brief(await second.sites())).toEqual([
       { site: 'a.test', count: 3, lastPinnedAt: 8 },
       { site: 'b.test', count: 1, lastPinnedAt: 3 },
     ]);
     expect(fake.data.get(INDEX)).toEqual(index);
     expect(await second.put('a.test', 'd', small())).toBe('site-full');
     // A malformed index is rebuilt the same way.
-    fake.data.set(INDEX, { 'a.test': { n: 'many' } });
+    fake.data.set(INDEX, { 'a.test': { n: 'many', bytes: 1, last: 1, tn: 0, tb: 0 } });
     const third = storagePinStore(fake.area, LIMITS({ perSite: 3 }));
     expect(await third.put('a.test', 'd', small())).toBe('site-full');
     expect(fake.data.get(INDEX)).toEqual(index);
@@ -668,7 +763,7 @@ describe('storagePinStore: migration from the single-entry store', () => {
     const store = storagePinStore(fake.area);
     expect(await store.migrate()).toEqual({ migrated: 2, dropped: 0, discarded: false });
     expect((await store.get('a.test', 'x'))?.tool.description).toBe('v2');
-    expect(await store.sites()).toEqual([{ site: 'a.test', count: 2, lastPinnedAt: 9 }]);
+    expect(brief(await store.sites())).toEqual([{ site: 'a.test', count: 2, lastPinnedAt: 9 }]);
   });
 
   it('a failed migration is not remembered: the next operation tries again', async () => {
@@ -726,4 +821,106 @@ describe('storagePinStore: migration from the single-entry store', () => {
     await flush();
     expect(seen).toEqual([{ migrated: 0, dropped: 0, discarded: false }]);
   });
+});
+
+describe('storagePinStore: an index that counts too much heals', () => {
+  /** `area` whose `set` rejects while `fail(items)` says so. */
+  function failing(fake: FakeStorageArea, fail: (items: Record<string, unknown>) => boolean): chrome.storage.StorageArea {
+    return { ...fake.area, set: (items: Record<string, unknown>) => (fail(items) ? Promise.reject(new Error('quota')) : fake.area.set(items)) } as unknown as chrome.storage.StorageArea;
+  }
+
+  it.each([
+    ['the whole site', undefined],
+    ['its last pin', 'x'],
+  ])('a removal of %s cut short (entry gone, index not written) frees the share in this worker and after a restart', async (_label, tool) => {
+    const cutShort = async () => {
+      const fake = fakeStorageArea();
+      let fail = false;
+      const first = storagePinStore(failing(fake, () => fail), LIMITS({ sites: 1 }));
+      await first.put('a.test', 'x', small());
+      fail = true;
+      await expect(first.remove('a.test', tool)).rejects.toThrow('quota');
+      fail = false;
+      // The entry is gone, the stored index still counts the site.
+      expect(fake.data.has(v2('a.test'))).toBe(false);
+      expect(Object.keys(fake.data.get(INDEX) as object)).toEqual(['a.test']);
+      return { fake, first };
+    };
+    // This worker already counts it out...
+    const here = await cutShort();
+    expect(await here.first.put('b.test', 'x', small())).toBe('stored');
+    // ...and a restarted one drops, at start, the row of a site with no entry.
+    const there = await cutShort();
+    const restarted = storagePinStore(there.fake.area, LIMITS({ sites: 1 }));
+    expect(await restarted.put('b.test', 'x', small())).toBe('stored');
+    expect(brief(await restarted.sites())).toEqual([{ site: 'b.test', count: 1, lastPinnedAt: 1 }]);
+    expect(Object.keys(there.fake.data.get(INDEX) as object)).toEqual(['b.test']);
+  });
+
+  it('remove of a site with no entry drops its row', async () => {
+    const fake = fakeStorageArea();
+    const store = storagePinStore(fake.area, LIMITS({ sites: 1 }));
+    await store.put('a.test', 'x', small());
+    fake.data.delete(v2('a.test'));
+    expect(await store.remove('a.test')).toBe(0);
+    expect(await store.sites()).toEqual([]);
+    expect(await store.put('b.test', 'x', small())).toBe('stored');
+  });
+
+  it('a failed put whose reservation another site\'s write carried heals on the site\'s first use after a restart', async () => {
+    const fake = fakeStorageArea();
+    let fail = true;
+    const first = storagePinStore(
+      failing(fake, (items) => fail && Object.hasOwn(items, v2('a.test')) && Object.keys(items).length > 1 && Object.hasOwn(items, INDEX)),
+      LIMITS({ perSite: 2 }),
+    );
+    fail = false;
+    await first.put('a.test', 'x', small());
+    fail = true;
+    const [a, b] = await Promise.allSettled([first.put('a.test', 'y', small()), first.put('b.test', 'x', small())]);
+    expect(a.status).toBe('rejected');
+    expect(b).toEqual({ status: 'fulfilled', value: 'stored' });
+    // The stored index counts a.test's failed pin (b.test's write carried it).
+    expect((fake.data.get(INDEX) as Record<string, { n: number }>)['a.test']!.n).toBe(2);
+    expect(Object.keys(fake.data.get(v2('a.test')) as object)).toEqual(['x']);
+    const restarted = storagePinStore(fake.area, LIMITS({ perSite: 2 }));
+    expect(await restarted.put('a.test', 'y', small())).toBe('stored');
+    expect(brief(await restarted.sites())).toEqual([
+      { site: 'a.test', count: 2, lastPinnedAt: 1 },
+      { site: 'b.test', count: 1, lastPinnedAt: 1 },
+    ]);
+  });
+
+  it('an entry with no index row is counted at start', async () => {
+    const fake = fakeStorageArea();
+    const first = storagePinStore(fake.area, LIMITS({ perSite: 1 }));
+    await first.put('a.test', 'x', small());
+    fake.data.set(INDEX, {});
+    const restarted = storagePinStore(fake.area, LIMITS({ perSite: 1 }));
+    expect(brief(await restarted.sites())).toEqual([{ site: 'a.test', count: 1, lastPinnedAt: 1 }]);
+    expect(await restarted.put('a.test', 'y', small())).toBe('site-full');
+  });
+});
+
+describe('storagePinStore: a large migration does not starve the worker', () => {
+  it('migrating 10,000 pins yields to the event loop while it works', async () => {
+    const fake = fakeStorageArea();
+    const v1: Record<string, PinnedDef> = {};
+    for (let s = 0; s < 1000; s++) for (let t = 0; t < 10; t++) v1[`s${s}.test|t${t}`] = small(s * 10 + t);
+    fake.data.set(V1, v1);
+    const store = storagePinStore(fake.area);
+    let turns = 0;
+    let done = false;
+    const tick = (): void => {
+      if (done) return;
+      turns++;
+      setImmediate(tick);
+    };
+    setImmediate(tick);
+    expect(await store.migrate()).toEqual({ migrated: 10_000, dropped: 0, discarded: false });
+    done = true;
+    // Other work (here: a macrotask loop) ran many times while the migration worked.
+    expect(turns).toBeGreaterThan(10);
+    expect((await store.sites()).length).toBe(1000);
+  }, 60_000);
 });

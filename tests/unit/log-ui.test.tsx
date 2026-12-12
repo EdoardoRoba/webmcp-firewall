@@ -367,6 +367,7 @@ describe('rowSummary', () => {
     );
     expect(rowSummary({ ...at, type: 'settings-reset', fields: ['preset'] })).toMatchObject({ type: 'Settings reset', outcome: 'Changed: Protection level' });
     expect(rowSummary({ ...at, type: 'pins-reset', site: 'a.test', tool: null, removed: 4 })).toMatchObject({ type: 'Pins reset', tool: '', outcome: '4 removed' });
+    expect(rowSummary({ ...at, type: 'pins-reset', site: null, tool: null, removed: 9 })).toMatchObject({ outcome: '9 removed from every site' });
     expect(rowSummary({ ...at, type: 'grants-revoke', key: 'a.test|refund' })).toMatchObject({ type: 'Grant revoked', tool: 'a.test|refund' });
     expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: 9000, dropped: 12, discarded: false })).toMatchObject({ type: 'Remembered tool versions moved', site: '', outcome: '9000 kept, 12 not kept' });
     expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: 0, dropped: 0, discarded: true }).outcome).toBe('The old list could not be read and was removed');

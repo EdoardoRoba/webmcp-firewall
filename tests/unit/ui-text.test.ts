@@ -15,14 +15,19 @@ describe('inactiveText', () => {
     expect(inactiveText('engine-error', 'approvals-capped').headline).toBe(inactiveText('engine-error', 'approvals-capped').status);
   });
 
-  it('pins-full: some checks are off, not "not checking", with the cap sentence', () => {
-    const t = inactiveText('engine-error', 'pins-full');
+  it.each([
+    ['pins-full', /200 tool versions \(1 MB\) per site, and this site has reached that/],
+    ['pins-full-third-party', /Tools added by other websites' scripts on this site may use at most a quarter.*The site's own tools are still remembered/],
+    ['pins-full-domain', /1,000 tool versions \(4 MB\), on at most 100 sites, for a site and its subdomains together/],
+    ['pins-full-store', /full for every site \(10,000 versions, 32 MB or 2,000 sites in all\).*Forget versions in Settings/],
+  ])('%s: some checks are off, not "not checking", naming the cap that was hit', (detail, sentence) => {
+    const t = inactiveText('engine-error', detail);
     expect(t.headline).toBe(PARTIAL_HEADLINE);
     expect(t.status).toBe(PARTIAL_STATUS);
     expect(t.blocking).toBe(false);
-    expect(t.explain).toBe(
-      'The firewall remembers at most 200 tool versions per site, 1,000 for a site and its subdomains together, and 10,000 in all. Some tools on this page are not remembered, so a later change to them is not noticed. Other checks still run.',
-    );
+    expect(t.explain).toMatch(sentence);
+    expect(t.explain).toContain('a later change to them is not noticed');
+    expect(t.explain).toContain('Other checks still run.');
   });
 
   it('liar store full: the same partial headline', () => {
@@ -30,7 +35,7 @@ describe('inactiveText', () => {
   });
 
   it('a partial detail on a tab that fails open (a hook report can carry any detail) is not trusted', () => {
-    for (const d of ['pins-full', 'liar store full']) {
+    for (const d of ['pins-full', 'pins-full-third-party', 'pins-full-domain', 'pins-full-store', 'liar store full']) {
       const t = inactiveText('engine-error', d, { failOpen: true });
       expect(t.headline).toBe(NOT_CHECKING);
       expect(t.status).toBe('Inactive: engine-error');
@@ -41,7 +46,7 @@ describe('inactiveText', () => {
   it('the engine and the UI use one not-fail-open set, which holds the partial details', () => {
     expect(ENGINE_NOT_FAIL_OPEN).toBe(NOT_FAIL_OPEN_DETAILS);
     for (const d of PARTIAL_CHECK_DETAILS) expect(NOT_FAIL_OPEN_DETAILS.has(d)).toBe(true);
-    expect([...PARTIAL_CHECK_DETAILS].sort()).toEqual(['liar store full', 'pins-full']);
+    expect([...PARTIAL_CHECK_DETAILS].sort()).toEqual(['liar store full', 'pins-full', 'pins-full-domain', 'pins-full-store', 'pins-full-third-party']);
   });
 
   it.each(['channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error'])('explains %s', (reason) => {

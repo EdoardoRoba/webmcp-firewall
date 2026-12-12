@@ -197,7 +197,8 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
       };
     case 'pins-reset': {
       const n = count(e.removed);
-      return { tool: fieldText(e.tool), outcome: n === null ? '' : `${n} removed` };
+      const where = e.site === null ? ' from every site' : '';
+      return { tool: fieldText(e.tool), outcome: n === null ? (e.site === null ? 'Forgotten for every site' : '') : `${n} removed${where}` };
     }
     case 'grants-revoke':
       return { tool: fieldText(e.key), outcome: '' };

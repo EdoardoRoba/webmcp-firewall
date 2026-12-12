@@ -5,6 +5,7 @@ import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type WriteResult }
 import { ALL_UNLOCKED, LOCKED_TEXT, type Locks } from '../../src/shared/locks';
 import type { PageResponses, SettingsGetAnswer, SettingsView as View } from '../../src/shared/page-api';
 import { Dashboard, type SectionProps } from '../../src/ui/dashboard/Dashboard';
+import { PIN_SITES_TEXT, sizeText } from '../../src/ui/dashboard/PinSites';
 import { MAX_ROWS_SHOWN, SETTINGS_TEXT, SettingsView } from '../../src/ui/dashboard/SettingsView';
 import { JARGON } from '../../src/ui/shared/plain';
 import type { FirewallApi } from '../../src/ui/shared/api';
@@ -274,5 +275,63 @@ describe('Settings: grants and pins', () => {
     expect(strings.length).toBeGreaterThan(15);
     for (const s of strings) for (const j of JARGON) expect(s, `${s} matches ${j}`).not.toMatch(j);
     for (const s of strings) expect(s).not.toMatch(/\bagents?\b/i);
+  });
+});
+
+describe('Settings: sites with remembered tool versions', () => {
+  const sitesApi = (over: Partial<FirewallApi> = {}) => {
+    const api = apiWith();
+    api.pinsSites = vi.fn<FirewallApi['pinsSites']>(() =>
+      Promise.resolve({ ok: true, items: [{ site: 'shop.test', count: 3, bytes: 2048, lastPinnedAt: 1 }, { site: 'news.test', count: 200, bytes: 1_048_576, lastPinnedAt: 2 }] }),
+    );
+    api.pinsResetAll = vi.fn<FirewallApi['pinsResetAll']>(() => Promise.resolve({ ok: true, removed: 203 }));
+    return Object.assign(api, over);
+  };
+
+  it('lists each site with its count and size; forgetting a site resets that site and reads both lists again', async () => {
+    const api = sitesApi();
+    await mount(api);
+    const rows = all('pin-site-row');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toContain('shop.test');
+    expect(rows[0]!.textContent).toContain('3');
+    expect(rows[0]!.textContent).toContain('2 KB');
+    expect(rows[1]!.textContent).toContain('1.0 MB');
+    await click(rows[1]!.querySelector('[data-testid="pin-site-forget"]'));
+    expect(api.pinsReset).toHaveBeenCalledWith('news.test');
+    expect(api.pinsSites).toHaveBeenCalledTimes(2);
+    expect(api.pinsList).toHaveBeenCalledTimes(2);
+  });
+
+  it('forget all asks first; Cancel does nothing; confirming forgets everything and says how many', async () => {
+    const api = sitesApi();
+    await mount(api);
+    await click(byId('pins-forget-all'));
+    expect(byId('pins-forget-all-confirmation')!.textContent).toContain(PIN_SITES_TEXT.confirm);
+    expect(document.activeElement).toBe(byId('pins-forget-all-cancel'));
+    await click(byId('pins-forget-all-cancel'));
+    expect(api.pinsResetAll).not.toHaveBeenCalled();
+    expect(byId('pins-forget-all-confirmation')).toBeNull();
+    await click(byId('pins-forget-all'));
+    await click(byId('pins-forget-all-confirm'));
+    expect(api.pinsResetAll).toHaveBeenCalledTimes(1);
+    expect(byId('pins-forget-all-result')!.textContent).toBe('203 versions forgotten.');
+    expect(api.pinsSites).toHaveBeenCalledTimes(2);
+  });
+
+  it('a failed read or a failed forget-all says so', async () => {
+    const api = sitesApi({ pinsSites: vi.fn<FirewallApi['pinsSites']>(() => Promise.resolve({ ok: false, error: 'storage' })), pinsResetAll: vi.fn<FirewallApi['pinsResetAll']>(() => Promise.reject(new Error('x'))) });
+    await mount(api);
+    expect(byId('pin-sites-error')!.textContent).toBe(PIN_SITES_TEXT.failed);
+    await click(byId('pins-forget-all'));
+    await click(byId('pins-forget-all-confirm'));
+    expect(byId('pins-forget-all-result')!.textContent).toBe(PIN_SITES_TEXT.forgetAllFailed);
+  });
+
+  it('every string passes the jargon list', () => {
+    const strings = Object.values(PIN_SITES_TEXT).map((v) => (typeof v === 'string' ? v : String((v as (n: number) => string)(3))));
+    for (const s of strings) for (const j of JARGON) expect(s, `${s} matches ${j}`).not.toMatch(j);
+    expect(sizeText(1023)).toBe('1023 bytes');
+    expect(sizeText(262_144)).toBe('256 KB');
   });
 });

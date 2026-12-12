@@ -123,6 +123,8 @@ const FAILED: { [K in PageKind]: () => PageResponses[K] } = {
   'sites-list': () => ({ ...STORAGE }),
   'pins-list': () => ({ ...STORAGE }),
   'pins-reset': () => ({ ok: false, removed: 0 }),
+  'pins-sites': () => ({ ...STORAGE }),
+  'pins-reset-all': () => ({ ok: false, removed: 0 }),
   'grants-list': () => ({ ...STORAGE }),
   'grants-revoke': () => ({ ok: false }),
   'log-page': () => null,
@@ -333,6 +335,16 @@ const HANDLERS: Handlers = {
   'pins-reset': async (r, d) => {
     const removed = await d.pins.remove(r.site, r.tool);
     if (removed > 0) await personRow(d, { type: 'pins-reset', site: cleanText(r.site, SITE_LOG_CHARS), tool: r.tool === undefined ? null : cleanText(r.tool, NAME_LOG_CHARS), removed });
+    return { ok: true, removed };
+  },
+  'pins-sites': async (_r, d) => {
+    const items = await d.pins.sites(MAX_SITES_LISTED + 1);
+    return { ok: true, items: items.slice(0, MAX_SITES_LISTED), ...(items.length > MAX_SITES_LISTED ? { truncated: true as const } : {}) };
+  },
+  'pins-reset-all': async (_r, d) => {
+    const removed = await d.pins.removeAll();
+    // Logged even when nothing was remembered: the person asked to forget everything.
+    await personRow(d, { type: 'pins-reset', site: null, tool: null, removed });
     return { ok: true, removed };
   },
   'grants-list': async (_r, d) => {

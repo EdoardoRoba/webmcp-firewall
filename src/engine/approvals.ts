@@ -39,6 +39,11 @@ export interface ApprovalRequest {
   argsTruncated?: true;
   findings: Finding[];
   pinned: ToolSnapshot | null;
+  /**
+   * The first-seen definition was stored cut (it was over the pin size cap): `pinned.description`
+   * is then its first PIN_HEAD_CHARS characters, and this its full UTF-8 size.
+   */
+  pinnedDescriptionBytes?: number;
   /** Who started the call (not who registered the tool: see ownerScript and thirdParty). */
   caller: CallerKind;
   /** For a third-party page caller: the origin of its script, if known. */

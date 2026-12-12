@@ -56,6 +56,8 @@ const SAMPLES: { [K in PageKind]: Extract<PageRequest, { kind: K }> } = {
   'sites-list': { kind: 'sites-list' },
   'pins-list': { kind: 'pins-list', site: 'a.test' },
   'pins-reset': { kind: 'pins-reset', site: 'a.test', tool: 'x' },
+  'pins-sites': { kind: 'pins-sites' },
+  'pins-reset-all': { kind: 'pins-reset-all' },
   'grants-list': { kind: 'grants-list' },
   'grants-revoke': { kind: 'grants-revoke', key: 'a.test|x' },
   'log-page': { kind: 'log-page', query: { pageSize: 50, types: ['verdict'], outcome: 'block', before: { t: 5, seq: 3 } } },
@@ -299,7 +301,7 @@ function spyDeps(answer: () => unknown) {
     settings: spy('settings'),
     writer: { write: spy('writer.write'), reset: spy('writer.reset'), read: spy('writer.read') },
     policy: { getManaged: spy('policy.getManaged'), getLocks: spy('policy.getLocks') },
-    pins: { get: spy('pins.get'), snapshot: spy('pins.snapshot'), put: spy('pins.put'), list: spy('pins.list'), remove: spy('pins.remove'), sites: spy('pins.sites') },
+    pins: { get: spy('pins.get'), snapshot: spy('pins.snapshot'), put: spy('pins.put'), list: spy('pins.list'), remove: spy('pins.remove'), sites: spy('pins.sites'), removeAll: spy('pins.removeAll') },
     killSwitch: { isOn: spy('killSwitch.isOn'), set: spy('killSwitch.set'), list: spy('killSwitch.list') },
     grants: { has: spy('grants.has'), add: spy('grants.add'), list: spy('grants.list'), remove: spy('grants.remove') },
     log: { append: spy('log.append'), query: spy('log.query'), prune: spy('log.prune'), page: spy('log.page'), trace: spy('log.trace') },
@@ -380,6 +382,8 @@ describe('handlePageRequest never rejects', () => {
     'sites-list': { ok: false, error: 'policy' },
     'pins-list': { ok: false, error: 'storage' },
     'pins-reset': { ok: false, removed: 0 },
+    'pins-sites': { ok: false, error: 'storage' },
+    'pins-reset-all': { ok: false, removed: 0 },
     'grants-list': { ok: false, error: 'storage' },
     'grants-revoke': { ok: false },
     'log-page': null,
@@ -890,6 +894,22 @@ describe('carried fixes (Task 8)', () => {
       expect.objectContaining({ type: 'pins-reset', site: 'localhost:5180', tool: 'get_balance', removed: 1, person: true, tabId: null, origin: null }),
       expect.objectContaining({ type: 'pins-reset', site: 'localhost:5180', tool: null, removed: 1, person: true }),
     ]);
+  });
+
+  it('pins-sites lists every site with its count and size; pins-reset-all forgets them all and logs a person row', async () => {
+    const w = world();
+    await w.send(register(TOOLS.get_balance, { regId: 'g' }));
+    await w.send(register(TOOLS.add_payee, { regId: 'a' }));
+    await flush();
+    const sites = await w.ask({ kind: 'pins-sites' });
+    expect(sites).toMatchObject({ ok: true, items: [{ site: 'localhost:5180', count: 2 }] });
+    expect(sites && 'items' in sites && sites.items[0]!.bytes).toBeGreaterThan(0);
+    expect(await w.ask({ kind: 'pins-reset-all' })).toEqual({ ok: true, removed: 2 });
+    expect(await w.ask({ kind: 'pins-sites' })).toEqual({ ok: true, items: [] });
+    await w.ask({ kind: 'pins-reset-all' }, { ...w.deps, pins: { ...w.deps.pins, removeAll: () => Promise.reject(new Error('x')) } });
+    await flush();
+    const rows = await w.log.query({ types: ['pins-reset'] });
+    expect(rows).toEqual([expect.objectContaining({ type: 'pins-reset', site: null, tool: null, removed: 2, person: true })]);
   });
 
   it('d: grants-revoke logs a person row only when it succeeded', async () => {

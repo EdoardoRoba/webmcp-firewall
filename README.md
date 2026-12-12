@@ -201,14 +201,30 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   holds the name.
 - **Prerendered pages.** Chrome for Testing does not prerender pages while it is driven by automation,
   so the handling of prerendered pages is covered by unit tests only.
-- **Remembered tool versions are capped.** The firewall remembers at most 200 tool versions (and
-  about 1 MB of their text) per site, 100 sites, 1,000 versions and about 4 MB for one website and
-  its subdomains together, and 2,000 sites and 10,000 versions in all. Past that, new tools are not
-  remembered, so a later change to them is not noticed; the popup says "Some checks are off on this
-  page". A version already remembered is never forgotten to make room, so one site cannot push out
-  another's. Forget versions in Settings to make room. Names that the public suffix list treats as
-  separate websites (each `*.github.io` name, for example) count as separate websites, so many such
-  names can still share out the limit for all sites.
+- **Remembered tool versions are capped.** Sizes are counted in bytes of the stored text (UTF-8).
+  The limits are:
+  - one tool version: 65,536 bytes. A larger definition is stored cut (its input schema first, then
+    its annotations, then the first 2,000 characters of its title and description are kept), with a
+    fingerprint of the whole definition, so any later change to it is still noticed. The approval
+    window then compares only the part that was kept and says so.
+  - one site: 200 versions and 1,048,576 bytes. Tools added by other websites' scripts on the site
+    may use at most a quarter of that (50 versions, 262,144 bytes), so they cannot use up the share
+    of the site's own tools.
+  - one website and its subdomains together: 100 sites, 1,000 versions and 4,194,304 bytes, of
+    which tools added by other websites' scripts may use 250 versions and 1,048,576 bytes.
+  - in all: 2,000 sites, 10,000 versions and 33,554,432 bytes.
+
+  A version already remembered is never forgotten to make room, so one site cannot push out
+  another's. This means that a set of hostile pages (for example on many names that the public
+  suffix list treats as separate websites, such as `*.github.io` names) can fill the whole store in
+  one visit. After that, tools the firewall had not seen before are not remembered, so a later change
+  to them is not noticed. The other checks still run, nothing fails open, and the popup says "Some
+  checks are off on this page" with one sentence naming the limit that was reached (this site, other
+  websites' scripts on this site, this website and its subdomains, or all sites). To recover, open
+  Settings: "Sites with remembered tool versions" lists every site with its number of versions and
+  their size. "Forget all for this site" frees one site's share; "Forget all remembered versions"
+  (asked to confirm, and logged) empties the store. A tool that was forgotten is remembered again the
+  next time a page registers it, and its version at that moment is trusted as new.
 - **Remembered tool versions from an earlier version.** On its first start after the update, the
   firewall moves the versions it remembered into the new layout, oldest first, within the limits
   above. A version that does not fit, or cannot be read, is not kept, and the log says how many

@@ -15,7 +15,7 @@ const FLOOD = `${THIRD_PARTY_ORIGIN}/many-tools.html?n=1500`;
 const inactiveRows = async (engine: Engine, tabId: number): Promise<Extract<LogEvent, { type: 'firewall_inactive' }>[]> =>
   (await engine.log(['firewall_inactive'])).filter((e): e is Extract<LogEvent, { type: 'firewall_inactive' }> => e.type === 'firewall_inactive' && e.tabId === tabId);
 
-test('a page flooding its own remembered tool versions does not slow or grey another site @slow', async ({ context, engine }) => {
+test('a page flooding its own remembered tool versions does not slow or grey another site', async ({ context, engine }) => {
   test.setTimeout(180_000);
   const flood = await context.newPage();
   const page = await context.newPage();

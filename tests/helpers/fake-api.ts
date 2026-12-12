@@ -19,6 +19,8 @@ export function fakeApi<O extends Partial<Fakes>>(over: O = {} as O): Omit<Fakes
     sitesList: vi.fn<FirewallApi['sitesList']>(none),
     pinsList: vi.fn<FirewallApi['pinsList']>(none),
     pinsReset: vi.fn<FirewallApi['pinsReset']>(none),
+    pinsSites: vi.fn<FirewallApi['pinsSites']>(none),
+    pinsResetAll: vi.fn<FirewallApi['pinsResetAll']>(none),
     grantsList: vi.fn<FirewallApi['grantsList']>(none),
     grantsRevoke: vi.fn<FirewallApi['grantsRevoke']>(none),
     logPage: vi.fn<FirewallApi['logPage']>(none),

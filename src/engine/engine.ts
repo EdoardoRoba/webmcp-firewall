@@ -57,7 +57,7 @@
  * so a grey it caused clears on the current top document's next live message (A3). Any other
  * inactive report keeps the tab grey until the next top navigation.
  */
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PINS_FULL_DETAIL, STALE_FRAME_DETAIL } from '../shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, STALE_FRAME_DETAIL } from '../shared/constants';
 import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
@@ -251,7 +251,7 @@ export const MORE_UNWRAPPED = '(more)';
 export const DENIED_REASON = 'denied by the person using this browser';
 export const OPAQUE_PREFIX = 'opaque:';
 // The engine-error details that do not fail open live in shared/constants (the popup reads them too).
-export { APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PINS_FULL_DETAIL, STALE_FRAME_DETAIL };
+export { APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, STALE_FRAME_DETAIL };
 
 /**
  * The never-throttled slot of a `firewall_inactive` row (its first per tab and top document, its
@@ -260,6 +260,9 @@ export { APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DET
  * a later real fail-open needs. `detail` is the cleaned detail.
  */
 export function inactiveSlot(reason: InactiveReason, detail: string | undefined): string {
+  // A partial grey (some checks off) has a slot of its own per detail: an earlier approval-cap or
+  // stale-frame row cannot hide it, and it cannot use up theirs.
+  if (reason === 'engine-error' && detail !== undefined && PARTIAL_CHECK_DETAILS.has(detail)) return `${reason}|partial:${detail}`;
   return reason === 'engine-error' && detail !== undefined && NOT_FAIL_OPEN_DETAILS.has(detail) ? `${reason}|not-fail-open` : reason;
 }
 
@@ -316,8 +319,8 @@ interface TabRecord {
   staleFrames: Set<string>;
   /** A proven liar could not be kept because the liar set is full (greyed and logged once, A6). */
   liarStoreFull: boolean;
-  /** A tool of the tab could not be pinned because the pin store's cap for it is reached (greyed and logged once). */
-  pinsFull: boolean;
+  /** Partial greys (PARTIAL_CHECK_DETAILS) made on this tab, each greyed and logged once; the scan names them. */
+  partials: Set<string>;
   /** Some inactive report other than stale-frame was made (then the grey is never cleared on heal). */
   otherInactive: boolean;
   /** Approval windows opened, and approvals cancelled by the hook, on this tab (fix round 4). */
@@ -457,9 +460,32 @@ const siteOf = (origin: string): string => (isOpaque(origin) ? origin : siteKey(
 /** A script URL for the log: cleaned and cut like other page strings. */
 const loggedScript = (s: string | null): string | null => (s === null ? null : cleanText(s, SCRIPT_CHARS));
 
+/** The grey detail for each cap a pin can be kept out by. */
+const PINS_FULL_DETAILS: Record<Exclude<PutResult, 'stored'>, string> = {
+  'site-full': PINS_FULL_DETAIL,
+  'third-party-full': PINS_THIRD_PARTY_FULL_DETAIL,
+  'domain-full': PINS_DOMAIN_FULL_DETAIL,
+  'store-full': PINS_STORE_FULL_DETAIL,
+};
+
+/**
+ * A stored pin's definition for the log: a part the store cut is a TruncatedField of its full size
+ * and its stored head (as the log cuts its own copies, so the trace compares them as cut).
+ */
+function loggedPin(pin: PinnedDef): LoggedTool {
+  const t = loggedTool(pin.tool);
+  const c = pin.cut;
+  if (c === undefined) return t;
+  return {
+    ...t,
+    ...(c.description !== undefined ? { description: { truncated: true as const, bytes: c.description, head: pin.tool.description } } : {}),
+    ...(c.inputSchema !== undefined ? { inputSchema: { truncated: true as const, bytes: c.inputSchema, head: '' } } : {}),
+  };
+}
+
 /** The pinned definition for a verdict row, only when a finding is about a changed pin. */
 const pinnedFor = (findings: Finding[], pin: PinnedDef | null): { pinned: LoggedTool } | Record<string, never> =>
-  pin !== null && findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party') ? { pinned: loggedTool(pin.tool) } : {};
+  pin !== null && findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party') ? { pinned: loggedPin(pin) } : {};
 
 /** A tool definition for the log: names cleaned, large description and schema cut. */
 function loggedTool(t: ToolSnapshot): LoggedTool {
@@ -646,7 +672,7 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
     registrationsIncomplete: false,
     opaqueLiars: new Set(),
     liarStoreFull: false,
-    pinsFull: false,
+    partials: new Set(),
     cancelled: 0,
     logBudget: { page: 0, 'third-party': 0, external: 0, 'tool-lied': 0, compact: 0 },
     logDropped: 0,
@@ -1037,8 +1063,10 @@ export class Engine {
     try {
       const rec = this.tabs.get(tabId);
       if (rec === undefined || rec.topOrigin === null || isOpaque(rec.topOrigin)) return { ok: false, error: 'no-page' };
-      // Inactive wins over the kill switch here: a tab that failed open never gets a report.
-      if (rec.state.inactive !== null) return { ok: false, error: 'inactive', reason: rec.state.inactive.reason };
+      // Inactive wins over the kill switch here: a tab that failed open never gets a report. A tab
+      // greyed only because some checks are off is scanned; the report says which.
+      const onlyPartial = rec.state.failOpen === null && !rec.otherInactive && rec.staleFrames.size === 0 && rec.partials.size > 0;
+      if (rec.state.inactive !== null && !onlyPartial) return { ok: false, error: 'inactive', reason: rec.state.inactive.reason };
       const status = this.statusOf(rec, this.pendingFor(tabId));
       const regs = [...rec.state.registrations.values()].filter((r) => r.ok);
       const settings = await this.loadSettings();
@@ -1076,6 +1104,7 @@ export class Engine {
           guardedForms: [...guarded],
           listsIncomplete: rec.truncatedDocs.size > 0,
           killSwitchVia: rec.killSwitch === true ? rec.killSwitchVia : null,
+          checksOff: [...rec.partials],
           topFrameId: 0,
         },
       };
@@ -1651,17 +1680,16 @@ export class Engine {
       let stored: PutResult;
       try {
         const hash = await pinHash(reg.tool, reg.script);
-        stored = await this.deps.pins.put(site, reg.tool.name, { hash, tool: reg.tool, ownerOrigin: reg.script, pinnedAt: this.deps.now() });
+        stored = await this.deps.pins.put(site, reg.tool.name, { hash, tool: reg.tool, ownerOrigin: reg.script, pinnedAt: this.deps.now(), ...(reg.thirdParty ? { thirdParty: true as const } : {}) });
       } catch (e) {
         this.markInactive(from.tabId, rec, from.origin, 'engine-error', `pin store: ${describe(e)}`);
         return;
       }
-      // A full store keeps no new pin, so a later change to this tool is not noticed: never silent,
-      // greyed (not failing open: every other check runs) and logged once per tab.
-      if (stored !== 'stored' && !rec.pinsFull) {
-        rec.pinsFull = true;
-        this.markInactive(from.tabId, rec, from.origin, 'engine-error', PINS_FULL_DETAIL);
-      }
+      // A full share keeps no new pin, so a later change to this tool is not noticed: never silent,
+      // greyed (not failing open: every other check runs) and logged once per tab and cap.
+      if (stored === 'stored') return;
+      const detail = PINS_FULL_DETAILS[stored];
+      if (!rec.partials.has(detail)) this.markInactive(from.tabId, rec, from.origin, 'engine-error', detail);
     };
     const next = (this.pinQueues.get(site) ?? Promise.resolve()).then(run);
     const tail = next.catch(() => undefined);
@@ -1943,6 +1971,8 @@ export class Engine {
       ...approvalArgs(p.args),
       findings: decision.findings,
       pinned: p.pin?.tool ?? null,
+      // The first-seen description was stored cut: its full size, so the window compares it as cut.
+      ...(p.pin?.cut?.description !== undefined ? { pinnedDescriptionBytes: p.pin.cut.description } : {}),
       caller: p.caller,
       callerOrigin: p.callerOrigin,
       ...(p.standIn ? { standIn: true } : {}),
@@ -2225,7 +2255,7 @@ export class Engine {
     }
     try {
       // A6: a full set keeps no new liar, so its later calls are trusted as read-only: never silent.
-      if (!(await this.deps.liars.add(`${c.site}|${name}`)) && !rec.liarStoreFull) {
+      if (!(await this.deps.liars.add(`${c.site}|${name}`)) && !rec.liarStoreFull && !rec.partials.has(LIAR_STORE_FULL_DETAIL)) {
         rec.liarStoreFull = true;
         this.markInactive(from.tabId, rec, from.origin, 'engine-error', LIAR_STORE_FULL_DETAIL);
       }
@@ -2309,8 +2339,13 @@ export class Engine {
     if (fromHook || !(reason === 'engine-error' && d !== undefined && NOT_FAIL_OPEN_DETAILS.has(d))) {
       rec.state.failOpen = d === undefined ? { reason } : { reason, detail: d };
     }
-    if (!(reason === 'engine-error' && d === STALE_FRAME_DETAIL)) rec.otherInactive = true;
-    if (rec.state.inactive === null) rec.state.inactive = d === undefined ? { reason } : { reason, detail: d };
+    const partial = !fromHook && reason === 'engine-error' && d !== undefined && PARTIAL_CHECK_DETAILS.has(d);
+    // A partial grey neither stops the stale-frame grey from healing nor is hidden by it: it takes
+    // the place of a stale-frame grey (the more serious of the two), and stays when that heals.
+    if (partial) rec.partials.add(d);
+    else if (!(reason === 'engine-error' && d === STALE_FRAME_DETAIL)) rec.otherInactive = true;
+    const staleShown = rec.state.inactive?.reason === 'engine-error' && rec.state.inactive.detail === STALE_FRAME_DETAIL;
+    if (rec.state.inactive === null || (partial && staleShown)) rec.state.inactive = d === undefined ? { reason } : { reason, detail: d };
     const slot = inactiveSlot(reason, d);
     const first = !rec.inactiveLogged.has(slot);
     if (log && (first || rec.inactiveLogs < MAX_INACTIVE_LOGS_PER_TAB)) {

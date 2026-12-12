@@ -39,6 +39,7 @@
  */
 import { LOG_MAX_EVENTS, LOG_MAX_PAGE_WARNINGS, LOG_MAX_PERSON_EVENTS } from '../shared/constants';
 import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot } from '../shared/types';
+import { utf8Length } from '../shared/utf8';
 import { siteKey } from './rules';
 
 /** A logged field that was too large: its size and its first LOG_FIELD_HEAD_CHARS characters. */
@@ -71,20 +72,6 @@ export function capForLog<T>(v: T): T | TruncatedField {
   }
 }
 
-/** UTF-8 length of `s` (a lone surrogate counts 3, as TextEncoder writes U+FFFD), with no copy. */
-function utf8Length(s: string): number {
-  let n = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 0x80) n += 1;
-    else if (c < 0x800) n += 2;
-    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
-      n += 4;
-      i++;
-    } else n += 3;
-  }
-  return n;
-}
 
 /**
  * `person`: a person's own action (an answered approval: deny, allow once, allow for the site; a
@@ -144,8 +131,11 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
    * called, so the person can see why the tab's tools were blocked.
    */
   | { type: 'decoy-hit'; callId: string; tool: string; via: 'call' | 'canary'; caller?: CallerKind; callerScript?: string | null }
-  /** A person reset pins (Task 8): one tool, or every pin of the site (`tool: null`); `removed`: how many. */
-  | { type: 'pins-reset'; site: string; tool: string | null; removed: number }
+  /**
+   * A person reset pins (Task 8): one tool, every pin of the site (`tool: null`), or every pin of
+   * every site (`site: null`, M3); `removed`: how many.
+   */
+  | { type: 'pins-reset'; site: string | null; tool: string | null; removed: number }
   /** A person revoked a session grant (`${site}|${tool}`). */
   | { type: 'grants-revoke'; key: string }
   /** A person saved or reset the settings: the names of the fields that changed, never their values (rules can hold private data). */

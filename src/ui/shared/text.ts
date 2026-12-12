@@ -99,7 +99,13 @@ const DETAILS: Record<string, string> = {
   'calls-evicted': 'Too many tool calls were running on this page at once, so the firewall lost track of some of them. Their results and side effects were not checked.',
   'liar store full': "The firewall's list of tools that changed data while saying they only read it is full. A tool that did so on this page is not remembered, so its later calls are not treated as suspect.",
   'pins-full':
-    'The firewall remembers at most 200 tool versions per site, 1,000 for a site and its subdomains together, and 10,000 in all. Some tools on this page are not remembered, so a later change to them is not noticed. Other checks still run.',
+    "The firewall remembers at most 200 tool versions (1 MB) per site, and this site has reached that. Some of its tools are not remembered, so a later change to them is not noticed. Other checks still run. You can forget this site's versions in Settings.",
+  'pins-full-third-party':
+    "Tools added by other websites' scripts on this site may use at most a quarter of its remembered tool versions (50 versions or 256 KB per site, 250 or 1 MB for a site and its subdomains), so that they cannot use up the site's own share. That is reached: some tools added by other websites' scripts on this site are not remembered, so a later change to them is not noticed. The site's own tools are still remembered. Other checks still run.",
+  'pins-full-domain':
+    'The firewall remembers at most 1,000 tool versions (4 MB), on at most 100 sites, for a site and its subdomains together, and that is reached. Some tools on this page are not remembered, so a later change to them is not noticed. Other checks still run. You can forget versions in Settings.',
+  'pins-full-store':
+    "The firewall's memory of tool versions is full for every site (10,000 versions, 32 MB or 2,000 sites in all). Tools on this page that it had not seen before are not remembered, so a later change to them is not noticed. Other checks still run. Forget versions in Settings to make room.",
 };
 
 const APPROVAL_CAP_DETAILS = new Set(['approvals-cancelled', 'approvals-capped', 'approvals-rate']);
