@@ -27,7 +27,7 @@ import { packageFileName, RELEASE_DIR } from '../scripts/package';
 import { readZip } from '../scripts/zip';
 import { CdpAgent, COMPLETED, outputText } from './support/agent';
 import { launchWithExtension, PROFILES_DIR } from './support/browser';
-import { FIXTURE_ORIGIN, fixtureUrl, until } from './support/fixtures';
+import { approvalsFor, FIXTURE_ORIGIN, fixtureUrl, until } from './support/fixtures';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -99,21 +99,6 @@ async function extensionInfo(context: BrowserContext, id: string, opts: { devMod
   }
 }
 
-/** Clicks `testId` in an approval window until the window closes (it ignores clicks for 500 ms after it shows). */
-async function answer(p: Page, testId: string): Promise<void> {
-  const closed = p.waitForEvent('close', { timeout: 10_000 });
-  let done = false;
-  void closed.then(
-    () => (done = true),
-    () => (done = true),
-  );
-  while (!done) {
-    await p.getByTestId(testId).click({ timeout: 1000 }).catch(() => undefined);
-    await Promise.race([closed, new Promise((r) => setTimeout(r, 150))]).catch(() => undefined);
-  }
-  await closed;
-}
-
 test('the packaged extension loads clean, opens one welcome tab, gates a call and talks only to itself @package', async () => {
   const zip = readFileSync(zipPath);
   // The package as it is on disk: clean, and holding the very files loaded below.
@@ -170,7 +155,9 @@ test('the packaged extension loads clean, opens one welcome tab, gates a call an
     await expect(welcome.getByTestId('welcome-level')).toBeVisible();
 
     // Chrome collects manifest warnings and worker errors only in developer mode: turn it on and
-    // load the package again (reason `update`, which opens nothing), with collection on from the start.
+    // load the package again (reason `update`, which opens nothing), with collection on from the
+    // start. `chrome.developerPrivate` is the chrome://extensions page's internal API; this step
+    // was checked on Chrome for Testing 158.0.8127.107 (CHROME_BUILD in scripts/install-browser.ts).
     const reload = await extensionInfo(context, extensionId, { devModeReload: true });
     expect(reload.reloadError).toBeNull();
     const worker = await until(() => context.serviceWorkers().find((w) => w.url() === swUrl && w !== first), 'the reloaded worker', 10_000);
@@ -204,21 +191,21 @@ test('the packaged extension loads clean, opens one welcome tab, gates a call an
     const agent = await CdpAgent.attach(page);
     await page.goto(fixtureUrl('tools.html'));
     await agent.waitForTool('transfer_test');
-    const approvalPrefix = `${base}approval.html`;
-    const approvalsOpen = (): Page[] => context.pages().filter((p) => !p.isClosed() && p.url().startsWith(approvalPrefix));
+    // The shared helper: it finds approval windows among the pages and clicks, and needs no test hook.
+    const approvals = approvalsFor(context, extensionId);
     const call = agent.invoke('transfer_test', { amount: 120, payee: 'p-alice' });
-    const approval = await until(() => approvalsOpen()[0], 'an approval window', 10_000);
+    const approval = await approvals.next();
     await expect(approval.getByRole('heading', { level: 1 })).toHaveText('A tool call needs your approval');
     await expect(approval.getByTestId('approval-tool')).toContainText('transfer_test');
-    expect(approvalsOpen()).toHaveLength(1);
-    await answer(approval, 'deny');
+    expect(approvals.open()).toHaveLength(1);
+    await approvals.answer(approval, 'deny');
     const denied = await call;
     expect(denied.status).toBe(COMPLETED);
     expect(outputText(denied.output)).toBe(BLOCK_PREFIX + DENIED_REASON);
     expect(await page.evaluate(() => (window as unknown as { fixture: { ran: string[] } }).fixture.ran)).not.toContain('transfer_test');
     const echoed = await agent.invoke('echo_tool', { x: 'p-alice' });
     expect(outputText(echoed.output)).toBe('echo:{"x":"p-alice"}');
-    expect(approvalsOpen()).toEqual([]);
+    expect(approvals.open()).toEqual([]);
 
     // Exactly one welcome tab ever: the install opened it, the reload (an update) did not.
     expect(welcomed.size).toBe(1);

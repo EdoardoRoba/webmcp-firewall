@@ -132,7 +132,8 @@ interface Launched extends ExtensionFixtures {
   dashboard: DashboardFixture;
 }
 
-function approvalsFor(context: BrowserContext, extensionId: string): Approvals {
+/** The approval windows of a context. Only pages and clicks, no test hook: it also drives a production build (e2e/package.spec.ts). */
+export function approvalsFor(context: BrowserContext, extensionId: string): Approvals {
   const prefix = `chrome-extension://${extensionId}/approval.html`;
   const taken = new WeakSet<Page>();
   const open = (): Page[] => context.pages().filter((p) => !p.isClosed() && p.url().startsWith(prefix));
