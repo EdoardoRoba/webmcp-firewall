@@ -280,7 +280,7 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
   const title = <h1>{APPROVAL_TITLE}</h1>;
   if (phase.kind === 'loading') return <main class="approval">{title}<p>Loading…</p></main>;
   if (phase.kind === 'expired') return <main class="approval"><h1>{CLOSED_TITLE}</h1><p class="notice" data-testid="notice">{EXPIRED}</p></main>;
-  if (phase.kind === 'not-responding') return <main class="approval">{title}<p class="notice" data-testid="notice">{NOT_RESPONDING}</p></main>;
+  if (phase.kind === 'not-responding') return <main class="approval">{title}<p class="grey-box" data-testid="notice">{NOT_RESPONDING}</p></main>;
   if (phase.kind === 'answered') return <main class="approval"><h1>{ANSWERED_TITLE}</h1></main>;
   if (phase.kind === 'answered-note') return <AnsweredNote note={phase.note} close={close} closeRef={closeRef} />;
 

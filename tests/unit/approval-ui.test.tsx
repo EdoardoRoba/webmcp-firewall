@@ -459,6 +459,8 @@ describe('Approval', () => {
     async (_label, value) => {
       await mount(fakeApi(value));
       expect(text()).toContain(NOT_RESPONDING);
+      // A call that may run unchecked is a fail-open state: the grey box, not the calm information box.
+      expect(root.querySelector('[data-testid="notice"]')!.className).toBe('grey-box');
     },
   );
 
@@ -469,6 +471,7 @@ describe('Approval', () => {
     await advance(CLICK_GUARD_MS);
     await click('deny');
     expect(text()).toContain('This request has already been answered or has expired.');
+    expect(root.querySelector('[data-testid="notice"]')!.className).toBe('notice');
     expect(close).not.toHaveBeenCalled();
 
     render(null, root);

@@ -162,6 +162,7 @@ describe('rule editor', () => {
     const status = byId('rules-status')!;
     expect(status.getAttribute('role')).toBe('status');
     expect(status.textContent).toBe('Rules saved.');
+    expect(status.className).toBe('notice');
   });
 
   it('invalid draft shows errors and Save rule is disabled', async () => {
@@ -293,6 +294,7 @@ describe('rule editor', () => {
     expect(byId('rule-errors')!.textContent).toContain('user rules: rules[1].site: <b>bad</b>');
     expect(byId('rule-errors')!.querySelector('b')).toBeNull();
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.notSaved);
+    expect(byId('rules-status')!.className).toBe('alert');
     expect(all('rule-row')).toHaveLength(0);
     expect(disabled('rules-apply')).toBe(false);
   });
@@ -303,6 +305,7 @@ describe('rule editor', () => {
     await click(inRow(0, 'rule-delete'));
     await click(byId('rules-apply'));
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.notSaved);
+    expect(byId('rules-status')!.className).toBe('alert');
     expect(all('rule-row')).toHaveLength(0);
   });
 
@@ -400,6 +403,7 @@ describe('fix round 1', () => {
     await click(byId('rules-apply'));
     expect(write).not.toHaveBeenCalled();
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.confirmReplace);
+    expect(byId('rules-status')!.className).toBe('notice');
     await click(byId('rules-apply'));
     expect(write).toHaveBeenCalledTimes(1);
     expect(write.mock.calls[0]![0]).toEqual({ userRules: ruleSet([A, { ...B, note: 'B2' }]) });
@@ -554,6 +558,7 @@ describe('fix round 2', () => {
     await flush();
     await click(byId('rule-save'));
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.editGone);
+    expect(byId('rules-status')!.className).toBe('alert');
     expect(byId('rule-site')).toBeNull();
     expect(all('rule-row')).toHaveLength(1);
     expect(rowText(0)).toContain('a.test');
@@ -647,6 +652,7 @@ describe('rules in the dashboard', () => {
     expect(all('rule-row')).toHaveLength(0);
     expect(byId('rules-stale')!.textContent).toBe('The rules changed elsewhere. Your unsaved changes are still here; saving will replace the stored rules.');
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.notSaved);
+    expect(byId('rules-status')!.className).toBe('alert');
     expect(byId('conflict-notice')).toBeNull();
     expect(text()).not.toContain(CONFLICT_NOTICE);
     await click(byId('rules-apply'));
@@ -745,6 +751,7 @@ describe('rules in the dashboard', () => {
     await click(byId('rules-apply'));
     expect(settingsWrite.mock.calls.length).toBe(writes);
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.confirmReplace);
+    expect(byId('rules-status')!.className).toBe('notice');
     await click(byId('rules-apply'));
     expect(settingsWrite).toHaveBeenLastCalledWith(9, { userRules: ruleSet([reads]) });
   });

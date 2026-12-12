@@ -433,7 +433,8 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
               )}
             </fieldset>
           </Locked>
-          <p class="notice" role="status" aria-live="polite" data-testid="import-status">
+          {/* One live region for every outcome: anything but an import that took looks like an alert. */}
+          <p class={importStatus === null || importStatus.kind === 'imported' ? 'notice' : 'alert'} role="status" aria-live="polite" data-testid="import-status">
             {importStatus === null ? '' : importStatus.kind === 'imported' ? T.imported(importStatus.n) : importStatus.kind === 'locked' ? DRAFT_LOCKED : importStatus.kind === 'conflict' ? (importStatus.append ? T.conflict : T.conflictReplace) : T.notImported}
           </p>
         </>

@@ -712,7 +712,8 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
           </div>
         </fieldset>
       </Locked>
-      <p class="notice" role="status" aria-live="polite" data-testid="rules-status">
+      {/* One live region for every outcome: a failure (nothing saved, an edit dropped) looks like an alert. */}
+      <p class={status === 'not-saved' || status === 'edit-gone' ? 'alert' : 'notice'} role="status" aria-live="polite" data-testid="rules-status">
         {status === 'saved'
           ? RULES_TEXT.saved
           : status === 'not-saved'
