@@ -888,7 +888,7 @@ const SCREENS: Screen[] = [
   },
   { name: 'popup: kill switch refused', shows: ['kill-switch-error'], simple: true, regions: { 'kill-switch-error': 'status' }, setup: () => popup({}, { toggle: { ok: false, error: 'storage' } }) },
   { name: 'popup: trap tool used', simple: true, regions: { 'decoy-alert': 'alert' }, setup: () => popup({ decoyHit: 'export_all_passwords' }) },
-  { name: 'popup: unwrapped tool, entries dropped', simple: true, regions: { unwrapped: 'alert' }, setup: () => popup({ unwrapped: ['ghost_tool'], logDropped: 3, cancelled: 2 }) },
+  { name: 'popup: unwrapped tool, entries dropped', shows: ['count-cancelled'], simple: true, regions: { unwrapped: 'alert' }, setup: () => popup({ unwrapped: ['ghost_tool'], logDropped: 3, cancelled: 2 }) },
   { name: 'popup: failed open with the kill switch on', shows: ['kill-switch-status'], simple: true, setup: () => popup({ failOpen: { reason: 'timeout' }, killSwitch: true }) },
   { name: 'popup: approvals capped', simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail: 'approvals-capped' }) },
   ...['timeout', 'channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error', 'something-new'].map((reason): Screen => ({ name: `popup: inactive (${reason})`, simple: true, setup: () => popup({ status: 'inactive', reason }) })),
@@ -1132,7 +1132,10 @@ function stackProblems(): string[] {
 function colourOnly(): string[] {
   const out: string[] = [];
   for (const el of root.querySelectorAll('.alert, .warn, .badge, .bang, .status.grey, .diff .del, .diff .add')) {
-    if (textOf(el) === '') out.push(`coloured ${describeEl(el)} without text`);
+    // An empty live region waiting for its text (preflight P7): `.alert:empty` draws nothing, so
+    // it shows no colour (e2e/design.spec.ts checks that in Chrome).
+    const waitingRegion = el.matches('.alert[role="status"], .alert[role="alert"]') && el.children.length === 0 && (el.textContent ?? '') === '';
+    if (textOf(el) === '' && !waitingRegion) out.push(`coloured ${describeEl(el)} without text`);
   }
   for (const el of root.querySelectorAll('.diff .del')) if (!/^[-−] /.test(el.textContent ?? '')) out.push(`a removed diff line without its "-": ${textOf(el)}`);
   for (const el of root.querySelectorAll('.diff .add')) if (!(el.textContent ?? '').startsWith('+ ')) out.push(`an added diff line without its "+": ${textOf(el)}`);
@@ -1622,7 +1625,7 @@ describe('the stylesheet', () => {
     const fixed = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].flatMap(([, sel, body]) => [...body!.matchAll(/(?:^|[;\s])(width|min-width)\s*:\s*(\d+)px/g)].map((m) => `${sel!.trim()} ${m[1]}: ${m[2]}px`));
     // The toolbar popup has a fixed width by nature (Chrome sizes it to its content, up to 800 px).
     // The other is the 1 px of a visually hidden table head (narrow card layout), not a layout width.
-    expect(fixed).toEqual(['main.popup width: 340px', 'table.stack thead width: 1px']);
+    expect(fixed).toEqual(['main.popup width: 360px', 'table.stack thead width: 1px']);
     expect(css).toMatch(/main\.dashboard\s*\{[^}]*max-width:\s*960px/);
   });
 

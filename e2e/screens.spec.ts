@@ -13,6 +13,7 @@
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { BrowserContext, Page } from '@playwright/test';
+import { FAIL_OPEN_MS } from '../src/shared/constants';
 import { CdpAgent } from './support/agent';
 import { expect, fixtureUrl, test, type Approvals } from './support/fixtures';
 
@@ -73,6 +74,9 @@ async function shootApproval(approvals: Approvals, name: string): Promise<void> 
   await approvals.answer(approval, 'deny');
 }
 
+/** The popup at its own width (360 px), light and dark. */
+const popupShot = (page: Page, name: string): Promise<void> => shot(page, name, 360);
+
 test('screens: popup, active and with a trap alert @screens', async ({ context, engine, extensionId }) => {
   await engine.setSettings({ decoys: true });
   const { agent } = await toolsPage(context);
@@ -82,19 +86,42 @@ test('screens: popup, active and with a trap alert @screens', async ({ context, 
   const popup = await context.newPage();
   await popup.goto(`chrome-extension://${extensionId}/popup.html?tab=${tabId}`);
   await expect(popup.getByTestId('status')).toHaveText('Active');
-  await shot(popup, 'popup-active');
+  await popupShot(popup, 'popup-active');
   const empty = await context.newPage();
   await empty.goto(fixtureUrl('empty.html'));
   const emptyTab = await engine.tabId(fixtureUrl('empty.html'));
   const idle = await context.newPage();
   await idle.goto(`chrome-extension://${extensionId}/popup.html?tab=${emptyTab}`);
   await expect(idle.getByTestId('status')).toHaveText('No WebMCP tools on this page');
-  await shot(idle, 'popup-no-tools');
+  await popupShot(idle, 'popup-no-tools');
   await idle.close();
   await agent.invoke('admin_debug_dump', {});
   await popup.reload();
   await expect(popup.getByTestId('decoy-alert')).toBeVisible();
-  await shot(popup, 'popup-trap-alert');
+  await popupShot(popup, 'popup-trap-alert');
+});
+
+test('screens: popup, failed open (grey) and with the kill switch on @screens', async ({ context, engine, extensionId }) => {
+  const { agent } = await toolsPage(context);
+  await agent.waitForTool('echo_tool');
+  const tabId = await engine.tabId(fixtureUrl('tools.html'));
+  await engine.stall(FAIL_OPEN_MS + 2000);
+  await agent.invoke('echo_tool', { x: 'a' });
+  await engine.stall(0);
+  await expect.poll(async () => (await engine.status(tabId)).status).toBe('inactive');
+  const popup = await context.newPage();
+  await popup.goto(`chrome-extension://${extensionId}/popup.html?tab=${tabId}`);
+  await expect(popup.getByTestId('status')).toHaveText('! Not checking this page');
+  await popupShot(popup, 'popup-inactive');
+
+  const form = await context.newPage();
+  await form.goto(fixtureUrl('form.html'));
+  const formTab = await engine.tabId(fixtureUrl('form.html'));
+  const second = await context.newPage();
+  await second.goto(`chrome-extension://${extensionId}/popup.html?tab=${formTab}`);
+  await second.getByTestId('kill-switch').click();
+  await expect(second.getByTestId('status')).toHaveText('Kill switch on for this site');
+  await popupShot(second, 'popup-kill-switch');
 });
 
 test('screens: approval window, a plain ask and a changed description @screens', async ({ context, approvals }) => {

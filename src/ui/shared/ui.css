@@ -99,7 +99,7 @@ main {
   box-sizing: border-box;
 }
 main.popup {
-  width: 340px;
+  width: 360px;
 }
 /* The popup's buttons share one width, so none reads as more or less important by its size (V5). */
 main.popup button {
@@ -866,4 +866,93 @@ dl.policy-facts ul {
   button {
     transition: none;
   }
+}
+/* ---- The popup (Task 4): the heading mark, the status block and its counts. Popup-only rules. ---- */
+/* The app mark (AppMark.tsx): the app icon's shape in the theme's accent. */
+.app-mark {
+  flex: none;
+}
+.app-mark .shield {
+  fill: var(--accent);
+}
+.app-mark .bar {
+  fill: var(--on-accent);
+}
+main.popup h1.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+/* The status block: a card with the state's icon, its words in weight, the explanation and the
+   counts. Grey states (inactive, kill switch) are the grey box, with its heavier left bar. */
+main.popup .status-block {
+  margin: var(--space-3) 0;
+  padding: var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-lg);
+}
+main.popup .status-block.grey-box {
+  background: var(--grey-bg);
+  border-color: var(--grey);
+  border-left-width: 4px;
+}
+main.popup .status-block > :first-child {
+  margin-top: 0;
+}
+main.popup .status-block > :last-child {
+  margin-bottom: 0;
+}
+main.popup .status-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+main.popup .status-head .status {
+  margin: 0;
+  font: 600 var(--text-lg) var(--font-sans);
+}
+main.popup .status-icon {
+  display: flex;
+  padding-top: 1px;
+}
+main.popup .status-block[data-state='active'] .status-icon {
+  color: var(--ok);
+}
+main.popup .status-block[data-state='idle'] .status-icon {
+  color: var(--accent);
+}
+main.popup .status-block[data-state='inactive'] .status-icon,
+main.popup .status-block[data-state='kill-switch'] .status-icon {
+  color: var(--grey);
+}
+main.popup .status-block .explain {
+  margin: var(--space-1) 0 0;
+}
+/* The counts: one tile per number, its label above it; a fifth (Cancelled) wraps to its own row. */
+main.popup dl.stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-3) 0 0;
+}
+main.popup dl.stats > div {
+  box-sizing: border-box;
+  flex: 1 1 64px;
+  padding: var(--space-1) var(--space-2);
+  background: var(--bg);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-md);
+}
+main.popup dl.stats dt {
+  font: var(--text-xs) var(--font-sans);
+  color: var(--muted);
+}
+main.popup dl.stats dd {
+  margin: 0;
+  font: 700 var(--text-xl) var(--font-sans);
+}
+/* An alert's headline starts with the alert icon, a little apart from its words. */
+main.popup .alert strong > .icon {
+  margin-right: var(--space-1);
 }

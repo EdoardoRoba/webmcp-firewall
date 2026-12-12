@@ -14,6 +14,7 @@
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { Page } from '@playwright/test';
+import { FAIL_OPEN_MS } from '../src/shared/constants';
 import { CdpAgent } from './support/agent';
 import { expect, fixtureUrl, test } from './support/fixtures';
 
@@ -130,7 +131,7 @@ test('design: the popup, at its own width, with the empty live region drawn as n
   await expect(region).toHaveText('');
   expect(await region.evaluate((e) => ({ empty: e.matches(':empty'), cls: e.className, h: e.getBoundingClientRect().height, pad: getComputedStyle(e).paddingTop, border: getComputedStyle(e).borderTopWidth, role: e.getAttribute('role') }))).toEqual({
     empty: true,
-    cls: 'notice',
+    cls: 'alert',
     h: 0,
     pad: '0px',
     border: '0px',
@@ -140,6 +141,28 @@ test('design: the popup, at its own width, with the empty live region drawn as n
   await checkSurface(popup, 'popup', { width: POPUP_WIDTH });
   expect(dashboard.foreignRequests()).toEqual([]);
   expect(dashboard.extensionPageRequests().length).toBeGreaterThan(0);
+});
+
+test('design: the popup of a tab that failed open, grey with its ! and reason @design', async ({ context, engine, extensionId, dashboard }) => {
+  const tools = await context.newPage();
+  const agent = await CdpAgent.attach(tools);
+  await tools.goto(fixtureUrl('tools.html'));
+  await agent.waitForTool('echo_tool');
+  // A stalled worker: the hook's timer lets the call through and the tab turns grey (e2e/fail-open.spec.ts).
+  await engine.stall(FAIL_OPEN_MS + 2000);
+  await agent.invoke('echo_tool', { x: 'a' });
+  await engine.stall(0);
+  const tabId = await engine.tabId(fixtureUrl('tools.html'));
+  await expect.poll(async () => (await engine.status(tabId)).status).toBe('inactive');
+  const popup = await context.newPage();
+  await popup.goto(`chrome-extension://${extensionId}/popup.html?tab=${tabId}`);
+  await expect(popup.getByTestId('status')).toHaveText('! Not checking this page');
+  const block = popup.locator('.status-block');
+  await expect(block).toHaveAttribute('data-state', 'inactive');
+  await expect(block).toHaveClass(/grey-box/);
+  await expect(block.locator('.bang')).toHaveText('!');
+  await checkSurface(popup, 'popup-inactive', { width: POPUP_WIDTH });
+  expect(dashboard.foreignRequests()).toEqual([]);
 });
 
 test('design: the dashboard, Simple overview and Advanced rules, at 320 px @design', async ({ dashboard }) => {
