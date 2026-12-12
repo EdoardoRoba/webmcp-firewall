@@ -19,6 +19,7 @@ import { LOCKED_TEXT } from '../../shared/locks';
 import type { PageResponses, SettingsView, SiteSummary } from '../../shared/page-api';
 import { Locked } from '../shared/Locked';
 import { LIST_FAILED } from '../shared/plain';
+import { headUnits } from '../../shared/args-text';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 
@@ -138,7 +139,7 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
       return;
     }
     setMessage('');
-    const r = await write({ siteActions: withSiteAction(current, s.site, value === '' ? null : value) });
+    const r = await write({ siteActions: withSiteAction(current, s.site, value === '' ? null : value) }, { handled: ['invalid'] });
     if (!r.ok && r.error === 'invalid') setMessage(SITES_TEXT.choiceInvalid);
     // Re-rendering puts the select back to the stored choice when the write was refused.
     setBusy(false);
@@ -190,7 +191,7 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
               const via = inherited(s);
               const disabled = readOnly || busy;
               return (
-                <tr key={s.site} data-testid="site-row" data-site={s.site.slice(0, DATA_SITE_CHARS)}>
+                <tr key={s.site} data-testid="site-row" data-site={headUnits(s.site, DATA_SITE_CHARS)}>
                   <th scope="row" id={`site-name-${i}`}>
                     {shownInline(s.site)}
                   </th>

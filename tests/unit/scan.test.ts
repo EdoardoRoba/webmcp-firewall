@@ -141,7 +141,7 @@ describe('buildScanReport', () => {
     const wide: Record<string, unknown> = {};
     for (let i = 0; i < 500; i++) wide[`w${i}`] = 'v'.repeat(1000);
     const t = reg({
-      name: `n‮${'a'.repeat(500)}`,
+      name: `n\u202E${'a'.repeat(500)}`,
       title: `t\u0000${'b'.repeat(500)}`,
       description: 'd'.repeat(10_000),
       inputSchema: { type: 'object', properties: {} },
@@ -150,7 +150,7 @@ describe('buildScanReport', () => {
     const r = buildScanReport(input([t]), NOW);
     const s = r.tools[0]!;
     expect(s.name.length).toBeLessThanOrEqual(129);
-    expect(s.name).not.toContain('‮');
+    expect(s.name).not.toContain('\u202E');
     expect(s.title).not.toContain('\u0000');
     expect(s.description.length).toBe(4000);
     expect(s.annotations).toMatchObject({ readOnlyHint: true });

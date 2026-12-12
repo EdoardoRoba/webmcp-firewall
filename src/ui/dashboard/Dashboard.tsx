@@ -84,13 +84,18 @@ export interface DashboardProps {
   download: typeof saveFile;
 }
 
+/** A write's refusals the calling section tells the person about itself: the shell shows no notice for them. */
+export interface WriteOptions {
+  handled?: readonly Exclude<WriteResult, { ok: true }>['error'][];
+}
+
 /** What every section receives. */
 export interface SectionProps {
   api: FirewallApi;
   /** Null while the settings are not ready: only sections with `NEEDS_SETTINGS` false are shown then. */
   view: SettingsView | null;
   refresh(): Promise<void>;
-  write(patch: SettingsPatch): Promise<WriteResult>;
+  write(patch: SettingsPatch, opts?: WriteOptions): Promise<WriteResult>;
   /** Shown outside its mode (a deep link in Simple): look, do not change. */
   readOnly: boolean;
   /** The tab a scan deep link named, or null. */
@@ -292,7 +297,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
     void load();
   }, []);
 
-  const write = async (patch: SettingsPatch): Promise<WriteResult> => {
+  const write = async (patch: SettingsPatch, opts: WriteOptions = {}): Promise<WriteResult> => {
     const view = viewRef.current;
     if (view === null) return NOT_READY;
     const r = await ask(() => api.settingsWrite(view.settings.rev, patch));
@@ -307,7 +312,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
     }
     if (r.error === 'conflict' || r.error === 'locked') await refresh();
     const notices: Record<typeof r.error, Notice> = { conflict: 'conflict', locked: 'locked', policy: 'policy', invalid: 'write-invalid', storage: 'write-failed' };
-    setNotice(Object.hasOwn(notices, r.error) ? notices[r.error] : 'write-failed');
+    setNotice(opts.handled?.includes(r.error) === true ? null : Object.hasOwn(notices, r.error) ? notices[r.error] : 'write-failed');
     return r;
   };
 

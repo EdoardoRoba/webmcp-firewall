@@ -234,6 +234,43 @@ describe('Overview: recent blocks', () => {
     expect(byId('recent-more')).not.toBeNull();
   });
 
+  it('a capped query hides rows of the other one that are older than its frontier, whatever the count', async () => {
+    const full = (t: number, tool: string, seq: number) => ({ ...block({ t, tool }), seq });
+    const comp = (t: number, tool: string, seq: number) => ({ ...compactBlock({ t, tool }), seq });
+    const capped: LogPage = { events: [full(1000, 'full1', 903), full(999, 'full2', 902), full(998, 'full3', 901)], next: { t: 900, seq: 900 }, scanned: 5000, scanCapped: true };
+    const compacts: LogPage = { events: Array.from({ length: 20 }, (_, i) => comp(100 - i, `c${i}`, 300 - i)), next: { t: 81, seq: 281 }, scanned: 40, scanCapped: false };
+    const gap: LogPage = { events: [full(500, 'gap1', 600), full(90.5, 'gap2', 590)], next: null, scanned: 3000, scanCapped: false };
+    const logPage = logPages([capped, gap], [compacts]);
+    await mount({ logPage });
+    expect(all('recent-tool').map((e) => e.textContent)).toEqual(['full1', 'full2', 'full3']);
+    expect(byId('recent-partial')!.textContent).toBe('Only the latest part of the log was checked; there may be more blocks.');
+    await click(byId('recent-more'));
+    expect(logPage).toHaveBeenLastCalledWith({ types: ['verdict'], outcome: 'block', pageSize: 20, before: { t: 900, seq: 900 } });
+    // Only the capped query goes on.
+    expect(logPage).toHaveBeenCalledTimes(3);
+    const c = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `c${from + i}`);
+    expect(all('recent-tool').map((e) => e.textContent)).toEqual(['full1', 'full2', 'full3', 'gap1', ...c(0, 9), 'gap2', ...c(10, 14)]);
+    expect(byId('recent-partial')).toBeNull();
+    expect(byId('recent-more')).toBeNull();
+  });
+
+  it('the same when the compact query is the capped one', async () => {
+    const capped: LogPage = { events: [1000, 999, 998].map((t, i) => ({ ...compactBlock({ t, tool: `comp${i}` }), seq: 900 + i })), next: { t: 900, seq: 1 }, scanned: 5000, scanCapped: true };
+    const fulls: LogPage = { events: Array.from({ length: 20 }, (_, i) => ({ ...block({ t: 100 - i, tool: `f${i}` }), seq: 300 - i })), next: { t: 81, seq: 281 }, scanned: 40, scanCapped: false };
+    await mount({ logPage: logPages([fulls], [capped]) });
+    expect(all('recent-tool').map((e) => e.textContent)).toEqual(['comp0', 'comp1', 'comp2']);
+    expect(byId('recent-partial')).not.toBeNull();
+    expect(byId('recent-more')).not.toBeNull();
+  });
+
+  it('with both capped, the newer frontier holds; a row at the frontier itself is kept', async () => {
+    const a: LogPage = { events: [{ ...block({ t: 800, tool: 'a800' }), seq: 80 }, { ...block({ t: 700, tool: 'a700' }), seq: 70 }], next: { t: 700, seq: 70 }, scanned: 5000, scanCapped: true };
+    const b: LogPage = { events: [{ ...compactBlock({ t: 750, tool: 'b750' }), seq: 75 }, { ...compactBlock({ t: 300, tool: 'b300' }), seq: 30 }], next: { t: 300, seq: 30 }, scanned: 5000, scanCapped: true };
+    await mount({ logPage: logPages([a], [b]) });
+    expect(all('recent-tool').map((e) => e.textContent)).toEqual(['a800', 'b750', 'a700']);
+    expect(byId('recent-partial')).not.toBeNull();
+  });
+
   it('a hostile tool name renders inert, visible and cut', async () => {
     const hostile = '\u202Eevil\u200B<img src=x onerror=alert(1)>' + 'A'.repeat(10_000);
     await mount({ logPage: logOf(block({ tool: hostile, origin: 'https://\u202Eshop.test' })) });
@@ -319,6 +356,12 @@ describe('Sites', () => {
     const long = 'a'.repeat(400) + '.test';
     await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site(long)))) }, 'sites');
     expect(all('site-row')[0]!.getAttribute('data-site')).toBe(long.slice(0, 300));
+  });
+
+  it('data-site never splits a character in two', async () => {
+    const astral = 'a'.repeat(299) + String.fromCodePoint(0x1f600) + '.test';
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site(astral)))) }, 'sites');
+    expect(all('site-row')[0]!.getAttribute('data-site')).toBe('a'.repeat(299));
   });
 
   it('a row whose parent host is switched off shows off, disabled, and says why', async () => {
@@ -462,8 +505,19 @@ describe('Sites', () => {
     );
     await choose(inRow('a.test', 'site-action'), 'block');
     expect(inRow<HTMLSelectElement>('a.test', 'site-action').value).toBe('ask');
-    expect(byId('write-invalid')!.textContent).toBe('That change was not accepted.');
+    // Sites tells the shell it handled `invalid`: one message, not two.
+    expect(byId('write-invalid')).toBeNull();
     expect(byId('sites-message')!.textContent).toBe('That choice could not be saved.');
+  });
+
+  it('other refused site writes still get the shell notice', async () => {
+    await mount(
+      { sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))), settingsWrite: vi.fn<FirewallApi['settingsWrite']>(() => Promise.resolve({ ok: false, error: 'storage' })) },
+      'sites',
+    );
+    await choose(inRow('a.test', 'site-action'), 'block');
+    expect(byId('write-error')).not.toBeNull();
+    expect(byId('sites-message')!.textContent).toBe('');
   });
 
   it('site actions locked: the note shows, the select is disabled and sends nothing', async () => {
