@@ -408,6 +408,7 @@ describe('Sites', () => {
     await choose(inRow('new.test', 'site-action'), 'block');
     expect(api.settingsWrite).not.toHaveBeenCalled();
     expect(byId('sites-message')!.textContent).toBe('You have chosen a setting for 500 sites, the most allowed. Set one back to Normal to add another.');
+    expect(byId('sites-message')!.className).toBe('alert');
     expect(SITES_TEXT.full(MAX_SITE_ACTIONS)).toBe('You have chosen a setting for 500 sites, the most allowed. Set one back to Normal to add another.');
     expect(inRow<HTMLSelectElement>('new.test', 'site-action').value).toBe('');
     // Changing or removing an existing one still works at the limit.
@@ -528,6 +529,8 @@ describe('Sites', () => {
     // Sites tells the shell it handled `invalid`: one message, not two.
     expect(byId('write-invalid')).toBeNull();
     expect(byId('sites-message')!.textContent).toBe('That choice could not be saved.');
+    // Task 6: a failure in the status region looks like one.
+    expect(byId('sites-message')!.className).toBe('alert');
   });
 
   it('other refused site writes still get the shell notice', async () => {
@@ -587,6 +590,7 @@ describe('Sites', () => {
       expect(status.getAttribute('role')).toBe('status');
       expect(status.textContent).toContain(message);
       expect(status.textContent).toContain('a.test');
+      expect(status.className).toBe('alert');
       render(null, root);
     }
   });

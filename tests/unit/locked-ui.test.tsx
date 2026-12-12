@@ -42,6 +42,18 @@ it('locked renders the note and disables the control', async () => {
   expect(fieldset.getAttribute('aria-disabled')).toBe('true');
 });
 
+it('the locked note shows the lock icon and the text', async () => {
+  await mount(true);
+  const note = byId('locked-note')!;
+  const icon = note.querySelector('svg');
+  expect(icon).not.toBeNull();
+  expect(icon!.getAttribute('aria-hidden')).toBe('true');
+  // The icon comes first, then the words; the note reads exactly LOCKED_TEXT.
+  expect(note.firstElementChild).toBe(icon);
+  expect(icon!.compareDocumentPosition(note.lastChild!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(note.textContent).toBe(LOCKED_TEXT);
+});
+
 it('unlocked renders no note', async () => {
   await mount(false);
   expect(byId('locked-note')).toBeNull();

@@ -565,7 +565,11 @@ describe('log export', () => {
     await flush();
     await click(byId('export-log-csv'));
     expect(byId('export-progress')!.textContent).toBe(IMPORT_EXPORT_TEXT.saveFailed);
+    expect(byId('export-progress')!.className).toBe('alert');
     await click(byId('export-rules'));
     expect(byId('export-rules-status')!.textContent).toBe(IMPORT_EXPORT_TEXT.saveFailed);
+    // Task 6: a failure in a status region switches it to the alert style.
+    expect(byId('export-rules-status')!.className).toBe('alert');
+    expect(byId('export-rules-status')!.querySelector(':scope > strong > svg.icon')).not.toBeNull();
   });
 });

@@ -197,6 +197,9 @@ describe('Settings: log retention', () => {
     await type(byId('log-retention'), '30');
     await click(byId('log-retention-save'));
     expect(byId('log-retention-message')!.textContent).toBe(SETTINGS_TEXT.retentionRefused);
+    // A failure looks like one (Task 6): the alert style, its icon and bold headline.
+    expect(byId('log-retention-message')!.className).toBe('alert');
+    expect(byId('log-retention-message')!.querySelector(':scope > strong > svg.icon[aria-hidden="true"]')).not.toBeNull();
   });
 });
 
@@ -427,6 +430,8 @@ describe('Settings under the organization policy (Task 6)', () => {
     await flush();
     expect((byId('log-retention') as HTMLInputElement).value).toBe('90');
     expect(byId('log-retention-message')!.textContent).toBe(DRAFT_LOCKED);
+    // DRAFT_LOCKED has one style everywhere (Import shows it as an alert too).
+    expect(byId('log-retention-message')!.className).toBe('alert');
     expect(write).not.toHaveBeenCalled();
   });
 
@@ -444,6 +449,8 @@ describe('Settings under the organization policy (Task 6)', () => {
     });
     await flush();
     expect(byId('log-retention-message')!.textContent).toBe(DRAFT_LOCKED);
+    // DRAFT_LOCKED has one style everywhere (Import shows it as an alert too).
+    expect(byId('log-retention-message')!.className).toBe('alert');
     await act(async () => {
       render(<SettingsView {...props} view={view} />, root);
     });
@@ -467,6 +474,8 @@ describe('Settings under the organization policy (Task 6)', () => {
     await flush();
     expect((byId('log-retention') as HTMLInputElement).value).toBe('30');
     expect(byId('log-retention-message')!.textContent).toBe(DRAFT_LOCKED);
+    // DRAFT_LOCKED has one style everywhere (Import shows it as an alert too).
+    expect(byId('log-retention-message')!.className).toBe('alert');
     expect(document.activeElement).toBe(byId('retention')!.querySelector('[data-testid="locked-note"]'));
   });
 

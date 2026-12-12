@@ -1625,8 +1625,13 @@ describe('the stylesheet', () => {
     expect(css).toMatch(/:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--focus\)/);
   });
 
-  it('the current nav item is marked by weight and an underline, not by colour alone (10)', () => {
-    expect(css).toMatch(/nav a\[aria-current='page'\]\s*\{[^}]*font-weight:\s*700[^}]*text-decoration:\s*underline/);
+  it('the current tab is marked by weight and a border, not colour alone (10)', () => {
+    expect(css).toMatch(/nav\.tabs a\[aria-current='page'\]\s*\{[^}]*font-weight:\s*700[^}]*border-bottom:\s*3px solid var\(--accent\)/);
+  });
+
+  it('the mode switch keeps a visible focus (3)', () => {
+    // The radios are visually hidden: the segment (their label) shows the ring when one has keyboard focus.
+    expect(css).toMatch(/fieldset\.mode label:has\(input:focus-visible\)\s*\{[^}]*outline:\s*2px solid var\(--focus\)/);
   });
 
   it('motion: no animation or transition, or else a prefers-reduced-motion block (11)', () => {
@@ -1639,6 +1644,7 @@ describe('the stylesheet', () => {
     const fixed = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].flatMap(([, sel, body]) => [...body!.matchAll(/(?:^|[;\s])(width|min-width)\s*:\s*(\d+)px/g)].map((m) => `${sel!.trim()} ${m[1]}: ${m[2]}px`));
     // The toolbar popup has a fixed width by nature (Chrome sizes it to its content, up to 800 px).
     // The other is the 1 px of a visually hidden table head (narrow card layout), not a layout width.
+    // (The mode switch's radios are not 1 px: each lies over its segment, so it takes the click; Task 6.)
     expect(fixed).toEqual(['main.popup width: 360px', 'table.stack thead width: 1px']);
     expect(css).toMatch(/main\.dashboard\s*\{[^}]*max-width:\s*960px/);
   });
@@ -1676,6 +1682,13 @@ describe('the stylesheet', () => {
     // Buttons (primary, danger, Deny and their hovers), callouts, the third-party badge, the ! mark, a checked checkbox, the locked box.
     expect(filled.length).toBeGreaterThanOrEqual(12);
     for (const r of filled) expect(r.decls.some(([p]) => p === 'border' || p.startsWith('border-') && !p.endsWith('radius')), r.selector).toBe(true);
+    // Preflight P24: the checked mode segment and the chosen level card lose their fill in forced colours; a heavier border stays.
+    for (const sel of ["fieldset.mode label:has(input:checked)", 'label.choice:has(input:checked)']) {
+      const r = rules.find((x) => x.within.length === 0 && x.selector.split(',').map((y) => y.trim()).includes(sel));
+      expect(r, sel).toBeDefined();
+      expect(filled, sel).toContain(r);
+      expect(value(r!, 'border-width') ?? value(r!, 'border'), sel).toMatch(/^2px\b/);
+    }
     // The marks of checkboxes and radios are borders, not fills (a fill is replaced in forced colours).
     for (const r of rules.filter((x) => /input\[type='(?:checkbox|radio)'\][^,]*::before/.test(x.selector))) expect(value(r, 'background'), r.selector).toBeUndefined();
     // The forced-colours block names no colour: the system draws them (the colour guard bans system colours).
@@ -1716,11 +1729,29 @@ describe('the stylesheet', () => {
   it('fix C1: a checkbox or radio draws its mark only when checked (forced colours repaint even a transparent border)', () => {
     const marks = rules.filter((r) => /input\[type='(?:checkbox|radio)'\][^,]*::before/.test(r.selector));
     expect(marks.length).toBeGreaterThanOrEqual(4);
+    // Only a real :checked state is skipped (`:not(:checked)` is the unchecked one).
+    const checkedOnly = (sel: string): boolean => sel.replace(/:not\([^)]*\)/g, '').includes(':checked');
+    /** The non-zero widths a border declaration sets: a length, a keyword, or a style with no width (which is `medium`). */
+    const nonZero = (p: string, v: string): string[] => {
+      const tokens = v.split(/\s+/);
+      const widths = tokens.filter((t) => (/^[\d.]+(?:em|px|rem)$/.test(t) && parseFloat(t) > 0) || /^(?:thin|medium|thick)$/.test(t));
+      const STYLES = /^(?:solid|dashed|dotted|double|groove|ridge|inset|outset)$/;
+      const shorthand = p === 'border' || /^border-(?:top|right|bottom|left)$/.test(p);
+      if (shorthand && tokens.some((t) => STYLES.test(t)) && !tokens.some((t) => /^[\d.]+(?:em|px|rem)?$/.test(t) || /^(?:thin|medium|thick)$/.test(t))) widths.push(`${v} (no width: medium)`);
+      return widths;
+    };
     for (const r of marks) {
-      if (r.selector.split(',').every((x) => x.includes(':checked'))) continue;
-      const widths = r.decls.filter(([p]) => p === 'border' || p === 'border-width' || /^border-(?:top|right|bottom|left)(?:-width)?$/.test(p)).map(([, v]) => v);
-      for (const w of widths) expect(w.split(/\s+/).filter((t) => /^[\d.]+(?:em|px)$/.test(t) && parseFloat(t) > 0), `${r.selector}: ${w}`).toEqual([]);
+      if (r.selector.split(',').every((x) => checkedOnly(x))) continue;
+      const widths = r.decls.filter(([p]) => p === 'border' || p === 'border-width' || /^border-(?:top|right|bottom|left)(?:-width)?$/.test(p));
+      for (const [p, w] of widths) expect(nonZero(p, w), `${r.selector}: ${w}`).toEqual([]);
+      // A border style set alone on an unchecked mark draws it at the default width.
+      for (const [p, w] of r.decls.filter(([q]) => /^border(?:-(?:top|right|bottom|left))?-style$/.test(q))) expect(w === 'none' || w === 'hidden', `${r.selector}: ${p}: ${w}`).toBe(true);
     }
+    // The checks themselves.
+    expect(checkedOnly("input[type='checkbox']:not(:checked)::before")).toBe(false);
+    expect(nonZero('border', 'solid var(--accent)')).toHaveLength(1);
+    expect(nonZero('border-width', 'thin')).toEqual(['thin']);
+    expect(nonZero('border', '0 solid transparent')).toEqual([]);
     expect(ruleFor("input[type='checkbox']:checked::before")['border-width']).toBe('0 0.14em 0.14em 0');
   });
 
@@ -1744,6 +1775,99 @@ describe('the stylesheet', () => {
   it('fix M8, M9: buttons beside 32 px fields are 32 px too; table cells line up on their first line, so a compact button sits with the row text', () => {
     for (const sel of ['form.fields button', '.row button', '.field button']) expect(ruleFor(sel)['min-height'], sel).toBe('32px');
     for (const sel of ['table.sites td', 'table.log td']) expect(ruleFor(sel)['vertical-align'], sel).toBe('baseline');
+  });
+});
+
+describe('the dashboard design (Task 6)', () => {
+  const dashboardScreens = SCREENS.filter((x) => /^(?:shell|Simple|Advanced):/.test(x.name));
+  const screen = async (name: string): Promise<void> => {
+    const s = SCREENS.find((x) => x.name === name);
+    expect(s, name).toBeDefined();
+    await s!.setup();
+  };
+  const classOf = (id: string): string => byId(id)?.getAttribute('class') ?? '';
+
+  it('every alert starts with the alert icon in a bold headline (All surfaces)', async () => {
+    for (const s of dashboardScreens) {
+      await s.setup();
+      for (const el of root.querySelectorAll<HTMLElement>('.alert')) {
+        // Text only: a red item in a list, a list of errors (its items are the messages), and an empty live region.
+        if (el.matches('li, ul') || (el.textContent ?? '').trim() === '') continue;
+        const head = el.matches('p') ? el : el.querySelector<HTMLElement>(':scope > p');
+        const strong = head?.firstElementChild ?? null;
+        const before = head === null || strong === null ? '' : [...head.childNodes].slice(0, [...head.childNodes].indexOf(strong)).map((n) => n.textContent ?? '').join('').trim();
+        expect([strong?.tagName, strong?.firstElementChild?.matches('svg.icon[aria-hidden="true"]'), before], `${s.name}: ${describeEl(el)}`).toEqual(['STRONG', true, '']);
+      }
+      render(null, root);
+    }
+  });
+
+  it('the header holds the mark, the title and the mode switch; the sections are tabs', async () => {
+    await dashboard();
+    const head = root.querySelector('header.dash-head')!;
+    expect(head, 'header.dash-head').not.toBeNull();
+    expect([...head.children].map((c) => c.tagName.toLowerCase() + (c.getAttribute('class') ? `.${c.getAttribute('class')!.split(' ')[0]}` : ''))).toEqual(['svg.app-mark', 'h1', 'fieldset.mode']);
+    expect(head.querySelector('svg.app-mark')!.getAttribute('aria-hidden')).toBe('true');
+    expect(root.querySelector('nav.tabs')).not.toBeNull();
+    expect(root.querySelector('fieldset.mode legend')!.textContent).toBe('Dashboard mode');
+  });
+
+  it('one primary action per view: Save rule, Save rules, Scan, Import', async () => {
+    await screen('Advanced: Rules, list, editor open with errors, organization rules');
+    expect(classOf('rule-save')).toBe('primary');
+    expect(classOf('rules-apply')).toBe('primary');
+    expect(classOf('rule-cancel')).toBe('');
+    expect(all('rule-edit').map((b) => b.getAttribute('class') ?? '')).not.toContain('primary');
+    render(null, root);
+    await screen('Advanced: Scan, a report with a cut notice and history');
+    expect(classOf('scan-run')).toBe('primary');
+    render(null, root);
+    await screen('Advanced: Import and export, preview');
+    expect(classOf('import-confirm')).toBe('primary');
+    expect(classOf('import-cancel')).toBe('');
+  });
+
+  it('preflight P23: .danger only on buttons that remove or reset; .danger.strong on the reset confirmation; the Tools on checkbox has no class', async () => {
+    await screen('Advanced: Rules, list, editor open with errors, organization rules');
+    for (const b of all('rule-delete')) expect(b.getAttribute('class')).toBe('danger');
+    render(null, root);
+    await screen('Simple: Settings, trap tools on');
+    for (const id of ['grant-revoke', 'pin-reset', 'pin-site-forget', 'pins-forget-all']) {
+      expect(all(id).length, id).toBeGreaterThan(0);
+      for (const b of all(id)) expect(b.getAttribute('class'), id).toBe('danger');
+    }
+    render(null, root);
+    await screen('shell: settings invalid');
+    expect(classOf('settings-reset')).toBe('danger');
+    expect(classOf('settings-backup')).toBe('');
+    render(null, root);
+    await screen('shell: settings invalid, nothing to back up, reset confirmation open');
+    expect(classOf('settings-reset-confirm')).toBe('danger strong');
+    expect(classOf('settings-reset-cancel')).toBe('');
+    render(null, root);
+    await screen('Simple: Sites');
+    for (const b of all('site-tools-on')) expect(b.getAttribute('class')).toBeNull();
+  });
+
+  it('the scan findings stand out: each a warning with its icon, never plain text', async () => {
+    await screen('Advanced: Scan, a report with a cut notice and history');
+    const findings = all('scan-finding');
+    expect(findings.length).toBeGreaterThan(0);
+    for (const f of findings) {
+      expect(f.classList.contains('warn')).toBe(true);
+      expect(f.firstElementChild?.matches('svg.icon[aria-hidden="true"]')).toBe(true);
+    }
+  });
+
+  it('a list with nothing in it says so in an empty-state block', async () => {
+    await screen('Simple: Sites, empty');
+    expect(root.querySelector('section .empty-state')).not.toBeNull();
+    render(null, root);
+    await screen('Simple: Settings, lists empty');
+    expect(root.querySelectorAll('[data-testid="grants"] .empty-state, [data-testid="pins"] .empty-state')).toHaveLength(2);
+    render(null, root);
+    await screen('Advanced: Rules, empty');
+    expect(classOf('rules-empty')).toBe('empty-state');
   });
 });
 

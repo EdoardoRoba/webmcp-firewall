@@ -289,7 +289,7 @@ describe('milestone 4: truthful policy states', () => {
 describe('final fix wave: every sentence true', () => {
   const notSavedIssue = { field: 'policy' as const, error: POLICY_READ_TEXT.notSaved, kept: 'unset' as const };
 
-  it('B-I1: a copy that could not be saved is no problem: no alarm, a notice in the Policy section only while a policy is in force', async () => {
+  it('B-I1: a copy that could not be saved is no problem: no alarm outside the Policy section, a failure line there only while a policy is in force', async () => {
     const inForce = policyState({ preset: 'strict' }, { issues: [notSavedIssue] });
     expect(policyHasProblem(inForce)).toBe(false);
     expect(wholeProblem(inForce)).toBeNull();
@@ -298,7 +298,8 @@ describe('final fix wave: every sentence true', () => {
     expect(byId('policy-whole')).toBeNull();
     expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.managed);
     expect(byId('policy-not-saved')!.textContent).toBe(POLICY_TEXT.notSaved);
-    expect(byId('policy-not-saved')!.className).toBe('notice');
+    // Task 6: a failure (the copy could not be saved) is an alert, never a notice.
+    expect(byId('policy-not-saved')!.className).toBe('alert');
     render(null, root);
     // No policy in force: nothing is said about it, and the calm line stays.
     const none = policyState({}, { issues: [notSavedIssue] });
