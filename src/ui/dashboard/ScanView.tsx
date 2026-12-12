@@ -50,7 +50,7 @@ const plural = (n: number, one: string, many: string): string => `${n.toLocaleSt
  * call, tainted data or an echoed canary) is a red warning.
  */
 const CALM_FINDINGS: ReadonlySet<string> = new Set(['consequential', 'incomplete-input']);
-export const calmFinding = (f: Finding): boolean => CALM_FINDINGS.has(f.kind);
+const calmFinding = (f: Finding): boolean => CALM_FINDINGS.has(f.kind);
 
 export const SCAN_TEXT = Object.freeze({
   title: 'Scan',
