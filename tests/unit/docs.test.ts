@@ -217,3 +217,66 @@ describe('docs/policy.md', () => {
     expect(readFileSync(join(ROOT, 'README.md'), 'utf8')).toContain('](docs/policy.md)');
   });
 });
+
+/** No em dash, no home path, no address, no placeholder words: the rules for every doc. */
+function cleanProblems(text: string): string[] {
+  const out: string[] = [];
+  if (text.includes(String.fromCodePoint(0x2014))) out.push('an em dash');
+  if (/\/(Users|home)\/[a-z]/.test(text)) out.push('a home path');
+  if (/[\w.+-]+@[\w-]+\.[\w.]+/.test(text)) out.push('an email address');
+  if (/\bTODO\b|\bTBD\b/.test(text)) out.push('a TODO');
+  return out;
+}
+
+describe('CHANGELOG.md', () => {
+  const changelog = readFileSync(join(ROOT, 'CHANGELOG.md'), 'utf8');
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string };
+  const versions = [...changelog.matchAll(/^## (\S+) \((.+)\)$/gm)].map((m) => ({ version: m[1]!, note: m[2]! }));
+
+  it("the CHANGELOG's first version is package.json's", () => {
+    expect(versions[0]).toEqual({ version: pkg.version, note: 'not yet released' });
+  });
+
+  it('lists the milestones newest first, the earlier ones as never published', () => {
+    expect(versions.map((v) => v.version)).toEqual(['0.4.0', '0.3.0', '0.2.0', '0.1.0']);
+    for (const v of versions.slice(1)) expect(v.note, v.version).toMatch(/^development milestone \d, never published$/);
+    // Every `## ` heading is a version heading.
+    expect(changelog.match(/^## /gm)!.length).toBe(versions.length);
+  });
+
+  it('makes no claim about the store', () => {
+    expect(changelog).not.toMatch(/available (on|in|from)|now on the Chrome Web Store|published on|released on/i);
+    for (const m of changelog.matchAll(/\bpublished\b/gi)) expect(changelog.slice(Math.max(0, m.index - 6), m.index), 'only "never published" or "not published"').toMatch(/(never|not) $/);
+    expect(cleanProblems(changelog)).toEqual([]);
+  });
+});
+
+describe('docs/release.md', () => {
+  const path = join(ROOT, 'docs/release.md');
+  const release = readFileSync(path, 'utf8');
+  /** Numbered steps, each with its continuation lines. */
+  const steps = release.split(/\n(?=\d+\. )/).filter((s) => /^\d+\. /.test(s));
+
+  it('every step that touches the store, the developer account, main, a tag or publishing is a human step', () => {
+    expect(steps.length).toBeGreaterThanOrEqual(6);
+    const sensitive = steps.filter((s) => /\b(store|developer account|main|tag|publish|upload)/i.test(s));
+    expect(sensitive.length).toBeGreaterThanOrEqual(4);
+    for (const s of sensitive) expect(s, s.slice(0, 80)).toMatch(/^\d+\. \*\*By hand, by the owner\.\*\*/);
+  });
+
+  it('says that nothing publishes by itself, and how the workflow runs', () => {
+    expect(release).toContain('Nothing in this repository publishes by itself.');
+    expect(release).toContain('Release package (manual)');
+    expect(release).toContain('.github/workflows/release.yml');
+    expect(release).toContain('`main`');
+    expect(release).toContain('sha256');
+    expect(release).toContain('`v<version>`');
+    expect(release).toContain('docs/store/CHECKLIST.md');
+  });
+
+  it('is clean, and its relative links resolve', () => {
+    expect(cleanProblems(release)).toEqual([]);
+    const links = [...release.matchAll(/\]\(([^)\s]+)\)/g)].map((m) => m[1]!).filter((l) => !/^(https?:|#)/.test(l));
+    for (const l of links) expect(existsSync(resolve(dirname(path), l.split('#')[0]!)), l).toBe(true);
+  });
+});
