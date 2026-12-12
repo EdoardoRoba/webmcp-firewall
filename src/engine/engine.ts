@@ -801,6 +801,8 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
 export class Engine {
   private readonly deps: EngineDeps;
   private readonly tabs = new Map<number, TabRecord>();
+  /** Heals of the "policy not read yet" grey so far: a call that read the policy before one heals its own late grey. */
+  private policyHeals = 0;
   /** `${documentId}\0${callId}` → the call, from `call` until its `result` (or its block). */
   private readonly calls = new Map<string, CallEntry>();
   /** For `mintTid` when `deps.ids` fails. */
@@ -1464,6 +1466,7 @@ export class Engine {
    * tab-memory claim stay, so a later not-read greys again under the existing throttle.
    */
   healPolicyNotRead(): void {
+    this.policyHeals++;
     for (const [tabId, rec] of this.tabs) {
       if (!rec.partials.delete(POLICY_NOT_READ_DETAIL)) continue;
       const shown = rec.state.inactive;
@@ -2030,6 +2033,7 @@ export class Engine {
    * is one to grey. Never rejects.
    */
   private async loadInputs(from?: Sender, rec?: TabRecord): Promise<{ settings: LoadedSettings; inputs: PolicyInputs; policy: ManagedPolicy }> {
+    const heals = this.policyHeals;
     const [stored, state] = await Promise.all([this.loadStored(), this.policyState(from, rec)]);
     // Decided before the policy was read, in a profile that has had one, and with no last valid one;
     // or on an empty read that is not confirmed yet (at browser start Chrome may answer {} before it
@@ -2040,6 +2044,9 @@ export class Engine {
     const emptyUnconfirmed = state.readError === null && !state.managed && !state.confirmed;
     if (from !== undefined && rec !== undefined && state.everManaged && (notRead || emptyUnconfirmed) && !rec.partials.has(POLICY_NOT_READ_DETAIL)) {
       this.markInactive(from.tabId, rec, from.origin, 'engine-error', POLICY_NOT_READ_DETAIL);
+      // The policy was confirmed (and the grey healed) while this call's reads were out: the row is
+      // kept (the call was decided before), and the grey heals at once.
+      if (this.policyHeals !== heals) this.healPolicyNotRead();
     }
     let settings: LoadedSettings;
     try {

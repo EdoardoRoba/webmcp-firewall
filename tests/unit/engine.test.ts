@@ -1286,6 +1286,30 @@ describe('Engine: the organization policy (milestone 3)', () => {
     expect(await h.events()).toHaveLength(rows);
   });
 
+  it('a call that read the unconfirmed state before a heal, and greys after it, heals at once (the log row stays)', async () => {
+    const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    let open!: () => void;
+    const gate = new Promise<void>((go) => (open = go));
+    let held = false;
+    const settings = { ok: true as const, settings: structuredClone(DEFAULT_SETTINGS) };
+    const h = harness({ policy: source, settings: () => (held ? gate.then(() => settings) : Promise.resolve(settings)) });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    await flush();
+    held = true;
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    // The call's policy read answered (unconfirmed, empty); its settings read is still out.
+    source.confirm();
+    h.engine.healPolicyNotRead();
+    open();
+    await flush();
+    expect(h.verdicts('c1')).toHaveLength(1);
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'engine-error', detail: POLICY_NOT_READ_DETAIL }]);
+    const status = await h.engine.status(TOP.tabId);
+    expect(status.status).not.toBe('inactive');
+    expect(h.badges.at(-1)?.[1].grey).toBe(false);
+  });
+
   it('healing keeps other partials', async () => {
     const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
     const h = harness({ policy: source, pins: { ...memoryPinStore(), put: async () => 'site-full' } });
