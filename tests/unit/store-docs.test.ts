@@ -31,7 +31,7 @@ const SUMMARY_MAX = 132;
 const DESCRIPTION_MAX = 16_000;
 
 const SINGLE_PURPOSE_TEXT =
-  'WebMCP Firewall has one purpose: to check the calls that AI assistants and other scripts make to the WebMCP tools of web pages, and to allow each call, ask the person about it, or block it.';
+  'WebMCP Firewall has one purpose: to check the calls that AI assistants and scripts from other websites make to the WebMCP tools of web pages, and to allow each call, ask the person about it, or block it.';
 
 /** The body under a heading line (exactly `heading`), up to the next heading of the same or a higher level. */
 function section(md: string, heading: string): string {
@@ -102,6 +102,14 @@ describe('the store listing', () => {
       expect(d, s).toContain(s);
   });
 
+  it('the listing and the README say early that WebMCP must be on (final wave C2)', () => {
+    const SENTENCE = 'It works only in Chrome 158 or newer with WebMCP turned on; without WebMCP, pages offer no tools and there is nothing to check.';
+    expect(manifest('0.4.0').minimum_chrome_version).toBe('158');
+    expect(DESCRIPTION().split('\n\n')[0]).toContain(SENTENCE);
+    const intro = read('README.md').split('\n\n')[1]!.replace(/\s+/g, ' ');
+    expect(intro).toContain(SENTENCE);
+  });
+
   it('the listing and the README say the same true things about blocks, instructions and failing open', () => {
     const flatReadme = read('README.md').replace(/\s+/g, ' ');
     const d = DESCRIPTION();
@@ -137,6 +145,10 @@ describe('the privacy practices', () => {
     const inPractices = paragraph(section(read(PRACTICES), '## Single purpose'));
     expect(inListing).toBe(SINGLE_PURPOSE_TEXT);
     expect(inPractices).toBe(inListing);
+    // Final wave C3: the site's own scripts are only logged (decide.ts: page-first-party is allowed), so
+    // the purpose names who is checked; PRIVACY.md says the same.
+    expect(read(PRIVACY).replace(/\s+/g, ' ')).toContain('checks the calls AI assistants and scripts from other websites make to');
+    for (const p of [LISTING, PRACTICES, PRIVACY, 'README.md']) expect(read(p).replace(/\s+/g, ' '), p).not.toContain('AI assistants and other scripts');
   });
 
   it('one justification per permission, no other', () => {

@@ -9,7 +9,7 @@ store's own wording of the questions and data categories was not checked from th
 
 ## Single purpose
 
-WebMCP Firewall has one purpose: to check the calls that AI assistants and other scripts make to the WebMCP tools of web pages, and to allow each call, ask the person about it, or block it.
+WebMCP Firewall has one purpose: to check the calls that AI assistants and scripts from other websites make to the WebMCP tools of web pages, and to allow each call, ask the person about it, or block it.
 
 ## Permission justifications
 
@@ -41,9 +41,13 @@ scripts run, on every site and in every frame. They wrap the page's tool registr
 tool call to the extension for a decision. They act only on WebMCP tools, declarative tool forms,
 and what a tool does while it runs. To do so they also watch or wrap a few other browser functions
 on every page: form submission, shadow roots, frame and window access, error stacks, and the network
-and storage functions a tool could use while it runs. From those they note only whether a read-only
-tool wrote or sent something, not what. They also remove text aimed at AI assistants from tool
-descriptions, and can mark a tool's output as untrusted before the assistant receives it. A page's
+and storage functions a tool could use while it runs. From the network and storage functions they
+note only whether a read-only tool wrote or sent something, not what; from tool forms, the tool's
+name, description and field names (not the values in the fields) and whether the form is hidden;
+from error stacks, the address of the script that added a tool or made a call. They also remove text
+aimed at AI assistants from tool descriptions. Before the assistant receives a tool's output, the
+extension can mark it as untrusted (at the Balanced protection level) or remove such text from it
+(at Strict), and when Trap tools are on it can add a short reference line. A page's
 own use of these functions goes on as before; the few known differences are listed in the project's
 limits. When Trap tools are on, the scripts add two trap tools (fake tools) to each top page.
 Nothing is sent off the computer.
@@ -64,10 +68,10 @@ definitions:
 
 | Store category (verify the names on the store) | What the extension handles, on this computer only |
 |---|---|
-| Personally identifiable information | Not looked for. A tool's arguments, which the extension reads and keeps in the local log, can hold a name or an address if a page or an assistant puts one there. |
-| Health information | Not looked for. A tool's arguments, kept in the local log, can hold it if a page or an assistant puts it there. |
-| Financial and payment information | Not looked for. A tool's arguments, kept in the local log, can hold it (for example an amount or an account number in a payment tool's arguments). |
-| Authentication information | Not looked for. A tool's arguments, kept in the local log, can hold a password or a code if a page or an assistant puts one there. |
+| Personally identifiable information | Not looked for. A tool's arguments and outputs, which the extension reads and keeps in the local log, can hold a name or an address if a page or an assistant puts one there. |
+| Health information | Not looked for. A tool's arguments and outputs, kept in the local log, can hold it if a page or an assistant puts it there. |
+| Financial and payment information | Not looked for. A tool's arguments and outputs, kept in the local log, can hold it (for example an amount or an account number in a payment tool's arguments). |
+| Authentication information | Not looked for. A tool's arguments and outputs, kept in the local log, can hold a password or a code if a page or an assistant puts one there. |
 | Personal communications | Not looked for. A tool's arguments and outputs, kept in the local log, can hold a message if a page or an assistant puts one there. |
 | Location | Not looked for. The extension does not ask Chrome for the device's location. |
 | Web history | The local log records the sites (scheme, host and port) where tools were registered or called. No list of visited pages is kept. |
@@ -77,7 +81,7 @@ definitions:
 If the store counts data handled only on the computer as collected, tick "Website content", "Web
 history" and "User activity", and also "Personally identifiable information", "Health information", "Financial and payment
 information", "Authentication information" and "Personal communications", because tool arguments
-can hold them. Then answer that the data is not sold, not transferred and used only for the single
+and outputs can hold them. Then answer that the data is not sold, not transferred and used only for the single
 purpose. That is a decision for the owner (see [CHECKLIST.md](CHECKLIST.md)).
 
 ### Certifications

@@ -1,7 +1,7 @@
 # Privacy policy for WebMCP Firewall
 
-WebMCP Firewall is a Chrome extension that checks the calls AI assistants and other scripts make to
-the WebMCP tools of web pages. This page says what it keeps, where, and for how long.
+WebMCP Firewall is a Chrome extension that checks the calls AI assistants and scripts from other
+websites make to the WebMCP tools of web pages. This page says what it keeps, where, and for how long.
 
 ## In short
 

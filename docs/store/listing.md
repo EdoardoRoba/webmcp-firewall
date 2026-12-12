@@ -16,7 +16,7 @@ Checks what AI assistants ask web page tools to do: allow, ask you, or block. No
 
 ## Single purpose
 
-WebMCP Firewall has one purpose: to check the calls that AI assistants and other scripts make to the WebMCP tools of web pages, and to allow each call, ask the person about it, or block it.
+WebMCP Firewall has one purpose: to check the calls that AI assistants and scripts from other websites make to the WebMCP tools of web pages, and to allow each call, ask the person about it, or block it.
 
 ## Detailed description
 
@@ -25,7 +25,7 @@ with the address of the public repository. The two files it names are
 [docs/policy.md](../policy.md) and the [Known limits](../limits.md) page, docs/limits.md.
 
 ```text
-WebMCP Firewall checks the tools that web pages offer to AI assistants through WebMCP, and every call made to them. For each call it allows it, asks you, or blocks it, and it writes what happened to a log on your computer. It needs no AI model, no server and no account. Nothing leaves your browser.
+WebMCP Firewall checks the tools that web pages offer to AI assistants through WebMCP, and every call made to them. For each call it allows it, asks you, or blocks it, and it writes what happened to a log on your computer. It needs no AI model, no server and no account. Nothing leaves your browser. It works only in Chrome 158 or newer with WebMCP turned on; without WebMCP, pages offer no tools and there is nothing to check.
 
 What it is
 WebMCP lets a web page hand tools to an AI assistant, such as "add to cart" or "send payment". An assistant has to rely on what the page says about each tool. WebMCP Firewall sits between the two: it sees each tool a page registers and each call to it, and decides before the tool runs.

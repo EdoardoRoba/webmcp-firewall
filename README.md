@@ -4,7 +4,8 @@ WebMCP Firewall is a free, open-source Chrome extension that checks each call an
 another website's script, makes to the tools web pages offer through WebMCP, and lets the call
 through, asks you, or blocks it. WebMCP lets a web page hand tools to an AI assistant, such as "add
 to cart" or "send payment". The extension is for people who use an AI assistant in Chrome, for developers who build or test assistants and web
-pages, and for organizations that manage Chrome.
+pages, and for organizations that manage Chrome. It works only in Chrome 158 or newer with WebMCP
+turned on; without WebMCP, pages offer no tools and there is nothing to check.
 
 **Status:** version 0.4.0, not yet published to the Chrome Web Store. What changed in each version:
 [CHANGELOG.md](CHANGELOG.md).
