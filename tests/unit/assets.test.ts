@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { remoteAssetProblems } from '../../scripts/remote-assets-check';
+import { decodeCharacterReferences, remoteAssetProblems } from '../../scripts/remote-assets-check';
 import { NAMED_COLOURS } from '../helpers/css-colours';
 import { manifest } from '../../src/manifest';
 
@@ -79,6 +79,14 @@ describe('nothing is loaded from outside the extension', () => {
       'assets/o.css': 'a { background: u\\72l(x.png); }',
       'assets/p.css': '@\\69mport "x.css";',
       'q.svg': '<svg xmlns="http://www.w3.org/2000/svg"><style>@import "x.css";</style></svg>',
+      // 3a re-review N2 to N4.
+      'assets/r.css': 'a { fil\\74 er: invert(1); }',
+      'assets/s.css': 'a { color: \\72 ed; }',
+      't.html': '<a href="ht&#9;tps://example.invalid/">x</a>',
+      'u.html': '<a href="h&#10;ttps://example.invalid/">x</a>',
+      'v.html': '<img src="ht\ttp://img.example.invalid/x.png" />',
+      'w.html': '<meta content="5" http-equiv="refresh" />',
+      'x.html': '<meta http-equiv=Refresh content=0>',
     };
     for (const [name, text] of Object.entries(bad)) writeFileSync(join(dir, name), text);
     writeFileSync(join(dir, 'ok.html'), '<link rel="stylesheet" crossorigin href="./assets/ok.css" /><script type="module" src="./assets/ok.js"></script>');
@@ -90,6 +98,10 @@ describe('nothing is loaded from outside the extension', () => {
     const found = remoteAssetProblems(dir);
     for (const name of Object.keys(bad)) expect(found.some((f) => f.startsWith(`${name}:`)), `${name} → ${found.join(' | ')}`).toBe(true);
     expect(found.filter((f) => f.startsWith('ok.') || f.startsWith('assets/ok.'))).toEqual([]);
+  });
+
+  it('a character reference past U+10FFFF is left as written, not thrown on (N5)', () => {
+    expect(decodeCharacterReferences('a&#x110000;b &#99999999999; &#x41;')).toBe('a&#x110000;b &#99999999999; A');
   });
 
   it('no style prop, remote src or colour literal in TSX: every colour is a token of ui.css', () => {

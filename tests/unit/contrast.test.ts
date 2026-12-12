@@ -61,8 +61,9 @@ const hasColour = (v: string): boolean => (v.match(COLOUR_TOKEN) ?? []).length >
 const ALLOWED_OUTSIDE = /^(?:var\(--[\w-]+\)|inherit|currentcolor|transparent)$/i;
 const RRGGBB = /^#[0-9a-f]{6}$/i;
 const DARK_MEDIA = /^@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)$/i;
-/** Text and its marks drawn in these properties' colour: `transparent` there hides them. */
+/** Text and its marks drawn in these properties' colour (or shorthands holding it): `transparent` there hides them. */
 const TEXT_COLOUR = new Set(['color', 'text-decoration-color', 'outline-color']);
+const TEXT_COLOUR_SHORTHAND = new Set(['outline', 'text-decoration']);
 /** Ways to change a colour after the pairs are checked, banned unless `none` or `normal`. */
 const BANNED_PROPS = new Set(['filter', '-webkit-filter', 'backdrop-filter', '-webkit-backdrop-filter', 'box-shadow', 'text-shadow', 'mix-blend-mode', 'background-blend-mode', 'mask', '-webkit-mask']);
 /**
@@ -77,8 +78,10 @@ const BANNED_ANYWHERE: [RegExp, string][] = [
   [/\burl\(/i, 'url('],
   [/\bimage-set\(/i, 'image-set('],
   [/-gradient\(/i, '-gradient('],
-  // `@\69mport`, `u\72l(`, `u\72 l(`: a backslash escape in an at-rule name or a function name.
-  [/@[\w-]*\\|\\[\w\\-]*\s?[\w\\-]*\(/, 'a CSS escape in an at-rule or function name'],
+  // `@\69mport`, `u\72l(`, `fil\74 er`, `\72 ed`: an escape can spell any name or value; ui.css has no backslash.
+  [/\\/, 'a backslash (a CSS escape)'],
+  // `!important` gets past the exact-value rules (`color: transparent !important`); ui.css needs none.
+  [/!\s*important/i, '!important'],
 ];
 
 /** Declarations `[property, value]` of a block body. */
@@ -137,6 +140,7 @@ export function colourGuard(css: string): string[] {
     if (BANNED_ALWAYS.has(prop)) out.push(`${sel} ${prop}: not allowed`);
     if (prop === 'opacity' && belowOne(value)) out.push(`${sel} opacity: ${value}`);
     if ((TEXT_COLOUR.has(prop) || BANNED_ALWAYS.has(prop)) && /^transparent$/i.test(value)) out.push(`${sel} ${prop}: transparent text`);
+    if (TEXT_COLOUR_SHORTHAND.has(prop) && tokens(value).some((t) => /^transparent$/i.test(t))) out.push(`${sel} ${prop}: transparent text`);
     if (prop === 'color' && /^(?:initial|unset|revert|revert-layer)$/i.test(value)) out.push(`${sel} color: ${value}`);
     for (const token of tokens(value)) if (hasColour(token) && !ALLOWED_OUTSIDE.test(token)) out.push(`${sel} ${prop}: ${token}`);
   };
@@ -318,6 +322,15 @@ describe('the colour guard', () => {
     expect(colourGuard(CSS)).toEqual([]);
   });
 
+  it('the focus ring is pinned: :focus-visible draws a 2 px solid --focus outline, 2 px out, and nothing else', () => {
+    const rules = parseCss(NO_COMMENTS).blocks.filter((b) => b.prelude === ':focus-visible');
+    expect(rules).toHaveLength(1);
+    expect(declarations(rules[0]!.decls)).toEqual([
+      ['outline', '2px solid var(--focus)'],
+      ['outline-offset', '2px'],
+    ]);
+  });
+
   it('reads the dark block as written in ui.css, and the same block with its inner } at column 0', () => {
     const { blocks } = parseCss(NO_COMMENTS);
     const dark = blocks.find((b) => DARK_MEDIA.test(b.prelude))!;
@@ -414,9 +427,17 @@ describe('the colour guard', () => {
       ['a { color-scheme: dark; }', 'a color-scheme: dark: only the light :root sets color-scheme'],
       [':root { --fg: #000000; color-scheme: light; }', ':root color-scheme: light: only the light :root sets color-scheme, exactly "light dark"'],
       ['a { forced-color-adjust: none; }', 'a forced-color-adjust: not allowed'],
-      ['@\\69mport "x.css";', 'a CSS escape in an at-rule or function name'],
-      ['a { background: u\\72l(x.png); }', 'a CSS escape in an at-rule or function name'],
-      ['a { background: u\\72 l(x.png); }', 'a CSS escape in an at-rule or function name'],
+      ['@\\69mport "x.css";', 'a backslash (a CSS escape)'],
+      ['a { background: u\\72l(x.png); }', 'a backslash (a CSS escape)'],
+      ['a { background: u\\72 l(x.png); }', 'a backslash (a CSS escape)'],
+      // 3a re-review N1, N2, N6.
+      ['a { color: transparent !important; }', '!important: not allowed'],
+      ['a { color: initial !important; }', '!important: not allowed'],
+      ['a { color: var(--fg) ! important; }', '!important: not allowed'],
+      ['a { fil\\74 er: invert(1); }', 'a backslash (a CSS escape)'],
+      ['a { color: \\72 ed; }', 'a backslash (a CSS escape)'],
+      ['a { outline: 2px solid transparent; }', 'a outline: transparent text'],
+      ['a { text-decoration: underline transparent; }', 'a text-decoration: transparent text'],
     ];
     for (const [css, expected] of bypasses) {
       const found = colourGuard(css);

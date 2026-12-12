@@ -16,8 +16,10 @@ const BANNED: [RegExp, string][] = [
 const REMOTE_ATTRIBUTE = /\b(?:src|href|xlink:href|srcset|imagesrcset|action|formaction|poster|data)\s*=\s*["']?\s*(?:https?:|\/\/)/i;
 /** A srcset whose later candidate is protocol-relative (`x.png 1x, //host/y.png 2x`). */
 const REMOTE_CANDIDATE = /\b(?:srcset|imagesrcset)\s*=\s*["']?[^"'>]*,\s*\/\//i;
-/** A refresh that sends the page somewhere else. */
-const META_REFRESH = /<meta\b[^>]*http-equiv\s*=\s*["']?refresh\b[^>]*\burl\s*=/i;
+/** A refresh, in any attribute order, with or without `url=`: an extension page never reloads itself or goes elsewhere. */
+const META_REFRESH = /<meta\b[^>]*\bhttp-equiv\s*=\s*["']?\s*refresh\b/i;
+/** Any backslash in a stylesheet: a CSS escape can spell a property, a function or a URL (ui.css has none). */
+const CSS_BACKSLASH = /\\/;
 
 /** Named character references an attacker would use to spell a URL. */
 const NAMED_REFS: Readonly<Record<string, string>> = Object.freeze({ colon: ':', sol: '/', period: '.', amp: '&', quot: '"', apos: "'", lpar: '(', rpar: ')', bsol: '\\', commat: '@', tab: '\t', newline: '\n' });
@@ -25,8 +27,9 @@ const NAMED_REFS: Readonly<Record<string, string>> = Object.freeze({ colon: ':',
 /** The text with HTML character references decoded (`&#104;`, `&#x2F;`, `&sol;`), so they cannot hide a URL. */
 export function decodeCharacterReferences(text: string): string {
   return text.replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));?/gi, (whole, dec?: string, hex?: string, name?: string) => {
-    if (dec !== undefined) return String.fromCodePoint(Number(dec));
-    if (hex !== undefined) return String.fromCodePoint(parseInt(hex, 16));
+    // A code point above U+10FFFF is not a character: left as written, never thrown on.
+    const code = dec !== undefined ? Number(dec) : hex !== undefined ? parseInt(hex, 16) : undefined;
+    if (code !== undefined) return code <= 0x10ffff ? String.fromCodePoint(code) : whole;
     return NAMED_REFS[name!.toLowerCase()] ?? whole;
   });
 }
@@ -48,9 +51,11 @@ export function remoteAssetProblems(dir: string): string[] {
         const name = relative(dir, path).split(sep).join('/');
         const markup = !entry.name.endsWith('.css');
         let text = readFileSync(path, 'utf8');
-        if (markup) text = decodeCharacterReferences(text);
+        // Decoded, then without tab, newline and carriage return: the URL parser drops them (`ht&#9;tps:`).
+        if (markup) text = decodeCharacterReferences(text).replace(/[\t\n\r]/g, '');
         if (entry.name.endsWith('.svg')) text = text.replace(/\sxmlns(?::[\w-]+)?\s*=\s*(["'])[^"']*\1/g, '');
         for (const [re, what] of BANNED) if (re.test(text)) found.push(`${name}: ${what}`);
+        if (!markup && CSS_BACKSLASH.test(text)) found.push(`${name}: a backslash (a CSS escape)`);
         if (markup && (REMOTE_ATTRIBUTE.test(text) || REMOTE_CANDIDATE.test(text))) found.push(`${name}: a remote src or href`);
         if (markup && META_REFRESH.test(text)) found.push(`${name}: a refresh to another address`);
       }
