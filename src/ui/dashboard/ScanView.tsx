@@ -218,13 +218,13 @@ function ToolRow({ t, site }: { t: unknown; site: unknown }) {
           </>
         )}
       </th>
-      <td>{shown(str(t.description), SCAN_CELL_CHARS)}</td>
-      <td>
+      <td data-label={T.columns[1]}>{shown(str(t.description), SCAN_CELL_CHARS)}</td>
+      <td data-label={T.columns[2]}>
         {party}
         {t.frame === 'subframe' && <div class="explain">{T.subframe}</div>}
       </td>
-      <td>{t.ownerScript === null || t.ownerScript === undefined ? T.unknownScript : cell(t.ownerScript)}</td>
-      <td>
+      <td data-label={T.columns[3]}>{t.ownerScript === null || t.ownerScript === undefined ? T.unknownScript : cell(t.ownerScript)}</td>
+      <td data-label={T.columns[4]}>
         {flags.length === 0 ? (
           T.noFlags
         ) : (
@@ -235,7 +235,7 @@ function ToolRow({ t, site }: { t: unknown; site: unknown }) {
           </ul>
         )}
       </td>
-      <td>
+      <td data-label={T.columns[5]}>
         {findings.length === 0 ? (
           T.noFindings
         ) : (
@@ -248,7 +248,7 @@ function ToolRow({ t, site }: { t: unknown; site: unknown }) {
           </ul>
         )}
       </td>
-      <td>{pin}</td>
+      <td data-label={T.columns[6]}>{pin}</td>
     </tr>
   );
 }
@@ -308,7 +308,7 @@ function Report({ r, saved, headingRef, onBack, backText }: { r: ScanReport; sav
       {tools.length === 0 ? (
         <p>{T.noTools}</p>
       ) : (
-        <table class="log scan">
+        <table class="log scan stack">
           <caption>{T.toolsCaption(tools.length)}</caption>
           <thead>
             <tr>

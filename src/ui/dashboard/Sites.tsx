@@ -182,7 +182,7 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
         </p>
       )}
       {list.kind === 'ready' && list.items.length > 0 && (
-        <table class="sites">
+        <table class="sites stack">
           <thead>
             <tr>
               <th scope="col">{SITES_TEXT.site}</th>

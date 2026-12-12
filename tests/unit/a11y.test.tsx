@@ -1311,7 +1311,8 @@ describe('the stylesheet', () => {
   it('widths: only the popup has a fixed width; the dashboard and the approval window reflow to 320 px (12)', () => {
     const fixed = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].flatMap(([, sel, body]) => [...body!.matchAll(/(?:^|[;\s])(width|min-width)\s*:\s*(\d+)px/g)].map((m) => `${sel!.trim()} ${m[1]}: ${m[2]}px`));
     // The toolbar popup has a fixed width by nature (Chrome sizes it to its content, up to 800 px).
-    expect(fixed).toEqual(['main.popup width: 340px']);
+    // The other is the 1 px of a visually hidden table head (narrow card layout), not a layout width.
+    expect(fixed).toEqual(['main.popup width: 340px', 'table.stack thead width: 1px']);
     expect(css).toMatch(/main\.dashboard\s*\{[^}]*max-width:\s*960px/);
   });
 });

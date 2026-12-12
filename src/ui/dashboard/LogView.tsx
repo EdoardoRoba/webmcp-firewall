@@ -364,7 +364,7 @@ export function LogView({ api, view, readOnly, setLogFilter }: SectionProps) {
       {list.rows.length > 0 && (
         <Boundary>
           <h3 id="log-entries">{LOG_TEXT.entries}</h3>
-          <table class="log" aria-labelledby="log-entries">
+          <table class="log stack" aria-labelledby="log-entries">
             <thead>
               <tr>
                 {LOG_TEXT.columns.map((c) => (
@@ -379,9 +379,10 @@ export function LogView({ api, view, readOnly, setLogFilter }: SectionProps) {
                 const { key, seq, s, name } = cellsOf(e, i);
                 return (
                   <tr key={key} data-testid="log-row" data-seq={seq === null ? undefined : String(seq)}>
-                    <td>
+                    <td class="time">
                       <button
                         type="button"
+                        class="link"
                         aria-label={name}
                         onClick={(ev) => {
                           opener.current = ev.currentTarget;
@@ -391,10 +392,16 @@ export function LogView({ api, view, readOnly, setLogFilter }: SectionProps) {
                         {s.time}
                       </button>
                     </td>
-                    <td class="value">{s.site}</td>
-                    <td>{s.type}</td>
-                    <td class="value">{s.tool}</td>
-                    <td class="value">{s.outcome}</td>
+                    <td class="value" data-label={LOG_TEXT.columns[1]}>
+                      {s.site}
+                    </td>
+                    <td data-label={LOG_TEXT.columns[2]}>{s.type}</td>
+                    <td class="value" data-label={LOG_TEXT.columns[3]}>
+                      {s.tool}
+                    </td>
+                    <td class="value" data-label={LOG_TEXT.columns[4]}>
+                      {s.outcome}
+                    </td>
                   </tr>
                 );
               })}

@@ -71,6 +71,8 @@ export const UI_COLOURS: Record<string, ColourPair> = Object.freeze(
     pair('a locked control and its note', '--fg', '--tint-locked'),
     pair('buttons', '--fg', '--button-bg'),
     pair('footer', '--muted', '--bg'),
+    pair("a protection level's description", '--muted', '--bg'),
+    pair('log times (link-style buttons)', '--focus', '--bg'),
     pair("a button's second line", '--muted', '--button-bg'),
     pair('alerts and warnings', '--danger', '--bg'),
     pair('an alert inside a locked control', '--danger', '--tint-locked'),

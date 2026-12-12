@@ -86,7 +86,7 @@ export function FailOpen({ api, retentionDays = null, now = Date.now }: { api: F
       )}
       {state.kind === 'ready' && state.items.length > 0 && (
         <>
-          <table class="log" aria-labelledby="fail-open-title">
+          <table class="log stack" aria-labelledby="fail-open-title">
             <thead>
               <tr>
                 {FAIL_OPEN_TEXT.columns.map((c) => (
@@ -110,10 +110,10 @@ export function FailOpen({ api, retentionDays = null, now = Date.now }: { api: F
                       </>
                     )}
                   </th>
-                  <td>{typeof s.count === 'number' && Number.isSafeInteger(s.count) && s.count >= 0 ? String(s.count) : ''}</td>
-                  <td>{localTime(s.last)}</td>
-                  <td>
-                    <ul>
+                  <td data-label={FAIL_OPEN_TEXT.columns[1]}>{typeof s.count === 'number' && Number.isSafeInteger(s.count) && s.count >= 0 ? String(s.count) : ''}</td>
+                  <td data-label={FAIL_OPEN_TEXT.columns[2]}>{localTime(s.last)}</td>
+                  <td data-label={FAIL_OPEN_TEXT.columns[3]}>
+                    <ul class="plain">
                       {(Array.isArray(s.reasons) ? (s.reasons as unknown[]).slice(0, MAX_REASONS) : []).map((r, k) => (
                         <li key={k}>{reasonWords(r)}</li>
                       ))}

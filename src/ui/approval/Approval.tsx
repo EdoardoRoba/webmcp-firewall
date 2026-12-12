@@ -262,8 +262,8 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
       {expired ? (
         <p class="notice" data-testid="notice">{EXPIRED}</p>
       ) : (
-        <div class="buttons">
-          <button type="button" ref={denyRef} data-testid="deny" disabled={sent} onClick={answer('deny')}>Deny</button>
+        <div class="buttons answers">
+          <button type="button" class="deny" ref={denyRef} data-testid="deny" disabled={sent} onClick={answer('deny')}>Deny</button>
           <button type="button" data-testid="allow-once" disabled={sent} onClick={answer('allow-once')}>Allow once</button>
           {!s.noGrant && (
             <button type="button" data-testid="allow-site" disabled={sent} onClick={answer('allow-site')}>

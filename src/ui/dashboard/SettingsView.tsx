@@ -280,7 +280,7 @@ function ActionList<I>(props: {
         </p>
       )}
       {shownItems.length > 0 && (
-        <table>
+        <table class="sites stack">
           <thead>
             <tr>
               <th scope="col">{T.site}</th>
@@ -297,7 +297,7 @@ function ActionList<I>(props: {
                   <th scope="row" id={nameId} tabIndex={-1} data-row-name="">
                     {shownInline(s.site, CELL_CHARS)}
                   </th>
-                  <td>{shownInline(s.tool, CELL_CHARS)}</td>
+                  <td data-label={T.tool}>{shownInline(s.tool, CELL_CHARS)}</td>
                   <td>
                     <button
                       type="button"
