@@ -35,7 +35,7 @@ import { dnrKillSwitch } from '../../src/engine/killswitch';
 import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
 import { END_MARKER } from '../../src/engine/output-filter';
 import { memoryPinStore, PIN_HEAD_CHARS, PIN_LIMITS, PIN_NAME_MAX, storagePinStore, type PinStore, type PutResult } from '../../src/engine/pins';
-import { managedPolicySource } from '../../src/engine/policy';
+import { managedPolicySource, POLICY_NEVER_MANAGED_WAIT_MS, POLICY_READ_WAIT_MS } from '../../src/engine/policy';
 import { buildScanReport } from '../../src/engine/scan';
 import { memoryTabMemory, storedTabMemory } from '../../src/engine/tab-memory';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
@@ -586,7 +586,7 @@ describe('Engine: the organization policy (milestone 3)', () => {
   /** A policy source over a read-only managed area, as sw.ts builds it. */
   function policyWorld() {
     const managed = fakeStorageArea({ readOnly: true });
-    const source = managedPolicySource({ read: () => managed.area.get(null), session: fakeStorageArea().area, now: () => Date.now() });
+    const source = managedPolicySource({ read: () => managed.area.get(null), session: fakeStorageArea().area, local: fakeStorageArea().area, now: () => Date.now() });
     const set = (p: Record<string, unknown>) => {
       managed.data.clear();
       for (const [k, v] of Object.entries(p)) managed.data.set(k, v);
@@ -662,14 +662,19 @@ describe('Engine: the organization policy (milestone 3)', () => {
     expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'rules' }]);
   });
 
+  /** A local area whose `policy.everManaged.v1` flag says this profile has had a policy. */
+  const everManagedLocal = () => {
+    const local = fakeStorageArea();
+    local.data.set(STORAGE_KEYS.policyEverManaged, true);
+    return local.area;
+  };
+
   it('a call decided before the policy was read, with no last valid one, greys the tab as some checks off (once), and is decided as before', async () => {
-    const managed = fakeStorageArea({ readOnly: true });
-    managed.data.set('preset', 'strict');
     const reads: ((v: unknown) => void)[] = [];
     const waits: (() => void)[] = [];
     const source = managedPolicySource({
       read: () => new Promise((resolve) => reads.push(resolve)),
-      session: fakeStorageArea().area,
+      session: fakeStorageArea().area, local: everManagedLocal(),
       now: () => Date.now(),
       wait: () => new Promise<void>((go) => waits.push(go)),
     });
@@ -700,11 +705,66 @@ describe('Engine: the organization policy (milestone 3)', () => {
     expect(await h.events('firewall_inactive')).toHaveLength(1);
   });
 
+  it('a profile that never had a policy: a call is not held up by an unanswered read and nothing is greyed; a policy read later applies', async () => {
+    const reads: ((v: unknown) => void)[] = [];
+    const local = fakeStorageArea();
+    const source = managedPolicySource({ read: () => new Promise((resolve) => reads.push(resolve)), session: fakeStorageArea().area, local: local.area, now: () => Date.now() });
+    const h = harness({ policy: source });
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'relaxed' } };
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    await vi.advanceTimersByTimeAsync(POLICY_NEVER_MANAGED_WAIT_MS * 2);
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(await h.events('firewall_inactive')).toEqual([]);
+    for (const r of reads.splice(0)) r({ preset: 'strict' });
+    await flush();
+    void h.send(call('c2', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect(local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
+    expect(await h.events('firewall_inactive')).toEqual([]);
+  });
+
+  it('a call waiting for the policy read keeps the hook waiting with pending heartbeats, then is decided (ever managed)', async () => {
+    const reads: ((v: unknown) => void)[] = [];
+    const source = managedPolicySource({ read: () => new Promise((resolve) => reads.push(resolve)), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    const h = harness({ policy: source });
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'relaxed' } };
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS * 2);
+    expect(h.verdicts('c1')).toEqual([]);
+    const beats = h.replies.filter((r) => r.kind === 'pending' && r.callId === 'c1');
+    expect(beats.length).toBeGreaterThanOrEqual(2);
+    for (const r of reads.splice(0)) r({ preset: 'strict' });
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect(await h.events('firewall_inactive')).toEqual([]);
+  });
+
+  it('ever managed and the read never answers: the call is decided after POLICY_READ_WAIT_MS, greyed once', async () => {
+    const source = managedPolicySource({ read: () => new Promise(() => undefined), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    const h = harness({ policy: source });
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'relaxed' } };
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    await vi.advanceTimersByTimeAsync(POLICY_READ_WAIT_MS - 200);
+    expect(h.verdicts('c1')).toEqual([]);
+    await vi.advanceTimersByTimeAsync(400);
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'engine-error', detail: POLICY_NOT_READ_DETAIL }]);
+  });
+
   it('a call decided before the policy was read but with a last valid one is not greyed', async () => {
     const session = fakeStorageArea();
     session.data.set(STORAGE_KEYS.policyLastValid, { preset: 'strict' });
     const waits: (() => void)[] = [];
-    const source = managedPolicySource({ read: () => new Promise(() => undefined), session: session.area, now: () => Date.now(), wait: () => new Promise<void>((go) => waits.push(go)) });
+    const source = managedPolicySource({ read: () => new Promise(() => undefined), session: session.area, local: fakeStorageArea().area, now: () => Date.now(), wait: () => new Promise<void>((go) => waits.push(go)) });
     const h = harness({ policy: source });
     h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'relaxed' } };
     await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));

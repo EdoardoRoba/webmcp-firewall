@@ -34,7 +34,7 @@ const ignore = (): void => undefined;
  * `chrome.storage.session` (see `managedPolicySource`). The engine and the page API apply it over
  * the stored settings below.
  */
-const policy = managedPolicySource({ read: () => chrome.storage.managed.get(null), session: chrome.storage.session, now: () => Date.now() });
+const policy = managedPolicySource({ read: () => chrome.storage.managed.get(null), session: chrome.storage.session, local: chrome.storage.local, now: () => Date.now() });
 
 /**
  * The stored settings, cached until they change, and log pruning with the effective retention

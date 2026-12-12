@@ -36,6 +36,11 @@ export const STORAGE_KEYS = {
   tabMemory: 'tabmem.v1',
   /** chrome.storage.session: the last valid managed policy of this browser session (engine/policy.ts `managedPolicySource`). */
   policyLastValid: 'policy.lastValid.v1',
+  /**
+   * chrome.storage.local: `true` once a managed read of this browser profile returned a policy
+   * field (engine/policy.ts). Never cleared by the extension (a settings reset leaves it).
+   */
+  policyEverManaged: 'policy.everManaged.v1',
 } as const;
 /** `firewall_inactive` details (engine-error) when a tab's approval caps are reached. */
 export const APPROVALS_CANCELLED_DETAIL = 'approvals-cancelled';

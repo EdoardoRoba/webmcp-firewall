@@ -329,8 +329,16 @@ export function effectiveSettings(loaded: LoadedSettings, p: ManagedPolicy): Loa
 
 // ---- the policy source --------------------------------------------------------------------------
 
-/** How long a caller waits for a read of the managed area that has not answered (the first decision after a worker start, or after `invalidate`). */
-export const POLICY_READ_WAIT_MS = 1000;
+/**
+ * How long a caller waits for a read of the managed area that has not answered (the first decision
+ * after a worker start, or after `invalidate`) in a browser profile that has had a policy
+ * (`PolicyState.everManaged`). Chrome answered its first managed read after a browser start in about
+ * 2 s on the test machine. Below FAIL_OPEN_MS (3 s), and the engine sends `pending` heartbeats while
+ * a call waits, so the hook keeps waiting. Also the bound of a session read and of a write.
+ */
+export const POLICY_READ_WAIT_MS = 2500;
+/** The same wait in a profile that has never had a policy: a policy that is not there is not waited for. */
+export const POLICY_NEVER_MANAGED_WAIT_MS = 100;
 
 /** Texts of the states the source reports when the policy in force is not a fresh, complete read. */
 export const POLICY_READ_TEXT = Object.freeze({
@@ -355,6 +363,8 @@ export interface PolicySourceDeps {
   read(): Promise<unknown>;
   /** `chrome.storage.session` in the worker: where the last valid policy is kept. */
   session: chrome.storage.StorageArea;
+  /** `chrome.storage.local` in the worker: where `STORAGE_KEYS.policyEverManaged` is kept. */
+  local: chrome.storage.StorageArea;
   now(): number;
   /** Resolves after `ms` (default: `setTimeout`); tests pass one they control. */
   wait?(ms: number): Promise<void>;
@@ -414,9 +424,9 @@ function deepFreeze<T>(x: T): T {
   return x;
 }
 
-function stateOf(policy: ManagedPolicy, issues: PolicyIssue[], readAt: number | null, readError: string | null, lastValidFrom: LastValidFrom, confirmed: boolean): PolicyState {
+function stateOf(policy: ManagedPolicy, issues: PolicyIssue[], readAt: number | null, readError: string | null, lastValidFrom: LastValidFrom, confirmed: boolean, everManaged: boolean): PolicyState {
   const managed = POLICY_FIELDS.some((f) => Object.hasOwn(policy, f));
-  return deepFreeze({ managed, policy, issues: issues.slice(0, L.maxIssues), readAt, readError: readError === null ? null : cut(readError), lastValidFrom, confirmed });
+  return deepFreeze({ managed, policy, issues: issues.slice(0, L.maxIssues), readAt, readError: readError === null ? null : cut(readError), lastValidFrom, confirmed, everManaged });
 }
 
 const wholeError = (error: string): { policy: ManagedPolicy; errors: PolicyError[] } => ({ policy: {}, errors: [{ field: 'policy', error }] });
@@ -472,6 +482,7 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
     }
   };
   const KEY = STORAGE_KEYS.policyLastValid;
+  const EVER_KEY = STORAGE_KEYS.policyEverManaged;
   let generation = 0;
   /** The last valid policy; `known` false until session storage answered or a read of this worker set it. */
   let last: { known: false } | { known: true; policy: ManagedPolicy | null; from: LastValidFrom } = { known: false };
@@ -540,7 +551,59 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
 
   const fromNow = (): LastValidFrom => (last.known ? last.from : 'none');
   const make = (policy: ManagedPolicy, issues: PolicyIssue[], readAt: number | null, readError: string | null, from: LastValidFrom, delivered: boolean): PolicyState =>
-    stateOf(policy, issues, readAt, readError, from, delivered || from !== 'none');
+    stateOf(policy, issues, readAt, readError, from, delivered || from !== 'none', (ever ?? assumedEver) === true);
+
+  // ---- ever managed (chrome.storage.local), read once per worker ----
+
+  /** Known: the flag's value, or what this worker learnt since (a read that returned a field). */
+  let ever: boolean | null = null;
+  /** The session copy's answer when the flag could not be read in time (a later flag answer wins). */
+  let assumedEver: boolean | null = null;
+  let everRead: Promise<boolean> | null = null;
+  const markEver = (): void => {
+    if (ever === true) return;
+    ever = true;
+    try {
+      deps.local.set({ [EVER_KEY]: true }).catch(ignore);
+    } catch {
+      // known in memory for this worker; the next worker learns it again from its first read
+    }
+  };
+  /**
+   * Whether this profile has had a policy. The flag is read once, bounded by
+   * POLICY_NEVER_MANAGED_WAIT_MS. When it cannot be read in time (or at all), the session copy
+   * decides: a non-empty last valid policy of this browser session means a policy is in force, so
+   * the wait and the grey apply; with none, the profile counts as never managed (the case of nearly
+   * every browser: no long wait, no false grey). A flag that answers true later still counts.
+   */
+  const everManaged = (): Promise<boolean> => {
+    if (ever !== null) return Promise.resolve(ever);
+    if (everRead !== null && assumedEver !== null) return Promise.resolve(assumedEver);
+    everRead ??= (async () => {
+      let flag: boolean | null = null;
+      const asked = (async () => {
+        try {
+          const got = (await deps.local.get(EVER_KEY)) as Record<string, unknown> | undefined;
+          flag = typeof got === 'object' && got !== null && got[EVER_KEY] === true;
+          if (flag && ever !== true) ever = true;
+        } catch {
+          flag = null;
+        }
+      })();
+      await Promise.race([asked, wait(POLICY_NEVER_MANAGED_WAIT_MS)]);
+      if (ever !== null) return ever;
+      if (flag !== null) {
+        ever = flag;
+        return flag;
+      }
+      await Promise.race([sessionGet(), wait(POLICY_NEVER_MANAGED_WAIT_MS)]);
+      if (ever !== null) return ever;
+      // Not stored in `ever`: a flag that answers later decides for the next reads.
+      assumedEver = last.known && last.policy !== null && Object.keys(last.policy).length > 0;
+      return assumedEver;
+    })();
+    return everRead;
+  };
 
   /** The state while the managed area has not answered: the last valid policy known now, one issue. */
   const notReadYet = (): PolicyState => {
@@ -557,6 +620,7 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
     const read = await reading;
     const parsed = read.ok ? parsePolicy(read.raw) : null;
     const delivered = parsed !== null && (Object.keys(parsed.policy).length > 0 || parsed.errors.some((e) => e.field !== 'policy'));
+    if (delivered) markEver();
     const needsLastValid = parsed === null || parsed.errors.length > 0 || !delivered;
     let lv: LastValid;
     if (needsLastValid && lvAsked !== null) lv = await lvAsked;
@@ -606,13 +670,15 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
     });
     if (meanwhile !== null) entry.answer = Promise.resolve(meanwhile);
     else {
-      const timer = wait(POLICY_READ_WAIT_MS).then(
-        () => {
-          entry.late = true;
-          return notReadYet();
-        },
-        notReadYet,
-      );
+      const timer = everManaged()
+        .then((was) => wait(was ? POLICY_READ_WAIT_MS : POLICY_NEVER_MANAGED_WAIT_MS))
+        .then(
+          () => {
+            entry.late = true;
+            return notReadYet();
+          },
+          notReadYet,
+        );
       entry.answer = Promise.race([loading.then((r) => r.state), timer]);
     }
     return entry;
@@ -625,7 +691,7 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
     if (!notSaved && !addConfirmed) return base;
     if (shown !== null && shown.base === base && shown.notSaved === notSaved && shown.confirmed === confirmedByCaller) return shown.state;
     const issues = notSaved ? [...base.issues, { field: 'policy' as const, error: POLICY_READ_TEXT.notSaved, kept: 'unset' as const }] : [...base.issues];
-    const state = stateOf(structuredClone(base.policy), issues, base.readAt, base.readError, base.lastValidFrom, base.confirmed || confirmedByCaller);
+    const state = stateOf(structuredClone(base.policy), issues, base.readAt, base.readError, base.lastValidFrom, base.confirmed || confirmedByCaller, base.everManaged);
     shown = { base, notSaved, confirmed: confirmedByCaller, state };
     return state;
   };

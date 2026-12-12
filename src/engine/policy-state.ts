@@ -39,6 +39,12 @@ export interface PolicyState {
    * removing the policy's kill-switch rule) wait for it.
    */
   confirmed: boolean;
+  /**
+   * This browser profile has had a managed policy (`STORAGE_KEYS.policyEverManaged`, or a read of
+   * this worker returned a field). Without it, a policy that has not been read yet is no failure:
+   * nothing is waited for long and nothing is greyed.
+   */
+  everManaged: boolean;
 }
 
 export type LastValidFrom = 'none' | 'session' | 'this-worker';
@@ -52,4 +58,5 @@ export const UNMANAGED: PolicyState = Object.freeze({
   readError: null,
   lastValidFrom: 'none',
   confirmed: false,
+  everManaged: false,
 });

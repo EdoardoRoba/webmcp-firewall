@@ -10,6 +10,7 @@ import {
   parsePolicy,
   parseStoredPolicy,
   POLICY_READ_TEXT,
+  POLICY_NEVER_MANAGED_WAIT_MS,
   POLICY_READ_WAIT_MS,
   retentionPruner,
   UNMANAGED,
@@ -497,8 +498,9 @@ describe('field list and wording', () => {
 const KEY = STORAGE_KEYS.policyLastValid;
 
 /** A source over a read-only managed area and a session area; `wait` only resolves when the test says so. */
-function source(o: { session?: FakeStorageArea } = {}) {
+function source(o: { session?: FakeStorageArea; local?: FakeStorageArea } = {}) {
   const session = o.session ?? fakeStorageArea();
+  const local = o.local ?? fakeStorageArea();
   const managed = fakeStorageArea({ readOnly: true });
   const reader: { next: (() => Promise<unknown>) | null } = { next: null };
   let reads = 0;
@@ -510,12 +512,14 @@ function source(o: { session?: FakeStorageArea } = {}) {
       return reader.next !== null ? reader.next() : managed.area.get(null);
     },
     session: session.area,
+    local: local.area,
     now: () => t,
     wait: (ms) => new Promise<void>((go) => waits.push({ ms, go })),
   });
   return {
     src,
     session,
+    local,
     managed,
     reader,
     reads: () => reads,
@@ -588,7 +592,7 @@ describe('managedPolicySource', () => {
     const b = await s.src.getState();
     expect(s.reads()).toBe(1);
     expect(b).toBe(a);
-    expect(a).toEqual({ managed: true, policy: { preset: 'strict' }, ...READ_OK, readAt: 1000, lastValidFrom: 'none', confirmed: true });
+    expect(a).toEqual({ managed: true, policy: { preset: 'strict' }, ...READ_OK, readAt: 1000, lastValidFrom: 'none', confirmed: true, everManaged: true });
     s.src.invalidate();
     s.later(5);
     expect((await s.src.getState()).readAt).toBe(1005);
@@ -598,9 +602,9 @@ describe('managedPolicySource', () => {
   it('no policy reads as unmanaged, with the time it was read', async () => {
     const s = source();
     // The first worker of the browser session reads nothing: not confirmed (Chrome may hand the policy over later).
-    expect(await s.src.getState()).toEqual({ ...UNMANAGED, readAt: 1000, lastValidFrom: 'none', confirmed: false });
+    expect(await s.src.getState()).toEqual({ ...UNMANAGED, readAt: 1000, lastValidFrom: 'none', confirmed: false, everManaged: false });
     expect(UNMANAGED).toBe(UNMANAGED_STATE);
-    expect(UNMANAGED).toEqual({ managed: false, policy: {}, issues: [], readAt: null, readError: null, lastValidFrom: 'none', confirmed: false });
+    expect(UNMANAGED).toEqual({ managed: false, policy: {}, issues: [], readAt: null, readError: null, lastValidFrom: 'none', confirmed: false, everManaged: false });
   });
 
   it('a broken field after a valid one keeps the valid value', async () => {
@@ -828,6 +832,7 @@ describe('managedPolicySource', () => {
         throw new Error('read throws');
       },
       session: throwing,
+      local: throwing,
       now: () => 1,
       wait: () => new Promise<void>(() => undefined),
     });
@@ -836,19 +841,22 @@ describe('managedPolicySource', () => {
     expect(st.readError).toContain('read throws');
     expect(await src.getLocks()).toEqual(ALL_UNLOCKED);
     expect(await src.getManaged()).toBeNull();
-    const broken = managedPolicySource({ read: async () => ({}), session: throwing, now: () => Number.NaN });
+    const broken = managedPolicySource({ read: async () => ({}), session: throwing, local: throwing, now: () => Number.NaN });
     await expect(broken.getState()).resolves.toMatchObject({ managed: false });
   });
 
   it(`the first read waits at most ${POLICY_READ_WAIT_MS} ms; past it the state is the last valid one, marked not read yet`, async () => {
     const session = fakeStorageArea();
     session.data.set(KEY, { preset: 'strict' });
-    const s = source({ session });
+    const local = fakeStorageArea();
+    local.data.set(STORAGE_KEYS.policyEverManaged, true);
+    const s = source({ session, local });
     const held = s.hold();
     const first = s.src.getState();
     await flush();
-    expect(s.waits.length).toBeGreaterThan(0);
-    expect(s.waits.every((w) => w.ms === POLICY_READ_WAIT_MS)).toBe(true);
+    // The flag read's own short bound, then the caller's wait for a profile that had a policy.
+    expect(s.waits.map((w) => w.ms)).toContain(POLICY_READ_WAIT_MS);
+    expect(s.waits.every((w) => w.ms === POLICY_READ_WAIT_MS || w.ms === POLICY_NEVER_MANAGED_WAIT_MS)).toBe(true);
     s.releaseWaits();
     const st = await first;
     expect(st.policy).toEqual({ preset: 'strict' });
@@ -862,7 +870,7 @@ describe('managedPolicySource', () => {
     expect(s.waits).toHaveLength(0);
     held[0]!.release({ preset: 'relaxed' });
     await flush();
-    expect(await s.src.getState()).toEqual({ managed: true, policy: { preset: 'relaxed' }, ...READ_OK, readAt: 1000, lastValidFrom: 'session', confirmed: true });
+    expect(await s.src.getState()).toEqual({ managed: true, policy: { preset: 'relaxed' }, ...READ_OK, readAt: 1000, lastValidFrom: 'session', confirmed: true, everManaged: true });
   });
 
   it('past the wait with nothing known, the state is unmanaged and says it is not read yet', async () => {
@@ -885,7 +893,7 @@ describe('managedPolicySource', () => {
     hs.fake.data.set(KEY, { preset: 'strict' });
     const s = source({ session: hs.fake });
     // Swap in the held session area for this source.
-    const src = managedPolicySource({ read: () => new Promise(() => undefined), session: hs.area, now: () => 1, wait: (ms) => new Promise<void>((go) => s.waits.push({ ms, go })) });
+    const src = managedPolicySource({ read: () => new Promise(() => undefined), session: hs.area, local: fakeStorageArea().area, now: () => 1, wait: (ms) => new Promise<void>((go) => s.waits.push({ ms, go })) });
     const first = src.getState();
     await flush();
     s.releaseWaits();
@@ -901,7 +909,7 @@ describe('managedPolicySource', () => {
     const hs = heldSession();
     const waits: (() => void)[] = [];
     const managed = { preset: 'strict' } as Record<string, unknown>;
-    const src = managedPolicySource({ read: async () => ({ ...managed }), session: hs.area, now: () => 1, wait: () => new Promise<void>((go) => waits.push(go)) });
+    const src = managedPolicySource({ read: async () => ({ ...managed }), session: hs.area, local: fakeStorageArea().area, now: () => 1, wait: () => new Promise<void>((go) => waits.push(go)) });
     expect(await src.getState()).toMatchObject({ managed: true, policy: { preset: 'strict' }, ...READ_OK });
     // The last valid copy is written although the session read never answered.
     await flush();
@@ -920,7 +928,7 @@ describe('managedPolicySource', () => {
     const hs = heldSession();
     hs.fake.data.set(KEY, { preset: 'strict' });
     const waits: (() => void)[] = [];
-    const src = managedPolicySource({ read: async () => ({ preset: 'turbo', decoys: true }), session: hs.area, now: () => 1, wait: () => new Promise<void>((go) => waits.push(go)) });
+    const src = managedPolicySource({ read: async () => ({ preset: 'turbo', decoys: true }), session: hs.area, local: fakeStorageArea().area, now: () => 1, wait: () => new Promise<void>((go) => waits.push(go)) });
     const first = src.getState();
     await flush();
     for (const go of waits.splice(0)) go();
@@ -1011,6 +1019,145 @@ describe('managedPolicySource', () => {
     const third = source();
     third.setManaged({ preset: 'turbo' });
     expect(await third.src.getState()).toMatchObject({ lastValidFrom: 'none', confirmed: true });
+  });
+
+  describe('a profile that never had a policy, and one that had', () => {
+    /** Ends the waits of `ms` started so far. */
+    const release = (s: ReturnType<typeof source>, ms: number) => {
+      for (const w of s.waits.filter((x) => x.ms === ms)) w.go();
+      s.waits.splice(0, s.waits.length, ...s.waits.filter((x) => x.ms !== ms));
+    };
+    /** Whether `p` has settled by now. */
+    const settled = async (p: Promise<unknown>) => {
+      let done = false;
+      void p.then(() => (done = true));
+      await flush();
+      return done;
+    };
+    const everLocal = (v?: unknown) => {
+      const local = fakeStorageArea();
+      if (v !== undefined) local.data.set(STORAGE_KEYS.policyEverManaged, v);
+      return local;
+    };
+
+    it('never managed: a read that has not answered is waited for only the short bound, and a later policy applies and sets the flag', async () => {
+      const s = source({ local: everLocal() });
+      const held = s.hold();
+      const first = s.src.getState();
+      await flush();
+      // Only the short waits end (the flag read's, then the caller's): the answer comes; no long wait was needed.
+      release(s, POLICY_NEVER_MANAGED_WAIT_MS);
+      await flush();
+      release(s, POLICY_NEVER_MANAGED_WAIT_MS);
+      const st = await first;
+      expect(st).toMatchObject({ managed: false, readError: POLICY_READ_TEXT.notReadYet, everManaged: false });
+      held[0]!.release({ preset: 'strict' });
+      await flush();
+      expect(await s.src.getState()).toMatchObject({ managed: true, policy: { preset: 'strict' }, readError: null, everManaged: true });
+      expect(s.local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
+    });
+
+    it('never managed and the read answers empty: the flag stays unset', async () => {
+      const s = source({ local: everLocal() });
+      expect(await s.src.getState()).toMatchObject({ managed: false, everManaged: false });
+      await flush();
+      expect(s.local.data.has(STORAGE_KEYS.policyEverManaged)).toBe(false);
+    });
+
+    it('a broken field counts as a policy for the flag', async () => {
+      const s = source({ local: everLocal() });
+      s.setManaged({ preset: 'turbo' });
+      expect((await s.src.getState()).everManaged).toBe(true);
+      await flush();
+      expect(s.local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
+    });
+
+    it('ever managed: the first read is waited for up to POLICY_READ_WAIT_MS and applies when it answers within it', async () => {
+      const s = source({ local: everLocal(true) });
+      const held = s.hold();
+      const first = s.src.getState();
+      await flush();
+      release(s, POLICY_NEVER_MANAGED_WAIT_MS);
+      expect(await settled(first)).toBe(false);
+      held[0]!.release({ preset: 'strict' });
+      expect(await first).toMatchObject({ policy: { preset: 'strict' }, readError: null, everManaged: true });
+    });
+
+    it('ever managed and the read hangs: past the wait the last valid policy (or none) is in force, marked not read yet', async () => {
+      const session = fakeStorageArea();
+      session.data.set(KEY, { preset: 'strict' });
+      const s = source({ session, local: everLocal(true) });
+      s.hold();
+      const first = s.src.getState();
+      await flush();
+      release(s, POLICY_READ_WAIT_MS);
+      expect(await first).toMatchObject({ policy: { preset: 'strict' }, readError: POLICY_READ_TEXT.notReadYet, everManaged: true, lastValidFrom: 'session' });
+      const none = source({ local: everLocal(true) });
+      none.hold();
+      const nothing = none.src.getState();
+      await flush();
+      release(none, POLICY_READ_WAIT_MS);
+      expect(await nothing).toMatchObject({ policy: {}, readError: POLICY_READ_TEXT.notReadYet, everManaged: true, lastValidFrom: 'none' });
+    });
+
+    it('the flag cannot be read: a non-empty last valid policy in session means managed, else never managed', async () => {
+      const failing = everLocal(true);
+      failing.failWith = new Error('local gone');
+      const session = fakeStorageArea();
+      session.data.set(KEY, { preset: 'strict' });
+      const withCopy = source({ session, local: failing });
+      withCopy.hold();
+      const a = withCopy.src.getState();
+      await flush();
+      release(withCopy, POLICY_NEVER_MANAGED_WAIT_MS);
+      await flush();
+      release(withCopy, POLICY_NEVER_MANAGED_WAIT_MS);
+      // Counted as managed: the short waits are not enough, the caller waits the long bound.
+      expect(await settled(a)).toBe(false);
+      release(withCopy, POLICY_READ_WAIT_MS);
+      expect((await a).everManaged).toBe(true);
+
+      const empty = fakeStorageArea();
+      empty.data.set(KEY, {});
+      const failing2 = everLocal(true);
+      failing2.failWith = new Error('local gone');
+      const withoutCopy = source({ session: empty, local: failing2 });
+      withoutCopy.hold();
+      const b = withoutCopy.src.getState();
+      await flush();
+      release(withoutCopy, POLICY_NEVER_MANAGED_WAIT_MS);
+      await flush();
+      release(withoutCopy, POLICY_NEVER_MANAGED_WAIT_MS);
+      expect((await b).everManaged).toBe(false);
+    });
+
+    it('a flag read that hangs is bounded; its late true answer counts from then on', async () => {
+      const local = everLocal(true);
+      const answers: (() => void)[] = [];
+      const realGet = local.area.get.bind(local.area);
+      (local.area as { get: unknown }).get = (k: string) => new Promise((resolve) => answers.push(() => void realGet(k).then(resolve)));
+      const s = source({ local });
+      s.hold();
+      const first = s.src.getState();
+      await flush();
+      release(s, POLICY_NEVER_MANAGED_WAIT_MS);
+      await flush();
+      release(s, POLICY_NEVER_MANAGED_WAIT_MS);
+      const st = await first;
+      expect(st.everManaged).toBe(false);
+      for (const go of answers) go();
+      await flush();
+      expect((await s.src.getState()).everManaged).toBe(true);
+    });
+
+    it("the flag is never cleared by the source (only a profile's own storage reset removes it)", async () => {
+      const s = source({ local: everLocal(true) });
+      await s.src.getState();
+      s.src.invalidate();
+      await s.src.getState();
+      await flush();
+      expect(s.local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
+    });
   });
 
   it('confirm() makes every later state confirmed, the cached one included', async () => {

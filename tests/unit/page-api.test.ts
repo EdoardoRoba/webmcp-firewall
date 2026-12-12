@@ -486,7 +486,7 @@ describe('settings', () => {
     managed.data.set('preset', 'strict');
     managed.data.set('decoys', true);
     managed.data.set('rules', JSON.stringify(rules));
-    const source = managedPolicySource({ read: () => managed.area.get(null), session: fakeStorageArea().area, now: () => 7 });
+    const source = managedPolicySource({ read: () => managed.area.get(null), session: fakeStorageArea().area, local: fakeStorageArea().area, now: () => 7 });
     const getState = vi.spyOn(source, 'getState');
     const getLocks = vi.spyOn(source, 'getLocks');
     const getManaged = vi.spyOn(source, 'getManaged');
@@ -496,7 +496,7 @@ describe('settings', () => {
       settings: { ...DEFAULT_SETTINGS, preset: 'strict', decoys: true, logRetentionDays: 30, rev: 3 },
       locks: { ...ALL_UNLOCKED, preset: true, decoys: true },
       managedRules: rules.rules,
-      policy: { managed: true, policy: { preset: 'strict', decoys: true, rules }, issues: [], readAt: 7, readError: null, lastValidFrom: 'none', confirmed: true },
+      policy: { managed: true, policy: { preset: 'strict', decoys: true, rules }, issues: [], readAt: 7, readError: null, lastValidFrom: 'none', confirmed: true, everManaged: true },
     });
     expect(getState).toHaveBeenCalledTimes(1);
     expect(getLocks).not.toHaveBeenCalled();
@@ -508,7 +508,7 @@ describe('settings', () => {
   it('the invalid answer carries the policy (invalid stored settings still fail open under it)', async () => {
     const w = world();
     w.local.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', rev: 2 });
-    const state: PolicyState = { managed: true, policy: { preset: 'strict', killSwitchSites: ['example.test'] }, issues: [{ field: 'decoys', error: 'must be true or false', kept: 'unset' }], readAt: 5, readError: null, lastValidFrom: 'none', confirmed: true };
+    const state: PolicyState = { managed: true, policy: { preset: 'strict', killSwitchSites: ['example.test'] }, issues: [{ field: 'decoys', error: 'must be true or false', kept: 'unset' }], readAt: 5, readError: null, lastValidFrom: 'none', confirmed: true, everManaged: true };
     w.policyState.state = state;
     const r = await w.ask({ kind: 'settings-get' });
     expect(r).toMatchObject({ ok: false, error: 'invalid', rev: 2, locks: { ...ALL_UNLOCKED, preset: true, killSwitchHosts: ['example.test'] }, managedRules: [], policy: state });

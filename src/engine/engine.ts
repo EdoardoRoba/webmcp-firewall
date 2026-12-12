@@ -1809,7 +1809,7 @@ export class Engine {
     if (standIn) this.markInactive(from.tabId, rec, from.origin, 'engine-error', 'unknown-registration');
 
     await this.restoredOrLate();
-    const { settings, managed } = await this.loadInputs(from, rec);
+    const { settings, managed } = await this.withHeartbeat(m.callId, send, this.loadInputs(from, rec));
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
     const preset = PRESETS[settings.settings.preset];
     const grantKey = `${site}|${reg.tool.name}`;
@@ -1851,7 +1851,7 @@ export class Engine {
     this.log(from.tabId, rec, from.origin, { type: 'form-submit', toolName: cleanText(m.toolName, NAME_CHARS), agentInvoked: m.agentInvoked, tid }, budgetOf(caller));
 
     await this.restoredOrLate();
-    const { settings, managed } = await this.loadInputs(from, rec);
+    const { settings, managed } = await this.withHeartbeat(m.callId, send, this.loadInputs(from, rec));
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
     const preset = PRESETS[settings.settings.preset];
     const grantKey = `${site}|${reg.tool.name}`;
@@ -1888,9 +1888,10 @@ export class Engine {
    */
   private async loadInputs(from?: Sender, rec?: TabRecord): Promise<{ settings: LoadedSettings; managed: Rule[] }> {
     const [stored, state] = await Promise.all([this.loadStored(), this.policyState(from, rec)]);
-    // Decided before the policy was read and with no last valid one: the person's settings apply
-    // (fail open, visibly: spec §3). Greyed as some checks off, once per tab; the decision is unchanged.
-    if (from !== undefined && rec !== undefined && state.readError === POLICY_READ_TEXT.notReadYet && state.lastValidFrom === 'none' && !rec.partials.has(POLICY_NOT_READ_DETAIL)) {
+    // Decided before the policy was read, in a profile that has had one, and with no last valid one:
+    // the person's settings apply (fail open, visibly: spec §3). Greyed as some checks off, once per
+    // tab; the decision is unchanged. A profile that never had a policy is not greyed (nothing is missing).
+    if (from !== undefined && rec !== undefined && state.everManaged && state.readError === POLICY_READ_TEXT.notReadYet && state.lastValidFrom === 'none' && !rec.partials.has(POLICY_NOT_READ_DETAIL)) {
       this.markInactive(from.tabId, rec, from.origin, 'engine-error', POLICY_NOT_READ_DETAIL);
     }
     let settings: LoadedSettings;
@@ -1900,6 +1901,31 @@ export class Engine {
       settings = { ok: false, error: `settings could not be read: ${describe(e)}` };
     }
     return { settings, managed: state.policy.rules?.rules ?? [] };
+  }
+
+  /**
+   * While a call's inputs load (the first read of the policy may be waited for, up to
+   * POLICY_READ_WAIT_MS), a `pending` every HEARTBEAT_MS re-arms the hook's FAIL_OPEN_MS timer, as
+   * during an approval, so the wait itself never makes the call fail open.
+   */
+  private async withHeartbeat<T>(callId: string, send: Reply, work: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    try {
+      timer = setInterval(() => {
+        try {
+          if (send({ kind: 'pending', callId }) === false) clearInterval(timer);
+        } catch {
+          clearInterval(timer);
+        }
+      }, HEARTBEAT_MS);
+    } catch {
+      timer = undefined;
+    }
+    try {
+      return await work;
+    } finally {
+      if (timer !== undefined) clearInterval(timer);
+    }
   }
 
   private async loadStored(): Promise<LoadedSettings> {
