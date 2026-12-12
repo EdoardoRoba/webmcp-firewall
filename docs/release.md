@@ -56,7 +56,7 @@ These are ordinary changes, made on a `feature/*` branch and merged into `develo
    and any Node version.
 5. **By hand, by the owner.** Sign in to the Chrome Web Store developer dashboard with the
    developer account and upload the zip, following the store checklist in
-   `docs/store/CHECKLIST.md` (it is written with the store texts). Submit it for review there.
+   [docs/store/CHECKLIST.md](store/CHECKLIST.md). Submit it for review there.
 6. **By hand, by the owner.** After the store accepts the version, tag the merged commit on
    `main` as `v<version>` (for example `git tag v0.4.0 <commit>`) and push the tag yourself.
 7. **By hand, by the owner.** On a `feature/*` branch, change the top `CHANGELOG.md` heading from

@@ -45,7 +45,8 @@ export function manifest(pkgVersion: string): chrome.runtime.ManifestV3 {
   return {
     manifest_version: 3,
     name: 'WebMCP Firewall',
-    description: 'Gates WebMCP tool calls: allow, ask a person, or block. No data leaves the browser.',
+    // Also the store summary (docs/store/listing.md); at most 132 characters.
+    description: 'Checks what AI assistants ask web page tools to do: allow, ask you, or block. Nothing leaves your browser.',
     ...manifestVersion(pkgVersion),
     minimum_chrome_version: '158',
     permissions: [...PERMISSIONS],

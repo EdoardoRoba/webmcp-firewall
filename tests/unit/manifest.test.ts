@@ -13,6 +13,12 @@ test('MV3 with exactly the allowed permissions', () => {
   expect(m.host_permissions).toEqual(['<all_urls>']);
 });
 
+test('the description is the store summary, at most 132 characters (Chrome\'s limit for description)', () => {
+  expect(m.description).toBe('Checks what AI assistants ask web page tools to do: allow, ask you, or block. Nothing leaves your browser.');
+  expect(m.description!.length).toBeLessThanOrEqual(132);
+  expect(m.name).toBe('WebMCP Firewall');
+});
+
 test('ISOLATED relay is listed before the MAIN hook, both at document_start in all frames', () => {
   const [relay, hook] = m.content_scripts!;
   expect(relay).toMatchObject({ js: ['relay.js'], world: 'ISOLATED', run_at: 'document_start', all_frames: true, match_origin_as_fallback: true });
