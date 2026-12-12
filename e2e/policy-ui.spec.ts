@@ -48,14 +48,15 @@ test('a policy set live with the dashboard open: the Policy section appears and 
   await shot(dash, 'policy-section-1280', 1280);
   await shot(dash, 'policy-section-400', 400);
 
+  // Removed live while the Policy section is open: the removal is confirmed (Chrome reported it),
+  // the "No policy in force" row is logged, and the browser counts as never managed again, so the
+  // Policy section goes and the person is moved to Overview, without a reload.
   await engine.setManaged({});
-  await dash.getByTestId('nav-overview').click();
+  await expect(dash.getByTestId('nav-policy')).toHaveCount(0);
+  await expect(dash.getByTestId('nav-overview')).toHaveAttribute('aria-current', 'page');
   await expect(dash.getByTestId('preset-relaxed')).toBeChecked();
   await expect(dash.getByTestId('preset-relaxed')).toBeEnabled();
   await expect(dash.getByTestId('locked-note')).toHaveCount(0);
-  // Once managed: the Policy section stays, with one calm line.
-  await dash.getByTestId('nav-policy').click();
-  await expect(dash.getByTestId('policy-summary')).toHaveText('No organization policy is set for this browser.');
   expect(await dash.evaluate(() => (window as unknown as { marker?: number }).marker)).toBe(1);
   await engine.setManaged(undefined);
 });

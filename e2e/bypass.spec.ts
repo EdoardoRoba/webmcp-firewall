@@ -170,7 +170,7 @@ test('opaque frame: a consequential tool is asked as third party with no site-wi
   expect(reg.origin?.startsWith('opaque:')).toBe(true);
   const result = agent.invoke('opaque_transfer', { amount: 5, payee: 'p-alice' }, { frameId: tool.frameId });
   const approval = await approvals.next();
-  await expect(approval.getByTestId('owner-badge')).toHaveText('third party');
+  await expect(approval.getByTestId('owner-badge')).toHaveText("another website's script");
   await expect(approval.getByTestId('allow-site')).toHaveCount(0);
   await expect(approval.getByTestId('allow-once')).toBeVisible();
   await expect(approval.locator('main')).toContainText('This page or frame is sandboxed, so the firewall cannot remember a choice for it.');
