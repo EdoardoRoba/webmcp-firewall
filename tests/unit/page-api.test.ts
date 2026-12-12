@@ -1154,8 +1154,9 @@ describe('carried fixes (Task 8)', () => {
     const base = { hash: 'h', tool: { name, description: 'd', inputSchema: { type: 'object' } }, ownerOrigin: 'http://localhost:5180', pinnedAt: 1 };
     await w.deps.pins.put('localhost:5180', name, base as never);
     const [item] = await w.deps.pins.list('localhost:5180');
-    expect(item!.key.startsWith('sha256:')).toBe(true);
-    await w.ask({ kind: 'pins-reset', site: 'localhost:5180', tool: item!.key });
+    const key = item!.key ?? '';
+    expect(key.startsWith('sha256:')).toBe(true);
+    await w.ask({ kind: 'pins-reset', site: 'localhost:5180', tool: key });
     await flush();
     const [row] = await w.log.query({ types: ['pins-reset'] });
     expect(row).toMatchObject({ type: 'pins-reset', removed: 1 });

@@ -30,11 +30,11 @@ export const POPUP_IDLE_INTRO = 'The firewall checks tool calls on pages that ha
 export const killSwitchViaText = (host: string): string => `Off because ${shownInline(host)} is off. Change it in the dashboard, under Sites.`;
 export const KILL_SWITCH_FAILED = 'The kill switch could not be changed. Try again.';
 export const KILL_SWITCH_NO_PAGE = 'There is no website in this tab to switch off.';
-export const KILL_SWITCH_FULL = 'You have reached the most sites you can switch tools off for. Switch tools back on for a site you no longer need first, in the dashboard under Sites.';
+export const KILL_SWITCH_FULL = 'You have reached the most sites you can switch tools off for. Switch tools back on for a site that no longer needs them switched off, in the dashboard under Sites, then try again.';
 /** The organization keeps the site switched off, and the person's own switch for it (or a parent host) is on too. */
 export const KILL_SWITCH_ALSO_YOURS = 'You switched it off yourself too.';
-/** Part of the organization's policy could not be used (only in a browser that is or was managed). */
-export const POPUP_POLICY_NOTICE = "Part of your organization's policy could not be used. See the dashboard.";
+/** Some or all of the organization's policy could not be used (only in a browser that is or was managed). */
+export const POPUP_POLICY_NOTICE = "Some or all of your organization's policy could not be used. See the dashboard.";
 /** The organization's list names this site, but its rule could not be installed. */
 export const POPUP_KILL_SWITCH_NOT_APPLIED = 'Your organization switches tools off on this site, but this could not be applied.';
 export const POPUP_KILL_SWITCH_NOT_APPLIED_ON = "This site's tools are not switched off.";
@@ -292,13 +292,17 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
           type="button"
           data-testid="kill-switch"
           disabled={busy || via !== null || locked || yoursRefused}
-          aria-describedby={yoursRefused ? 'kill-switch-not-applied' : undefined}
+          aria-describedby={yoursRefused ? 'kill-switch-not-applied' : locked ? 'kill-switch-locked' : via !== null ? 'kill-switch-via' : undefined}
           onClick={() => void toggle()}
         >
           {on ? 'Turn kill switch off' : 'Kill switch for this site'}
         </button>
       )}
-      {locked && <p data-testid="kill-switch-locked">{LOCKED_TEXT}</p>}
+      {locked && (
+        <p id="kill-switch-locked" data-testid="kill-switch-locked">
+          {LOCKED_TEXT}
+        </p>
+      )}
       {locked && v.killSwitchBy === 'both' && (
         <p class="explain" data-testid="kill-switch-also-yours">
           {KILL_SWITCH_ALSO_YOURS}
@@ -309,7 +313,7 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
         {error ?? ''}
       </p>
       {via !== null && (
-        <p class="explain" data-testid="kill-switch-via">
+        <p class="explain" id="kill-switch-via" data-testid="kill-switch-via">
           {killSwitchViaText(via)}
         </p>
       )}

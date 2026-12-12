@@ -86,8 +86,13 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
   useEffect(() => {
     void load();
   }, [round]);
+  // Focus follows the confirmation: to Cancel when it opens, back to Forget all when it closes.
+  const forgetAllButton = useRef<HTMLButtonElement>(null);
+  const wasConfirming = useRef(false);
   useEffect(() => {
     if (confirming) confirmNo.current?.focus();
+    else if (wasConfirming.current) forgetAllButton.current?.focus();
+    wasConfirming.current = confirming;
   }, [confirming]);
 
   const forgetSite = async (site: string): Promise<void> => {
@@ -217,7 +222,7 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
       )}
       {!confirming && (
         <div class="row">
-          <button type="button" data-testid="pins-forget-all" disabled={busy || readOnly} onClick={() => (setAllResult(null), setConfirming(true))}>
+          <button type="button" ref={forgetAllButton} data-testid="pins-forget-all" disabled={busy || readOnly} onClick={() => (setAllResult(null), setConfirming(true))}>
             {T.forgetAll}
           </button>
         </div>
@@ -233,9 +238,17 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
           </button>
         </div>
       )}
-      {allResult !== null && (
-        <p class={allResult.ok ? 'notice' : 'alert'} role={allResult.ok ? 'status' : 'alert'} data-testid="pins-forget-all-result">
-          {allResult.ok ? T.forgotAll(allResult.removed) : T.forgetAllFailed}
+      {/* Always in the page, so the result put in it is announced. */}
+      <div role="status" data-testid="pins-forget-all-status">
+        {allResult !== null && allResult.ok && (
+          <p class="notice" data-testid="pins-forget-all-result">
+            {T.forgotAll(allResult.removed)}
+          </p>
+        )}
+      </div>
+      {allResult !== null && !allResult.ok && (
+        <p class="alert" role="alert" data-testid="pins-forget-all-result">
+          {T.forgetAllFailed}
         </p>
       )}
     </div>

@@ -23,6 +23,8 @@ const ARGS_VIEW_CHARS = 262_144;
 /** The window's one heading: while the request waits (or is loading, or the worker is silent)... */
 export const APPROVAL_TITLE = 'A tool call needs your approval';
 /** ...once it was answered elsewhere or expired (EXPIRED says which may have happened)... */
+/** Who registered the tool, as the badge beside its script says it. */
+export const OWNER_BADGE = Object.freeze({ firstParty: "the site's own script", thirdParty: "another website's script" });
 export const CLOSED_TITLE = 'This request is closed';
 /** ...and after this window's answer was taken. */
 export const ANSWERED_TITLE = 'Answer sent';
@@ -123,7 +125,7 @@ function shownOf(req: ApprovalRequest): Shown | null {
       tool: safeInline(str(tool.name)),
       description: safe(str(tool.description), DESCRIPTION_CHARS),
       ownerScript,
-      badge: ownerScript === null ? 'inline or bundled code' : req.thirdParty === true ? 'third party' : 'first party',
+      badge: ownerScript === null ? 'inline or bundled code' : req.thirdParty === true ? OWNER_BADGE.thirdParty : OWNER_BADGE.firstParty,
       caller: callerText(req.caller),
       callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? safeInline(req.callerOrigin) : null,
       args: args.text,
@@ -158,6 +160,15 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
   const [policyChanged, setPolicyChanged] = useState(false);
   /** The policy in force now turns the person's own choices off: no "Allow this tool on this site". */
   const [lockedNow, setLockedNow] = useState(false);
+  const allowOnceRef = useRef<HTMLButtonElement>(null);
+  const allowSiteRef = useRef<HTMLButtonElement>(null);
+  /** "Allow this tool on this site" had the focus when a policy change took it away: Allow once gets it. */
+  const refocusAllow = useRef(false);
+  useEffect(() => {
+    if (!refocusAllow.current) return;
+    refocusAllow.current = false;
+    allowOnceRef.current?.focus();
+  }, [lockedNow]);
 
   // A policy change while the window is open: read the policy again (never steals focus).
   useEffect(() => {
@@ -169,7 +180,9 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
         const policy = typeof a === 'object' && a !== null && 'policy' in a ? a.policy : null;
         if (!live || !policyShown(policy)) return;
         setPolicyChanged(true);
-        setLockedNow(userOverrideOff(policy));
+        const off = userOverrideOff(policy);
+        if (off && allowSiteRef.current !== null && document.activeElement === allowSiteRef.current) refocusAllow.current = true;
+        setLockedNow(off);
       } catch {
         // what is shown stays; the engine checks the answer against the policy in force anyway
       }
@@ -298,7 +311,7 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
         <dt>Tool registered by</dt>
         <dd class="value">
           {s.ownerScript !== null && <code data-testid="owner-script">{s.ownerScript}</code>}{' '}
-          <span class={s.badge === 'third party' ? 'badge third-party' : 'badge'} data-testid="owner-badge">{s.badge}</span>
+          <span class={s.badge === OWNER_BADGE.thirdParty ? 'badge third-party' : 'badge'} data-testid="owner-badge">{s.badge}</span>
         </dd>
       </dl>
       {s.description !== '' && (
@@ -340,9 +353,9 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
       ) : (
         <div class="buttons answers">
           <button type="button" class="deny" ref={denyRef} data-testid="deny" disabled={sent} onClick={answer('deny')}>Deny</button>
-          <button type="button" data-testid="allow-once" disabled={sent} onClick={answer('allow-once')}>Allow once</button>
+          <button type="button" ref={allowOnceRef} data-testid="allow-once" disabled={sent} onClick={answer('allow-once')}>Allow once</button>
           {!s.noGrant && !lockedNow && (
-            <button type="button" data-testid="allow-site" disabled={sent} onClick={answer('allow-site')}>
+            <button type="button" ref={allowSiteRef} data-testid="allow-site" disabled={sent} onClick={answer('allow-site')}>
               Allow this tool on this site
               <span class="sub">until you close the browser</span>
             </button>

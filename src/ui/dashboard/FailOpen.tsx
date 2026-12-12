@@ -33,6 +33,8 @@ export const FAIL_OPEN_TEXT = Object.freeze({
   truncated: `Only the latest ${FAIL_OPEN_SCAN_MAX.toLocaleString('en-US')} entries were checked; there may be more.`,
   flag: 'Keeps failing open',
   flagHint: `Keeps failing open: ${FAIL_OPEN_FLAG_COUNT} or more times in the last 24 hours.`,
+  /** An entry whose reasons were not recorded (never a bare "Why:"). */
+  noReasons: 'Not recorded',
 });
 
 /** A fail-open reason in words: the popup's own explanation (`inactiveText`); an unknown reason is shown as text. */
@@ -114,11 +116,15 @@ export function FailOpen({ api, retentionDays = null, now = Date.now }: { api: F
                   <StackCell label={FAIL_OPEN_TEXT.columns[1]}>{typeof s.count === 'number' && Number.isSafeInteger(s.count) && s.count >= 0 ? String(s.count) : ''}</StackCell>
                   <StackCell label={FAIL_OPEN_TEXT.columns[2]}>{localTime(s.last)}</StackCell>
                   <StackCell label={FAIL_OPEN_TEXT.columns[3]}>
-                    <ul class="plain">
-                      {(Array.isArray(s.reasons) ? (s.reasons as unknown[]).slice(0, MAX_REASONS) : []).map((r, k) => (
-                        <li key={k}>{reasonWords(r)}</li>
-                      ))}
-                    </ul>
+                    {Array.isArray(s.reasons) && s.reasons.length > 0 ? (
+                      <ul class="plain">
+                        {(s.reasons as unknown[]).slice(0, MAX_REASONS).map((r, k) => (
+                          <li key={k}>{reasonWords(r)}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      FAIL_OPEN_TEXT.noReasons
+                    )}
                   </StackCell>
                 </tr>
               ))}

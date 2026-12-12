@@ -154,6 +154,8 @@ export interface SectionProps {
   download?: typeof saveFile;
   /** The organization's policy as the last settings answer gave it; null when none did. Shown only when `policyShown`. */
   policy: PolicyState | null;
+  /** The policy is still being read and the page has stopped reading it again (a reload checks again). */
+  policyChecksDone?: boolean;
 }
 
 const isSection = (x: string): x is Section => (ADVANCED_SECTIONS as readonly string[]).includes(x);
@@ -479,12 +481,18 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
   // page reads again a little later: at most BEING_READ_CHECKS times while it stays so.
   const beingRead = policyBeingRead(policyOf(state));
   const beingReadChecks = useRef(0);
+  /** The re-reads ran out while the read was still out: the page says a reload checks again. */
+  const [checksDone, setChecksDone] = useState(false);
   useEffect(() => {
     if (!beingRead) {
       beingReadChecks.current = 0;
+      setChecksDone(false);
       return;
     }
-    if (beingReadChecks.current >= BEING_READ_CHECKS) return;
+    if (beingReadChecks.current >= BEING_READ_CHECKS) {
+      setChecksDone(true);
+      return;
+    }
     beingReadChecks.current++;
     const t = setTimeout(() => rereadRef.current(), BEING_READ_RECHECK_MS);
     return () => clearTimeout(t);
@@ -504,6 +512,9 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
       setState((current) => withWritten(current, r.settings));
       return r;
     }
+    // A conflict means the stored settings are not the ones shown: their revision may even have gone
+    // down (a reset elsewhere), so the refresh after it is shown whatever revision it reads.
+    if (r.error === 'conflict') reads.current.rev = null;
     if (r.error === 'conflict' || r.error === 'locked') await refresh();
     const notices: Record<typeof r.error, Notice> = { conflict: 'conflict', locked: 'locked', policy: 'policy', invalid: 'write-invalid', storage: 'write-failed' };
     setNotice(opts.handled?.includes(r.error) === true ? null : Object.hasOwn(notices, r.error) ? notices[r.error] : 'write-failed');
@@ -547,11 +558,27 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
   // Without settings, a section that needs them and that the URL did not name gives way to the first one that needs none (the log): never an empty page.
   // The Policy section in a browser never managed (a deep link) is not there: the overview, or the log without settings.
   const asked: Section = section === 'policy' && !managedOnce ? (view === null ? NO_SETTINGS_SECTIONS[0]! : 'overview') : section;
+  // The policy went away live (the worker found it confirmed gone and now counts the browser as never
+  // managed): the Policy section goes with it. The person is moved to the section shown in its place,
+  // and the address says so; focus is left where it is (no announcement).
+  const wasManaged = useRef(false);
+  useEffect(() => {
+    const was = wasManaged.current;
+    wasManaged.current = managedOnce;
+    if (!was || managedOnce || section !== 'policy' || (state.kind !== 'ready' && state.kind !== 'invalid')) return;
+    setSection(asked);
+    setFromUrl(false);
+    try {
+      history.replaceState(null, '', `#${asked}`);
+    } catch {
+      // the section still shows
+    }
+  }, [managedOnce]);
   const shown: Section = view === null && (!fromUrl || asked === 'policy') && (NEEDS_SETTINGS[asked] || asked === 'policy') ? NO_SETTINGS_SECTIONS[0]! : asked;
   // Without settings, a section that needs them is not shown at all; with them, one outside the mode is read-only.
   const showSection = view !== null || !NEEDS_SETTINGS[shown];
   const readOnly = view !== null && !offered.includes(shown);
-  const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab, rulesDraft: { value: rulesDraft, set: setRulesDraft }, logFilter, setLogFilter, download, policy };
+  const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab, rulesDraft: { value: rulesDraft, set: setRulesDraft }, logFilter, setLogFilter, download, policy, policyChecksDone: checksDone };
   // One notice, in both modes, wherever the person is; the Policy section says the details itself.
   const policyNotice = policyHasProblem(policy) && !(showSection && shown === 'policy');
   // M11: the notice alerts when a problem first shows; shown again after navigation (a remount),
@@ -644,7 +671,7 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
           {view === null ? SHELL_TEXT.unsavedRulesKept : SHELL_TEXT.unsavedRulesSimple}
         </p>
       )}
-      {view !== null && !advanced && <PolicySimple policy={policy} reachable />}
+      {view !== null && !advanced && <PolicySimple policy={policy} reachable checksDone={checksDone} />}
       {rulesLockDropped && rulesLocked && (
         <div class="alert" role="alert" data-testid="rules-lock-dropped">
           <p>{RULES_TEXT.lockDropped}</p>
@@ -692,7 +719,7 @@ export function SectionView({ section, ...props }: { section: Section } & Sectio
   if (section === 'policy')
     return (
       <Boundary failedText={BOUNDARY_TEXT.section}>
-        <PolicyView policy={props.policy ?? null} />
+        <PolicyView policy={props.policy ?? null} checksDone={props.policyChecksDone === true} />
       </Boundary>
     );
   // Settings needs settings (NEEDS_SETTINGS); its lists are worker data, so a failure shows a notice.

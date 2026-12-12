@@ -20,11 +20,11 @@ import { headUnits } from '../../shared/args-text';
 import { LOCKED_TEXT } from '../../shared/locks';
 import type { PageResponses, SettingsView, SiteSummary } from '../../shared/page-api';
 import { Locked } from '../shared/Locked';
-import { killSwitchNotApplied, userOverrideOff } from '../shared/policy';
+import { greyDenied, killSwitchNotApplied, userOverrideOff } from '../shared/policy';
 import { LIST_FAILED } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
-import { NOT_USED_TEXT, USER_OVERRIDE_OFF } from './shell-text';
+import { GREY_DENY_NOTICE, NOT_USED_TEXT, USER_OVERRIDE_OFF } from './shell-text';
 
 /** `data-site` holds at most this many characters of the site key. */
 const DATA_SITE_CHARS = 300;
@@ -43,7 +43,7 @@ export const SITES_TEXT = Object.freeze({
   allowHelp:
     "An assistant can use this site's tools without asking you, even tools that look like they move money or change accounts. Anything your protection level blocks stays blocked. You are still asked when the firewall could not read a request in full or does not know the tool.",
   askHelp:
-    "You are usually asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you already allowed this site during this visit. The site's own page is not asked about.",
+    "You are usually asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you allowed it for this browser session. The site's own page is not asked about.",
   blockHelp:
     "Blocks every request to this site's tools from an assistant or from another website's script, unless one of your own rules allows it. The site's own scripts can still use its tools; to switch them off completely, turn off Tools on.",
   killHelp:
@@ -60,7 +60,9 @@ export const SITES_TEXT = Object.freeze({
   killLocked: LOCKED_TEXT,
   killInvalid: 'This site name could not be used, so nothing was changed.',
   killStorage: 'The change could not be saved. Your sites keep working; try again in a moment.',
-  killFull: 'You have reached the most sites you can switch tools off for. Switch tools back on for a site you no longer need first.',
+  killFull: 'You have reached the most sites you can switch tools off for. Switch tools back on for a site that no longer needs them switched off, then try again.',
+  /** Added to the Block help when the organization has rules: they are checked before the person's. */
+  blockHelpManaged: "Your organization's rules come first.",
   alsoYours: 'You switched it off yourself too.',
   killPolicy: 'Some settings could not be read, so changes are paused. Your sites keep working; try again in a moment.',
   killNoAnswer: 'The firewall is not responding. Your sites keep working; try again in a moment.',
@@ -109,6 +111,8 @@ export function Sites({ api, view, write, readOnly, policy }: Omit<SectionProps,
   const overrideOff = userOverrideOff(view.policy ?? policy);
   /** The worker reports that the organization's rule could not be installed (the only time "could not be applied" is said). */
   const applyFailed = killSwitchNotApplied(view.policy ?? policy);
+  const denied = greyDenied(view.policy ?? policy);
+  const orgRules = Array.isArray(view.managedRules) && view.managedRules.length > 0;
   const [list, setList] = useState<List>({ kind: 'loading' });
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -185,10 +189,15 @@ export function Sites({ api, view, write, readOnly, policy }: Omit<SectionProps,
         {CHOICES.map((c) => (
           <div key={c}>
             <dt>{CHOICE_TEXT[c]}</dt>
-            <dd>{CHOICE_HELP[c]}</dd>
+            <dd>{c === 'block' && orgRules ? `${CHOICE_HELP[c]} ${SITES_TEXT.blockHelpManaged}` : CHOICE_HELP[c]}</dd>
           </div>
         ))}
       </dl>
+      {denied && (
+        <p class="notice" data-testid="grey-deny-sites">
+          {GREY_DENY_NOTICE}
+        </p>
+      )}
       <p role="status" class="notice" data-testid="sites-message">
         {message}
       </p>

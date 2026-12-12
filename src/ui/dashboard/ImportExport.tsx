@@ -29,7 +29,7 @@ import { Locked } from '../shared/Locked';
 import { shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { OUTCOME_LABELS, TYPE_LABELS } from './log-text';
-import { READ_ONLY_NOTE } from './shell-text';
+import { DRAFT_LOCKED, READ_ONLY_NOTE } from './shell-text';
 
 const MAX_RULES = RULESET_LIMITS.maxRules;
 /** Errors listed at most. */
@@ -133,7 +133,7 @@ function storedRules(view: SectionProps['view']): Rule[] | null {
 }
 
 type Pending = { rules: Rule[]; summary: ImportSummary };
-type ImportStatus = { kind: 'imported'; n: number } | { kind: 'not-imported' } | { kind: 'conflict'; append: boolean } | null;
+type ImportStatus = { kind: 'imported'; n: number } | { kind: 'not-imported' } | { kind: 'conflict'; append: boolean } | { kind: 'locked' } | null;
 type Format = 'json' | 'csv';
 type ExportState =
   | { phase: 'idle' }
@@ -174,6 +174,17 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
       cancelRef.current = true;
     };
   }, []);
+
+  // The organization starts setting the rules while an import waits for confirmation: the preview
+  // would sit inside the disabled fieldset (its Cancel too). It is dropped, and that is said.
+  useEffect(() => {
+    if (!locked) return;
+    readToken.current++;
+    if (pending !== null) setImportStatus({ kind: 'locked' });
+    setPending(null);
+    setErrors([]);
+    clearFile();
+  }, [locked]);
 
   // ---- rules -------------------------------------------------------------------------------------
 
@@ -423,7 +434,7 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
             </fieldset>
           </Locked>
           <p class="notice" role="status" aria-live="polite" data-testid="import-status">
-            {importStatus === null ? '' : importStatus.kind === 'imported' ? T.imported(importStatus.n) : importStatus.kind === 'conflict' ? (importStatus.append ? T.conflict : T.conflictReplace) : T.notImported}
+            {importStatus === null ? '' : importStatus.kind === 'imported' ? T.imported(importStatus.n) : importStatus.kind === 'locked' ? DRAFT_LOCKED : importStatus.kind === 'conflict' ? (importStatus.append ? T.conflict : T.conflictReplace) : T.notImported}
           </p>
         </>
       )}

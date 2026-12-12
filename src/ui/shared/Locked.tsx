@@ -6,7 +6,8 @@
  * it is, in a wrapper that takes no room (`display: contents`).
  *
  * A control that had the focus when the lock arrived (a live policy refresh) gives it to the note,
- * not to the page's body, so the person hears why it stopped working.
+ * not to the page's body, so the person hears why it stopped working. When the lock lifts while
+ * the note has the focus, the focus goes to the first control that can take it again.
  */
 import type { ComponentChildren } from 'preact';
 import { useId, useLayoutEffect, useRef } from 'preact/hooks';
@@ -19,18 +20,19 @@ export function Locked({ locked, children, describedBy }: { locked: boolean; chi
   const wasLocked = useRef(locked);
   const refocus = useRef(false);
   // Read before this render replaces the control: the focus is still where the person left it.
-  if (locked && !wasLocked.current) {
+  if (locked !== wasLocked.current) {
     try {
-      refocus.current = wrapper.current !== null && wrapper.current.contains(document.activeElement);
+      refocus.current = locked ? wrapper.current !== null && wrapper.current.contains(document.activeElement) : note.current !== null && note.current === document.activeElement;
     } catch {
       refocus.current = false;
     }
   }
   wasLocked.current = locked;
   useLayoutEffect(() => {
-    if (!locked || !refocus.current) return;
+    if (!refocus.current) return;
     refocus.current = false;
-    note.current?.focus();
+    if (locked) note.current?.focus();
+    else wrapper.current?.querySelector<HTMLElement>('input:not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled)')?.focus();
   }, [locked]);
   if (!locked) {
     return (

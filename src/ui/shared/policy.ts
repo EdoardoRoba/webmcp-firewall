@@ -32,27 +32,40 @@ export function policyBeingRead(p: PolicyState | null | undefined): boolean {
   return policyShown(p) && p.readError === POLICY_READ_TEXT.notReadYet;
 }
 
-/** Something in the policy could not be used (an issue, or the last read failed), in a browser that is or was managed. A read still out is not one. */
+/**
+ * Issues that are not about the organization's policy: a read still out, and a copy of the policy
+ * that could not be saved for this browser session (the policy read is in use all the same).
+ */
+const NOT_A_PROBLEM: ReadonlySet<string> = new Set([POLICY_READ_TEXT.notReadYet, POLICY_READ_TEXT.notSaved]);
+const problemIssues = (p: PolicyState): PolicyState['issues'] => issuesOf(p).filter((i) => !NOT_A_PROBLEM.has(i.error));
+
+/** Something in the policy could not be used (an issue, or the last read failed), in a browser that is or was managed. A read still out, or a copy not saved, is not one. */
 export function policyHasProblem(p: PolicyState | null | undefined): boolean {
   if (!policyShown(p)) return false;
-  const issues = issuesOf(p).filter((i) => i.error !== POLICY_READ_TEXT.notReadYet);
-  return issues.length > 0 || (typeof p.readError === 'string' && p.readError !== '' && p.readError !== POLICY_READ_TEXT.notReadYet);
+  return problemIssues(p).length > 0 || (typeof p.readError === 'string' && p.readError !== '' && p.readError !== POLICY_READ_TEXT.notReadYet);
 }
 
 /** No policy is set, and nothing about one failed: the calm case of a browser that was managed. */
 export function policyNoneSet(p: PolicyState | null | undefined): boolean {
-  return policyShown(p) && !p.managed && issuesOf(p).length === 0 && p.readError === null;
+  return policyShown(p) && !p.managed && problemIssues(p).length === 0 && p.readError === null;
+}
+
+/** A policy is in force, but its copy for this browser session could not be saved (it may be read again later). */
+export function policyNotSaved(p: PolicyState | null | undefined): boolean {
+  return policyShown(p) && p.managed && issuesOf(p).some((i) => i.error === POLICY_READ_TEXT.notSaved);
 }
 
 /**
  * A problem with the policy as a whole, said once: the last read failed or has not answered, the
  * managed value is not a policy at all, or the last valid policy could not be read. `reason` is the
- * model's text; `keptLast` whether earlier valid settings are still in force. Null when every
- * problem is about one field.
+ * model's text; `keptLast` whether earlier valid settings are still in force; `someApplied` (only
+ * when the last valid policy could not be read) whether the fields that could be used are applied
+ * while the others have no earlier value. Null when every problem is about one field.
  */
 export interface WholeProblem {
   reason: string;
   keptLast: boolean;
+  someApplied: boolean;
 }
 
 /** The error every policy field has (the model gives a whole-policy error to each field), or null. */
@@ -65,13 +78,18 @@ function everyFieldError(p: PolicyState): string | null {
 
 export function wholeProblem(p: PolicyState | null | undefined): WholeProblem | null {
   if (!policyShown(p)) return null;
-  const issues = issuesOf(p);
+  const issues = problemIssues(p);
   const own = issues.find((i) => i.field === 'policy');
   const readError = typeof p.readError === 'string' && p.readError !== '' ? p.readError : null;
   const reason = readError ?? own?.error ?? everyFieldError(p);
   if (reason === null) return null;
+  // The last valid policy could not be read: what is in force is this read's valid fields, not earlier settings.
+  if (reason.startsWith(POLICY_READ_TEXT.lastValidUnreadable)) {
+    const keptLast = issues.some((i) => i.kept === 'last-valid');
+    return { reason, keptLast, someApplied: Object.keys(p.policy).length > 0 };
+  }
   const keptLast = issues.some((i) => i.kept === 'last-valid') || Object.keys(p.policy).length > 0;
-  return { reason, keptLast };
+  return { reason, keptLast, someApplied: false };
 }
 
 /** The issues about one field (not the whole-policy one repeated per field), at most one per field, in field order. */
@@ -94,6 +112,15 @@ export function fieldIssues(p: PolicyState | null | undefined): Map<PolicyField,
 /** The organization's kill-switch list could not be installed as the policy sets it. */
 export function killSwitchNotApplied(p: PolicyState | null | undefined): boolean {
   return policyShown(p) && issuesOf(p).some((i) => i.field === 'killSwitchSites' && i.error === KILL_SWITCH_NOT_APPLIED);
+}
+
+/** `greyCaseAction: 'deny'` is in force: calls that need approval are blocked without asking. */
+export function greyDenied(p: PolicyState | null | undefined): boolean {
+  try {
+    return isState(p) && p.policy.greyCaseAction === 'deny';
+  } catch {
+    return false;
+  }
 }
 
 /** `disableUserOverride: true` is in force. */

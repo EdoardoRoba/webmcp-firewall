@@ -12,7 +12,7 @@
 import { POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_NOT_SET_HINT, POLICY_NOT_SET_TEXT, type ManagedPolicy, type PolicyField } from '../../engine/policy';
 import type { PolicyState } from '../../engine/policy-state';
 import type { PresetName } from '../../shared/types';
-import { fieldIssues, ISSUE_CHARS, killSwitchNotApplied, policyBeingRead, policyNoneSet, policyShown, wholeProblem } from '../shared/policy';
+import { fieldIssues, ISSUE_CHARS, killSwitchNotApplied, policyBeingRead, policyNoneSet, policyNotSaved, policyShown, wholeProblem } from '../shared/policy';
 import { shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { localTime } from './log-text';
@@ -31,10 +31,14 @@ export const POLICY_TEXT = Object.freeze({
   notUsable: "Your organization's policy could not be used. Details below.",
   notUsableSimple: "Your organization's policy could not be used.",
   beingRead: 'The policy is still being read.',
+  /** After the page stopped reading it again (Dashboard BEING_READ_CHECKS). */
+  reloadToCheck: 'Reload this page to check again.',
   beingReadKept: 'The last settings that worked are used meanwhile.',
   lastRead: (t: string) => `Last read: ${t}`,
   lastReadOk: (t: string) => `Last read successfully: ${t}`,
   neverRead: 'The policy has not been read yet.',
+  /** Beside a read that failed. */
+  neverReadOk: 'The policy has not been read successfully yet.',
   readError: 'The policy could not be read the last time the firewall tried.',
   keptLast: 'The last valid value from this browser session is used instead.',
   keptNone: 'No earlier valid value is known, so this is not set.',
@@ -44,7 +48,7 @@ export const POLICY_TEXT = Object.freeze({
   adminHint: (hint: string) => `For administrators: ${hint}`,
   greyAsk: 'Asked',
   greyDeny: 'Blocked, without asking',
-  overrideOff: 'Can only make the firewall stricter',
+  overrideOff: 'Locked; yours are used only where they make the firewall stricter',
   overrideOn: 'Apply as usual',
   /** `${n} rules, listed under Rules` (one rule: singular). */
   rulesCount: (n: number) => `${plural(n, 'rule', 'rules')}, listed under Rules`,
@@ -55,11 +59,19 @@ export const POLICY_TEXT = Object.freeze({
   wholeUnusable: 'The policy could not be used as it was set.',
   wholeKeptLast: 'The last settings that worked are still used.',
   wholeKeptNone: 'No earlier settings from your organization are known, so your own settings apply until it can be read.',
+  /** The last valid policy could not be read: this read's valid fields apply, the broken ones have no earlier value. */
+  wholeSomeApplied: 'The settings that could be used are applied. For the others, no earlier value is known, so your own settings apply.',
+  /** A policy is in force, but its copy for this browser session could not be saved. */
+  notSaved: "Your organization's policy is in use, but it could not be saved for this browser session, so it may be read again later.",
   reason: (r: string) => `Reason: ${r}`,
   personalKept: 'Your own choices for the settings your organization sets are kept. They apply again if it stops setting them.',
   killSwitchNotApplied: "Your organization's list of switched-off sites could not be applied.",
   killSwitchKept: 'Sites already switched off for your organization stay off.',
   killSwitchNone: 'Those sites are not switched off now.',
+  /** The policy sets other keys but no killSwitchSites: the sites an earlier policy switched off stay off. */
+  killSwitchEarlier: 'These sites are still switched off from an earlier policy. To switch them back on, set killSwitchSites to an empty list.',
+  /** An empty kill-switch list (set, nothing in it). */
+  noSites: 'No sites',
   // Simple mode's short block.
   simpleSets: 'Your organization sets:',
   simpleNote: 'These cannot be changed here.',
@@ -118,7 +130,7 @@ function Whole({ p }: { p: PolicyState }) {
   return (
     <div class="alert" data-testid="policy-whole">
       <p>{typeof p.readError === 'string' && p.readError !== '' ? T.readError : T.wholeUnusable}</p>
-      <p>{whole.keptLast ? T.wholeKeptLast : T.wholeKeptNone}</p>
+      <p>{whole.someApplied ? T.wholeSomeApplied : whole.keptLast ? T.wholeKeptLast : T.wholeKeptNone}</p>
       <p class="value" data-testid="policy-whole-reason">
         {T.reason(shown(whole.reason, ISSUE_CHARS))}
       </p>
@@ -137,7 +149,7 @@ function KillSwitchFailed({ p }: { p: PolicyState }) {
   );
 }
 
-export function PolicyView({ policy }: Pick<SectionProps, 'policy'>) {
+export function PolicyView({ policy, checksDone = false }: Pick<SectionProps, 'policy'> & { /** The page stopped reading the policy again while it is still being read. */ checksDone?: boolean }) {
   if (!policyShown(policy)) return null;
   const p = policy;
   const issues = fieldIssues(p);
@@ -146,7 +158,7 @@ export function PolicyView({ policy }: Pick<SectionProps, 'policy'>) {
   return (
     <section aria-labelledby="section-title" data-testid="policy">
       <h2 id="section-title">{T.title}</h2>
-      <p data-testid="policy-summary">{reading ? T.beingRead : p.managed ? T.managed : policyNoneSet(p) ? T.none : T.notUsable}</p>
+      <p data-testid="policy-summary">{reading ? (checksDone ? `${T.beingRead} ${T.reloadToCheck}` : T.beingRead) : p.managed ? T.managed : policyNoneSet(p) ? T.none : T.notUsable}</p>
       {typeof p.readAt === 'number' ? (
         <p class="explain" data-testid="policy-read">
           {failed ? T.lastReadOk(localTime(p.readAt)) : T.lastRead(localTime(p.readAt))}
@@ -154,11 +166,16 @@ export function PolicyView({ policy }: Pick<SectionProps, 'policy'>) {
       ) : (
         !reading && (
           <p class="explain" data-testid="policy-read">
-            {T.neverRead}
+            {failed ? T.neverReadOk : T.neverRead}
           </p>
         )
       )}
       <Whole p={p} />
+      {policyNotSaved(p) && (
+        <p class="notice" data-testid="policy-not-saved">
+          {T.notSaved}
+        </p>
+      )}
       <KillSwitchFailed p={p} />
       {(p.managed || issues.size > 0) && (
         <>
@@ -171,7 +188,12 @@ export function PolicyView({ policy }: Pick<SectionProps, 'policy'>) {
                 <div key={f} data-testid={`policy-field-${f}`}>
                   <dt>{POLICY_FIELD_LABELS[f]}</dt>
                   <dd>
-                    {hosts !== null && hosts.length > 0 ? <Hosts hosts={hosts} /> : value !== null ? value : POLICY_NOT_SET_TEXT}
+                    {hosts !== null && hosts.length > 0 ? <Hosts hosts={hosts} /> : hosts !== null ? T.noSites : value !== null ? value : POLICY_NOT_SET_TEXT}
+                    {f === 'killSwitchSites' && p.killSwitchFromEarlier === true && hosts !== null && hosts.length > 0 && (
+                      <p class="explain" data-testid="policy-kill-switch-earlier">
+                        {T.killSwitchEarlier}
+                      </p>
+                    )}
                     {issue !== undefined && (
                       <p class="alert" data-testid="policy-issue">
                         {T.issue(shown(issue.error, ISSUE_CHARS))} {issue.kept === 'last-valid' ? T.keptLast : T.keptNone}
@@ -197,7 +219,7 @@ export function PolicyView({ policy }: Pick<SectionProps, 'policy'>) {
 }
 
 /** Simple mode: the fields the organization sets, in one short block (nothing in a browser never managed). */
-export function PolicySimple({ policy, reachable = true }: { policy: PolicyState | null; /** The Policy section can be opened (in Advanced). */ reachable?: boolean }) {
+export function PolicySimple({ policy, reachable = true, checksDone = false }: { policy: PolicyState | null; /** The Policy section can be opened (in Advanced). */ reachable?: boolean; /** The page stopped reading the policy again while it is still being read. */ checksDone?: boolean }) {
   if (!policyShown(policy)) return null;
   const p = policy.policy;
   const line = (text: string) => (
@@ -206,7 +228,7 @@ export function PolicySimple({ policy, reachable = true }: { policy: PolicyState
     </p>
   );
   if (!policy.managed) {
-    if (policyBeingRead(policy)) return line(T.beingRead);
+    if (policyBeingRead(policy)) return line(checksDone ? `${T.beingRead} ${T.reloadToCheck}` : T.beingRead);
     if (policyNoneSet(policy)) return line(T.none);
     return line(reachable ? `${T.notUsableSimple} ${T.simpleSee}` : T.notUsableSimple);
   }
@@ -221,6 +243,12 @@ export function PolicySimple({ policy, reachable = true }: { policy: PolicyState
     if (v !== null) items.push({ f, text: v });
   }
   if (items.length === 0) return line(T.simpleNothing);
+  // "Cannot be changed here" only when something listed is set for the person (not `disableUserOverride: false` alone).
+  const fixed = items.some(({ f }) => f !== 'disableUserOverride' || p.disableUserOverride === true);
+  const note = fixed ? T.simpleNote : null;
+  const see = reachable ? T.simpleSee : null;
+  const parts: (string | null)[] = [note, see];
+  const last = parts.filter((x): x is string => x !== null).join(' ');
   return (
     <div class="notice" data-testid="policy-simple">
       <p>{T.simpleSets}</p>
@@ -231,7 +259,7 @@ export function PolicySimple({ policy, reachable = true }: { policy: PolicyState
           </li>
         ))}
       </ul>
-      <p>{reachable ? `${T.simpleNote} ${T.simpleSee}` : T.simpleNote}</p>
+      {last !== '' && <p>{last}</p>}
     </div>
   );
 }

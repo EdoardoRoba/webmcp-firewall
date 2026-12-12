@@ -460,9 +460,14 @@ button.link:hover:not(:disabled) {
     padding: 2px 0;
     overflow-wrap: break-word;
   }
-  /* A cell with nothing but its label (StackCell sets data-empty). */
+  /* A cell with nothing but its label (StackCell sets data-empty): collapsed out of sight, but
+     kept in the accessibility tree, so the row keeps its cells under their column headers. */
   table.stack td[data-empty] {
-    display: none;
+    height: 0;
+    overflow: hidden;
+    padding: 0;
+    border: 0;
+    clip-path: inset(50%);
   }
   dd {
     margin-left: 12px;

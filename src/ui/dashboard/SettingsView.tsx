@@ -20,7 +20,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { LOG_RETENTION_MAX_DAYS, LOG_RETENTION_MIN_DAYS } from '../../engine/settings';
 import type { PinView, SettingsView as View } from '../../shared/page-api';
 import { Locked } from '../shared/Locked';
-import { userOverrideOff } from '../shared/policy';
+import { greyDenied, userOverrideOff } from '../shared/policy';
 import { LIST_FAILED } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
@@ -129,7 +129,11 @@ function Retention({ view, write, readOnly }: Pick<SectionProps, 'write' | 'read
   // The organization starts setting the retention while a typed number is unsaved: it is not kept, and that is said.
   // The input then shows the organization's value, not the draft (the stored one may not change).
   useEffect(() => {
-    if (!locked) return;
+    // The lock lifted: the note about the draft it dropped is no longer true of the control.
+    if (!locked) {
+      setMessage((m) => (m !== null && m.text === DRAFT_LOCKED ? null : m));
+      return;
+    }
     setDraft(String(stored));
     if (!unsaved.current) return;
     unsaved.current = false;
@@ -367,8 +371,9 @@ function ActionList<I>(props: {
 }
 
 export function SettingsView({ api, view, write, readOnly, policy }: Omit<SectionProps, 'view'> & { view: View }) {
-  // disableUserOverride: session allows are still listed (and can be removed) but are not used.
-  const grantsNotUsed = userOverrideOff(view.policy ?? policy);
+  // disableUserOverride, or greyCaseAction 'deny': session allows are still listed (and can be removed) but are not used.
+  const shownPolicy = view.policy ?? policy;
+  const grantsNote = greyDenied(shownPolicy) ? NOT_USED_TEXT.grantDeny : userOverrideOff(shownPolicy) ? NOT_USED_TEXT.grant : null;
   const advanced = view.settings.advanced === true;
   /** Bumped when versions were forgotten in one pin list, so the other reads again. */
   const [sitesRound, setSitesRound] = useState(0);
@@ -393,7 +398,7 @@ export function SettingsView({ api, view, write, readOnly, policy }: Omit<Sectio
         button={T.remove}
         failedAction={T.removeFailed}
         readOnly={readOnly}
-        {...(grantsNotUsed ? { rowsNote: NOT_USED_TEXT.grant } : {})}
+        {...(grantsNote !== null ? { rowsNote: grantsNote } : {})}
         read={async () => {
           const r = await api.grantsList();
           // Stored data: only string keys can be shown and revoked.
