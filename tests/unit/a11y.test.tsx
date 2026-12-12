@@ -29,6 +29,7 @@ import type { Finding } from '../../src/shared/types';
 import { Approval } from '../../src/ui/approval/Approval';
 import { ADVANCED_SECTIONS, Dashboard, SECTION_LABELS, SIMPLE_SECTIONS, type Section } from '../../src/ui/dashboard/Dashboard';
 import { RULES_TEXT } from '../../src/ui/dashboard/Rules';
+import { SCAN_TEXT } from '../../src/ui/dashboard/ScanView';
 import { Popup } from '../../src/ui/popup/Popup';
 import { EMPTY_HELP } from '../../src/ui/shared/EmptyState';
 import { Welcome } from '../../src/ui/welcome/Welcome';
@@ -752,7 +753,31 @@ const SCREENS: Screen[] = [
     },
   },
   { name: 'Advanced: Import and export, locked', shows: ['locked-note'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, LOCKED)), 'import-export').then(() => undefined) },
-  { name: 'Advanced: Scan, no tab, saved sites', shows: ['scan-sites', 'scan-no-tab'], says: { 'scan-no-tab': EMPTY_HELP.scanNoTab }, simple: false, regions: { 'scan-status': 'status' }, setup: () => dashboard(dashboardApi(advanced()), 'scan').then(() => undefined) },
+  {
+    name: 'Advanced: Scan, no tab, saved sites',
+    shows: ['scan-sites', 'scan-no-tab'],
+    // Fix round 1, M5 and M6: the title alone (no help that repeats it); the picker is above, so the history line may name it.
+    says: { 'scan-no-tab': SCAN_TEXT.noTab, 'scan-history': SCAN_TEXT.historyNoReport },
+    simple: false,
+    regions: { 'scan-status': 'status' },
+    setup: () => dashboard(dashboardApi(advanced()), 'scan').then(() => undefined),
+  },
+  {
+    name: 'Advanced: Scan, no tab, no saved sites',
+    shows: ['scan-no-tab', 'scan-history'],
+    // M6: no picker is shown, so the history line does not point "above".
+    says: { 'scan-history': SCAN_TEXT.historyNoSites },
+    simple: false,
+    regions: { 'scan-status': 'status' },
+    setup: async () => {
+      const api = dashboardApi(advanced());
+      api.scanSites.mockImplementation(() => Promise.resolve({ ok: true, items: [] }));
+      await dashboard(api, 'scan');
+      expect(byId('scan-sites')).toBeNull();
+      expect(textOf(byId('scan-history'))).not.toContain('above');
+      expect(byId('scan-no-tab')!.querySelector('.explain')).toBeNull();
+    },
+  },
   {
     name: 'Advanced: Scan, a report with a cut notice and history', shows: ['scan-incomplete', 'scan-decoy', 'scan-history-item', 'scan-notes'],
     simple: false,
@@ -1018,7 +1043,9 @@ const SCREENS: Screen[] = [
   },
 
   // The welcome page (Task 7): plain words, one h1, the level in force.
-  { name: 'welcome', shows: ['welcome-level', 'welcome-does-note', 'welcome-open-dashboard', 'footer'], simple: true, setup: () => welcome(ok()) },
+  { name: 'welcome', shows: ['welcome-level', 'welcome-does-note', 'welcome-open-dashboard'], simple: true, setup: () => welcome(ok()) },
+  { name: 'welcome: loading', shows: ['welcome-level-section'], simple: true, setup: () => welcome(() => new Promise(() => undefined)) },
+  { name: 'welcome: the organization blocks what would ask', shows: ['welcome-level', 'grey-deny-level'], simple: true, setup: () => welcome(ok({}, ALL_UNLOCKED, policyState({ greyCaseAction: 'deny' }))) },
   { name: 'welcome: level set by the organization', shows: ['welcome-level', 'locked-note'], says: { 'welcome-level': 'Strict', 'locked-note': LOCKED_TEXT }, simple: true, setup: () => welcome(ok({ preset: 'strict' }, LOCKED, MANAGED)) },
   { name: 'welcome: settings cannot be read', shows: ['welcome-level'], simple: true, setup: () => welcome(() => Promise.resolve(undefined)) },
   {

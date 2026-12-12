@@ -365,7 +365,8 @@ describe('scan section', () => {
     const { dl } = await mount(api);
     // No history before a report: it is listed per site, and the site comes from the report.
     expect(api.scanHistory).not.toHaveBeenCalled();
-    expect(byId('scan-history')!.textContent).toContain(SCAN_TEXT.historyNoReport);
+    // No site has saved scans here, so no picker is above: the line does not point to one (Task 7 fix round 1, M6).
+    expect(byId('scan-history')!.textContent).toContain(SCAN_TEXT.historyNoSites);
     await click(byId('scan-run'));
     expect(api.scanHistory).toHaveBeenCalledWith('localhost:5180');
     const items = all('scan-history-item');

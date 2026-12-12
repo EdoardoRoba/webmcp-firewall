@@ -9,12 +9,17 @@ import { UNMANAGED, type PolicyState } from '../../src/engine/policy-state';
 import { DEFAULT_SETTINGS, type Settings } from '../../src/engine/settings';
 import { ALL_UNLOCKED, LOCKED_TEXT, type Locks } from '../../src/shared/locks';
 import type { SettingsGetAnswer } from '../../src/shared/page-api';
-import { SETTINGS_INVALID } from '../../src/ui/dashboard/Dashboard';
+import { SETTINGS_INVALID, SHELL_TEXT } from '../../src/ui/dashboard/Dashboard';
 import { JARGON } from '../../src/ui/shared/plain';
 import { FOOTER_TEXT } from '../../src/ui/shared/text';
 import { Welcome, WELCOME_TEXT } from '../../src/ui/welcome/Welcome';
+import { EMPTY_HELP } from '../../src/ui/shared/EmptyState';
 import { fakeApi } from '../helpers/fake-api';
 import { BEING_READ, MANAGED, ONCE_MANAGED, policyState } from '../helpers/policy-states';
+import { GREY_DENY_NOTICE } from '../../src/ui/dashboard/shell-text';
+import { openDashboardWith } from '../../src/ui/welcome/open';
+
+const MANAGED_ASK = policyState({ greyCaseAction: 'ask' });
 
 let root: HTMLElement;
 const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`);
@@ -68,7 +73,15 @@ const words = (s: string): number => s.split(/\s+/).filter((w) => /[\p{L}\p{N}]/
 
 describe('Welcome', () => {
   it('the welcome text is the agreed copy (brief, preflight P2 and P12)', () => {
-    expect(WELCOME_TEXT.title).toBe('WebMCP Firewall is on');
+    // Fix round 1, I1: "is on" is false while the firewall fails open; the title claims nothing.
+    expect(WELCOME_TEXT.title).toBe('Welcome to WebMCP Firewall');
+    // I2: no level claimed and no organization named when the level is not known.
+    expect(WELCOME_TEXT.levelUnknown).toBe('The level could not be read just now. You can check it in the dashboard.');
+    // M3: the reason is shown in the dashboard (its recent blocks), not wherever the block happens.
+    expect(WELCOME_TEXT.does[2]).toBe('Blocks requests that look like an attack, and says why in the dashboard.');
+    expect(WELCOME_TEXT.doesNotTitle).toBe('Good to know');
+    // M7: the dashboard shell's own loading word (not imported: the welcome page must not load the dashboard).
+    expect(WELCOME_TEXT.loading).toBe(SHELL_TEXT.loading);
     expect(WELCOME_TEXT.doesTitle).toBe('What it does at the recommended level');
     expect(WELCOME_TEXT.doesNote).toBe('Other levels ask more or less often. Your organization can also set what happens.');
     expect(WELCOME_TEXT.doesNoteUnmanaged).toBe('Other levels ask more or less often.');
@@ -132,11 +145,19 @@ describe('Welcome', () => {
     expect(byId('welcome-level')!.textContent).toBe(WELCOME_TEXT.levelUnknown);
     render(null, root);
 
-    // settings-get failing (no answer, an error, a rejection): the level is not known.
-    for (const get of [() => Promise.resolve(undefined), () => Promise.resolve({ ok: false, error: 'storage' } as const), () => Promise.reject(new Error('gone'))]) {
+    // settings-get failing (no answer, a storage error, a policy error, a rejection): the level is not
+    // known, and a browser that may never have been managed reads nothing about an organization (I2).
+    for (const get of [
+      () => Promise.resolve(undefined),
+      () => Promise.resolve({ ok: false, error: 'storage' } as const),
+      () => Promise.resolve({ ok: false, error: 'policy' } as const),
+      () => Promise.reject(new Error('gone')),
+    ]) {
       await mount(get as () => Promise<SettingsGetAnswer | undefined>);
       expect(byId('welcome-level')!.textContent).toBe(WELCOME_TEXT.levelUnknown);
       expect(byId('welcome-does-note')!.textContent).toBe(WELCOME_TEXT.doesNoteUnmanaged);
+      expect(text()).not.toMatch(/organi[sz]ation/i);
+      expect(text()).not.toContain('Balanced');
       render(null, root);
     }
 
@@ -153,10 +174,60 @@ describe('Welcome', () => {
         policy: UNMANAGED,
       }),
     );
-    expect(byId('welcome-level')).toBeNull();
     expect(byId('welcome-settings-invalid')!.textContent).toBe(SETTINGS_INVALID);
     expect(byId('welcome-settings-invalid')!.classList.contains('alert')).toBe(true);
+    // I1: directly under the h1, before the intro and every list.
+    expect(root.querySelector('.welcome-head')!.nextElementSibling).toBe(byId('welcome-settings-invalid'));
+    expect(byId('welcome-level')!.textContent).toBe(WELCOME_TEXT.levelUnknown);
     expect(text()).not.toMatch(/organi[sz]ation/i);
+    render(null, root);
+
+    // M10: the organization blocks what would ask: its notice under the level, as on the dashboard.
+    await mount(() => Promise.resolve(answer({ preset: 'balanced' }, ALL_UNLOCKED, policyState({ greyCaseAction: 'deny' }))));
+    expect(byId('grey-deny-level')!.textContent).toBe(GREY_DENY_NOTICE);
+    expect(byId('welcome-level-section')!.contains(byId('grey-deny-level'))).toBe(true);
+    render(null, root);
+    for (const policy of [UNMANAGED, MANAGED_ASK]) {
+      await mount(() => Promise.resolve(answer({}, ALL_UNLOCKED, policy)));
+      expect(byId('grey-deny-level')).toBeNull();
+      render(null, root);
+    }
+  });
+
+  it('says it is loading under the level heading until the settings arrive (M7)', async () => {
+    await mount(() => new Promise(() => undefined));
+    const section = byId('welcome-level-section')!;
+    const loading = section.querySelector('p.explain');
+    expect(loading).not.toBeNull();
+    expect(loading?.textContent).toBe(WELCOME_TEXT.loading);
+    expect(byId('welcome-level')).toBeNull();
+  });
+
+  it('an older answer never overwrites a newer one (M8)', async () => {
+    let fire = (): void => undefined;
+    const held: ((a: SettingsGetAnswer) => void)[] = [];
+    await mount(
+      () => new Promise<SettingsGetAnswer>((r) => held.push(r)),
+      vi.fn(),
+      (f) => ((fire = f), () => undefined),
+    );
+    await act(async () => fire());
+    await flush();
+    expect(held).toHaveLength(2);
+    // The newer read answers first, then the older one.
+    await act(async () => held[1]!(answer({ preset: 'strict' })));
+    await flush();
+    await act(async () => held[0]!(answer({ preset: 'relaxed' })));
+    await flush();
+    expect(byId('welcome-level')!.textContent).toBe('Strict. You can change it at any time in the dashboard.');
+  });
+
+  it('the protection level comes right after the intro; no footer line (the tamper sentence is in the list)', async () => {
+    await mount(() => Promise.resolve(answer()));
+    expect(root.querySelector('.welcome-intro')!.nextElementSibling).toBe(byId('welcome-level-section'));
+    expect(byId('footer')).toBeNull();
+    expect(root.querySelector('footer')).toBeNull();
+    expect(text()).not.toContain(FOOTER_TEXT);
   });
 
   it('reads the settings again when the policy changes', async () => {
@@ -176,7 +247,7 @@ describe('Welcome', () => {
     expect(byId('locked-note')!.textContent).toBe(LOCKED_TEXT);
   });
 
-  it('shows every line of the copy, one h1, and the footer', async () => {
+  it('shows every line of the copy and one h1', async () => {
     await mount(() => Promise.resolve(answer()));
     expect(root.querySelectorAll('h1')).toHaveLength(1);
     expect(root.querySelector('h1')!.textContent).toBe(WELCOME_TEXT.title);
@@ -191,7 +262,6 @@ describe('Welcome', () => {
       WELCOME_TEXT.pin,
     ])
       expect(text()).toContain(s);
-    expect(byId('footer')!.textContent).toBe(FOOTER_TEXT);
     expect(root.querySelector('svg.app-mark')!.getAttribute('width')).toBe('40');
   });
 
@@ -202,5 +272,34 @@ describe('Welcome', () => {
     expect(button.classList.contains('primary')).toBe(true);
     await act(async () => button.click());
     expect(openDashboard).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('openDashboardWith (M9)', () => {
+  it('opens the options page; if that fails, the dashboard in a new tab', async () => {
+    const ok = { openOptionsPage: vi.fn(() => Promise.resolve()) };
+    const tabs = { create: vi.fn(() => Promise.resolve({})) };
+    await openDashboardWith(ok, tabs)();
+    expect(ok.openOptionsPage).toHaveBeenCalledTimes(1);
+    expect(tabs.create).not.toHaveBeenCalled();
+
+    const failing = { openOptionsPage: vi.fn(() => Promise.reject(new Error('no options page'))) };
+    await openDashboardWith(failing, tabs)();
+    expect(tabs.create.mock.calls).toEqual([[{ url: 'dashboard.html' }]]);
+
+    // Neither works: nothing is thrown.
+    const throwing = {
+      openOptionsPage: vi.fn(() => {
+        throw new Error('sync');
+      }),
+    };
+    await expect(openDashboardWith(throwing, { create: vi.fn(() => Promise.reject(new Error('no tab'))) })()).resolves.toBeUndefined();
+  });
+});
+
+describe('EMPTY_HELP (fix round 1, M4 and M5)', () => {
+  it('the allowances help says what appears, and Scan has no help that repeats its title', () => {
+    expect(EMPTY_HELP.grants).toBe('When you choose "Allow this tool on this site" in an approval window, the tool is listed here.');
+    expect(Object.keys(EMPTY_HELP)).not.toContain('scanNoTab');
   });
 });

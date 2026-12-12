@@ -1455,10 +1455,12 @@ main.welcome .row.main-actions {
   justify-content: center;
   margin-top: var(--space-5);
 }
-main.welcome footer {
-  margin-top: var(--space-6);
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--line-subtle);
+/* Settings that cannot be used: the alert comes first, right under the title. */
+main.welcome .welcome-head + .alert {
+  margin-top: var(--space-4);
+}
+main.welcome .panel > .notice {
+  margin: var(--space-2) 0 0;
 }
 /* The level set by the organization: the locked box holds the level's name, then its note. */
 main.welcome .locked > p {

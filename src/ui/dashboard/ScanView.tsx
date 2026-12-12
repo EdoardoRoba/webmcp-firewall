@@ -35,7 +35,7 @@ import { cut, findingText, inactiveText, PARTIAL_HEADLINE, shown, shownInline } 
 import type { SectionProps } from './Dashboard';
 import { READ_ONLY_NOTE } from './shell-text';
 import { StackCell } from '../shared/StackCell';
-import { EMPTY_HELP, EmptyState } from '../shared/EmptyState';
+import { EmptyState } from '../shared/EmptyState';
 
 /** Every page-written cell (and the `data-tool` name) is cut to this many characters. */
 export const SCAN_CELL_CHARS = 300;
@@ -126,6 +126,8 @@ export const SCAN_TEXT = Object.freeze({
   downloadFailed: 'The file could not be saved.',
   historyTitle: 'Earlier scans of this site',
   historyNoReport: 'Scan a tab, or choose a site above, to list its earlier scans.',
+  /** The same place when no site has saved scans, so no picker is shown above (Task 7 fix round 1, M6). */
+  historyNoSites: 'Earlier scans of a site are listed here after you scan it.',
   sitesLabel: 'Saved scans for',
   sitesChoose: 'Choose a site',
   sitesLoading: 'Loading…',
@@ -527,9 +529,7 @@ export function ScanView({ api, readOnly, scanTab, download, lead }: SectionProp
       )}
       <p class="explain">{T.intro}</p>
       {scanTab === null ? (
-        <EmptyState testid="scan-no-tab" title={T.noTab}>
-          {EMPTY_HELP.scanNoTab}
-        </EmptyState>
+        <EmptyState testid="scan-no-tab" title={T.noTab} />
       ) : (
         <div class="row main-actions">
           {latest === null && <p>{T.ready}</p>}
@@ -616,7 +616,7 @@ export function ScanView({ api, readOnly, scanTab, download, lead }: SectionProp
       )}
       <div data-testid="scan-history">
         <h3>{T.historyTitle}</h3>
-        {history.phase === 'none' && <p class="explain">{T.historyNoReport}</p>}
+        {history.phase === 'none' && <p class="explain">{sites.phase === 'ok' && sites.items.length > 0 ? T.historyNoReport : T.historyNoSites}</p>}
         {history.phase === 'loading' && <p class="explain">{T.historyLoading}</p>}
         {history.phase === 'invalid' && (
           <p class="explain">{T.historyInvalid}</p>
