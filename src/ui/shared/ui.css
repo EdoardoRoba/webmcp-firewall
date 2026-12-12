@@ -1298,13 +1298,10 @@ main.approval .facts dt {
 .identity .note .icon {
   margin-right: var(--space-1);
 }
-/* A page-written script URL or caller origin scrolls inside its own two-line box, so a long one
-   cannot push the reasons under the answer bar. A scroller is reachable from the keyboard. */
-main.approval .facts code {
-  display: inline-block;
-  max-height: 2lh;
-  overflow: auto;
-  vertical-align: top;
+/* A page-written script address: its origin (the real domain) in full and in weight, then the
+   rest of it, cut by length in Approval.tsx. Nothing here scrolls or is capped. */
+main.approval .address .origin {
+  font-weight: 700;
 }
 main.approval pre {
   max-height: 40vh;
@@ -1313,11 +1310,11 @@ main.approval .description {
   max-height: 20vh;
 }
 /* The choices stay at the bottom of the window however long the page text above them is. A control
-   or scroller brought into view by the keyboard stops above the bar (about its height, 3 buttons and
-   the countdown), never under it. */
+   or scroller brought into view by the keyboard stops above the bar (its height with 3 buttons, the
+   countdown and the policy-changed note: 288 px), never under it. */
 @media (min-height: 481px) {
   html:has(main.approval) {
-    scroll-padding-bottom: calc(var(--space-6) * 7);
+    scroll-padding-bottom: calc(var(--space-6) * 9);
   }
 }
 .answer-bar {

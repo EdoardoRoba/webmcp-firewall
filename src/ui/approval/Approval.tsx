@@ -75,7 +75,8 @@ interface Shown {
   site: string;
   tool: string;
   description: string;
-  ownerScript: string | null;
+  /** The registering script's address: its origin in full and the rest cut by length, or the whole value (`rest` null). */
+  ownerScript: Address | null;
   badge: string;
   /** Who started the call. */
   caller: string;
@@ -97,6 +98,33 @@ interface Shown {
 }
 
 const str = (x: unknown): string => (typeof x === 'string' ? x : '');
+
+/** A page-written script address cut for the window: the path, query and fragment are cut to this length. */
+export const ADDRESS_REST_CHARS = 80;
+interface Address {
+  origin: string;
+  rest: string | null;
+}
+
+/**
+ * An http(s) address as its origin (scheme, host in punycode, port), always in full, and the rest
+ * cut by length, so the real domain can never be cut off or hidden in a box that scrolls. Anything
+ * else (blob:, data:, opaque, unparseable) is the whole value, cut at the usual limit.
+ */
+function address(raw: string): Address {
+  try {
+    const u = new URL(raw);
+    if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin !== 'null') {
+      // The rest as the page gave it when the value starts with its origin (so hidden characters
+      // show as tokens), else as the URL parser reads it (an IDN host given in Unicode).
+      const raw0 = raw.slice(0, u.origin.length).toLowerCase() === u.origin.toLowerCase() ? raw.slice(u.origin.length) : `${u.pathname}${u.search}${u.hash}`;
+      return { origin: visibleInline(u.origin), rest: safeInline(raw0, ADDRESS_REST_CHARS) };
+    }
+  } catch {
+    // not an address: shown whole below
+  }
+  return { origin: safeInline(raw), rest: null };
+}
 
 /** Who started the call, in words (final review 3): not the tool's owner, which has its own row. */
 export const CALLER_TEXT: Record<string, string> = {
@@ -130,7 +158,7 @@ function shownOf(req: ApprovalRequest): Shown | null {
     if (typeof req !== 'object' || req === null || typeof req.expiresAt !== 'number') return null;
     const tool = (typeof req.tool === 'object' && req.tool !== null ? req.tool : {}) as Partial<ApprovalRequest['tool']>;
     const findings = Array.isArray(req.findings) ? req.findings.filter((f) => typeof f === 'object' && f !== null) : [];
-    const ownerScript = typeof req.ownerScript === 'string' ? safeInline(req.ownerScript) : null;
+    const ownerScript = typeof req.ownerScript === 'string' ? address(req.ownerScript) : null;
     const isPinFinding = (f: { kind?: unknown }): boolean => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party';
     const pinFinding = findings.some(isPinFinding);
     const pinned = req.pinned;
@@ -147,7 +175,7 @@ function shownOf(req: ApprovalRequest): Shown | null {
       ownerScript,
       badge: ownerScript === null ? 'inline or bundled code' : req.thirdParty === true ? OWNER_BADGE.thirdParty : OWNER_BADGE.firstParty,
       caller: callerText(req.caller),
-      callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? safeInline(req.callerOrigin) : null,
+      callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? visibleInline(req.callerOrigin) : null,
       args: args.text,
       argsIncomplete: args.incomplete || req.argsTruncated === true,
       argsTruncated: req.argsTruncated === true,
@@ -340,7 +368,15 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
         </dd>
         <dt>Tool registered by</dt>
         <dd class="value">
-          {s.ownerScript !== null && <code dir="ltr" data-testid="owner-script">{s.ownerScript}</code>}{' '}
+          {s.ownerScript !== null &&
+            (s.ownerScript.rest === null ? (
+              <code dir="ltr" data-testid="owner-script">{s.ownerScript.origin}</code>
+            ) : (
+              <span class="address" dir="ltr" data-testid="owner-script">
+                <code class="origin" dir="ltr">{s.ownerScript.origin}</code>
+                <code class="rest" dir="ltr">{s.ownerScript.rest}</code>
+              </span>
+            ))}{' '}
           <span class={s.badge === OWNER_BADGE.thirdParty ? 'badge third-party' : 'badge'} data-testid="owner-badge">{s.badge}</span>
         </dd>
       </dl>

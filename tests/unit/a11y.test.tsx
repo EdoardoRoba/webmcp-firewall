@@ -1703,14 +1703,15 @@ describe('the stylesheet', () => {
   const rules = rulesOf(parseCss(css).blocks);
   const value = (r: (typeof rules)[number], prop: string): string | undefined => r.decls.find(([p]) => p === prop)?.[1];
 
-  it('the approval window, fix round 1: code values scroll in two lines, a height guard for the bar, scroll padding above it, notes, the h1 size, the window size', () => {
+  it('the approval window, fix rounds 1 and 2: page-written addresses uncapped, a height guard for the bar, scroll padding above it, notes, the h1 size, the window size', () => {
     const at = (sel: string, media: RegExp | null) => rules.find((r) => (media === null ? r.within.length === 0 : r.within.some((w) => media.test(w))) && r.selector.split(',').map((x) => x.trim()).includes(sel));
-    const code = at('main.approval .facts code', null)!;
-    expect(code, 'facts code').toBeDefined();
-    expect(Object.fromEntries(code.decls)).toEqual({ display: 'inline-block', 'max-height': '2lh', overflow: 'auto', 'vertical-align': 'top' });
+    // Fix round 2 (N1): no scroll cap on page-written addresses (a two-line box could hide the real domain).
+    expect(at('main.approval .facts code', null)).toBeUndefined();
+    expect(css).not.toMatch(/main\.approval[^{]*code[^{]*\{[^}]*(max-height|overflow:\s*auto)/);
     // I4: a short window: the bar is not sticky; a tall one keeps focused controls clear of the bar.
     expect(value(at('.answer-bar', /max-height:\s*480px/)!, 'position')).toBe('static');
-    expect(value(at('html:has(main.approval)', /min-height:\s*481px/)!, 'scroll-padding-bottom')).toBe('calc(var(--space-6) * 7)');
+    // Fix round 2 (m1): 288 px, the bar with the policy-changed note in it.
+    expect(value(at('html:has(main.approval)', /min-height:\s*481px/)!, 'scroll-padding-bottom')).toBe('calc(var(--space-6) * 9)');
     // The guard comes after the sticky rule, so it wins.
     expect(css.indexOf('@media (max-height: 480px)')).toBeGreaterThan(css.search(/\n\.answer-bar \{/));
     // M2: a note, not a warning.

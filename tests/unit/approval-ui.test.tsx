@@ -845,3 +845,64 @@ describe('fix round 1 (milestone 4, Task 5)', () => {
     expect([...root.querySelectorAll('.identity .warn')].map((e) => e.textContent)).toEqual(['The firewall could not identify this tool.']);
   });
 });
+
+describe('fix round 2 (milestone 4, Task 5): a script address shows its origin in full', () => {
+  const cp = (n: number): string => String.fromCodePoint(n);
+  /** The owner-script parts: [origin, rest] (rest null when the value is shown whole). */
+  const parts = (): { origin: string | null; rest: string | null; whole: string } => {
+    const el = byId('owner-script')!;
+    return { origin: el.querySelector('code.origin')?.textContent ?? null, rest: el.querySelector('code.rest')?.textContent ?? null, whole: el.textContent! };
+  };
+  const owner = async (ownerScript: string) => {
+    render(null, root);
+    await mount(fakeApi(request({ ownerScript })));
+    return parts();
+  };
+
+  it('N1: the origin and the rest, each in its own left-to-right code, for http, https and a port', async () => {
+    expect(await owner('http://127.0.0.1:5181/partner.js')).toEqual({ origin: 'http://127.0.0.1:5181', rest: '/partner.js', whole: 'http://127.0.0.1:5181/partner.js' });
+    expect(await owner('https://cdn.example.test/lib/a.js?v=2#x')).toEqual({ origin: 'https://cdn.example.test', rest: '/lib/a.js?v=2#x', whole: 'https://cdn.example.test/lib/a.js?v=2#x' });
+    expect(await owner('https://example.test:8443/a.js')).toMatchObject({ origin: 'https://example.test:8443', rest: '/a.js' });
+    for (const c of byId('owner-script')!.querySelectorAll('code')) expect(c.getAttribute('dir')).toBe('ltr');
+  });
+
+  it('N1: a long host is shown in full, never cut, so its real domain is always there', async () => {
+    const host = `fake-shop.test.secure.checkout.payments.cdn.${'x'.repeat(60)}.${'y'.repeat(60)}.attacker.invalid`;
+    const got = await owner(`https://${host}/x.js`);
+    expect(got.origin).toBe(`https://${host}`);
+    expect(got.origin!.endsWith('.attacker.invalid')).toBe(true);
+  });
+
+  it('N1: an IDN host shows in punycode', async () => {
+    expect((await owner(`https://${cp(0x430)}pple.test/a.js`)).origin).toBe('https://xn--pple-43d.test');
+  });
+
+  it('N1: the rest is cut by length at 80 characters with the cut mark', async () => {
+    const path80 = `/${'p'.repeat(79)}`;
+    expect((await owner(`https://a.test${path80}`)).rest).toBe(path80);
+    const path81 = `/${'p'.repeat(80)}`;
+    expect((await owner(`https://a.test${path81}`)).rest).toBe(`${path81.slice(0, 80)}${CUT_MARK}`);
+  });
+
+  it('N1: bidi and zero-width characters in the path are tokens', async () => {
+    const got = await owner(`https://a.test/${cp(0x202e)}sj.js${cp(0x200b)}`);
+    expect(got.rest).toBe('/⟨U+202E⟩sj.js⟨U+200B⟩');
+    expect(got.whole).not.toContain(cp(0x202e));
+  });
+
+  it('N1: blob:, data:, opaque and unparseable values are shown whole, cut at the usual limit', async () => {
+    for (const v of ['blob:https://a.test/0f1e', 'data:text/javascript,alert(1)', 'about:blank', 'not a url', `chrome-extension://abc/${'z'.repeat(600)}`]) {
+      const got = await owner(v);
+      expect(got.origin, v).toBeNull();
+      expect(got.rest, v).toBeNull();
+      expect(got.whole, v).toBe(v.length > SHORT_CHARS ? `${v.slice(0, SHORT_CHARS)}${CUT_MARK}` : v);
+    }
+  });
+
+  it('N1: the caller origin is shown in full', async () => {
+    render(null, root);
+    const origin = `https://${'w'.repeat(60)}.${'v'.repeat(60)}.attacker.invalid`;
+    await mount(fakeApi(request({ caller: 'page-third-party', callerOrigin: origin })));
+    expect(byId('caller-origin')!.textContent).toBe(origin);
+  });
+});
