@@ -1941,7 +1941,7 @@ describe('the dashboard design (Task 6)', () => {
     expect(css).toMatch(/dl#site-action-help dd\s*\{\s*margin:\s*0;/);
     expect(css).toMatch(/form\.fields\s*\{[^}]*align-items:\s*flex-start;/);
     expect(css).toMatch(/form\.fields > button\s*\{\s*align-self:\s*flex-end;/);
-    expect(css).toMatch(/table\.scan th:nth-child\(4\)\s*\{\s*width:\s*20%;/);
+    expect(css).toMatch(/table\.scan th:nth-child\(4\)\s*\{\s*width:\s*18%;/);
     expect(css).toMatch(/\.finding-calm\s*\{\s*color:\s*var\(--fg\);\s*font-weight:\s*400;/);
   });
 
@@ -1954,6 +1954,14 @@ describe('the dashboard design (Task 6)', () => {
     render(null, root);
     await screen('Advanced: Rules, empty');
     expect(classOf('rules-empty')).toBe('empty-state');
+    render(null, root);
+    // Fix round 1: one look for every empty state: div.empty-state > p.empty-title (+ p.explain), never a bare p.
+    await dashboard(dashboardApi(advanced()), 'log');
+    for (const e of root.querySelectorAll('.empty-state')) {
+      expect(e.tagName).toBe('DIV');
+      expect(e.firstElementChild?.className).toBe('empty-title');
+    }
+    expect(root.querySelectorAll('p.empty-state')).toHaveLength(0);
   });
 });
 

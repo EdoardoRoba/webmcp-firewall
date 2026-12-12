@@ -565,7 +565,7 @@ export function ScanView({ api, readOnly, scanTab, download, lead }: SectionProp
           )}
           {sites.phase === 'ok' &&
             (sites.items.length === 0 ? (
-              <p class="empty-state">{T.sitesEmpty}</p>
+              <EmptyState title={T.sitesEmpty} />
             ) : (
               <>
                 <label>
@@ -635,7 +635,7 @@ export function ScanView({ api, readOnly, scanTab, download, lead }: SectionProp
         )}
         {history.phase === 'ok' &&
           (history.items.length === 0 ? (
-            <p class="empty-state">{T.historyEmpty}</p>
+            <EmptyState title={T.historyEmpty} />
           ) : (
             <>
               <ul class="plain">

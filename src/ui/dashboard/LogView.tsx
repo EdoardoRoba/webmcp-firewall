@@ -285,6 +285,7 @@ export function LogView({ api, view, readOnly, setLogFilter, policy, lead }: Sec
       </span>
     );
 
+  const logEmpty = status === LOG_TEXT.empty || status === LOG_TEXT.noneYet;
   return (
     <section aria-labelledby="section-title">
       <h2 id="section-title">{LOG_TEXT.title}</h2>
@@ -352,16 +353,20 @@ export function LogView({ api, view, readOnly, setLogFilter, policy, lead }: Sec
           {isTraced(open) ? <Trace api={api} row={open} onClose={() => setOpen(null)} /> : <EntryDetails row={open} onClose={() => setOpen(null)} />}
         </Boundary>
       )}
-      {/* A quiet count line; nothing to show is an empty state (the same region, so it is announced). */}
-      <p class={status === LOG_TEXT.empty || status === LOG_TEXT.noneYet ? 'empty-state' : 'explain'} role="status" aria-live="polite" data-testid="log-status">
-        {status}
-      </p>
-      {/* Task 7: a filter that matched nothing says what to try (not for an empty log with no filter). */}
-      {status === LOG_TEXT.empty && Object.values(filterRef.current).some((v) => v !== undefined) && (
-        <p class="explain empty-help" data-testid="log-empty-help">
-          {EMPTY_HELP.logFiltered}
+      {/* A quiet count line; nothing to show is an empty state with the same markup as EmptyState
+          (div.empty-state > p.empty-title + p.explain). The status line stays the same element, so it
+          is announced, never remounted. */}
+      <div class={logEmpty ? 'empty-state' : undefined}>
+        <p class={logEmpty ? 'empty-title' : 'explain'} role="status" aria-live="polite" data-testid="log-status">
+          {status}
         </p>
-      )}
+        {/* Task 7: a filter that matched nothing says what to try (not for an empty log with no filter). */}
+        {status === LOG_TEXT.empty && Object.values(filterRef.current).some((v) => v !== undefined) && (
+          <p class="explain" data-testid="log-empty-help">
+            {EMPTY_HELP.logFiltered}
+          </p>
+        )}
+      </div>
       {failed && (
         <div class="row">
           <p class="alert" role="alert" data-testid="log-error">

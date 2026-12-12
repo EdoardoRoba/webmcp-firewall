@@ -126,6 +126,14 @@ describe('log viewer', () => {
     expect(byId('log-status')!.textContent).toBe(LOG_TEXT.empty);
     expect(byId('log-empty-help')!.textContent).toBe(EMPTY_HELP.logFiltered);
     expect(byId('log-status')!.nextElementSibling).toBe(byId('log-empty-help'));
+    // One look for every empty state (Task 6 fix 1): the EmptyState markup, the status line its title,
+    // and the same element as before (a live region is never remounted).
+    const line = byId('log-status')!;
+    expect(line.className).toBe('empty-title');
+    expect(line.parentElement!.className).toBe('empty-state');
+    await type('log-filter-outcome', '');
+    await click(byId('log-apply'));
+    expect(byId('log-status')).toBe(line);
   });
 
   it('shows rows in a real table with header cells and named row buttons', async () => {
@@ -798,6 +806,8 @@ describe('fail-open history', () => {
     expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.intro(7));
     expect(FAIL_OPEN_TEXT.intro(7)).toContain('in the last 7 days');
     expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.empty(7));
+    // One look for every empty state (Task 6 fix 1): the EmptyState markup, its sentence the title.
+    expect(byId('fail-open')!.querySelector('div.empty-state > p.empty-title')!.textContent).toBe(FAIL_OPEN_TEXT.empty(7));
     const since = failOpenHistory.mock.calls[0]![0];
     expect(since).toBeGreaterThanOrEqual(before - 7 * 86_400_000);
     expect(since).toBeLessThan(before - 6 * 86_400_000);

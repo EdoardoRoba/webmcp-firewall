@@ -429,6 +429,7 @@ describe('scan section', () => {
     expect(text()).not.toContain(SCAN_TEXT.historyEmpty);
     await click(byId('scan-history-retry'));
     expect(text()).toContain(SCAN_TEXT.historyEmpty);
+    expect(byId('scan-history')!.querySelector('div.empty-state > p.empty-title')!.textContent).toBe(SCAN_TEXT.historyEmpty);
     expect(byId('scan-history-error')).toBeNull();
   });
 

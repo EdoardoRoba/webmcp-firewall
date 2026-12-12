@@ -11,6 +11,7 @@ import type { FirewallApi } from '../shared/api';
 import { FAIL_OPEN, FAIL_OPEN_PAST, inactiveText } from '../shared/text';
 import { fieldText, LOG_FAILED, localTime } from './log-text';
 import { StackCell } from '../shared/StackCell';
+import { EmptyState } from '../shared/EmptyState';
 
 /** How far back the history looks at most; less when the log keeps fewer days. */
 export const FAIL_OPEN_DAYS = 30;
@@ -83,7 +84,7 @@ export function FailOpen({ api, retentionDays = null, now = Date.now }: { api: F
           </button>
         </div>
       )}
-      {state.kind === 'ready' && state.items.length === 0 && <p class="empty-state">{FAIL_OPEN_TEXT.empty(retentionDays)}</p>}
+      {state.kind === 'ready' && state.items.length === 0 && <EmptyState title={FAIL_OPEN_TEXT.empty(retentionDays)} />}
       {state.kind === 'ready' && state.truncated && (
         <p class="notice" data-testid="fail-open-truncated">
           {FAIL_OPEN_TEXT.truncated}

@@ -1161,15 +1161,31 @@ dl#site-action-help dd {
     gap: var(--space-4);
   }
 }
-/* Scan: the Findings column gets the most room, so its sentences wrap at words (V3). Rules: a narrow
+/* Scan: every column has a share, enough for its words (no word broken mid-way at 960 px); the
+   Findings column gets the most, so its sentences wrap at words (V3). Rules: a narrow
    number column and room for the Change buttons in two rows. The Owner script column has room for a
    host and breaks after a `/` (its cell puts the break chances there). */
 @media (min-width: 481px) {
+  table.scan th:nth-child(1) {
+    width: 13%;
+  }
+  table.scan th:nth-child(2) {
+    width: 15%;
+  }
+  table.scan th:nth-child(3) {
+    width: 9%;
+  }
   table.scan th:nth-child(4) {
-    width: 20%;
+    width: 18%;
+  }
+  table.scan th:nth-child(5) {
+    width: 12%;
   }
   table.scan th:nth-child(6) {
-    width: 22%;
+    width: 20%;
+  }
+  table.scan th:nth-child(7) {
+    width: 13%;
   }
   table.rules th:first-child {
     width: 2.5em;
@@ -1399,11 +1415,6 @@ main.approval .description {
 }
 .empty-state > .empty-title + .explain {
   margin-top: var(--space-1);
-}
-/* The log's hint under its empty status line (the status line is the live region, kept as it is). */
-.empty-help {
-  margin-top: 0;
-  text-align: center;
 }
 /* The welcome page: one centred column, the app mark above the title, each list a panel. */
 main.welcome {
