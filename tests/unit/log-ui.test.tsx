@@ -510,6 +510,8 @@ describe('trace', () => {
     expect(byId('trace-owner')!.textContent).toBe("Inline or bundled code (the site's own script)");
     expect(byId('trace-caller')!.textContent).toBe(TRACE_TEXT.callers['page-first-party']);
     expect(byId('trace-verdict')!.textContent).toBe(`Blocked: ${TRACE_TEXT.capReasons[APPROVALS_RATE_REASON]}`);
+    // Final wave B5: the label is "Decision" (the test id keeps its name).
+    expect(byId('trace-verdict')!.previousElementSibling!.textContent).toBe('Decision');
     expect(byId('trace-args')!.textContent).toBe('{"a":"… (cut, 30000 bytes)');
   });
 

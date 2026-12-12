@@ -43,7 +43,7 @@ export const TRACE_TEXT = Object.freeze({
   description: 'Description',
   diff: 'Remembered vs current version',
   why: 'Why',
-  verdict: 'Verdict',
+  verdict: 'Decision',
   decidedBy: 'Decided by',
   result: 'Result',
   entries: 'Entries of this call',
