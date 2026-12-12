@@ -16,7 +16,7 @@ import { render, type ComponentChildren } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UNMANAGED, type PolicyState } from '../../src/engine/policy-state';
-import { BEING_READ, BEING_READ_KEPT, BROKEN, EMPTY_KILL_LIST, KILL_NOT_APPLIED, MANAGED, ONCE_MANAGED, ONLY_FIELD_BROKEN, OVERRIDE_OFF, policyState, READ_FAILED } from '../helpers/policy-states';
+import { BEING_READ, BEING_READ_KEPT, BROKEN, EMPTY_KILL_LIST, EMPTY_UNCONFIRMED, KILL_NOT_APPLIED, MANAGED, ONCE_MANAGED, ONLY_FIELD_BROKEN, OVERRIDE_OFF, policyState, READ_FAILED } from '../helpers/policy-states';
 import { POLICY_READ_TEXT } from '../../src/engine/policy';
 import type { ApprovalRequest } from '../../src/engine/approvals';
 import type { LogEvent, LogPage, LogPageQuery } from '../../src/engine/log';
@@ -784,6 +784,7 @@ const SCREENS: Screen[] = [
   { name: 'Simple: Overview, once managed', shows: ['policy-simple'], simple: true, setup: () => dashboard(dashboardApi(ok({}, ALL_UNLOCKED, ONCE_MANAGED))).then(() => undefined) },
   // Fix round 1: states where an earlier sentence was false.
   { name: 'Advanced: Policy, still being read', shows: ['policy-summary'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, ALL_UNLOCKED, BEING_READ)), 'policy').then(() => undefined) },
+  { name: 'Advanced: Policy, an empty read not confirmed yet', shows: ['policy-summary'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, ALL_UNLOCKED, EMPTY_UNCONFIRMED)), 'policy').then(() => undefined) },
   { name: 'Advanced: Policy, still being read, the last settings used meanwhile', shows: ['policy-summary', 'policy-whole', 'policy-fields'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, BEING_READ_KEPT)), 'policy').then(() => undefined) },
   { name: 'Advanced: Policy, the only field set could not be used', shows: ['policy-summary', 'policy-issue', 'policy-admin-hint'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, ALL_UNLOCKED, ONLY_FIELD_BROKEN)), 'policy').then(() => undefined) },
   { name: 'Simple: Overview, the policy could not be used', shows: ['policy-simple', 'policy-notice'], simple: true, regions: { 'policy-notice': 'alert' }, setup: () => dashboard(dashboardApi(ok({}, ALL_UNLOCKED, ONLY_FIELD_BROKEN))).then(() => undefined) },

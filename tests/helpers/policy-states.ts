@@ -60,3 +60,15 @@ export const READ_FAILED_NONE = policyState(
 
 /** A policy whose only field is an empty kill-switch list: managed, nothing to list. */
 export const EMPTY_KILL_LIST = policyState({ killSwitchSites: [] });
+
+/** Once managed, an empty read not confirmed yet (at browser start Chrome may answer {} before it hands the policy over). */
+export const EMPTY_UNCONFIRMED = policyState({}, { confirmed: false });
+
+/**
+ * A broken kill-switch list beside another key, with no earlier valid value: the sites the installed
+ * rule holds from an earlier policy are listed (`withKillSwitchInstalled`) and stay switched off.
+ */
+export const KILL_BROKEN_KEPT: PolicyState = {
+  ...policyState({ preset: 'strict', killSwitchSites: ['example.test'] }, { issues: [{ field: 'killSwitchSites', error: 'entry 2 is not a host name', kept: 'unset' }] }),
+  killSwitchFromEarlier: true,
+};

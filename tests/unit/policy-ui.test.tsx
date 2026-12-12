@@ -6,7 +6,7 @@ import { UNMANAGED } from '../../src/engine/policy-state';
 import { MAX_HOSTS_SHOWN, POLICY_TEXT, PolicySimple, PolicyView } from '../../src/ui/dashboard/PolicyView';
 import { fieldIssues, killSwitchNotApplied, policyBeingRead, policyHasProblem, policyNoneSet, policyNotSaved, policyShown, wholeProblem } from '../../src/ui/shared/policy';
 import { JARGON } from '../../src/ui/shared/plain';
-import { BEING_READ, BEING_READ_KEPT, BROKEN, EMPTY_KILL_LIST, KILL_NOT_APPLIED, MANAGED, NEVER_MANAGED_WITH_ISSUE, ONCE_MANAGED, ONLY_FIELD_BROKEN, policyState, READ_FAILED, READ_FAILED_NONE } from '../helpers/policy-states';
+import { BEING_READ, BEING_READ_KEPT, BROKEN, EMPTY_KILL_LIST, EMPTY_UNCONFIRMED, KILL_BROKEN_KEPT, KILL_NOT_APPLIED, MANAGED, NEVER_MANAGED_WITH_ISSUE, ONCE_MANAGED, ONLY_FIELD_BROKEN, policyState, READ_FAILED, READ_FAILED_NONE } from '../helpers/policy-states';
 
 let root: HTMLElement;
 const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`);
@@ -234,6 +234,49 @@ describe('every sentence true in the state it shows in (fix round 1)', () => {
     await mount(<PolicySimple policy={EMPTY_KILL_LIST} />);
     expect(byId('policy-simple')!.textContent).toBe(POLICY_TEXT.simpleNothing);
     expect(root.querySelector('ul')).toBeNull();
+  });
+});
+
+describe('milestone 4: truthful policy states', () => {
+  it('an empty unconfirmed read on a once-managed profile shows the being-read text, not "No organization policy is set"', async () => {
+    expect(policyBeingRead(EMPTY_UNCONFIRMED)).toBe(true);
+    expect(policyNoneSet(EMPTY_UNCONFIRMED)).toBe(false);
+    expect(policyHasProblem(EMPTY_UNCONFIRMED)).toBe(false);
+    await mount(<PolicyView policy={EMPTY_UNCONFIRMED} />);
+    expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.beingRead);
+    expect(text()).not.toContain(POLICY_TEXT.none);
+    expect(byId('policy-whole')).toBeNull();
+    render(null, root);
+    await mount(<PolicySimple policy={EMPTY_UNCONFIRMED} />);
+    expect(byId('policy-simple')!.textContent).toBe(POLICY_TEXT.beingRead);
+    render(null, root);
+    // Confirmed, the same empty read is the calm line.
+    await mount(<PolicyView policy={ONCE_MANAGED} />);
+    expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.none);
+    expect(policyBeingRead(ONCE_MANAGED)).toBe(false);
+  });
+
+  it('an empty unconfirmed read with a real problem still shows the problem', async () => {
+    const p = policyState({}, { confirmed: false, issues: [{ field: 'policy', error: `${POLICY_READ_TEXT.lastValidUnreadable}: timed out`, kept: 'unset' }] });
+    expect(policyBeingRead(p)).toBe(false);
+    expect(policyHasProblem(p)).toBe(true);
+    await mount(<PolicyView policy={p} />);
+    expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.notUsable);
+    expect(byId('policy-whole')!.className).toBe('alert');
+  });
+
+  it('a broken kill-switch list with hosts still listed says they stay off', async () => {
+    await mount(<PolicyView policy={KILL_BROKEN_KEPT} />);
+    expect(field('killSwitchSites')).toContain('example.test');
+    expect(byId('policy-kill-switch-earlier')).not.toBeNull();
+    const issue = byId('policy-issue')!.textContent!;
+    expect(issue).toContain(POLICY_TEXT.keptInstalled);
+    expect(issue).not.toContain(POLICY_TEXT.keptNone);
+    expect(POLICY_TEXT.keptInstalled).toBe('This list could not be used. The sites listed below stay switched off from an earlier policy until your organization sends a valid list.');
+    render(null, root);
+    // The list could not be installed (nothing was before): the hosts listed are the policy's, not kept ones.
+    await mount(<PolicyView policy={KILL_NOT_APPLIED} />);
+    expect(text()).not.toContain(POLICY_TEXT.keptInstalled);
   });
 });
 

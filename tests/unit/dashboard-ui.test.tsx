@@ -9,7 +9,7 @@ import { ADVANCED_SECTIONS, BEING_READ_CHECKS, BEING_READ_RECHECK_MS, Dashboard,
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { download } from '../../src/ui/shared/download';
 import { fakeApi } from '../helpers/fake-api';
-import { BEING_READ, BROKEN, MANAGED, NEVER_MANAGED_WITH_ISSUE, ONCE_MANAGED, READ_FAILED } from '../helpers/policy-states';
+import { BEING_READ, BROKEN, EMPTY_UNCONFIRMED, MANAGED, NEVER_MANAGED_WITH_ISSUE, ONCE_MANAGED, READ_FAILED } from '../helpers/policy-states';
 import { POLICY_TEXT } from '../../src/ui/dashboard/PolicyView';
 
 const WORKER_ERROR = 'The firewall is not responding. Your sites keep working; try again in a moment.';
@@ -769,6 +769,29 @@ describe('the organization policy in the shell (Task 6)', () => {
         await flush();
       }
       expect(settingsGet).toHaveBeenCalledTimes(1 + BEING_READ_CHECKS);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('P15: an empty unconfirmed read on a once-managed profile: the shell shows the being-read state, not the problem notice; the bounded re-read still applies', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const settingsGet = vi.fn(() => Promise.resolve(managed({}, EMPTY_UNCONFIRMED)));
+      await mount(fakeApi({ settingsGet }));
+      expect(byId('policy-notice')).toBeNull();
+      expect(byId('policy-simple')!.textContent).toBe(POLICY_TEXT.beingRead);
+      expect(text()).not.toContain(POLICY_TEXT.none);
+      expect(settingsGet).toHaveBeenCalledTimes(1);
+      for (let i = 0; i < BEING_READ_CHECKS + 3; i++) {
+        await act(async () => {
+          vi.advanceTimersByTime(BEING_READ_RECHECK_MS);
+        });
+        await flush();
+      }
+      expect(settingsGet).toHaveBeenCalledTimes(1 + BEING_READ_CHECKS);
+      expect(byId('policy-simple')!.textContent).toBe(`${POLICY_TEXT.beingRead} ${POLICY_TEXT.reloadToCheck}`);
+      expect(byId('policy-notice')).toBeNull();
     } finally {
       vi.useRealTimers();
     }

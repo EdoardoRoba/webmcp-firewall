@@ -9,7 +9,7 @@
  * problem is said under that field. A browser that was managed and has no policy now gets one calm
  * line. Nothing here changes anything.
  */
-import { POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_NOT_SET_HINT, POLICY_NOT_SET_TEXT, type ManagedPolicy, type PolicyField } from '../../engine/policy';
+import { KILL_SWITCH_NOT_APPLIED, POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_NOT_SET_HINT, POLICY_NOT_SET_TEXT, type ManagedPolicy, type PolicyField } from '../../engine/policy';
 import type { PolicyState } from '../../engine/policy-state';
 import type { PresetName } from '../../shared/types';
 import { fieldIssues, ISSUE_CHARS, killSwitchNotApplied, policyBeingRead, policyNoneSet, policyNotSaved, policyShown, wholeProblem } from '../shared/policy';
@@ -42,6 +42,8 @@ export const POLICY_TEXT = Object.freeze({
   readError: 'The policy could not be read the last time the firewall tried.',
   keptLast: 'The last valid value from this browser session is used instead.',
   keptNone: 'No earlier valid value is known, so this is not set.',
+  /** A broken kill-switch list with no earlier valid value, while the installed rule keeps an earlier policy's sites off (listed). */
+  keptInstalled: 'This list could not be used. The sites listed below stay switched off from an earlier policy until your organization sends a valid list.',
   /** `Could not be used: <error>.` (the error is the policy model's text). */
   issue: (error: string) => `Could not be used: ${error.replace(/[.\s]+$/u, '')}.`,
   /** Before the chrome://policy hint (Advanced only). */
@@ -138,6 +140,15 @@ function Whole({ p }: { p: PolicyState }) {
   );
 }
 
+/**
+ * A broken kill-switch list with no earlier valid value, while sites are still listed: the policy
+ * sets no list then, so the listed sites are the ones the installed rule holds
+ * (`withKillSwitchInstalled`), and the sync never removes hosts for a broken list, so they really
+ * stay off. Not the "could not be applied" issue (its listed hosts are the policy's, not installed ones).
+ */
+const keptInstalled = (f: PolicyField, issue: PolicyState['issues'][number], hosts: string[] | null): boolean =>
+  f === 'killSwitchSites' && issue.kept === 'unset' && issue.error !== KILL_SWITCH_NOT_APPLIED && hosts !== null && hosts.length > 0;
+
 /** The organization's kill-switch list could not be installed. */
 function KillSwitchFailed({ p }: { p: PolicyState }) {
   if (!killSwitchNotApplied(p)) return null;
@@ -196,7 +207,7 @@ export function PolicyView({ policy, checksDone = false }: Pick<SectionProps, 'p
                     )}
                     {issue !== undefined && (
                       <p class="alert" data-testid="policy-issue">
-                        {T.issue(shown(issue.error, ISSUE_CHARS))} {issue.kept === 'last-valid' ? T.keptLast : T.keptNone}
+                        {T.issue(shown(issue.error, ISSUE_CHARS))} {issue.kept === 'last-valid' ? T.keptLast : keptInstalled(f, issue, hosts) ? T.keptInstalled : T.keptNone}
                       </p>
                     )}
                   </dd>
