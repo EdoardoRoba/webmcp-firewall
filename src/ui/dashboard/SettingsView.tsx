@@ -135,7 +135,12 @@ function Retention({ view, write, readOnly }: Pick<SectionProps, 'write' | 'read
     unsaved.current = false;
     setMessage({ text: DRAFT_LOCKED, invalid: false });
   }, [locked]);
+  // A new stored value replaces the draft. Not at mount: the draft already starts from it, and a
+  // number typed before this effect ran (a busy page) would be lost.
+  const shownStored = useRef(stored);
   useEffect(() => {
+    if (shownStored.current === stored) return;
+    shownStored.current = stored;
     setDraft(String(stored));
     unsaved.current = false;
   }, [stored]);

@@ -169,6 +169,24 @@ describe('Settings: log retention', () => {
     expect(byId('log-retention-message')!.textContent).toBe(SETTINGS_TEXT.saved);
   });
 
+  it('a number typed right after the section mounts is kept (the mount effect does not replace it)', async () => {
+    const view = viewOf({ advanced: true });
+    const write = vi.fn<SectionProps['write']>(async (patch) => ({ ok: true, settings: { ...view.settings, ...patch, rev: view.settings.rev + 1 } as Settings }));
+    const props: SectionProps & { view: View } = { api: apiWith(), view, refresh: async () => undefined, write, readOnly: false, scanTab: null, policy: null };
+    // Rendered outside act(): the effects are still pending when the person types (a busy page).
+    render(<SettingsView {...props} />, root);
+    const input = byId('log-retention') as HTMLInputElement;
+    input.value = '7';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await flush();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect((byId('log-retention') as HTMLInputElement).value).toBe('7');
+    await click(byId('log-retention-save'));
+    expect(write).toHaveBeenCalledWith({ logRetentionDays: 7 }, { handled: ['invalid'] });
+  });
+
   it('a value the worker refuses shows the field message', async () => {
     await mount(apiWith(), viewOf({ advanced: true }), () => ({ ok: false, error: 'invalid', errors: ['logRetentionDays: must be a whole number from 1 to 365'] }));
     await type(byId('log-retention'), '30');
