@@ -22,18 +22,23 @@ const DIR = fileURLToPath(new URL('./.artifacts/screens/', import.meta.url));
 const NARROW = { width: 320, height: 720 };
 
 /**
- * The whole page at `width`. Playwright's full-page capture of these extension pages repeats the
- * top of a tall page (the tiled 320 px Log shot) or stops at the window, so the window is made as
- * tall as the page and shot as it is, then put back.
+ * The whole page at `width`, in the light theme (`<name>.png`) and the dark one (`<name>-dark.png`).
+ * Playwright's full-page capture of these extension pages repeats the top of a tall page (the tiled
+ * 320 px Log shot) or stops at the window, so the window is made as tall as the page and shot as it
+ * is, then put back, in the light theme.
  */
 async function shot(page: Page, name: string, width?: number): Promise<void> {
   const before = page.viewportSize() ?? { width: 1280, height: 720 };
   const w = width ?? before.width;
-  await page.setViewportSize({ width: w, height: before.height });
-  const height = await page.evaluate(() => document.documentElement.scrollHeight);
-  await page.setViewportSize({ width: w, height: Math.max(before.height, height) });
   mkdirSync(DIR, { recursive: true });
-  await page.screenshot({ path: `${DIR}${name}.png` });
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width: w, height: before.height });
+    const height = await page.evaluate(() => document.documentElement.scrollHeight);
+    await page.setViewportSize({ width: w, height: Math.max(before.height, height) });
+    await page.screenshot({ path: `${DIR}${name}${colorScheme === 'dark' ? '-dark' : ''}.png` });
+  }
+  await page.emulateMedia({ colorScheme: 'light' });
   await page.setViewportSize(before);
 }
 
@@ -134,9 +139,6 @@ test('screens: dashboard in Simple mode @screens', async ({ context, dashboard }
   await section(dash, 'settings');
   await expect(dash.getByTestId('pin-row').first()).toBeVisible();
   await shot(dash, 'simple-settings');
-  await dash.emulateMedia({ colorScheme: 'dark' });
-  await section(dash, 'overview');
-  await shot(dash, 'simple-overview-dark');
 });
 
 test('screens: dashboard in Advanced mode @screens', async ({ context, engine, approvals, dashboard }) => {
