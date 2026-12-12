@@ -357,8 +357,14 @@ export const POLICY_READ_TEXT = Object.freeze({
 export interface ManagedPolicySource extends PolicySource {
   /** The next `getState` reads the managed area again. Reads already under way answer their own callers only. */
   invalidate(): void;
-  /** The policy Chrome hands over is the delivered one (an `onChanged` event, or a second read): every later state is `confirmed`. */
+  /**
+   * The policy Chrome hands over is the delivered one (an `onChanged` event, or a second read):
+   * every state of the current generation and later is `confirmed`; a read that started before the
+   * last `invalidate()` is not.
+   */
   confirm(): void;
+  /** `state` came from this source's current generation (no `invalidate()` since its read started). */
+  isCurrent(state: PolicyState): boolean;
 }
 
 export interface PolicySourceDeps {
@@ -490,7 +496,14 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
   /** The last valid policy; `known` false until session storage answered or a read of this worker set it. */
   let last: { known: false } | { known: true; policy: ManagedPolicy | null; from: LastValidFrom } = { known: false };
   let lastReadAt: number | null = null;
-  let confirmedByCaller = false;
+  /**
+   * The first generation whose states count as confirmed (Infinity: none yet). `confirm()` and a
+   * read that confirms set it; a state of an OLDER generation (a read still in flight when the
+   * policy changed) is never stamped confirmed, so it cannot pass for a delivered policy.
+   */
+  let confirmedFrom = Infinity;
+  /** The generation each state this source produced belongs to (`isCurrent`). */
+  const genOf = new WeakMap<PolicyState, number>();
   /** The latest write of the last valid policy failed or has not finished in time. */
   let notSaved = false;
 
@@ -557,12 +570,15 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
   /**
    * `confirmed`: the read returned a field, or a NON-EMPTY last valid policy existed before it (an
    * empty one may itself be a read Chrome answered before it handed the policy over). Once a state
-   * of this worker is confirmed, every later one is (a later empty read is a removal).
+   * of generation g is confirmed, every state of g and later is (a later empty read is a removal);
+   * states of earlier generations are not.
    */
-  const make = (policy: ManagedPolicy, issues: PolicyIssue[], readAt: number | null, readError: string | null, from: LastValidFrom, delivered: boolean, prior: ManagedPolicy | null): PolicyState => {
-    const confirmed = delivered || (from !== 'none' && prior !== null && Object.keys(prior).length > 0);
-    if (confirmed) confirmedByCaller = true;
-    return stateOf(policy, issues, readAt, readError, from, confirmed, (ever ?? assumedEver) === true);
+  const make = (gen: number, policy: ManagedPolicy, issues: PolicyIssue[], readAt: number | null, readError: string | null, from: LastValidFrom, delivered: boolean, prior: ManagedPolicy | null): PolicyState => {
+    const own = delivered || (from !== 'none' && prior !== null && Object.keys(prior).length > 0);
+    if (own) confirmedFrom = Math.min(confirmedFrom, gen);
+    const state = stateOf(policy, issues, readAt, readError, from, own || gen >= confirmedFrom, (ever ?? assumedEver) === true);
+    genOf.set(state, gen);
+    return state;
   };
 
   // ---- ever managed (chrome.storage.local), read once per worker ----
@@ -629,10 +645,10 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
   };
 
   /** The state while the managed area has not answered: the last valid policy known now, one issue. */
-  const notReadYet = (): PolicyState => {
+  const notReadYet = (gen: number): PolicyState => {
     const policy = last.known && last.policy !== null ? structuredClone(last.policy) : {};
     const kept = Object.keys(policy).length > 0 ? 'last-valid' : 'unset';
-    return make(policy, [{ field: 'policy', error: POLICY_READ_TEXT.notReadYet, kept }], lastReadAt, POLICY_READ_TEXT.notReadYet, fromNow(), false, priorNow());
+    return make(gen, policy, [{ field: 'policy', error: POLICY_READ_TEXT.notReadYet, kept }], lastReadAt, POLICY_READ_TEXT.notReadYet, fromNow(), false, priorNow());
   };
 
   /** `complete` false: a state the next call reads again (the managed read failed, or the last valid policy was needed and unreadable). */
@@ -668,7 +684,7 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
         }
       }
     }
-    const state = make(fb.policy, issues, readAt, read.ok ? null : `${POLICY_READ_TEXT.readFailed}: ${read.error}`, from, delivered, lv.known ? lv.policy : null);
+    const state = make(gen, fb.policy, issues, readAt, read.ok ? null : `${POLICY_READ_TEXT.readFailed}: ${read.error}`, from, delivered, lv.known ? lv.policy : null);
     return { state, complete: read.ok && !lastValidLost };
   }
 
@@ -686,7 +702,7 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
     const entry: Entry = { gen, settled: null, late: false, answer: Promise.resolve(UNMANAGED) };
     const loading = load(gen).then(
       (r) => r,
-      (e: unknown) => ({ state: make(notReadYet().policy, [], lastReadAt, `${POLICY_READ_TEXT.readFailed}: ${describeError(e)}`, fromNow(), false, priorNow()), complete: false }),
+      (e: unknown) => ({ state: make(gen, notReadYet(gen).policy, [], lastReadAt, `${POLICY_READ_TEXT.readFailed}: ${describeError(e)}`, fromNow(), false, priorNow()), complete: false }),
     );
     void loading.then((r) => {
       entry.settled = r;
@@ -703,8 +719,8 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
           if ((ever ?? assumedEver) === true) await long;
         } else if (was === true) await long;
         entry.late = true;
-        return notReadYet();
-      })().catch(notReadYet);
+        return notReadYet(gen);
+      })().catch(() => notReadYet(gen));
       entry.answer = Promise.race([loading.then((r) => r.state), timer]);
     }
     return entry;
@@ -713,12 +729,14 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
   /** What a state says now: `confirm()` and a failed save of the last valid policy apply to the cached state too. */
   let shown: { base: PolicyState; notSaved: boolean; confirmed: boolean; state: PolicyState } | null = null;
   const now = (base: PolicyState): PolicyState => {
-    const addConfirmed = confirmedByCaller && !base.confirmed;
+    const gen = genOf.get(base) ?? -1;
+    const addConfirmed = !base.confirmed && gen >= confirmedFrom;
     if (!notSaved && !addConfirmed) return base;
-    if (shown !== null && shown.base === base && shown.notSaved === notSaved && shown.confirmed === confirmedByCaller) return shown.state;
+    if (shown !== null && shown.base === base && shown.notSaved === notSaved && shown.confirmed === addConfirmed) return shown.state;
     const issues = notSaved ? [...base.issues, { field: 'policy' as const, error: POLICY_READ_TEXT.notSaved, kept: 'unset' as const }] : [...base.issues];
-    const state = stateOf(structuredClone(base.policy), issues, base.readAt, base.readError, base.lastValidFrom, base.confirmed || confirmedByCaller, base.everManaged);
-    shown = { base, notSaved, confirmed: confirmedByCaller, state };
+    const state = stateOf(structuredClone(base.policy), issues, base.readAt, base.readError, base.lastValidFrom, base.confirmed || addConfirmed, base.everManaged);
+    genOf.set(state, gen);
+    shown = { base, notSaved, confirmed: addConfirmed, state };
     return state;
   };
 
@@ -728,7 +746,7 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
       else if (current.settled !== null && !current.settled.complete) current = start(generation, current.settled.state);
       const entry = current;
       if (entry.settled !== null) return now(entry.settled.state);
-      if (entry.late) return now(notReadYet());
+      if (entry.late) return now(notReadYet(entry.gen));
       return now(await entry.answer);
     } catch {
       return UNMANAGED;
@@ -746,9 +764,25 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
       generation++;
     },
     confirm() {
-      confirmedByCaller = true;
+      confirmedFrom = Math.min(confirmedFrom, generation);
     },
+    isCurrent: (state) => genOf.get(state) === generation,
   };
+}
+
+/**
+ * Whether a consumer may undo an earlier effect of the policy because `state` no longer sets it
+ * (Task 5: remove the policy's kill-switch rule; the log prune of an absent retention): the state is
+ * of the source's current generation (not a read that started before the policy changed), it is
+ * confirmed (Chrome has handed the policy over), and the managed area was read (`readError` null).
+ * Never throws.
+ */
+export function mayUndoPolicyEffects(source: Pick<ManagedPolicySource, 'isCurrent'>, state: PolicyState): boolean {
+  try {
+    return source.isCurrent(state) && state.confirmed && state.readError === null;
+  } catch {
+    return false;
+  }
 }
 
 // ---- what a `policy` log row records -----------------------------------------------------------
@@ -786,7 +820,14 @@ export function policySummary(s: PolicyState): PolicySummary {
  */
 export function policyFingerprint(s: PolicyState, extra: Readonly<Record<string, string | number | boolean | null>> = {}): string {
   const values = sha256Hex(utf16Bytes(canonicalJson(s.policy)));
-  return JSON.stringify({ ...policySummary(s), values, extra: canonicalJson(extra) });
+  const summary = policySummary(s);
+  // An issue whose text carries a varying cause (why session storage could not be read) counts by
+  // its kind, so a flaky read does not look like a change of policy.
+  const issues = summary.issues.map((i) => {
+    const at = i.indexOf(POLICY_READ_TEXT.lastValidUnreadable);
+    return at < 0 ? i : i.slice(0, at + POLICY_READ_TEXT.lastValidUnreadable.length);
+  });
+  return JSON.stringify({ ...summary, issues, values, extra: canonicalJson(extra) });
 }
 
 // ---- log retention ------------------------------------------------------------------------------

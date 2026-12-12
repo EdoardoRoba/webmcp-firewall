@@ -7,6 +7,7 @@ import {
   effectiveSettings,
   locksFrom,
   managedPolicySource,
+  mayUndoPolicyEffects,
   parsePolicy,
   parseStoredPolicy,
   POLICY_READ_TEXT,
@@ -1024,6 +1025,51 @@ describe('managedPolicySource', () => {
     expect(await third.src.getState()).toMatchObject({ lastValidFrom: 'none', confirmed: true });
   });
 
+  it('I1: confirm() after an invalidate does not stamp a read that started before it', async () => {
+    const s = source();
+    const held = s.hold();
+    const old = s.src.getState();
+    await flush();
+    s.src.invalidate();
+    s.src.confirm();
+    s.reader.next = null; // reads from now on answer the managed area at once
+    const fresh = await s.src.getState();
+    expect(fresh).toMatchObject({ confirmed: true, readError: null });
+    expect(s.src.isCurrent(fresh)).toBe(true);
+    expect(mayUndoPolicyEffects(s.src, fresh)).toBe(true);
+    held[0]!.release({});
+    const stale = await old;
+    expect(stale).toMatchObject({ policy: {}, readError: null, confirmed: false });
+    expect(s.src.isCurrent(stale)).toBe(false);
+    expect(mayUndoPolicyEffects(s.src, stale)).toBe(false);
+  });
+
+  it('I1: a delivered read of a newer generation does not confirm an older empty read still out', async () => {
+    const s = source();
+    const held = s.hold();
+    const old = s.src.getState();
+    await flush();
+    s.src.invalidate();
+    s.reader.next = null;
+    s.setManaged({ preset: 'strict' });
+    expect((await s.src.getState()).confirmed).toBe(true);
+    held[0]!.release({});
+    expect((await old).confirmed).toBe(false);
+  });
+
+  it('mayUndoPolicyEffects needs the current generation, confirmed and a read that succeeded; it never throws', async () => {
+    const s = source();
+    const st0 = await s.src.getState();
+    expect(st0.confirmed).toBe(false);
+    expect(mayUndoPolicyEffects(s.src, st0)).toBe(false);
+    s.src.confirm();
+    const st1 = await s.src.getState();
+    expect(mayUndoPolicyEffects(s.src, st1)).toBe(true);
+    expect(mayUndoPolicyEffects(s.src, { ...st1, readError: 'x' })).toBe(false);
+    expect(mayUndoPolicyEffects(s.src, UNMANAGED)).toBe(false);
+    expect(mayUndoPolicyEffects({ isCurrent: () => { throw new Error('x'); } }, st1)).toBe(false);
+  });
+
   it('a non-empty last valid policy confirms an empty read (a removal), and confirmed then stays for the worker', async () => {
     const session = fakeStorageArea();
     const s = source({ session });
@@ -1397,6 +1443,15 @@ describe('policyFingerprint and policySummary (the policy log row)', () => {
     expect(JSON.stringify(sum.fields)).not.toContain('secret');
     expect(sum.issues).toHaveLength(POLICY_LIMITS.maxIssues);
     for (const i of sum.issues) expect(i.length).toBeLessThanOrEqual(POLICY_LIMITS.maxIssueChars);
+  });
+
+  it('M6: an issue with a varying cause counts by its kind (a flaky session read writes no extra row)', () => {
+    const base = st({ managed: true, policy: { preset: 'strict' } });
+    const lost = (why: string) => st({ ...base, issues: [{ field: 'policy', error: `${POLICY_READ_TEXT.lastValidUnreadable}: ${why}`, kept: 'unset' }] });
+    expect(policyFingerprint(lost('timed out'))).toBe(policyFingerprint(lost('Error: quota')));
+    expect(policyFingerprint(lost('timed out'))).not.toBe(policyFingerprint(base));
+    // The row itself still says why.
+    expect(policySummary(lost('timed out')).issues).toEqual([`policy: ${POLICY_READ_TEXT.lastValidUnreadable}: timed out`]);
   });
 
   it('extra effects of the policy (Task 5) count', () => {

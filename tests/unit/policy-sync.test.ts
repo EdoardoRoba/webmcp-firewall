@@ -38,8 +38,14 @@ function setManaged(b: Browser, p: Record<string, unknown>): void {
 }
 
 /** One worker: the real policy source and settings cache over the browser's areas, a fake log, timers the test fires. */
-function worker(b: Browser, o: { failRead?: () => boolean } = {}) {
+function worker(b: Browser, o: { failRead?: () => boolean; failAppend?: () => boolean; failSessionSet?: () => boolean } = {}) {
   let reads = 0;
+  /** While `held`, managed reads wait; `release(value)` answers them (default: the area as it is then). */
+  const gate: { held: boolean; pending: ((v?: unknown) => void)[] } = { held: false, pending: [] };
+  const session = {
+    get: (k: unknown) => b.session.area.get(k as string),
+    set: (items: Record<string, unknown>) => (o.failSessionSet?.() === true ? Promise.reject(new Error('session write failed')) : b.session.area.set(items)),
+  } as unknown as chrome.storage.StorageArea;
   const timers: { ms: number; fn: () => void }[] = [];
   const rows: LogEvent[] = [];
   const broadcast = vi.fn();
@@ -50,9 +56,10 @@ function worker(b: Browser, o: { failRead?: () => boolean } = {}) {
     read: () => {
       reads++;
       if (o.failRead?.() === true) return Promise.reject(new Error('gone'));
+      if (gate.held) return new Promise((resolve) => gate.pending.push((v) => resolve(v === undefined ? b.managed.area.get(null) : v)));
       return b.managed.area.get(null);
     },
-    session: b.session.area,
+    session,
     local: b.local.area,
     now: () => b.t,
     wait: never,
@@ -63,9 +70,12 @@ function worker(b: Browser, o: { failRead?: () => boolean } = {}) {
     policy,
     stored,
     log: {
-      append: async (e: LogEvent) => rows.push(e),
+      append: async (e: LogEvent) => {
+        if (o.failAppend?.() === true) throw new Error('log full');
+        return rows.push(e);
+      },
     },
-    session: b.session.area,
+    session,
     broadcast,
     now: () => b.t,
     later: (fn, ms) => void timers.push({ ms, fn }),
@@ -81,6 +91,12 @@ function worker(b: Browser, o: { failRead?: () => boolean } = {}) {
     changed,
     timers,
     reads: () => reads,
+    gate,
+    /** Answers the held reads (with `value`, or the managed area as it is now) and stops holding. */
+    release(value?: unknown) {
+      gate.held = false;
+      for (const go of gate.pending.splice(0)) go(value);
+    },
     /** Runs the timers armed so far (the clock moves on by the longest). */
     async fire() {
       const due = timers.splice(0);
@@ -335,6 +351,126 @@ describe('policySync: a managed browser', () => {
   });
 });
 
+describe('policySync: fix round 1', () => {
+  it('I1: an onChanged event while the first read is out: the stale read is not confirmed, not pruned with, and one row is written', async () => {
+    const b = browser();
+    const w = worker(b);
+    w.gate.held = true;
+    const started = w.sync.start();
+    await flush();
+    // The organization changes its policy while the first read (of the old one) is still on its way.
+    setManaged(b, { preset: 'relaxed', logRetentionDays: 365 });
+    const changed = w.sync.managedChanged();
+    await flush();
+    w.release({ preset: 'strict' }); // the stale read answers the policy as it was before the change
+    await started;
+    await changed;
+    await flush();
+    expect(w.prune.mock.calls).toEqual([[T0, 365]]);
+    // One row, for the policy in force: nothing was logged for the stale read.
+    expect(w.policyRows()).toEqual([policyRow(true, ['preset', 'logRetentionDays'])]);
+    const st = await w.policy.getState();
+    expect(st).toMatchObject({ confirmed: true, policy: { preset: 'relaxed', logRetentionDays: 365 } });
+  });
+
+  it('I1: the 60 s timer firing while a sync runs: no second row, one prune, confirmed', async () => {
+    const b = browser();
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    expect(w.timers).toHaveLength(1);
+    w.gate.held = true;
+    setManaged(b, { preset: 'strict', logRetentionDays: 90 });
+    const changed = w.sync.managedChanged();
+    await flush();
+    const fired = w.fire();
+    await flush();
+    w.release();
+    await changed;
+    await fired;
+    await flush();
+    w.release();
+    await flush();
+    expect(w.policyRows()).toEqual([policyRow(true, ['preset', 'logRetentionDays'])]);
+    expect(w.prune.mock.calls).toEqual([[expect.any(Number), 90]]);
+    expect((await w.policy.getState()).confirmed).toBe(true);
+  });
+
+  it('M1: the session start cannot be written: each worker counts from its own start and confirms after its own 60 s', async () => {
+    const b = browser();
+    const first = worker(b, { failSessionSet: () => true });
+    await first.sync.start();
+    await flush();
+    expect(b.session.data.has(STORAGE_KEYS.policySessionStart)).toBe(false);
+    b.t += 70_000;
+    const second = worker(b, { failSessionSet: () => true });
+    await second.sync.start();
+    await flush();
+    // Not known to be 60 s into the session: it waits for its own 60 s.
+    expect((await second.policy.getState()).confirmed).toBe(false);
+    expect(second.prune).not.toHaveBeenCalled();
+    expect(second.timers.map((t) => t.ms)).toEqual([POLICY_CONFIRM_AFTER_MS]);
+    await second.fire();
+    expect((await second.policy.getState()).confirmed).toBe(true);
+    expect(second.prune).toHaveBeenCalledTimes(1);
+  });
+
+  it('M1: a session-start write that failed once is tried again by the next sync, so a later worker confirms at once', async () => {
+    const b = browser();
+    let fail = true;
+    const first = worker(b, { failSessionSet: () => fail });
+    await first.sync.start();
+    await flush();
+    expect(b.session.data.has(STORAGE_KEYS.policySessionStart)).toBe(false);
+    fail = false;
+    await first.fire();
+    expect(b.session.data.get(STORAGE_KEYS.policySessionStart)).toBe(T0);
+    b.t += 10_000;
+    const later = worker(b);
+    await later.sync.start();
+    await flush();
+    expect((await later.policy.getState()).confirmed).toBe(true);
+    expect(later.timers).toEqual([]);
+  });
+
+  it('M4: a policy removed while the browser was closed is logged once, after confirmation; never in a never-managed browser', async () => {
+    const b = browser({ preset: 'strict' });
+    await worker(b).sync.start();
+    await flush();
+    b.session.data.clear(); // the browser restarted, and the policy is gone
+    setManaged(b, {});
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    // An empty first read may be Chrome answering before it hands the policy over: no row yet.
+    expect(w.rows).toEqual([]);
+    await w.fire();
+    expect(w.policyRows()).toEqual([policyRow(false, [])]);
+    b.t += POLICY_CONFIRM_AFTER_MS;
+    const again = worker(b);
+    await again.sync.start();
+    await flush();
+    expect(again.rows).toEqual([]);
+  });
+
+  it('M5: a log append that rejects is not an unhandled rejection; the row is tried again by the next sync', async () => {
+    const b = browser({ preset: 'strict' });
+    let fail = true;
+    const w = worker(b, { failAppend: () => fail });
+    await w.sync.start();
+    await flush();
+    expect(w.policyRows()).toEqual([]);
+    expect(b.session.data.has(STORAGE_KEYS.policyLogged)).toBe(false);
+    fail = false;
+    await w.sync.managedChanged();
+    await flush();
+    expect(w.policyRows()).toEqual([policyRow(true, ['preset'])]);
+    await w.sync.managedChanged();
+    await flush();
+    expect(w.policyRows()).toHaveLength(1);
+  });
+});
+
 describe('policySync: a policy not read yet', () => {
   /** A source whose states the test hands out in order (the last one repeats). */
   function scripted(states: PolicyState[]): ManagedPolicySource & { confirms: number } {
@@ -349,6 +485,7 @@ describe('policySync: a policy not read yet', () => {
       confirm: () => {
         src.confirms++;
       },
+      isCurrent: () => true,
     };
     return src;
   }

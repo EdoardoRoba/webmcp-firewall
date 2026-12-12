@@ -8,7 +8,9 @@
  *   reads the new policy (no worker restart), and the policy counts as delivered (`confirm()`).
  *   Then one sync runs. Syncs are coalesced: one runs at a time, and any number of events while it
  *   runs give one trailing sync.
- * - A sync reads the state once, then:
+ * - A sync reads the state once. A state of an older generation (the policy changed while its read
+ *   was out) is not acted on at all: the sync goes again with a fresh read (at most
+ *   MAX_STALE_RESYNCS times in a row). Otherwise:
  *   1. a state not read yet (`POLICY_READ_TEXT.notReadYet`) is not acted on: it is synced again a
  *      little later (at most MAX_NOT_READ_RESYNCS times);
  *   2. confirmation (see below), then the gated log prune (`startPrune`: only for a confirmed,
@@ -16,13 +18,17 @@
  *   3. the `policy` log row, written only when the effective policy changed: its fingerprint
  *      (`policyFingerprint`, values included) is kept in `chrome.storage.session`
  *      (`STORAGE_KEYS.policyLogged`), so a worker start with the same policy writes nothing. The first
- *      worker of a browser session writes one row when a policy is in force. A browser that has never
- *      had a policy (`!everManaged && !managed`) never gets a row;
+ *      worker of a browser session writes one row when a policy is in force, and one when a profile
+ *      that had a policy finds none (removed while the browser was closed), once that is confirmed.
+ *      A browser that has never had a policy (`!everManaged && !managed`) never gets a row. A row the
+ *      log refuses is tried again by the next sync (nothing is stored for it);
  *   4. the `policy-changed` broadcast to open extension pages (no policy content), after an event or
  *      when the fingerprint changed.
  * - Confirmation (`PolicyState.confirmed`; at browser start Chrome may answer `{}` before a cloud
  *   policy arrives). An `onChanged` event confirms. Otherwise: this browser session's first worker
- *   start is kept in session storage (`STORAGE_KEYS.policySessionStart`). A worker that starts
+ *   start is kept in session storage (`STORAGE_KEYS.policySessionStart`); while it cannot be read
+ *   or written, a worker counts from its own start (so it confirms only after its own 60 s) and
+ *   every sync tries again; the prune after a person's settings write stays ungated. A worker that starts
  *   POLICY_CONFIRM_AFTER_MS or more after it confirms on its first readable state (a policy that
  *   arrived later would have fired `onChanged`, which wakes the worker). An earlier worker arms a
  *   timer for the rest of that time; when it fires, a second read that agrees with the last
@@ -37,6 +43,9 @@
 import { STORAGE_KEYS } from '../shared/constants';
 import type { LogStore } from './log';
 import { POLICY_READ_TEXT, POLICY_READ_WAIT_MS, policyFingerprint, policySummary, type ManagedPolicySource, type PolicyState } from './policy';
+
+/** Syncs in a row that found the generation moved during their read (a change came meanwhile) and went again. */
+const MAX_STALE_RESYNCS = 3;
 import type { WorkerSettings } from './worker-settings';
 
 /** How long after this browser session's first worker start a policy read counts as delivered. */
@@ -112,9 +121,44 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
       // kept in memory for this worker
     }
   };
+  /** A bounded session write: true once it is known to be stored. */
+  const sessionSaved = async (items: Record<string, unknown>): Promise<boolean> => {
+    try {
+      return await Promise.race([deps.session.set(items).then(() => true), deps.wait(POLICY_READ_WAIT_MS).then(() => false)]);
+    } catch {
+      return false;
+    }
+  };
 
-  /** This worker started POLICY_CONFIRM_AFTER_MS or more into the browser session. */
-  let lateStart = false;
+  /**
+   * When this browser session's first worker started: the stored value, or this worker's own start
+   * while session storage could not be read or written (then it counts from this worker: it confirms
+   * only once it has itself run POLICY_CONFIRM_AFTER_MS, and keeps trying to read or store the value).
+   */
+  let sessionStart: number | null = null;
+  /** The session start is known to be stored (or read back): no more tries. */
+  let sessionStartSettled = false;
+  /** Reads the stored session start, or stores this worker's own when there is none. Never throws. */
+  const settleSessionStart = async (startedAt: number): Promise<void> => {
+    if (sessionStartSettled) return;
+    const got = await sessionGet(STORAGE_KEYS.policySessionStart);
+    if (!got.ok) {
+      sessionStart ??= startedAt;
+      return;
+    }
+    const v = got.value;
+    if (typeof v === 'number' && Number.isFinite(v) && v <= deps.now()) {
+      sessionStart = sessionStart === null ? v : Math.min(sessionStart, v);
+      sessionStartSettled = true;
+      return;
+    }
+    // None stored (the first worker of the browser session), or not one this code wrote.
+    sessionStart ??= startedAt;
+    sessionStartSettled = await sessionSaved({ [STORAGE_KEYS.policySessionStart]: sessionStart });
+  };
+  /** This worker runs POLICY_CONFIRM_AFTER_MS or more into the browser session (as far as it knows). */
+  const late = (): boolean => sessionStart !== null && deps.now() - sessionStart >= POLICY_CONFIRM_AFTER_MS;
+  let workerStart = 0;
   /** This worker's copy of `STORAGE_KEYS.policyLogged`, for when session storage cannot be read. */
   let seenHere: Seen | null = null;
   /** The fingerprint of the last readable state a sync saw. */
@@ -124,6 +168,7 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
   /** An onChanged event (or the seam) asked for the coming sync: it broadcasts whatever it finds. */
   let fromEvent = false;
   let notReadResyncs = 0;
+  let staleResyncs = 0;
   let rechecks = 0;
 
   const confirmedNow = async (): Promise<boolean> => {
@@ -147,12 +192,25 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
       return;
     }
     notReadResyncs = 0;
+    // The policy changed while this read was out (an event invalidated it): this state is not the
+    // one in force, so nothing is done with it; the sync goes again with a fresh read.
+    if (!deps.policy.isCurrent(state)) {
+      if (event) fromEvent = true;
+      if (staleResyncs++ < MAX_STALE_RESYNCS) again = true;
+      return;
+    }
+    staleResyncs = 0;
+    await settleSessionStart(workerStart);
     const fp = policyFingerprint(state);
+    let confirmed = state.confirmed;
     if (state.readError === null) {
-      if (!state.confirmed && (lateStart || (against !== null && against === fp))) deps.policy.confirm();
+      if (!confirmed && (late() || (against !== null && against === fp)) && deps.policy.isCurrent(state)) {
+        deps.policy.confirm();
+        confirmed = true;
+      }
       lastReadable = fp;
     }
-    await deps.stored.startPrune();
+    if (deps.policy.isCurrent(state)) await deps.stored.startPrune();
 
     const rel = relevant(state);
     const got = await sessionGet(STORAGE_KEYS.policyLogged);
@@ -160,11 +218,21 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
     // Session storage unreadable and nothing known here: no row (better than one per worker start).
     const known = got.ok || seenHere !== null;
     const changed = prev === null || prev.fp !== fp;
-    if (known && changed && (prev === null ? rel : rel || prev.relevant)) {
-      await deps.log.append({ t: deps.now(), tabId: null, origin: null, person: true, type: 'policy', ...policySummary(state) }).catch(ignore);
+    // A profile that had a policy finds none at the first worker of a browser session: it was
+    // removed while the browser was closed. One row once that is confirmed (not a read Chrome
+    // answered before handing the policy over); until then nothing is stored, so a later sync decides.
+    const removedMeanwhile = prev === null && !rel && state.everManaged && !state.managed && state.readError === null;
+    if (removedMeanwhile && !confirmed) return;
+    let logged = true;
+    if (known && changed && (prev === null ? rel || removedMeanwhile : rel || prev.relevant)) {
+      // A row that could not be written is tried again by the next sync (nothing is stored for it).
+      logged = await deps.log.append({ t: deps.now(), tabId: null, origin: null, person: true, type: 'policy', ...policySummary(state) }).then(
+        () => true,
+        () => false,
+      );
     }
-    if (changed) {
-      seenHere = { fp, relevant: rel };
+    if (changed && logged) {
+      seenHere = { fp, relevant: rel || removedMeanwhile };
       sessionSet({ [STORAGE_KEYS.policyLogged]: seenHere });
     }
     if (event || (changed && (prev !== null || rel))) {
@@ -225,17 +293,11 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
   return {
     async start() {
       try {
-        const now = deps.now();
-        const got = await sessionGet(STORAGE_KEYS.policySessionStart);
-        const v = got.ok ? got.value : undefined;
-        // When this browser session's first worker started; unknown counts as now (wait the whole time).
-        const sessionStart = typeof v === 'number' && Number.isFinite(v) && v <= now ? v : now;
-        // Only the first worker of the browser session writes it (an unreadable entry is left alone).
-        if (got.ok && sessionStart === now && v !== now) sessionSet({ [STORAGE_KEYS.policySessionStart]: now });
-        const elapsed = now - sessionStart;
-        lateStart = elapsed >= POLICY_CONFIRM_AFTER_MS;
+        workerStart = deps.now();
+        await settleSessionStart(workerStart);
         await request();
-        if (!(await confirmedNow())) arm(lateStart ? POLICY_CONFIRM_AFTER_MS : POLICY_CONFIRM_AFTER_MS - elapsed);
+        const elapsed = deps.now() - (sessionStart ?? workerStart);
+        if (!(await confirmedNow())) arm(elapsed >= POLICY_CONFIRM_AFTER_MS ? POLICY_CONFIRM_AFTER_MS : POLICY_CONFIRM_AFTER_MS - elapsed);
       } catch {
         // the next change or start syncs again
       }
