@@ -198,6 +198,20 @@ describe('Popup', () => {
     expect(open.openDashboard).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['never answers', () => new Promise<never>(() => undefined)],
+    ['rejects', () => Promise.reject(new Error('gone'))],
+  ] as const)('a settings read that %s leaves the status and kill switch working', async (_l, get) => {
+    const api = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), killSwitch: vi.fn(() => Promise.resolve()), settingsGet: vi.fn(get) });
+    const reload = await mount(api);
+    expect(byId('status')!.textContent).toBe('Active');
+    expect(byId('scan-site')).toBeNull();
+    await act(async () => byId('kill-switch')!.click());
+    await flush();
+    expect(api.killSwitch).toHaveBeenCalledWith(42, true);
+    expect(reload).toHaveBeenCalledWith(42);
+  });
+
   it('no Scan this site without a tab, even in advanced', async () => {
     const advanced = baseFakeApi({ settingsGet: vi.fn(() => Promise.resolve(answer(true))) });
     await mount(advanced, vi.fn(), null);

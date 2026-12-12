@@ -6,7 +6,9 @@
  *
  * Fails open, visibly: a worker that does not answer gets a plain notice and Try again; nothing
  * here blocks a site. Safety notices (unreadable settings, unreadable policy, no answer) show in
- * both modes, above everything else. The stored value of unreadable settings is never rendered:
+ * both modes, above everything else. While the settings are not ready, the mode switch is hidden
+ * and only the sections that need no settings (`NEEDS_SETTINGS`) are offered, so the log stays
+ * reachable exactly when the firewall is not checking calls. The stored value of unreadable settings is never rendered:
  * it is only written to a backup file as JSON text.
  *
  * The location (`dashboard.html?scan=<tabId>#<section>`) is untrusted: anyone can open it.
@@ -17,6 +19,7 @@ import type { SettingsPatch, WriteResult } from '../../engine/settings';
 import { LOCKED_TEXT } from '../../shared/locks';
 import type { SettingsGetAnswer, SettingsView } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
+import type { download as saveFile } from '../shared/download';
 import { FOOTER_TEXT } from '../shared/text';
 
 export type Section = 'overview' | 'sites' | 'log' | 'rules' | 'scan' | 'import-export' | 'settings';
@@ -32,25 +35,40 @@ export const SECTION_LABELS: Record<Section, string> = Object.freeze({
   settings: 'Settings',
 });
 
+/** Whether a section needs readable settings. The rest work (with `view: null`) when they are not. */
+export const NEEDS_SETTINGS: Record<Section, boolean> = Object.freeze({
+  overview: true,
+  sites: true,
+  log: false,
+  rules: true,
+  scan: true,
+  'import-export': false,
+  settings: true,
+});
+const NO_SETTINGS_SECTIONS: readonly Section[] = ADVANCED_SECTIONS.filter((s) => !NEEDS_SETTINGS[s]);
+
 export const DASHBOARD_ERROR = 'The firewall is not responding. Your sites keep working; try again in a moment.';
 export const CONFLICT_NOTICE = 'Settings changed elsewhere; showing the latest. Try again.';
 export const SETTINGS_INVALID = 'The firewall could not read your settings, so it is not checking tool calls right now.';
-export const POLICY_ERROR = "Your organization's settings could not be read, so changes are paused. Your sites keep working.";
+export const POLICY_ERROR = 'Some settings could not be read, so changes are paused. Your sites keep working; try again in a moment.';
 export const WRITE_ERROR = 'The change could not be saved. Your sites keep working; try again in a moment.';
+export const WRITE_INVALID = 'That change was not accepted. Check the highlighted fields.';
+export const BACKUP_ERROR = 'The copy could not be saved. Nothing was changed.';
 export const RESET_ERROR = 'The settings could not be reset. Your sites keep working; try again in a moment.';
-export const READ_ONLY_NOTE = 'This section is part of Advanced mode, so it is shown here to look at only. Switch to Advanced to use it.';
+export const READ_ONLY_NOTE = 'This section is part of Advanced mode. You can look at it here but not change anything. Switch to Advanced to use it.';
 export const BACKUP_FILE = 'webmcp-firewall-settings-backup.json';
 
 export interface DashboardProps {
   api: FirewallApi;
   initial: { section: Section | null; scanTab: number | null };
-  download(name: string, parts: BlobPart[], type: string): void;
+  download: typeof saveFile;
 }
 
 /** What every section receives. */
 export interface SectionProps {
   api: FirewallApi;
-  view: SettingsView;
+  /** Null while the settings are not ready: only sections with `NEEDS_SETTINGS` false are shown then. */
+  view: SettingsView | null;
   refresh(): Promise<void>;
   write(patch: SettingsPatch): Promise<WriteResult>;
   /** Shown outside its mode (a deep link in Simple): look, do not change. */
@@ -77,11 +95,17 @@ export function parseLocation(search: string, hash: string): { section: Section 
 }
 
 type Invalid = Extract<SettingsGetAnswer, { error: 'invalid' }>;
-type State = { kind: 'loading' } | { kind: 'not-responding' } | { kind: 'policy' } | { kind: 'invalid'; answer: Invalid } | { kind: 'ready'; view: SettingsView };
+export type State = { kind: 'loading' } | { kind: 'not-responding' } | { kind: 'policy' } | { kind: 'invalid'; answer: Invalid } | { kind: 'ready'; view: SettingsView };
 /** A notice after a write: shown above the sections until the next write or reload. */
-type Notice = 'conflict' | 'locked' | 'policy' | 'write-failed' | 'not-responding' | null;
+type Notice = 'conflict' | 'locked' | 'policy' | 'write-failed' | 'write-invalid' | 'not-responding' | null;
 
 const NO_ANSWER: WriteResult = { ok: false, error: 'storage', errors: ['The firewall did not answer.'] };
+const NOT_READY: WriteResult = { ok: false, error: 'storage', errors: ['The settings are not loaded.'] };
+
+/** A write's settings merged into the state as it is now (a refresh may have landed meanwhile). */
+export function withWritten(state: State, settings: SettingsView['settings']): State {
+  return state.kind === 'ready' ? { kind: 'ready', view: { ...state.view, settings } } : state;
+}
 
 async function ask<T>(f: () => Promise<T | undefined>): Promise<T | undefined> {
   try {
@@ -116,27 +140,39 @@ const PolicyError = () => (
   </p>
 );
 
-const LockedNote = () => (
-  <p class="notice" role="status" data-testid="locked-note">
+/** A write or reset refused by a policy lock (the `Locked` wrapper has its own `locked-note`). */
+const WriteLocked = () => (
+  <p class="notice" role="status" data-testid="write-locked">
     {LOCKED_TEXT}
   </p>
 );
+
+type ResetResult = 'locked' | 'policy' | 'reset-failed' | 'backup-failed' | null;
 
 /** The stored settings fail validation: say so, offer a backup of the old value and a reset. */
 function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; api: FirewallApi; download: DashboardProps['download']; reload(): void }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<'locked' | 'policy' | 'failed' | null>(null);
+  const [result, setResult] = useState<ResetResult>(null);
+  const resetRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const wasConfirming = useRef(false);
   const hasRaw = Object.hasOwn(answer, 'raw') && answer.raw !== undefined;
 
+  // Focus follows the confirmation: to Cancel when it opens, back to Reset settings when it closes.
+  useEffect(() => {
+    if (confirming) cancelRef.current?.focus();
+    else if (wasConfirming.current) resetRef.current?.focus();
+    wasConfirming.current = confirming;
+  }, [confirming]);
+
   const backup = (): void => {
-    let json: string;
     try {
-      json = JSON.stringify(answer.raw, null, 2);
+      download(BACKUP_FILE, [JSON.stringify(answer.raw, null, 2)], 'application/json');
+      setResult(null);
     } catch {
-      return setResult('failed');
+      setResult('backup-failed');
     }
-    download(BACKUP_FILE, [json], 'application/json');
   };
 
   const reset = async (): Promise<void> => {
@@ -146,12 +182,12 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
     setBusy(false);
     setConfirming(false);
     if (r?.ok === true) return reload();
-    setResult(r?.ok === false && r.error === 'locked' ? 'locked' : r?.ok === false && r.error === 'policy' ? 'policy' : 'failed');
+    setResult(r?.ok === false && r.error === 'locked' ? 'locked' : r?.ok === false && r.error === 'policy' ? 'policy' : 'reset-failed');
   };
 
   return (
-    <div class="alert" role="alert" data-testid="settings-invalid">
-      <p>{SETTINGS_INVALID}</p>
+    <div class="alert" data-testid="settings-invalid">
+      <p role="alert">{SETTINGS_INVALID}</p>
       <p>Save a copy of the old settings if you want to keep them, then reset the settings to the defaults.</p>
       <div class="row">
         {hasRaw ? (
@@ -164,7 +200,7 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
           </p>
         )}
         {!confirming && (
-          <button type="button" data-testid="settings-reset" disabled={busy} onClick={() => setConfirming(true)}>
+          <button type="button" ref={resetRef} data-testid="settings-reset" disabled={busy} onClick={() => setConfirming(true)}>
             Reset settings
           </button>
         )}
@@ -175,15 +211,20 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
           <button type="button" data-testid="settings-reset-confirm" disabled={busy} onClick={() => void reset()}>
             Yes, reset
           </button>
-          <button type="button" disabled={busy} onClick={() => setConfirming(false)}>
+          <button type="button" ref={cancelRef} data-testid="settings-reset-cancel" disabled={busy} onClick={() => setConfirming(false)}>
             Cancel
           </button>
         </div>
       )}
-      {result === 'locked' && <LockedNote />}
+      {result === 'locked' && <WriteLocked />}
       {result === 'policy' && <PolicyError />}
-      {result === 'failed' && (
-        <p class="notice" data-testid="reset-error">
+      {result === 'backup-failed' && (
+        <p class="notice" role="alert" data-testid="backup-error">
+          {BACKUP_ERROR}
+        </p>
+      )}
+      {result === 'reset-failed' && (
+        <p class="notice" role="alert" data-testid="reset-error">
           {RESET_ERROR}
         </p>
       )}
@@ -212,7 +253,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [notice, setNotice] = useState<Notice>(null);
   const [busy, setBusy] = useState(false);
-  // The deep-linked section shows even outside the mode; the nav only ever picks visible ones.
+  // The deep-linked section shows even outside the mode; the nav only ever picks offered ones.
   const [section, setSection] = useState<Section>(initial.section ?? 'overview');
   const viewRef = useRef<SettingsView | null>(null);
   viewRef.current = state.kind === 'ready' ? state.view : null;
@@ -233,7 +274,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
 
   const write = async (patch: SettingsPatch): Promise<WriteResult> => {
     const view = viewRef.current;
-    if (view === null) return NO_ANSWER;
+    if (view === null) return NOT_READY;
     const r = await ask(() => api.settingsWrite(view.settings.rev, patch));
     if (typeof r !== 'object' || r === null) {
       setNotice('not-responding');
@@ -241,11 +282,12 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
     }
     if (r.ok) {
       setNotice(null);
-      setState({ kind: 'ready', view: { ...view, settings: r.settings } });
+      setState((current) => withWritten(current, r.settings));
       return r;
     }
     if (r.error === 'conflict' || r.error === 'locked') await refresh();
-    setNotice(r.error === 'conflict' ? 'conflict' : r.error === 'locked' ? 'locked' : r.error === 'policy' ? 'policy' : 'write-failed');
+    const notices: Record<typeof r.error, Notice> = { conflict: 'conflict', locked: 'locked', policy: 'policy', invalid: 'write-invalid', storage: 'write-failed' };
+    setNotice(Object.hasOwn(notices, r.error) ? notices[r.error] : 'write-failed');
     return r;
   };
 
@@ -258,85 +300,95 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
     if (r.ok && !advanced && !SIMPLE_SECTIONS.includes(section)) setSection('overview');
   };
 
-  const header = <h1>WebMCP Firewall</h1>;
+  const go = (s: Section): void => {
+    setSection(s);
+    // A reload stays on the shown section; replaceState neither navigates nor adds history.
+    try {
+      history.replaceState(null, '', `#${s}`);
+    } catch {
+      // the section still shows
+    }
+  };
 
-  if (state.kind !== 'ready') {
-    return (
-      <main class="dashboard">
-        {header}
-        {state.kind === 'loading' && <p class="notice">Loading…</p>}
-        {state.kind === 'not-responding' && <NotResponding retry={() => void load()} />}
-        {state.kind === 'policy' && (
-          <div data-testid="policy-block">
-            <PolicyError />
-            <button type="button" onClick={() => void load()}>
-              Try again
-            </button>
-          </div>
-        )}
-        {state.kind === 'invalid' && <SettingsInvalid answer={state.answer} api={api} download={download} reload={() => void load()} />}
-        <Footer />
-      </main>
-    );
-  }
-
-  const view = state.view;
-  const advanced = view.settings.advanced === true;
-  const sections = advanced ? ADVANCED_SECTIONS : SIMPLE_SECTIONS;
-  const readOnly = !sections.includes(section);
+  const retry = (): void => void load();
+  const view = state.kind === 'ready' ? state.view : null;
+  const advanced = view?.settings.advanced === true;
+  const offered = view === null ? NO_SETTINGS_SECTIONS : advanced ? ADVANCED_SECTIONS : SIMPLE_SECTIONS;
+  // Without settings, a section that needs them is not shown at all; with them, one outside the mode is read-only.
+  const showSection = view !== null || !NEEDS_SETTINGS[section];
+  const readOnly = view !== null && !offered.includes(section);
   const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab };
 
   return (
     <main class="dashboard">
-      {header}
-      {notice === 'not-responding' && <NotResponding retry={() => void load()} />}
-      {notice === 'policy' && <PolicyError />}
-      {notice === 'locked' && <LockedNote />}
-      {notice === 'conflict' && (
+      <h1>WebMCP Firewall</h1>
+      {state.kind === 'loading' && <p class="notice">Loading…</p>}
+      {(state.kind === 'not-responding' || notice === 'not-responding') && <NotResponding retry={retry} />}
+      {state.kind === 'policy' && (
+        <div data-testid="policy-block">
+          <PolicyError />
+          <button type="button" onClick={retry}>
+            Try again
+          </button>
+        </div>
+      )}
+      {state.kind === 'invalid' && <SettingsInvalid answer={state.answer} api={api} download={download} reload={retry} />}
+      {view !== null && notice === 'policy' && <PolicyError />}
+      {view !== null && notice === 'locked' && <WriteLocked />}
+      {view !== null && notice === 'conflict' && (
         <p class="notice" role="status" data-testid="conflict-notice">
           {CONFLICT_NOTICE}
         </p>
       )}
-      {notice === 'write-failed' && (
+      {view !== null && notice === 'write-invalid' && (
+        <p class="alert" role="alert" data-testid="write-invalid">
+          {WRITE_INVALID}
+        </p>
+      )}
+      {view !== null && notice === 'write-failed' && (
         <p class="alert" role="alert" data-testid="write-error">
           {WRITE_ERROR}
         </p>
       )}
-      <fieldset class="mode" disabled={busy}>
-        <legend>Dashboard mode</legend>
-        <label>
-          <input type="radio" name="mode" data-testid="mode-simple" checked={!advanced} onChange={() => void setMode(false)} /> Simple
-        </label>
-        <label>
-          <input type="radio" name="mode" data-testid="mode-advanced" checked={advanced} onChange={() => void setMode(true)} /> Advanced
-        </label>
-      </fieldset>
-      <nav aria-label="Dashboard sections">
-        <ul>
-          {sections.map((s) => (
-            <li key={s}>
-              <a
-                href={`#${s}`}
-                data-testid={`nav-${s}`}
-                aria-current={s === section ? 'page' : undefined}
-                onClick={(e) => {
-                  e.preventDefault();
-                  setSection(s);
-                }}
-              >
-                {SECTION_LABELS[s]}
-              </a>
-            </li>
-          ))}
-        </ul>
-      </nav>
-      <SectionView section={section} {...props} />
+      {view !== null && (
+        <fieldset class="mode" disabled={busy}>
+          <legend>Dashboard mode</legend>
+          <label>
+            <input type="radio" name="mode" data-testid="mode-simple" checked={!advanced} onChange={() => void setMode(false)} /> Simple
+          </label>
+          <label>
+            <input type="radio" name="mode" data-testid="mode-advanced" checked={advanced} onChange={() => void setMode(true)} /> Advanced
+          </label>
+        </fieldset>
+      )}
+      {state.kind !== 'loading' && (
+        <nav aria-label="Dashboard sections">
+          <ul>
+            {offered.map((s) => (
+              <li key={s}>
+                <a
+                  href={`#${s}`}
+                  data-testid={`nav-${s}`}
+                  aria-current={s === section ? 'page' : undefined}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    go(s);
+                  }}
+                >
+                  {SECTION_LABELS[s]}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </nav>
+      )}
+      {state.kind !== 'loading' && showSection && <SectionView section={section} {...props} />}
       <Footer />
     </main>
   );
 }
 
 /** One section by name. Each later task replaces its placeholder here. */
-function SectionView({ section, readOnly }: { section: Section } & SectionProps) {
+export function SectionView({ section, readOnly }: { section: Section } & SectionProps) {
   return <Placeholder section={section} readOnly={readOnly} />;
 }

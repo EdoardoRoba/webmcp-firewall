@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SETTINGS, type Settings, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED } from '../../src/shared/locks';
 import type { SettingsGetAnswer } from '../../src/shared/page-api';
-import { ADVANCED_SECTIONS, Dashboard, parseLocation, SECTION_LABELS, SIMPLE_SECTIONS, type Section } from '../../src/ui/dashboard/Dashboard';
+import { ADVANCED_SECTIONS, Dashboard, NEEDS_SETTINGS, parseLocation, SECTION_LABELS, SectionView, SIMPLE_SECTIONS, withWritten, type Section, type SectionProps, type State } from '../../src/ui/dashboard/Dashboard';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { download } from '../../src/ui/shared/download';
 import { fakeApi } from '../helpers/fake-api';
@@ -12,7 +12,9 @@ import { fakeApi } from '../helpers/fake-api';
 const WORKER_ERROR = 'The firewall is not responding. Your sites keep working; try again in a moment.';
 const CONFLICT = 'Settings changed elsewhere; showing the latest. Try again.';
 const INVALID = 'The firewall could not read your settings, so it is not checking tool calls right now.';
-const POLICY = "Your organization's settings could not be read, so changes are paused. Your sites keep working.";
+const POLICY = 'Some settings could not be read, so changes are paused. Your sites keep working; try again in a moment.';
+const READ_ONLY = 'This section is part of Advanced mode. You can look at it here but not change anything. Switch to Advanced to use it.';
+const NO_SETTINGS_NAV = ['log', 'import-export'];
 
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 7, ...over });
 const ok = (over: Partial<Settings> = {}): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks: ALL_UNLOCKED, managedRules: [] });
@@ -169,6 +171,7 @@ describe('Dashboard', () => {
     expect((byId('mode-simple') as HTMLInputElement).checked).toBe(true);
     expect((byId('mode-advanced') as HTMLInputElement).checked).toBe(false);
     expect(byId('write-error')).not.toBeNull();
+    expect(byId('write-invalid')).toBeNull();
     expect(navShown()).toEqual(['overview', 'sites', 'settings']);
   });
 
@@ -176,7 +179,8 @@ describe('Dashboard', () => {
     const settingsWrite = vi.fn<FirewallApi['settingsWrite']>(() => Promise.resolve({ ok: false, error: 'locked' } satisfies WriteResult));
     await mount(fakeApi({ settingsGet: getter(ok()), settingsWrite }));
     await click(byId('mode-advanced'));
-    expect(byId('locked-note')!.textContent).toBe('Set by your organization');
+    expect(byId('write-locked')!.textContent).toBe('Set by your organization');
+    expect(byId('locked-note')).toBeNull();
   });
 
   it('a policy error on a write shows the policy note', async () => {
@@ -226,6 +230,40 @@ describe('Dashboard', () => {
     expect(byId('nav-overview')).not.toBeNull();
   });
 
+  it('a write the worker finds invalid says so, not "try again"', async () => {
+    const settingsWrite = vi.fn<FirewallApi['settingsWrite']>(() => Promise.resolve({ ok: false, error: 'invalid', errors: ['advanced: must be a boolean'] } satisfies WriteResult));
+    await mount(fakeApi({ settingsGet: getter(ok()), settingsWrite }));
+    await click(byId('mode-advanced'));
+    expect(byId('write-invalid')!.textContent).toBe('That change was not accepted. Check the highlighted fields.');
+    expect(byId('write-error')).toBeNull();
+  });
+
+  it('a successful write merges into the current state, keeping a newer refresh\'s locks and managed rules', () => {
+    const locked = { ...ALL_UNLOCKED, decoys: true };
+    const current: State = { kind: 'ready', view: { settings: settings({ rev: 7 }), locks: locked, managedRules: [] } };
+    const written = settings({ advanced: true, rev: 8 });
+    expect(withWritten(current, written)).toEqual({ kind: 'ready', view: { settings: written, locks: locked, managedRules: [] } });
+    // Not ready by now (a refresh failed meanwhile): the write does not resurrect an old view.
+    expect(withWritten({ kind: 'not-responding' }, written)).toEqual({ kind: 'not-responding' });
+  });
+
+  it('a nav link updates the hash without a navigation or a write', async () => {
+    const api = fakeApi({ settingsGet: getter(ok({ advanced: true })) });
+    const replace = vi.spyOn(history, 'replaceState');
+    await mount(api);
+    await click(byId('nav-log'));
+    expect(replace).toHaveBeenLastCalledWith(null, '', '#log');
+    expect(location.hash).toBe('#log');
+    expect(api.settingsWrite).not.toHaveBeenCalled();
+    replace.mockRestore();
+    history.replaceState(null, '', '#');
+  });
+
+  it('read-only says what it means', async () => {
+    await mount(fakeApi({ settingsGet: getter(ok()) }), { section: 'log', scanTab: null });
+    expect(byId('read-only')!.textContent).toBe(READ_ONLY);
+  });
+
   it('scan deep link in simple mode switches nothing and shows the Scan section read-only', async () => {
     const api = fakeApi({ settingsGet: getter(ok()) });
     await mount(api, { section: 'scan', scanTab: 12 });
@@ -272,6 +310,31 @@ describe('invalid stored settings', () => {
     expect(JSON.parse((parts as string[]).join(''))).toEqual(raw);
   });
 
+  it('a backup that fails says so and changes nothing', async () => {
+    const dl = vi.fn(() => {
+      throw new Error('blocked');
+    });
+    const api = fakeApi({ settingsGet: getter(invalid()) });
+    await mount(api, { section: null, scanTab: null }, dl);
+    await click(byId('settings-backup'));
+    expect(byId('backup-error')!.textContent).toBe('The copy could not be saved. Nothing was changed.');
+    expect(byId('backup-error')!.getAttribute('role')).toBe('alert');
+    expect(byId('reset-error')).toBeNull();
+    expect(api.settingsReset).not.toHaveBeenCalled();
+  });
+
+  it('only the sentence is an alert; focus goes to Cancel and back to Reset settings', async () => {
+    await mount(fakeApi({ settingsGet: getter(invalid()) }));
+    expect(byId('settings-invalid')!.getAttribute('role')).toBeNull();
+    expect(root.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(root.querySelector('[role="alert"]')!.textContent).toBe(INVALID);
+    await click(byId('settings-reset'));
+    expect(document.activeElement).toBe(byId('settings-reset-cancel'));
+    await click(byId('settings-reset-cancel'));
+    expect(byId('settings-reset-confirm')).toBeNull();
+    expect(document.activeElement).toBe(byId('settings-reset'));
+  });
+
   it('with the raw value left out there is no backup button, and says why', async () => {
     const answer = invalid({ rawOmitted: 'too-large' });
     delete (answer as { raw?: unknown }).raw;
@@ -303,7 +366,8 @@ describe('invalid stored settings', () => {
     await mount(fakeApi({ settingsGet: getter(invalid()), settingsReset }));
     await click(byId('settings-reset'));
     await click(byId('settings-reset-confirm'));
-    expect(byId('locked-note')!.textContent).toBe('Set by your organization');
+    expect(byId('write-locked')!.textContent).toBe('Set by your organization');
+    expect(byId('locked-note')).toBeNull();
     expect(byId('settings-invalid')).not.toBeNull();
   });
 
@@ -315,7 +379,7 @@ describe('invalid stored settings', () => {
     await mount(fakeApi({ settingsGet: getter(invalid()), settingsReset }));
     await click(byId('settings-reset'));
     await click(byId('settings-reset-confirm'));
-    expect(byId('reset-error')).not.toBeNull();
+    expect(byId('reset-error')!.getAttribute('role')).toBe('alert');
     expect(byId('settings-invalid')).not.toBeNull();
   });
 
@@ -325,6 +389,63 @@ describe('invalid stored settings', () => {
     await click(byId('settings-reset'));
     await click(byId('settings-reset-confirm'));
     expect(byId('policy-error')!.textContent).toBe(POLICY);
+  });
+});
+
+describe('settings not ready', () => {
+  it('declares which sections need settings', () => {
+    expect(NEEDS_SETTINGS).toEqual({ overview: true, sites: true, log: false, rules: true, scan: true, 'import-export': false, settings: true });
+  });
+
+  it('settings invalid: the block stays on top, no mode switch, only the sections that need no settings', async () => {
+    await mount(fakeApi({ settingsGet: getter(invalid()) }));
+    expect(byId('settings-invalid')).not.toBeNull();
+    expect(navShown()).toEqual(NO_SETTINGS_NAV);
+    expect(byId('mode-simple')).toBeNull();
+    // The alert comes before the nav.
+    expect(byId('settings-invalid')!.compareDocumentPosition(root.querySelector('nav')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await click(byId('nav-log'));
+    expect(heading()).toBe('Log');
+    expect(byId('read-only')).toBeNull();
+  });
+
+  it.each([
+    ['not responding', undefined, 'dashboard-error'],
+    ['policy', { ok: false, error: 'policy' } as SettingsGetAnswer, 'policy-block'],
+    ['storage', { ok: false, error: 'storage' } as SettingsGetAnswer, 'dashboard-error'],
+  ] as const)('%s: the same nav, plus Try again', async (_l, answer, block) => {
+    await mount(fakeApi({ settingsGet: getter(answer) }));
+    expect(navShown()).toEqual(NO_SETTINGS_NAV);
+    expect(byId('mode-advanced')).toBeNull();
+    expect(root.querySelector(`[data-testid="${block}"] button`)!.textContent).toBe('Try again');
+  });
+
+  it('a deep link to a section that needs settings shows no section; one that does not, shows it', async () => {
+    await mount(fakeApi({ settingsGet: getter(undefined) }), { section: 'scan', scanTab: 3 });
+    expect(root.querySelector('section')).toBeNull();
+    render(null, root);
+    await mount(fakeApi({ settingsGet: getter(undefined) }), { section: 'import-export', scanTab: null });
+    expect(heading()).toBe('Import and export');
+  });
+
+  it('the Log placeholder renders with view: null', async () => {
+    const api = fakeApi({ settingsGet: getter(undefined) });
+    let props!: SectionProps;
+    const Probe = () => {
+      props = { api, view: null, refresh: () => Promise.resolve(), write: () => Promise.resolve({ ok: false, error: 'storage' }), readOnly: false, scanTab: null };
+      return <SectionView section="log" {...props} />;
+    };
+    await act(async () => {
+      render(<Probe />, root);
+    });
+    expect(heading()).toBe('Log');
+    expect(props.view).toBeNull();
+  });
+
+  it('no write is sent while settings are not ready', async () => {
+    const api = fakeApi({ settingsGet: getter(invalid()) });
+    await mount(api);
+    expect(api.settingsWrite).not.toHaveBeenCalled();
   });
 });
 
@@ -347,6 +468,24 @@ describe('parseLocation', () => {
 });
 
 describe('download', () => {
+  it.each([
+    ['a page-chosen name', 'evil.html', 'application/json'],
+    ['an HTML name', 'webmcp-firewall-x.html', 'application/json'],
+    ['a path', 'webmcp-firewall-../x.json', 'application/json'],
+    ['upper case', 'webmcp-firewall-X.json', 'application/json'],
+    ['an HTML type', 'webmcp-firewall-x.json', 'text/html'],
+  ])('refuses %s before making a blob', (_l, name, type) => {
+    const create = vi.fn(() => 'blob:x');
+    const restore = URL.createObjectURL;
+    URL.createObjectURL = create;
+    try {
+      expect(() => download(name, ['x'], type as 'application/json')).toThrow();
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      URL.createObjectURL = restore;
+    }
+  });
+
   it('saves through a temporary <a download> and revokes the URL', () => {
     vi.useFakeTimers();
     const create = vi.fn(() => 'blob:fake-url');
@@ -359,11 +498,11 @@ describe('download', () => {
       clicked.push({ href: this.href, download: this.download, attached: this.isConnected });
     });
     try {
-      download('x.json', ['{"a":1}'], 'application/json');
+      download('webmcp-firewall-x.json', ['{"a":1}'], 'application/json');
       expect(create).toHaveBeenCalledTimes(1);
       const blob = (create.mock.calls[0] as unknown as [Blob])[0];
       expect(blob.type).toBe('application/json');
-      expect(clicked).toEqual([{ href: 'blob:fake-url', download: 'x.json', attached: true }]);
+      expect(clicked).toEqual([{ href: 'blob:fake-url', download: 'webmcp-firewall-x.json', attached: true }]);
       expect(document.querySelector('a[download]')).toBeNull();
       vi.runAllTimers();
       expect(revoke).toHaveBeenCalledWith('blob:fake-url');
