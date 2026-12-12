@@ -365,7 +365,8 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
         )}
       </div>
       {locked && (
-        <p id="kill-switch-locked" data-testid="kill-switch-locked">
+        <p class="notice" id="kill-switch-locked" data-testid="kill-switch-locked">
+          <Icon name="lock" />
           {LOCKED_TEXT}
         </p>
       )}
@@ -374,9 +375,19 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
           {KILL_SWITCH_ALSO_YOURS}
         </p>
       )}
-      {/* Always there (empty until a toggle is refused), so screen readers hear the text when it comes. An empty .alert draws nothing. */}
-      <p class="alert" role="status" data-testid="kill-switch-error">
-        {error === null ? '' : <AlertText text={error} />}
+      {/* Always there (empty until a toggle is refused), so screen readers hear the text when it comes. An empty .alert draws nothing.
+          A refusal by the organization's lock is a note with the lock icon, as the lock is everywhere else; any other refusal is an alert. */}
+      <p class={error === LOCKED_TEXT ? 'notice' : 'alert'} role="status" data-testid="kill-switch-error">
+        {error === null ? (
+          ''
+        ) : error === LOCKED_TEXT ? (
+          <>
+            <Icon name="lock" />
+            {LOCKED_TEXT}
+          </>
+        ) : (
+          <AlertText text={error} />
+        )}
       </p>
       {via !== null && (
         <p class="explain" id="kill-switch-via" data-testid="kill-switch-via">

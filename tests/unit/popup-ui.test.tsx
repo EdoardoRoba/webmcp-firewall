@@ -402,6 +402,9 @@ describe('Popup: the kill switch the organization sets (M3 task 5)', () => {
     expect(button.textContent).toBe('Turn kill switch off');
     expect(button.disabled).toBe(true);
     expect(byId('kill-switch-locked')!.textContent).toBe(LOCKED_TEXT);
+    // Final wave B4: the lock note as everywhere else, a notice with the lock icon.
+    expect(byId('kill-switch-locked')!.className).toBe('notice');
+    expect(byId('kill-switch-locked')!.querySelector('svg')).not.toBeNull();
     expect(button.getAttribute('aria-describedby')).toBe(byId('kill-switch-locked')!.id);
     expect(byId('kill-switch-also-yours')).toBeNull();
     await act(async () => button.click());
@@ -459,6 +462,9 @@ describe('Popup: the kill switch the organization sets (M3 task 5)', () => {
     const error = byId('kill-switch-error')!;
     expect(error.textContent).toBe(shown);
     expect(error.getAttribute('role')).toBe('status');
+    // Final wave B4: a refusal by the organization's lock is a note with the lock icon, not a red alert.
+    expect(error.className).toBe(_l === 'locked' ? 'notice' : 'alert');
+    expect(error.querySelector('svg') !== null).toBe(true);
   });
 
   it('a toggle that rejects shows the error and does not reload', async () => {

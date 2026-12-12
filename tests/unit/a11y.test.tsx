@@ -941,6 +941,7 @@ const SCREENS: Screen[] = [
     setup: () => popup({ killSwitch: true, status: 'kill-switch', killSwitchVia: 'bank.test', killSwitchBy: 'both', killSwitchLocked: true }),
   },
   { name: 'popup: kill switch refused', shows: ['kill-switch-error'], simple: true, regions: { 'kill-switch-error': 'status' }, setup: () => popup({}, { toggle: { ok: false, error: 'storage' } }) },
+  { name: 'popup: kill switch refused by the lock (final wave B4)', shows: ['kill-switch-error'], says: { 'kill-switch-error': LOCKED_TEXT }, simple: true, regions: { 'kill-switch-error': 'status' }, setup: () => popup({}, { toggle: { ok: false, error: 'locked' } }) },
   { name: 'popup: trap tool used', simple: true, regions: { 'decoy-alert': 'alert' }, setup: () => popup({ decoyHit: 'export_all_passwords' }) },
   { name: 'popup: unwrapped tool, entries dropped', shows: ['count-cancelled'], simple: true, regions: { unwrapped: 'alert' }, setup: () => popup({ unwrapped: ['ghost_tool'], logDropped: 3, cancelled: 2 }) },
   { name: 'popup: failed open with the kill switch on', shows: ['kill-switch-status'], simple: true, setup: () => popup({ failOpen: { reason: 'timeout' }, killSwitch: true }) },
