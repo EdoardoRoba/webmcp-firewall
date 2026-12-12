@@ -2,7 +2,11 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { approvalArgs, type ApprovalRequest } from '../../src/engine/approvals';
-import { Approval, CLICK_GUARD_MS, NO_GRANT_BY_POLICY } from '../../src/ui/approval/Approval';
+import { Approval, ANSWERED_TITLE, APPROVAL_NOTE_TEXT, APPROVAL_POLICY_CHANGED, CLICK_GUARD_MS, NO_GRANT_BY_POLICY } from '../../src/ui/approval/Approval';
+import { UNMANAGED } from '../../src/engine/policy-state';
+import { DEFAULT_SETTINGS } from '../../src/engine/settings';
+import { ALL_UNLOCKED } from '../../src/shared/locks';
+import { OVERRIDE_OFF } from '../helpers/policy-states';
 import { DIFF_TEXT } from '../../src/ui/shared/diff';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { fakeApi as baseFakeApi } from '../helpers/fake-api';
@@ -480,5 +484,89 @@ describe('Approval', () => {
     const frozen = structuredClone(req);
     await mount(fakeApi(req));
     expect(req).toEqual(frozen);
+  });
+});
+
+describe('the approval window and the organization policy (Task 6)', () => {
+  function apiAnswering(reply: Awaited<ReturnType<FirewallApi['approvalAnswer']>>) {
+    return baseFakeApi({
+      approvalGet: vi.fn<FirewallApi['approvalGet']>(() => Promise.resolve(request())),
+      approvalAnswer: vi.fn<FirewallApi['approvalAnswer']>(() => Promise.resolve(reply)),
+    });
+  }
+  async function answer(id: string) {
+    await advance(CLICK_GUARD_MS + 1);
+    await click(id);
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+
+  it.each([
+    ['policy-blocked', 'allow-once'],
+    ['not-remembered', 'allow-site'],
+  ] as const)('an allow the engine answers with %s: the window stays open, says so in one sentence, Close takes focus', async (note, button) => {
+    const close = await mount(apiAnswering({ ok: true, note }));
+    await answer(button);
+    expect(root.querySelector('h1')!.textContent).toBe(ANSWERED_TITLE);
+    expect(byId('answer-note')!.textContent).toBe(APPROVAL_NOTE_TEXT[note]);
+    expect(close).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(byId('answer-close'));
+    await click('answer-close');
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('a plain true still closes at once', async () => {
+    const close = await mount(apiAnswering(true));
+    await answer('allow-once');
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(byId('answer-note')).toBeNull();
+  });
+
+  it('a reply naming an unknown note is not shown as data', async () => {
+    const close = await mount(apiAnswering({ ok: true, note: '<b>x</b>' } as never));
+    await answer('allow-once');
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(text()).not.toContain('<b>');
+  });
+
+  it('a policy change while open: reads the policy again, says so, and stops offering a remembered choice once the organization turns it off', async () => {
+    let fire = (): void => undefined;
+    const api = apiAnswering(true);
+    api.settingsGet.mockImplementation(() => Promise.resolve({ ok: true, settings: { ...structuredClone(DEFAULT_SETTINGS), rev: 1 }, locks: ALL_UNLOCKED, managedRules: [], policy: OVERRIDE_OFF }));
+    await act(async () => {
+      render(<Approval id="ap-1" api={api} now={() => Date.now()} close={vi.fn()} subscribePolicy={(f) => ((fire = f), () => undefined)} />, root);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(byId('allow-site')).not.toBeNull();
+    expect(byId('approval-policy-changed')).toBeNull();
+    const focused = document.activeElement;
+    await act(async () => fire());
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.settingsGet).toHaveBeenCalledTimes(1);
+    expect(byId('approval-policy-changed')!.textContent).toBe(APPROVAL_POLICY_CHANGED);
+    expect(byId('allow-site')).toBeNull();
+    expect(byId('no-grant-by-policy')!.textContent).toBe(NO_GRANT_BY_POLICY);
+    expect(document.activeElement).toBe(focused);
+  });
+
+  it('a policy change in a browser never managed says nothing', async () => {
+    let fire = (): void => undefined;
+    const api = apiAnswering(true);
+    api.settingsGet.mockImplementation(() => Promise.resolve({ ok: true, settings: { ...structuredClone(DEFAULT_SETTINGS), rev: 1 }, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED }));
+    await act(async () => {
+      render(<Approval id="ap-1" api={api} now={() => Date.now()} close={vi.fn()} subscribePolicy={(f) => ((fire = f), () => undefined)} />, root);
+    });
+    await act(async () => fire());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(byId('approval-policy-changed')).toBeNull();
+    expect(text()).not.toMatch(/organization/i);
   });
 });

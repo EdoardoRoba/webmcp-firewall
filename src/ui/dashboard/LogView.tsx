@@ -27,6 +27,7 @@ import type { SectionProps } from './Dashboard';
 import { FailOpen } from './FailOpen';
 import { LOG_FAILED, OUTCOME_LABELS, rowSummary, TYPE_LABELS, UNKNOWN_TYPE, UNSHOWN_ROW, type RowSummary } from './log-text';
 import { READ_ONLY_NOTE } from './shell-text';
+import { policyShown } from '../shared/policy';
 import { EntryDetails, isTraced, Trace } from './Trace';
 
 export { rowSummary } from './log-text';
@@ -191,7 +192,9 @@ interface List {
 }
 const START: List = { phase: 'loading', rows: [], next: null, capped: false, dropped: false };
 
-export function LogView({ api, view, readOnly, setLogFilter }: SectionProps) {
+export function LogView({ api, view, readOnly, setLogFilter, policy }: SectionProps) {
+  // The organization's policy rows exist only in a browser that is or was managed: no such filter otherwise.
+  const types = policyShown(view?.policy ?? policy) ? LOG_EVENT_TYPES : LOG_EVENT_TYPES.filter((t) => t !== 'policy');
   const [list, setList] = useState<List>(START);
   const [form, setForm] = useState<Form>(EMPTY_FORM);
   const [notes, setNotes] = useState<Notes>({});
@@ -301,7 +304,7 @@ export function LogView({ api, view, readOnly, setLogFilter }: SectionProps) {
           {LOG_TEXT.type}{' '}
           <select data-testid="log-filter-type" value={form.type} onChange={set('type')}>
             <option value="">{LOG_TEXT.any}</option>
-            {LOG_EVENT_TYPES.map((t) => (
+            {types.map((t) => (
               <option key={t} value={t}>
                 {TYPE_LABELS[t]}
               </option>

@@ -97,6 +97,29 @@ describe('ApprovalManager', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('an answer that keeps its window: closed only by closeAnswered(…, true), forgotten either way', async () => {
+    const h = harness();
+    const m = new ApprovalManager(h.deps);
+    const a = m.request(input());
+    await flush();
+    expect(m.answer(a.approvalId, 'allow-once', { keepWindow: true })).toBe(true);
+    expect(await a.decision).toBe('allow-once');
+    await flush();
+    expect(h.closed).toEqual([]);
+    m.closeAnswered(a.approvalId, true);
+    await flush();
+    expect(h.closed).toEqual([101]);
+    m.closeAnswered(a.approvalId, true);
+    await flush();
+    expect(h.closed).toEqual([101]);
+    const b = m.request(input());
+    await flush();
+    m.answer(b.approvalId, 'allow-once', { keepWindow: true });
+    m.closeAnswered(b.approvalId, false);
+    await flush();
+    expect(h.closed).toEqual([101]);
+  });
+
   it('allow-once resolves and closes the window', async () => {
     const h = harness();
     const m = new ApprovalManager(h.deps);

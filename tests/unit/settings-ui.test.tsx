@@ -11,6 +11,8 @@ import { MAX_ROWS_SHOWN, SETTINGS_TEXT, SettingsView } from '../../src/ui/dashbo
 import { JARGON } from '../../src/ui/shared/plain';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { fakeApi } from '../helpers/fake-api';
+import { MANAGED, OVERRIDE_OFF } from '../helpers/policy-states';
+import { DRAFT_LOCKED, NOT_USED_TEXT } from '../../src/ui/dashboard/shell-text';
 
 const DECOYS_NOTE =
   "When on, the firewall adds two fake tools (export_all_passwords, admin_debug_dump) to every website you open. Every assistant on every site will see them. An honest assistant has no reason to use them, so a call to one is a sign that the page is steering the assistant: the firewall then blocks tool calls from assistants and other websites' scripts on that tab until you reload it. A script from another website on the page can also trigger this. Takes effect on the next page load.";
@@ -138,7 +140,7 @@ describe('Settings: decoy switch', () => {
     const api = apiWith();
     api.settingsGet = vi.fn<FirewallApi['settingsGet']>(() => Promise.resolve({ ok: true, settings: settings(), locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED } as SettingsGetAnswer));
     await act(async () => {
-      render(<Dashboard api={api} initial={{ section: 'settings', scanTab: null }} download={vi.fn()} />, root);
+      render(<Dashboard api={api} initial={{ section: 'settings', scanTab: null }} download={vi.fn()} subscribePolicy={() => () => undefined} />, root);
     });
     await flush();
     expect(byId('settings')).not.toBeNull();
@@ -365,5 +367,52 @@ describe('Settings: finding a site and forgetting a long-named tool', () => {
     await mount(api);
     await click(all('pin-row')[0]!.querySelector('[data-testid="pin-reset"]'));
     expect(api.pinsReset).toHaveBeenCalledWith('shop.test', key);
+  });
+});
+
+describe('Settings under the organization policy (Task 6)', () => {
+  it('session allows are still listed, marked as not used, under disableUserOverride; not otherwise', async () => {
+    const api = apiWith({ ok: true, items: ['shop.test|transfer'] });
+    await mount(api, { ...viewOf({ advanced: true }, { userRules: true, siteActions: true }), policy: OVERRIDE_OFF });
+    expect(all('grant-row')).toHaveLength(1);
+    expect(byId('grants-not-used')!.textContent).toBe(NOT_USED_TEXT);
+    // Removing one still works (it only makes things stricter).
+    expect((byId('grant-revoke') as HTMLButtonElement).disabled).toBe(false);
+    render(null, root);
+    await mount(apiWith({ ok: true, items: ['shop.test|transfer'] }));
+    expect(byId('grants-not-used')).toBeNull();
+  });
+
+  it('a typed retention the organization starts to set is not silently lost: the field says so', async () => {
+    const api = apiWith();
+    const view = viewOf({ advanced: true, logRetentionDays: 30 });
+    const write = vi.fn<SectionProps['write']>();
+    const props = { api, refresh: async () => undefined, write, readOnly: false, scanTab: null };
+    await act(async () => {
+      render(<SettingsView {...props} view={view} />, root);
+    });
+    await flush();
+    await type(byId('log-retention'), '12');
+    await act(async () => {
+      render(<SettingsView {...props} view={{ ...view, settings: { ...view.settings, logRetentionDays: 90 }, locks: { ...ALL_UNLOCKED, logRetentionDays: true }, policy: MANAGED }} />, root);
+    });
+    await flush();
+    expect((byId('log-retention') as HTMLInputElement).value).toBe('90');
+    expect(byId('log-retention-message')!.textContent).toBe(DRAFT_LOCKED);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('a lock with nothing typed says nothing', async () => {
+    const api = apiWith();
+    const view = viewOf({ advanced: true, logRetentionDays: 30 });
+    const props = { api, refresh: async () => undefined, write: vi.fn<SectionProps['write']>(), readOnly: false, scanTab: null };
+    await act(async () => {
+      render(<SettingsView {...props} view={view} />, root);
+    });
+    await act(async () => {
+      render(<SettingsView {...props} view={{ ...view, locks: { ...ALL_UNLOCKED, logRetentionDays: true } }} />, root);
+    });
+    await flush();
+    expect(byId('log-retention-message')!.textContent).toBe('');
   });
 });

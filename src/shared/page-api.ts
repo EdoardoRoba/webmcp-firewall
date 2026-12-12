@@ -13,7 +13,7 @@
  * row can come from a web page: pages render it as text only.
  */
 import type { ApprovalRequest, Choice } from '../engine/approvals';
-import type { KillSwitchAnswer, KillSwitchBy, StatusView } from '../engine/engine';
+import type { ApprovalNote, KillSwitchAnswer, KillSwitchBy, StatusView } from '../engine/engine';
 import type { LogEvent, LogPage, LogPageQuery } from '../engine/log';
 import type { PinSiteSummary, PinView } from '../engine/pins';
 import type { PolicyState } from '../engine/policy-state';
@@ -134,7 +134,12 @@ export type ScanNowAnswer =
 export interface PageResponses {
   status: StatusView | null;
   'approval-get': ApprovalRequest | null;
-  'approval-answer': boolean;
+  /**
+   * True: the answer was taken (false: unknown or already decided). `{ ok: true, note }`: taken, and
+   * the window should say what became of it (the engine's `ApprovalNote`); its window is then left
+   * open for the person to read and close.
+   */
+  'approval-answer': boolean | ApprovalAnswered;
   /** `policy`: a turn-off when the locks cannot be read (refused). */
   'kill-switch': KillSwitchAnswer | { ok: false; error: 'policy' };
   /** `full`: the person has the most kill switches allowed (MAX_PERSON_KILL_SWITCHES). */
@@ -157,6 +162,15 @@ export interface PageResponses {
   'scan-history': ListAnswer<{ t: number; report: ScanReport }, 'storage' | 'invalid'>;
   'scan-sites': ListAnswer<string>;
 }
+
+/** An approval answer that was taken, with what the window should say about it. Written by the engine, never by a page. */
+export interface ApprovalAnswered {
+  ok: true;
+  note: ApprovalNote;
+}
+
+/** How long the `approval-answer` handler waits for the call's final verdict before answering plain `true`. */
+export const APPROVAL_NOTE_WAIT_MS = 3000;
 
 export const MAX_SITES_LISTED = 1000;
 export const MAX_PINS_LISTED = 2000;

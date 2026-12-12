@@ -14,7 +14,7 @@ type Answer<K extends keyof PageResponses> = Promise<PageResponses[K] | undefine
 export interface FirewallApi {
   status(tabId: number): Promise<StatusView | null | undefined>;
   approvalGet(id: string): Promise<ApprovalRequest | null | undefined>;
-  approvalAnswer(id: string, choice: Choice): Promise<boolean | undefined>;
+  approvalAnswer(id: string, choice: Choice): Answer<'approval-answer'>;
   /** sw.ts finds the tab's origin itself. */
   killSwitch(tabId: number, on: boolean): Answer<'kill-switch'>;
   killSwitchHost(host: string, on: boolean): Answer<'kill-switch-host'>;

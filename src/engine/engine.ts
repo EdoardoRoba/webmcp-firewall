@@ -180,6 +180,12 @@ export interface StatusView {
    * the same host `setKillSwitch` uses, so the popup's disabled switch and the refusal agree.
    */
   killSwitchLocked: boolean;
+  /**
+   * The installed kill-switch rules could not be read for this tab's host just now
+   * (`getDynamicRules` failed): `killSwitch` is then the last known state, not a fresh one, and the
+   * popup says it could not check. Absent when the read worked or the tab has no host.
+   */
+  killSwitchUnknown?: true;
   /** Decisions on this tab not logged in any form (past every log budget). */
   logDropped: number;
   /** The decoy tool called on this tab's top document (or the tool whose call echoed its canary), or null. Text from the page. */
@@ -448,7 +454,16 @@ interface Waiting {
   final: Promise<FinalVerdict>;
   /** The hook stopped waiting (`cancel`): the approval was dropped, nothing more is logged. */
   cancelled: boolean;
+  /** Set with the final verdict when the window should say what became of the person's allow (`ApprovalNote`). */
+  note?: ApprovalNote;
 }
+
+/**
+ * What the approval window is told about the person's allow once it was decided: the organization's
+ * policy, changed while they were asked, blocks the call (`policy-blocked`); or "Allow on this site"
+ * was applied once because the policy does not let a choice be remembered (`not-remembered`).
+ */
+export type ApprovalNote = 'policy-blocked' | 'not-remembered';
 
 /** What `conclude` needs about one call or form submit. */
 interface Pending {
@@ -1183,6 +1198,7 @@ export class Engine {
     const before = this.tabs.get(tabId);
     const host = killSwitchHost(before, opts.origin ?? null);
     let ks: KillSwitchRead | null = null;
+    let unknown = false;
     if (host !== null) {
       try {
         ks = await this.readKillSwitch(host);
@@ -1195,7 +1211,8 @@ export class Engine {
           }
         }
       } catch {
-        // keep the last known state
+        // keep the last known state, and say it was not checked
+        unknown = true;
       }
     }
     const rec = this.tabs.get(tabId);
@@ -1218,6 +1235,7 @@ export class Engine {
       logDropped: rec?.logDropped ?? 0,
       decoyHit: rec?.decoyHit ?? null,
       failOpen: rec?.state.failOpen ? { ...rec.state.failOpen } : null,
+      ...(unknown ? { killSwitchUnknown: true as const } : {}),
     };
     if (status === 'inactive' && rec?.state.inactive) {
       view.reason = rec.state.inactive.reason;
@@ -2235,6 +2253,23 @@ export class Engine {
     await this.waitFor(p.callId, w, send);
   }
 
+  /**
+   * For the approval window's answer: resolves with what it should say about the person's answer
+   * once the call is decided (`ApprovalNote`), or null when there is nothing to add. Null at once
+   * when no approval with this id is waiting. Ask before the answer is given (a decided approval is
+   * no longer waiting). Never rejects.
+   */
+  approvalOutcome(approvalId: string): Promise<ApprovalNote | null> | null {
+    for (const w of this.waiting.values()) {
+      if (w.approvalId !== approvalId) continue;
+      return w.final.then(
+        () => w.note ?? null,
+        () => null,
+      );
+    }
+    return null;
+  }
+
   /** Sends `ask`, then `pending` every HEARTBEAT_MS while the port is connected, then the final verdict. */
   private async waitFor(callId: string, w: Waiting, send: Reply): Promise<void> {
     let live = send({ kind: 'verdict', callId, verdict: { outcome: 'ask', approvalId: w.approvalId } }) !== false;
@@ -2339,6 +2374,7 @@ export class Engine {
       let verdict: FinalVerdict;
       if ((choice === 'allow-once' || choice === 'allow-site') && policyBlock !== null) {
         verdict = { outcome: 'block', reason: `${POLICY_CHANGED_REASON}: ${policyBlock.reason}`, decidedBy: policyBlock.decidedBy };
+        w.note = 'policy-blocked';
       } else if (choice === 'allow-once' || choice === 'allow-site') {
         verdict = { outcome: 'allow', decidedBy: 'person' };
         if (choice === 'allow-site') {
@@ -2346,6 +2382,7 @@ export class Engine {
         }
       } else if (choice === 'deny') verdict = { outcome: 'block', reason: DENIED_REASON, decidedBy: 'person' };
       else verdict = timeout;
+      if (notRemembered && verdict.outcome === 'allow') w.note = 'not-remembered';
       this.finalise(p, verdict);
       return verdict;
     } catch (e) {

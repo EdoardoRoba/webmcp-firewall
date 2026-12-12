@@ -631,6 +631,39 @@ describe('Engine: the organization policy (milestone 3)', () => {
     expect(await h.deps.grants.has('localhost:5180|transfer_funds')).toBe(false);
   });
 
+  it('approvalOutcome tells the window what became of the person\'s allow (Task 6)', async () => {
+    const p = policyWorld();
+    p.set({ preset: 'strict' });
+    const h = harness({ policy: p.source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    expect(h.engine.approvalOutcome('a-1')).toBeNull();
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    const blocked = h.engine.approvalOutcome('a-1');
+    expect(blocked).not.toBeNull();
+    p.set({ preset: 'strict', rules: JSON.stringify({ format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: 'transfer_*', action: 'block', note: 'no transfers' }] }) });
+    p.source.invalidate();
+    h.approvals.answer('a-1', 'allow-once');
+    expect(await blocked).toBe('policy-blocked');
+    // The lock arrives while asked: "Allow on this site" is applied once, and the window is told.
+    p.set({ preset: 'strict' });
+    p.source.invalidate();
+    void h.send(call('c2', 'r', TRANSFER_ARGS));
+    await flush();
+    const once = h.engine.approvalOutcome('a-2')!;
+    p.set({ preset: 'strict', disableUserOverride: true });
+    p.source.invalidate();
+    h.approvals.answer('a-2', 'allow-site');
+    expect(await once).toBe('not-remembered');
+    expect(h.verdicts('c2').at(-1)).toEqual({ outcome: 'allow', decidedBy: 'person' });
+    // A plain allow: nothing to add.
+    void h.send(call('c3', 'r', TRANSFER_ARGS));
+    await flush();
+    const plain = h.engine.approvalOutcome('a-3')!;
+    h.approvals.answer('a-3', 'allow-once');
+    expect(await plain).toBeNull();
+  });
+
   it('an approval open when the policy changes without blocking the call: the person\'s allow stands', async () => {
     const p = policyWorld();
     p.set({ preset: 'strict' });
@@ -1337,6 +1370,19 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     expect(await h.engine.setKillSwitch(7, true)).toEqual({ ok: true });
     expect(await real.isOn('shop.example.test')).toBe(true);
     expect(await h.engine.status(7)).toMatchObject({ killSwitch: false, killSwitchVia: null });
+  });
+
+  it('switches that cannot be read are reported as not checked, never as a fresh on or off (Task 6 addendum)', async () => {
+    const real = dnrKillSwitch(fakeDnr(), fakeStorageArea().area);
+    const broken = { value: false };
+    const h = harness({ killSwitch: { ...real, hosts: () => (broken.value ? Promise.reject(new Error('gone')) : real.hosts()) } });
+    const SHOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-shop', origin: 'https://shop.example.test' };
+    await h.send(register(TOOLS.get_balance), SHOP);
+    expect((await h.engine.status(7)).killSwitchUnknown).toBeUndefined();
+    broken.value = true;
+    expect(await h.engine.status(7)).toMatchObject({ killSwitchUnknown: true });
+    broken.value = false;
+    expect((await h.engine.status(7)).killSwitchUnknown).toBeUndefined();
   });
 
   it('turning a subdomain off while its parent is still off leaves the tab off (re-read from the store)', async () => {

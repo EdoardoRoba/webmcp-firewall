@@ -434,7 +434,7 @@ describe('log export', () => {
     api.settingsGet.mockImplementation(() => Promise.resolve({ ok: true, settings: settings(), locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED } satisfies SettingsGetAnswer));
     const dl = vi.fn();
     await act(async () => {
-      render(<Dashboard api={api} initial={{ section: 'log', scanTab: null }} download={dl} />, root);
+      render(<Dashboard api={api} initial={{ section: 'log', scanTab: null }} download={dl} subscribePolicy={() => () => undefined} />, root);
     });
     await flush();
     await type('log-filter-site', 'https://shop.test/path');

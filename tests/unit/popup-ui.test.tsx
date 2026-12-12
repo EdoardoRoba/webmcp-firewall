@@ -6,10 +6,13 @@ import type { StatusView } from '../../src/engine/engine';
 import { DEFAULT_SETTINGS } from '../../src/engine/settings';
 import { ALL_UNLOCKED, LOCKED_TEXT } from '../../src/shared/locks';
 import type { PageResponses, SettingsGetAnswer } from '../../src/shared/page-api';
+import { KILL_SWITCH_UNKNOWN, POPUP_KILL_SWITCH_NOT_APPLIED, POPUP_KILL_SWITCH_NOT_APPLIED_ON, POPUP_KILL_SWITCH_NOT_APPLIED_YOURS, POPUP_POLICY_NOTICE, POPUP_RELOAD_HINT } from '../../src/ui/popup/Popup';
 import { findTabId, KILL_SWITCH_ALSO_YOURS, KILL_SWITCH_FAILED, KILL_SWITCH_FULL, KILL_SWITCH_NO_PAGE, Popup, POPUP_IDLE_INTRO } from '../../src/ui/popup/Popup';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { inactiveText } from '../../src/ui/shared/text';
 import { fakeApi as baseFakeApi, statusView } from '../helpers/fake-api';
+import { BROKEN, KILL_NOT_APPLIED, MANAGED, NEVER_MANAGED_WITH_ISSUE } from '../helpers/policy-states';
+import type { PolicyState } from '../../src/engine/policy-state';
 
 const view = statusView;
 const answer = (advanced: boolean): SettingsGetAnswer => ({ ok: true, settings: { ...structuredClone(DEFAULT_SETTINGS), advanced }, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
@@ -371,5 +374,90 @@ describe('Popup: the kill switch the organization sets (M3 task 5)', () => {
     await flush();
     expect(reload).toHaveBeenCalledWith(42);
     expect(byId('kill-switch-error')!.textContent).toBe('');
+  });
+});
+
+describe('Popup and the organization policy (Task 6, addendum)', () => {
+  const withPolicy = (policy: PolicyState): SettingsGetAnswer => ({ ...answer(false), policy }) as SettingsGetAnswer;
+  function api(v: StatusView, settings: SettingsGetAnswer = answer(false)) {
+    const a = fakeApi(v);
+    a.settingsGet.mockImplementation(() => Promise.resolve(settings));
+    return a;
+  }
+  async function mountWith(a: FirewallApi, subscribePolicy?: (f: () => void) => () => void) {
+    await act(async () => {
+      render(<Popup api={a} tabId={42} reload={vi.fn()} openDashboard={vi.fn()} openScan={vi.fn()} subscribePolicy={subscribePolicy} />, root);
+    });
+    await flush();
+  }
+
+  it('policy notice in the popup, only in a browser that is or was managed', async () => {
+    await mountWith(api(view(), withPolicy(BROKEN)));
+    expect(byId('policy-notice')!.textContent).toBe(POPUP_POLICY_NOTICE);
+    render(null, root);
+    await mountWith(api(view(), withPolicy(NEVER_MANAGED_WITH_ISSUE)));
+    expect(byId('policy-notice')).toBeNull();
+    expect(text()).not.toMatch(/organization/i);
+  });
+
+  it('"Set by your organization" only when the organization\'s rule is in force for the site', async () => {
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'person', killSwitchLocked: true })));
+    expect(byId('kill-switch-locked')).toBeNull();
+    render(null, root);
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'organization', killSwitchLocked: true })));
+    expect(byId('kill-switch-locked')!.textContent).toBe(LOCKED_TEXT);
+  });
+
+  it('the organization list could not be applied: the popup never says tools are off when they are not', async () => {
+    await mountWith(api(view({ killSwitch: false, killSwitchLocked: true }), withPolicy(KILL_NOT_APPLIED)));
+    expect(byId('kill-switch-not-applied')!.textContent).toBe(`${POPUP_KILL_SWITCH_NOT_APPLIED} ${POPUP_KILL_SWITCH_NOT_APPLIED_ON}`);
+    expect(byId('status')!.textContent).toBe('Active');
+    expect(byId('kill-switch-locked')).toBeNull();
+    expect((byId('kill-switch') as HTMLButtonElement).disabled).toBe(false);
+    render(null, root);
+    // Off by the person's own switch: said truly, and the refused turn-off is not offered.
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'person', killSwitchLocked: true }), withPolicy(KILL_NOT_APPLIED)));
+    expect(byId('kill-switch-not-applied')!.textContent).toBe(`${POPUP_KILL_SWITCH_NOT_APPLIED} ${POPUP_KILL_SWITCH_NOT_APPLIED_YOURS}`);
+    const button = byId('kill-switch') as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute('aria-describedby')).toBe('kill-switch-not-applied');
+  });
+
+  it('a switch that is on while the open page still has its tools asks for a reload', async () => {
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'organization', killSwitchLocked: true, tools: 2 })));
+    expect(byId('kill-switch-reload')!.textContent).toBe(POPUP_RELOAD_HINT);
+    render(null, root);
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'person', tools: 0 })));
+    expect(byId('kill-switch-reload')).toBeNull();
+    render(null, root);
+    await mountWith(api(view({ tools: 2 })));
+    expect(byId('kill-switch-reload')).toBeNull();
+  });
+
+  it('switches that could not be read: neither on nor off is claimed, and no switch is offered', async () => {
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchUnknown: true })));
+    expect(byId('status')!.textContent).toContain(KILL_SWITCH_UNKNOWN);
+    expect(text()).not.toContain('Kill switch on for this site');
+    expect(byId('kill-switch')).toBeNull();
+    render(null, root);
+    await mountWith(api(view({ killSwitchUnknown: true })));
+    expect(byId('status')!.textContent).toBe('Active');
+    expect(byId('kill-switch-unknown')!.textContent).toBe(KILL_SWITCH_UNKNOWN);
+    expect(byId('kill-switch')).toBeNull();
+  });
+
+  it('policy-changed reads the status and the policy again', async () => {
+    let fire = (): void => undefined;
+    const a = api(view(), withPolicy(MANAGED));
+    await mountWith(a, (f) => {
+      fire = f;
+      return () => undefined;
+    });
+    expect(a.status).toHaveBeenCalledTimes(1);
+    a.settingsGet.mockImplementation(() => Promise.resolve(withPolicy(BROKEN)));
+    await act(async () => fire());
+    await flush();
+    expect(a.status).toHaveBeenCalledTimes(2);
+    expect(byId('policy-notice')).not.toBeNull();
   });
 });

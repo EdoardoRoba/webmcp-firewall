@@ -10,7 +10,10 @@
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ApprovalRequest, Choice } from '../../engine/approvals';
+import type { ApprovalNote } from '../../engine/engine';
+import type { PageResponses } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
+import { policyShown, userOverrideOff } from '../shared/policy';
 import { descriptionDiff, type DescriptionDiff } from '../shared/diff';
 import { DiffView } from '../shared/DiffView';
 import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible } from '../shared/text';
@@ -27,6 +30,14 @@ export const ANSWERED_TITLE = 'Answer sent';
 export const CLICK_GUARD_MS = 500;
 /** Why "Allow this tool on this site" is not offered under the policy's `disableUserOverride`. */
 export const NO_GRANT_BY_POLICY = "Your organization's policy does not let the firewall remember a choice for this site, so you are asked each time.";
+/** Shown once the organization's policy changed while this window was open (a `policy-changed` broadcast). */
+export const APPROVAL_POLICY_CHANGED = "Your organization's policy changed while this window was open. If it now blocks this call, Allow will not let it run.";
+/** What the window says, after the answer, about the person's allow (the engine's `ApprovalNote`). */
+export const APPROVAL_NOTE_TEXT: Readonly<Record<ApprovalNote, string>> = Object.freeze({
+  'policy-blocked': "Your organization's policy changed while you were asked, and it now blocks this call. Your Allow was not used.",
+  'not-remembered': "Allowed once. Your organization's policy does not let the firewall remember a choice for this site, so you will be asked again next time.",
+});
+export const CLOSE_WINDOW = 'Close';
 const TICK_MS = 250;
 
 export interface ApprovalProps {
@@ -35,6 +46,8 @@ export interface ApprovalProps {
   now(): number;
   /** Closes the window after an answer; defaults to window.close(). */
   close?: () => void;
+  /** Calls back when the organization's policy changed (the shell's `subscribePolicyChanges`); returns the unsubscribe. */
+  subscribePolicy?(onChange: () => void): () => void;
 }
 
 /** What the page shows, as plain strings, computed once from the worker's (untrusted-text) request. */
@@ -128,9 +141,11 @@ function shownOf(req: ApprovalRequest): Shown | null {
   }
 }
 
-type Phase = { kind: 'loading' } | { kind: 'shown'; shown: Shown } | { kind: 'expired' } | { kind: 'not-responding' } | { kind: 'answered' };
+type Phase = { kind: 'loading' } | { kind: 'shown'; shown: Shown } | { kind: 'expired' } | { kind: 'not-responding' } | { kind: 'answered' } | { kind: 'answered-note'; note: ApprovalNote };
 
-export function Approval({ id, api, now, close = () => window.close() }: ApprovalProps) {
+const isNote = (x: unknown): x is ApprovalNote => typeof x === 'string' && Object.hasOwn(APPROVAL_NOTE_TEXT, x);
+
+export function Approval({ id, api, now, close = () => window.close(), subscribePolicy }: ApprovalProps) {
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' });
   const [, setTick] = useState(0);
   const [sent, setSent] = useState(false);
@@ -138,6 +153,33 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
   const denyRef = useRef<HTMLButtonElement>(null);
   /** When the click guard was last armed; Infinity (never clickable) until the buttons are shown. */
   const guardFrom = useRef(Number.POSITIVE_INFINITY);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  /** The organization's policy changed while this window was open (and the browser is managed). */
+  const [policyChanged, setPolicyChanged] = useState(false);
+  /** The policy in force now turns the person's own choices off: no "Allow this tool on this site". */
+  const [lockedNow, setLockedNow] = useState(false);
+
+  // A policy change while the window is open: read the policy again (never steals focus).
+  useEffect(() => {
+    if (subscribePolicy === undefined) return;
+    let live = true;
+    const reread = async (): Promise<void> => {
+      try {
+        const a = await api.settingsGet();
+        const policy = typeof a === 'object' && a !== null && 'policy' in a ? a.policy : null;
+        if (!live || !policyShown(policy)) return;
+        setPolicyChanged(true);
+        setLockedNow(userOverrideOff(policy));
+      } catch {
+        // what is shown stays; the engine checks the answer against the policy in force anyway
+      }
+    };
+    const off = subscribePolicy(() => void reread());
+    return () => {
+      live = false;
+      off();
+    };
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -195,7 +237,7 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
     if (phase.kind !== 'shown' || sentRef.current || now() - guardFrom.current < CLICK_GUARD_MS || phase.shown.expiresAt - now() <= 0) return;
     sentRef.current = true;
     setSent(true);
-    let reply: Promise<boolean | undefined>;
+    let reply: Promise<PageResponses['approval-answer'] | undefined>;
     try {
       reply = Promise.resolve(api.approvalAnswer(id, choice));
     } catch (e) {
@@ -203,7 +245,12 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
     }
     reply.then(
       (ok) => {
-        if (ok === true) {
+        // Taken, with something to say about it: the window stays open for the person to read.
+        if (typeof ok === 'object' && ok !== null && ok.ok === true && isNote(ok.note)) {
+          setPhase({ kind: 'answered-note', note: ok.note });
+          return;
+        }
+        if (ok === true || (typeof ok === 'object' && ok !== null && ok.ok === true)) {
           setPhase({ kind: 'answered' });
           try {
             close();
@@ -222,6 +269,7 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
   if (phase.kind === 'expired') return <main class="approval"><h1>{CLOSED_TITLE}</h1><p class="notice" data-testid="notice">{EXPIRED}</p></main>;
   if (phase.kind === 'not-responding') return <main class="approval">{title}<p class="notice" data-testid="notice">{NOT_RESPONDING}</p></main>;
   if (phase.kind === 'answered') return <main class="approval"><h1>{ANSWERED_TITLE}</h1></main>;
+  if (phase.kind === 'answered-note') return <AnsweredNote note={phase.note} close={close} closeRef={closeRef} />;
 
   const s = phase.shown;
   return (
@@ -235,7 +283,7 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
           <span data-testid="approval-tool">{s.tool}</span>
           {s.standIn && <p class="warn">The firewall could not identify this tool.</p>}
           {!s.standIn && s.noGrant && !s.noGrantByPolicy && <p class="warn">This page or frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
-          {!s.standIn && s.noGrantByPolicy && <p class="warn">{NO_GRANT_BY_POLICY}</p>}
+          {!s.standIn && (s.noGrantByPolicy || (lockedNow && !s.noGrant)) && <p class="warn" data-testid="no-grant-by-policy">{NO_GRANT_BY_POLICY}</p>}
         </dd>
         <dt>Requested by</dt>
         <dd class="value" data-testid="caller">
@@ -283,13 +331,17 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
       <p class="countdown">
         Denied automatically in <span data-testid="countdown">{countdown(left)}</span>
       </p>
+      {/* Always in the page, so the note is announced when a policy change puts it there. */}
+      <div role="status" data-testid="approval-policy-status">
+        {policyChanged && !expired && <p class="notice" data-testid="approval-policy-changed">{APPROVAL_POLICY_CHANGED}</p>}
+      </div>
       {expired ? (
         <p class="notice" data-testid="notice">{EXPIRED}</p>
       ) : (
         <div class="buttons answers">
           <button type="button" class="deny" ref={denyRef} data-testid="deny" disabled={sent} onClick={answer('deny')}>Deny</button>
           <button type="button" data-testid="allow-once" disabled={sent} onClick={answer('allow-once')}>Allow once</button>
-          {!s.noGrant && (
+          {!s.noGrant && !lockedNow && (
             <button type="button" data-testid="allow-site" disabled={sent} onClick={answer('allow-site')}>
               Allow this tool on this site
               <span class="sub">until you close the browser</span>
@@ -297,6 +349,33 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
           )}
         </div>
       )}
+    </main>
+  );
+}
+
+/** The answer was taken, and the engine says what became of it: one sentence, and a Close button that takes focus. */
+function AnsweredNote({ note, close, closeRef }: { note: ApprovalNote; close(): void; closeRef: { current: HTMLButtonElement | null } }) {
+  useEffect(() => {
+    closeRef.current?.focus();
+  }, []);
+  return (
+    <main class="approval">
+      <h1>{ANSWERED_TITLE}</h1>
+      <p class="notice" role="status" data-testid="answer-note">{APPROVAL_NOTE_TEXT[note]}</p>
+      <button
+        type="button"
+        ref={closeRef}
+        data-testid="answer-close"
+        onClick={() => {
+          try {
+            close();
+          } catch {
+            // the person can close the window themselves
+          }
+        }}
+      >
+        {CLOSE_WINDOW}
+      </button>
     </main>
   );
 }

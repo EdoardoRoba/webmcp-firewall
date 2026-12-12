@@ -1,0 +1,203 @@
+/**
+ * Policy (Advanced only, and only in a browser that is or was managed): what the organization sets
+ * for the firewall, in plain words, and what could not be used. `PolicySimple` is the short block
+ * Simple mode shows instead.
+ *
+ * Every value comes from the worker's `PolicyState`, which an administrator wrote: hosts and issue
+ * texts are rendered as text through `shown()` / `shownInline()`, cut, and at most MAX_HOSTS_SHOWN
+ * hosts are listed. A problem with the whole policy is said once, above the fields; a field's own
+ * problem is said under that field. A browser that was managed and has no policy now gets one calm
+ * line. Nothing here changes anything.
+ */
+import { POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_NOT_SET_HINT, POLICY_NOT_SET_TEXT, type ManagedPolicy, type PolicyField } from '../../engine/policy';
+import type { PolicyState } from '../../engine/policy-state';
+import type { PresetName } from '../../shared/types';
+import { fieldIssues, ISSUE_CHARS, killSwitchNotApplied, policyShown, wholeProblem } from '../shared/policy';
+import { shown, shownInline } from '../shared/text';
+import type { SectionProps } from './Dashboard';
+import { localTime } from './log-text';
+
+/** Hosts listed at most; the rest are counted. */
+export const MAX_HOSTS_SHOWN = 100;
+/** Characters of one host shown (a policy host is at most 253). */
+const HOST_CHARS = 253;
+
+const plural = (n: number, one: string, many: string): string => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
+
+export const POLICY_TEXT = Object.freeze({
+  title: 'Policy',
+  none: 'No organization policy is set for this browser.',
+  managed: 'Your organization manages these settings. They cannot be changed here.',
+  lastRead: (t: string) => `Last read: ${t}`,
+  neverRead: 'The policy has not been read yet.',
+  readError: 'The policy could not be read the last time the firewall tried.',
+  issuesTitle: 'Could not be used',
+  keptLast: 'the last valid setting from this browser session is used',
+  keptNone: 'not set, because no valid setting is known',
+  greyAsk: 'Asked',
+  greyDeny: 'Blocked, without asking',
+  overrideOff: 'Can only make the firewall stricter',
+  overrideOn: 'Apply as usual',
+  /** `${n} rules, listed under Rules` (one rule: singular). */
+  rulesCount: (n: number) => `${plural(n, 'rule', 'rules')}, listed under Rules`,
+  // Beyond the brief's texts (carried review items a, b, c, g):
+  on: 'On',
+  off: 'Off',
+  hostsMore: (n: number) => `and ${n.toLocaleString('en-US')} more`,
+  wholeUnusable: 'The policy could not be used as it was set.',
+  wholeKeptLast: 'The last settings that worked are still used.',
+  wholeKeptNone: 'No earlier settings from your organization are known, so your own settings apply until it can be read.',
+  reason: (r: string) => `Reason: ${r}`,
+  personalKept: 'Your own choices for these settings are kept. They apply again if your organization stops setting them.',
+  killSwitchNotApplied: "Your organization's list of switched-off sites could not be applied.",
+  killSwitchKept: 'Sites already switched off for your organization stay off.',
+  killSwitchNone: 'Those sites are not switched off now.',
+  // Simple mode's short block.
+  simpleSets: 'Your organization sets:',
+  simpleNote: 'These cannot be changed here. See Advanced, Policy, for details.',
+  simpleRules: (n: number) => plural(n, 'rule', 'rules'),
+  simpleSites: (n: number) => plural(n, 'site', 'sites'),
+});
+const T = POLICY_TEXT;
+
+const PRESET_TEXT: Record<PresetName, string> = { relaxed: 'Relaxed', balanced: 'Balanced', strict: 'Strict' };
+
+type ValueField = Exclude<PolicyField, 'killSwitchSites'>;
+/** One field's value in words, or null when the policy does not set it. Hosts are handled apart. */
+const VALUE_TEXT: { [F in ValueField]: (p: ManagedPolicy, simple: boolean) => string | null } = {
+  preset: (p) => (p.preset === undefined ? null : (PRESET_TEXT[p.preset] ?? shownInline(String(p.preset)))),
+  rules: (p, simple) => {
+    const n = Array.isArray(p.rules?.rules) ? p.rules.rules.length : null;
+    return n === null ? null : simple ? T.simpleRules(n) : T.rulesCount(n);
+  },
+  greyCaseAction: (p) => (p.greyCaseAction === undefined ? null : p.greyCaseAction === 'deny' ? T.greyDeny : T.greyAsk),
+  decoys: (p) => (p.decoys === undefined ? null : p.decoys ? T.on : T.off),
+  logRetentionDays: (p) => (typeof p.logRetentionDays === 'number' ? p.logRetentionDays.toLocaleString('en-US') : null),
+  disableUserOverride: (p) => (p.disableUserOverride === undefined ? null : p.disableUserOverride ? T.overrideOff : T.overrideOn),
+};
+const valueText = (p: ManagedPolicy, f: ValueField, simple: boolean): string | null => VALUE_TEXT[f](p, simple);
+
+const hostsOf = (p: ManagedPolicy): string[] | null => (Array.isArray(p.killSwitchSites) ? p.killSwitchSites.filter((h): h is string => typeof h === 'string') : null);
+
+function Hosts({ hosts }: { hosts: string[] }) {
+  const listed = hosts.slice(0, MAX_HOSTS_SHOWN);
+  return (
+    <>
+      <ul class="value" data-testid="policy-hosts">
+        {listed.map((h, i) => (
+          <li key={i}>{shownInline(h, HOST_CHARS)}</li>
+        ))}
+      </ul>
+      {hosts.length > listed.length && <p data-testid="policy-hosts-more">{T.hostsMore(hosts.length - listed.length)}</p>}
+    </>
+  );
+}
+
+/** The problem with the whole policy, said once, with what it means for the person. */
+function Whole({ p }: { p: PolicyState }) {
+  const whole = wholeProblem(p);
+  if (whole === null) return null;
+  return (
+    <div class="alert" data-testid="policy-whole">
+      <p>{typeof p.readError === 'string' && p.readError !== '' ? T.readError : T.wholeUnusable}</p>
+      <p>{whole.keptLast ? T.wholeKeptLast : T.wholeKeptNone}</p>
+      <p class="value" data-testid="policy-whole-reason">
+        {T.reason(shown(whole.reason, ISSUE_CHARS))}
+      </p>
+    </div>
+  );
+}
+
+/** The organization's kill-switch list could not be installed. */
+function KillSwitchFailed({ p }: { p: PolicyState }) {
+  if (!killSwitchNotApplied(p)) return null;
+  const kept = p.issues.some((i) => i.field === 'killSwitchSites' && i.kept === 'last-valid');
+  return (
+    <p class="alert" data-testid="policy-kill-switch-failed">
+      {T.killSwitchNotApplied} {kept ? T.killSwitchKept : T.killSwitchNone}
+    </p>
+  );
+}
+
+export function PolicyView({ policy }: Pick<SectionProps, 'policy'>) {
+  if (!policyShown(policy)) return null;
+  const p = policy;
+  const issues = fieldIssues(p);
+  return (
+    <section aria-labelledby="section-title" data-testid="policy">
+      <h2 id="section-title">{T.title}</h2>
+      <p data-testid="policy-summary">{p.managed ? T.managed : T.none}</p>
+      <p class="explain" data-testid="policy-read">
+        {typeof p.readAt === 'number' ? T.lastRead(localTime(p.readAt)) : T.neverRead}
+      </p>
+      <Whole p={p} />
+      <KillSwitchFailed p={p} />
+      {(p.managed || issues.size > 0) && (
+        <>
+          <dl class="facts policy-facts" data-testid="policy-fields">
+            {POLICY_FIELDS.map((f) => {
+              const issue = issues.get(f);
+              const hosts = f === 'killSwitchSites' ? hostsOf(p.policy) : null;
+              const value = f === 'killSwitchSites' ? null : valueText(p.policy, f, false);
+              return (
+                <div key={f} data-testid={`policy-field-${f}`}>
+                  <dt>{POLICY_FIELD_LABELS[f]}</dt>
+                  <dd>
+                    {hosts !== null && hosts.length > 0 ? <Hosts hosts={hosts} /> : value !== null ? value : POLICY_NOT_SET_TEXT}
+                    {issue !== undefined && (
+                      <p class="alert" data-testid="policy-issue">
+                        {T.issuesTitle}: {shown(issue.error, ISSUE_CHARS)}; {issue.kept === 'last-valid' ? T.keptLast : T.keptNone}
+                      </p>
+                    )}
+                  </dd>
+                </div>
+              );
+            })}
+          </dl>
+          <p class="explain">{POLICY_NOT_SET_HINT}</p>
+        </>
+      )}
+      {p.managed && (
+        <p class="explain" data-testid="policy-personal-kept">
+          {T.personalKept}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** Simple mode: the fields the organization sets, in one short block (nothing in a browser never managed). */
+export function PolicySimple({ policy }: { policy: PolicyState | null }) {
+  if (!policyShown(policy)) return null;
+  const p = policy.policy;
+  if (!policy.managed) {
+    return (
+      <p class="explain" data-testid="policy-simple">
+        {T.none}
+      </p>
+    );
+  }
+  const items: { f: PolicyField; text: string }[] = [];
+  for (const f of POLICY_FIELDS) {
+    if (f === 'killSwitchSites') {
+      const hosts = hostsOf(p);
+      if (hosts !== null && hosts.length > 0) items.push({ f, text: T.simpleSites(hosts.length) });
+      continue;
+    }
+    const v = valueText(p, f, true);
+    if (v !== null) items.push({ f, text: v });
+  }
+  return (
+    <div class="notice" data-testid="policy-simple">
+      <p>{T.simpleSets}</p>
+      <ul>
+        {items.map(({ f, text }) => (
+          <li key={f}>
+            {POLICY_FIELD_LABELS[f]}: {text}
+          </li>
+        ))}
+      </ul>
+      <p>{T.simpleNote}</p>
+    </div>
+  );
+}

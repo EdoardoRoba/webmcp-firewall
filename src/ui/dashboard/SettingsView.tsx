@@ -20,10 +20,12 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { LOG_RETENTION_MAX_DAYS, LOG_RETENTION_MIN_DAYS } from '../../engine/settings';
 import type { PinView, SettingsView as View } from '../../shared/page-api';
 import { Locked } from '../shared/Locked';
+import { userOverrideOff } from '../shared/policy';
 import { LIST_FAILED } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { PinSites } from './PinSites';
+import { DRAFT_LOCKED, NOT_USED_TEXT } from './shell-text';
 
 /** Rows rendered per list at most. */
 export const MAX_ROWS_SHOWN = 200;
@@ -120,7 +122,19 @@ function Retention({ view, write, readOnly }: Pick<SectionProps, 'write' | 'read
   const [draft, setDraft] = useState(String(stored));
   const [message, setMessage] = useState<{ text: string; invalid: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => setDraft(String(stored)), [stored]);
+  /** The person typed a number that is not saved yet. */
+  const unsaved = useRef(false);
+  const locked = view.locks.logRetentionDays === true;
+  // The organization starts setting the retention while a typed number is unsaved: it is not kept, and that is said.
+  useEffect(() => {
+    if (!locked || !unsaved.current) return;
+    unsaved.current = false;
+    setMessage({ text: DRAFT_LOCKED, invalid: false });
+  }, [locked]);
+  useEffect(() => {
+    setDraft(String(stored));
+    unsaved.current = false;
+  }, [stored]);
 
   const save = async (): Promise<void> => {
     if (busy || readOnly || view.locks.logRetentionDays === true) return;
@@ -133,7 +147,10 @@ function Retention({ view, write, readOnly }: Pick<SectionProps, 'write' | 'read
     setMessage(null);
     const r = await write({ logRetentionDays: days }, { handled: ['invalid'] });
     setBusy(false);
-    if (r.ok) setMessage({ text: T.saved, invalid: false });
+    if (r.ok) {
+      unsaved.current = false;
+      setMessage({ text: T.saved, invalid: false });
+    }
     else if (r.error === 'invalid') setMessage({ text: T.retentionRefused, invalid: true });
     // Other refusals: the shell shows its notice.
   };
@@ -154,7 +171,10 @@ function Retention({ view, write, readOnly }: Pick<SectionProps, 'write' | 'read
           disabled={readOnly}
           aria-invalid={message?.invalid === true ? 'true' : undefined}
           aria-describedby="log-retention-help log-retention-message"
-          onInput={(e) => setDraft(e.currentTarget.value)}
+          onInput={(e) => {
+            unsaved.current = true;
+            setDraft(e.currentTarget.value);
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
@@ -204,6 +224,8 @@ function ActionList<I>(props: {
   act(item: I): Promise<boolean>;
   /** Told after an action took (so a related list can read again). */
   onActed?(): void;
+  /** A note under the help that every row shares (the policy sets the rows aside). */
+  rowsNote?: string;
 }) {
   const [list, setList] = useState<ListState<I>>({ kind: 'loading' });
   const [busy, setBusy] = useState(false);
@@ -261,6 +283,11 @@ function ActionList<I>(props: {
         {props.title}
       </h3>
       <p class="explain">{props.help}</p>
+      {props.rowsNote !== undefined && (
+        <p class="notice" data-testid={`${props.id}-not-used`}>
+          {props.rowsNote}
+        </p>
+      )}
       {props.buttonHelp !== undefined && (
         <p id={helpId} class="explain">
           {props.buttonHelp}
@@ -330,7 +357,9 @@ function ActionList<I>(props: {
   );
 }
 
-export function SettingsView({ api, view, write, readOnly }: Omit<SectionProps, 'view'> & { view: View }) {
+export function SettingsView({ api, view, write, readOnly, policy }: Omit<SectionProps, 'view'> & { view: View }) {
+  // disableUserOverride: session allows are still listed (and can be removed) but are not used.
+  const grantsNotUsed = userOverrideOff(view.policy ?? policy);
   const advanced = view.settings.advanced === true;
   /** Bumped when versions were forgotten in one pin list, so the other reads again. */
   const [sitesRound, setSitesRound] = useState(0);
@@ -355,6 +384,7 @@ export function SettingsView({ api, view, write, readOnly }: Omit<SectionProps, 
         button={T.remove}
         failedAction={T.removeFailed}
         readOnly={readOnly}
+        {...(grantsNotUsed ? { rowsNote: NOT_USED_TEXT } : {})}
         read={async () => {
           const r = await api.grantsList();
           // Stored data: only string keys can be shown and revoked.

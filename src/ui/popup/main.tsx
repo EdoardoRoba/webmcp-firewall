@@ -1,5 +1,6 @@
 import { render } from 'preact';
 import { api } from '../shared/api';
+import { subscribePolicyChanges } from '../shared/policy';
 import '../shared/ui.css';
 import { findTabId, Popup } from './Popup';
 
@@ -16,5 +17,5 @@ const openScan = (tabId: number): void => {
 };
 
 void findTabId(location.search, (q) => chrome.tabs.query(q)).then((tabId) => {
-  render(<Popup api={api} tabId={tabId} reload={reload} openDashboard={openDashboard} openScan={openScan} />, document.getElementById('app')!);
+  render(<Popup api={api} tabId={tabId} reload={reload} openDashboard={openDashboard} openScan={openScan} subscribePolicy={subscribePolicyChanges} />, document.getElementById('app')!);
 });

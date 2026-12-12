@@ -13,6 +13,8 @@ import type { FirewallApi } from '../../src/ui/shared/api';
 import { Boundary, BOUNDARY_TEXT } from '../../src/ui/shared/Boundary';
 import { draftOf, RULE_EDIT_TEXT, rulesKey } from '../../src/ui/shared/rule-edit';
 import { fakeApi } from '../helpers/fake-api';
+import { OVERRIDE_OFF } from '../helpers/policy-states';
+import { NOT_USED_TEXT, USER_OVERRIDE_OFF } from '../../src/ui/dashboard/shell-text';
 
 const W = RULE_EDIT_TEXT.warnings;
 
@@ -110,7 +112,10 @@ describe('rule editor', () => {
     expect(byId('rules')).not.toBeNull();
     expect(text()).toContain('First matching rule wins. Rules come before the protection level.');
     for (const fact of RULES_TEXT.facts) expect(text()).toContain(fact);
-    expect(RULES_TEXT.facts).toContain("Your organization's rules, if any, are checked first.");
+    // A browser never managed is not told about an organization.
+    for (const fact of RULES_TEXT.managedFacts) expect(text()).not.toContain(fact);
+    expect(text()).not.toMatch(/organization/i);
+    expect(RULES_TEXT.managedFacts).toContain("Your organization's rules, if any, are checked first.");
     expect(RULES_TEXT.facts).toContain('An Allow rule lets a call through even when the protection level would block it.');
     expect(byId('rules-empty')!.textContent).toBe(RULES_TEXT.empty);
     expect(byId('managed-rules')).toBeNull();
@@ -617,7 +622,7 @@ describe('rules in the dashboard', () => {
 
   async function mountDashboard(api: FirewallApi) {
     await act(async () => {
-      render(<Dashboard api={api} initial={{ section: 'rules', scanTab: null }} download={vi.fn()} />, root);
+      render(<Dashboard api={api} initial={{ section: 'rules', scanTab: null }} download={vi.fn()} subscribePolicy={() => () => undefined} />, root);
     });
     await flush();
   }
@@ -803,5 +808,28 @@ describe('rules in the dashboard', () => {
     });
     errors.mockRestore();
     expect(byId('boundary')!.textContent).toContain(BOUNDARY_TEXT.rules);
+  });
+});
+
+describe('under the organization policy (Task 6)', () => {
+  const overrideLocks: Locks = { ...ALL_UNLOCKED, userRules: true, siteActions: true };
+  it('USER_OVERRIDE_OFF under disableUserOverride, not otherwise; allow rules marked as not used, still listed', async () => {
+    await mount({ ...viewOf([cap, reads], { locks: overrideLocks }), policy: OVERRIDE_OFF });
+    expect(byId('user-override-off')!.textContent).toBe(USER_OVERRIDE_OFF);
+    expect(all('rule-row')).toHaveLength(2);
+    const marks = all('rule-not-used');
+    expect(marks).toHaveLength(1);
+    expect(marks[0]!.textContent).toBe(NOT_USED_TEXT);
+    expect(marks[0]!.closest('[data-testid="rule-row"]')).toBe(all('rule-row')[1]);
+    // The disabled list says why, by its description.
+    const fieldset = root.querySelector('.locked > fieldset')!;
+    const ids = fieldset.getAttribute('aria-describedby')!.split(' ');
+    expect(ids.map((id) => root.querySelector(`[id="${id}"]`)?.textContent)).toEqual(['Set by your organization', USER_OVERRIDE_OFF]);
+    // The facts about the organization's rules show in a managed browser.
+    for (const fact of RULES_TEXT.managedFacts) expect(text()).toContain(fact);
+    render(null, root);
+    await mount(viewOf([cap, reads]));
+    expect(byId('user-override-off')).toBeNull();
+    expect(byId('rule-not-used')).toBeNull();
   });
 });

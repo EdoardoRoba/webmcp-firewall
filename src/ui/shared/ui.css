@@ -464,6 +464,23 @@ button.link:hover:not(:disabled) {
   main.dashboard {
     padding: 12px;
   }
+  /* The Policy section's fields stack like the table cards: each name above its value (PolicyView.tsx). */
+  dl.policy-facts {
+    display: block;
+  }
+  dl.policy-facts > div {
+    border-bottom: 1px solid var(--line);
+    padding: 6px 0;
+  }
+}
+/* The Policy section's fields: one name and value per row, kept together. */
+dl.policy-facts > div {
+  display: contents;
+}
+@media (max-width: 480px) {
+  dl.policy-facts > div {
+    display: block;
+  }
 }
 dt {
   font-weight: 600;
@@ -473,4 +490,9 @@ dt {
   table.scan th:nth-child(6) {
     width: 22%;
   }
+}
+/* The organization's kill-switch hosts, listed under their field. */
+dl.policy-facts ul {
+  margin: 0;
+  padding-left: 1.2em;
 }

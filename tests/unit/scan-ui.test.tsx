@@ -733,7 +733,7 @@ describe('scan section', () => {
       scanHistory: vi.fn<FirewallApi['scanHistory']>(() => Promise.resolve({ ok: true, items: [] })),
     });
     await act(async () => {
-      render(<Dashboard api={api} initial={{ section: 'scan', scanTab: 4 }} download={vi.fn()} />, root);
+      render(<Dashboard api={api} initial={{ section: 'scan', scanTab: 4 }} download={vi.fn()} subscribePolicy={() => () => undefined} />, root);
     });
     await flush();
     expect(byId('scan')).not.toBeNull();

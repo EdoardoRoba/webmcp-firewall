@@ -4,6 +4,7 @@ import { APPROVALS_CAPPED_DETAIL, Engine, STALE_FRAME_DETAIL, type Sender } from
 import { dnrKillSwitch, KillSwitchFullError, MAX_PERSON_KILL_SWITCHES, POLICY_KILL_SWITCH_RULE_ID } from '../../src/engine/killswitch';
 import { LOG_PAGE_MAX, memoryLogStore, MAX_SCAN_SITES, memoryScanStore, type LogEvent, type LogStore, type ScanStore } from '../../src/engine/log';
 import type { ScanReport } from '../../src/engine/scan';
+import { APPROVAL_NOTE_WAIT_MS } from '../../src/shared/page-api';
 import { failOpenSummary, fromExtensionPage, handlePageRequest, pageMessageListener, type ExtensionSelf, type PageApiDeps } from '../../src/engine/page-api';
 import { storagePinStore } from '../../src/engine/pins';
 import { KILL_SWITCH_NOT_APPLIED, managedPolicySource, UNMANAGED, type PolicyState } from '../../src/engine/policy';
@@ -289,6 +290,45 @@ describe('fromExtensionPage', () => {
     ['undefined', undefined],
   ])('refuses %s', (_name, sender) => {
     expect(fromExtensionPage(sender as chrome.runtime.MessageSender | undefined, SELF)).toBe(false);
+  });
+});
+
+describe('approval-answer tells the window what became of an allow (Task 6)', () => {
+  function deps(outcome: Promise<'policy-blocked' | 'not-remembered' | null> | null, answered = true) {
+    const closeAnswered = vi.fn();
+    const answer = vi.fn(() => answered);
+    const d = { engine: { approvalOutcome: vi.fn(() => outcome) }, approvals: { get: vi.fn(), answer, closeAnswered } } as unknown as PageApiDeps;
+    return { d, closeAnswered, answer };
+  }
+  it('a note: answered with it, the window left open', async () => {
+    const { d, closeAnswered, answer } = deps(Promise.resolve('policy-blocked'));
+    expect(await handlePageRequest({ kind: 'approval-answer', id: 'a-1', choice: 'allow-once' }, d)).toEqual({ ok: true, note: 'policy-blocked' });
+    expect(answer).toHaveBeenCalledWith('a-1', 'allow-once', { keepWindow: true });
+    expect(closeAnswered).toHaveBeenCalledWith('a-1', false);
+  });
+  it('nothing to add: true, and the window closed by the engine', async () => {
+    const { d, closeAnswered } = deps(Promise.resolve(null));
+    expect(await handlePageRequest({ kind: 'approval-answer', id: 'a-1', choice: 'allow-site' }, d)).toBe(true);
+    expect(closeAnswered).toHaveBeenCalledWith('a-1', true);
+  });
+  it('a deny or an unknown approval: the plain answer, as before', async () => {
+    const deny = deps(Promise.resolve('policy-blocked'));
+    expect(await handlePageRequest({ kind: 'approval-answer', id: 'a-1', choice: 'deny' }, deny.d)).toBe(true);
+    expect(deny.answer).toHaveBeenCalledWith('a-1', 'deny');
+    const unknown = deps(null, false);
+    expect(await handlePageRequest({ kind: 'approval-answer', id: 'a-9', choice: 'allow-once' }, unknown.d)).toBe(false);
+  });
+  it('a verdict that never comes: true after the bound, the window closed', async () => {
+    vi.useFakeTimers();
+    try {
+      const { d, closeAnswered } = deps(new Promise(() => undefined));
+      const r = handlePageRequest({ kind: 'approval-answer', id: 'a-1', choice: 'allow-once' }, d);
+      await vi.advanceTimersByTimeAsync(APPROVAL_NOTE_WAIT_MS);
+      expect(await r).toBe(true);
+      expect(closeAnswered).toHaveBeenCalledWith('a-1', true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

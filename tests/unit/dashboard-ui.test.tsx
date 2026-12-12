@@ -5,10 +5,11 @@ import { UNMANAGED } from '../../src/engine/policy-state';
 import { DEFAULT_SETTINGS, type Settings, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED } from '../../src/shared/locks';
 import type { SettingsGetAnswer } from '../../src/shared/page-api';
-import { ADVANCED_SECTIONS, Dashboard, NEEDS_SETTINGS, parseLocation, SECTION_LABELS, SectionView, SIMPLE_SECTIONS, withWritten, type Section, type SectionProps, type State } from '../../src/ui/dashboard/Dashboard';
+import { ADVANCED_SECTIONS, Dashboard, POLICY_NOTICE, NEEDS_SETTINGS, parseLocation, SECTION_LABELS, SectionView, SIMPLE_SECTIONS, withWritten, type Section, type SectionProps, type State } from '../../src/ui/dashboard/Dashboard';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { download } from '../../src/ui/shared/download';
 import { fakeApi } from '../helpers/fake-api';
+import { BROKEN, MANAGED, NEVER_MANAGED_WITH_ISSUE, READ_FAILED } from '../helpers/policy-states';
 
 const WORKER_ERROR = 'The firewall is not responding. Your sites keep working; try again in a moment.';
 const CONFLICT = 'Settings changed elsewhere; showing the latest. Try again.';
@@ -61,7 +62,7 @@ async function click(el: HTMLElement | null) {
 
 async function mount(api: FirewallApi, initial: { section: Section | null; scanTab: number | null } = { section: null, scanTab: null }, dl = vi.fn()) {
   await act(async () => {
-    render(<Dashboard api={api} initial={initial} download={dl} />, root);
+    render(<Dashboard api={api} initial={initial} download={dl} subscribePolicy={() => () => undefined} />, root);
   });
   await flush();
   return dl;
@@ -81,8 +82,8 @@ afterEach(() => {
 describe('sections', () => {
   it('lists the simple and advanced sections with their labels', () => {
     expect(SIMPLE_SECTIONS).toEqual(['overview', 'sites', 'settings']);
-    expect(ADVANCED_SECTIONS).toEqual(['overview', 'sites', 'log', 'rules', 'scan', 'import-export', 'settings']);
-    expect(SECTION_LABELS).toEqual({ overview: 'Overview', sites: 'Sites', log: 'Log', rules: 'Rules', scan: 'Scan', 'import-export': 'Import and export', settings: 'Settings' });
+    expect(ADVANCED_SECTIONS).toEqual(['overview', 'sites', 'log', 'rules', 'scan', 'import-export', 'settings', 'policy']);
+    expect(SECTION_LABELS).toEqual({ overview: 'Overview', sites: 'Sites', log: 'Log', rules: 'Rules', scan: 'Scan', 'import-export': 'Import and export', settings: 'Settings', policy: 'Policy' });
   });
 });
 
@@ -108,9 +109,9 @@ describe('Dashboard', () => {
     expect(byId('footer')!.textContent).toContain('tamper-evident');
   });
 
-  it('advanced mode shows all seven sections', async () => {
+  it('advanced mode shows all seven sections (no Policy in a browser never managed)', async () => {
     await mount(fakeApi({ settingsGet: getter(ok({ advanced: true })) }));
-    expect(navShown()).toEqual([...ADVANCED_SECTIONS]);
+    expect(navShown()).toEqual(ADVANCED_SECTIONS.filter((s) => s !== 'policy'));
     expect(byId('nav-import-export')!.textContent).toBe('Import and export');
     expect((byId('mode-advanced') as HTMLInputElement).checked).toBe(true);
   });
@@ -136,7 +137,7 @@ describe('Dashboard', () => {
     await click(byId('mode-advanced'));
     expect(settingsWrite).toHaveBeenCalledTimes(1);
     expect(settingsWrite).toHaveBeenCalledWith(7, { advanced: true });
-    expect(navShown()).toEqual([...ADVANCED_SECTIONS]);
+    expect(navShown()).toEqual(ADVANCED_SECTIONS.filter((s) => s !== 'policy'));
     // The next write is based on the revision the first one produced.
     await click(byId('mode-simple'));
     expect(settingsWrite).toHaveBeenLastCalledWith(8, { advanced: false });
@@ -416,13 +417,23 @@ describe('invalid stored settings', () => {
     confirmSpy.mockRestore();
   });
 
-  it('a locked reset shows the locked note', async () => {
+  it('the reset confirmation says the whole truth: everything without locks, what stays under locks', async () => {
+    await mount(fakeApi({ settingsGet: getter(invalid()) }));
+    await click(byId('settings-reset'));
+    expect(byId('reset-confirm-text')!.textContent).toBe('Reset all settings to the defaults? This cannot be undone.');
+    render(null, root);
+    await mount(fakeApi({ settingsGet: getter(invalid({ locks: { ...ALL_UNLOCKED, preset: true, decoys: true, userRules: true } })) }));
+    await click(byId('settings-reset'));
+    expect(byId('reset-confirm-text')!.textContent).toBe('Reset your settings to the defaults? Settings your organization sets stay as they are: Protection level, your rules, Trap tools. This cannot be undone.');
+  });
+
+  it('a refused reset never claims a lock (a reset under locks keeps the locked fields instead)', async () => {
     const settingsReset = vi.fn<FirewallApi['settingsReset']>(() => Promise.resolve({ ok: false, error: 'locked' } satisfies WriteResult));
     await mount(fakeApi({ settingsGet: getter(invalid()), settingsReset }));
     await click(byId('settings-reset'));
     await click(byId('settings-reset-confirm'));
-    expect(byId('write-locked')!.textContent).toBe('Set by your organization');
-    expect(byId('locked-note')).toBeNull();
+    expect(byId('write-locked')).toBeNull();
+    expect(byId('reset-error')).not.toBeNull();
     expect(byId('settings-invalid')).not.toBeNull();
   });
 
@@ -449,7 +460,7 @@ describe('invalid stored settings', () => {
 
 describe('settings not ready', () => {
   it('declares which sections need settings', () => {
-    expect(NEEDS_SETTINGS).toEqual({ overview: true, sites: true, log: false, rules: true, scan: true, 'import-export': false, settings: true });
+    expect(NEEDS_SETTINGS).toEqual({ overview: true, sites: true, log: false, rules: true, scan: true, 'import-export': false, settings: true, policy: false });
   });
 
   it('settings invalid: the block stays on top, no mode switch, only the sections that need no settings', async () => {
@@ -566,5 +577,122 @@ describe('download', () => {
       URL.createObjectURL = restore.create;
       URL.revokeObjectURL = restore.revoke;
     }
+  });
+});
+
+describe('the organization policy in the shell (Task 6)', () => {
+  /** A subscribePolicy whose callback the test fires. */
+  function bus() {
+    const listeners = new Set<() => void>();
+    return {
+      subscribe: (f: () => void) => {
+        listeners.add(f);
+        return () => listeners.delete(f);
+      },
+      fire: async () => {
+        await act(async () => {
+          for (const f of listeners) f();
+        });
+        await flush();
+      },
+      size: () => listeners.size,
+    };
+  }
+  async function mountWith(api: FirewallApi, b: ReturnType<typeof bus>, section: Section | null = null) {
+    await act(async () => {
+      render(<Dashboard api={api} initial={{ section, scanTab: null }} download={vi.fn()} subscribePolicy={b.subscribe} />, root);
+    });
+    await flush();
+  }
+  const managed = (over: Partial<Settings> = {}, policy = MANAGED): SettingsGetAnswer => ({ ...ok(over), locks: { ...ALL_UNLOCKED, preset: true, killSwitchHosts: ['example.test'] }, policy } as SettingsGetAnswer);
+
+  it('Policy is an Advanced section only, and only in a browser that is or was managed', async () => {
+    await mount(fakeApi({ settingsGet: getter(managed({ advanced: true })) }));
+    expect(navShown()).toEqual([...ADVANCED_SECTIONS]);
+    await click(byId('nav-policy'));
+    expect(heading()).toBe('Policy');
+    render(null, root);
+    await mount(fakeApi({ settingsGet: getter(managed()) }));
+    expect(navShown()).toEqual(['overview', 'sites', 'settings']);
+    render(null, root);
+    // Settings unreadable: the mode is unknown, so no Policy (preflight P17a).
+    await mount(fakeApi({ settingsGet: getter(invalid({ policy: MANAGED })) }));
+    expect(navShown()).toEqual(NO_SETTINGS_NAV);
+  });
+
+  it('a deep link to Policy in a browser never managed shows the overview, and no word about an organization', async () => {
+    await mount(fakeApi({ settingsGet: getter(ok({ advanced: true })) }), { section: 'policy', scanTab: null });
+    expect(heading()).toBe('Overview');
+    expect(byId('nav-policy')).toBeNull();
+    expect(text()).not.toMatch(/organization/i);
+  });
+
+  it('policy-changed refreshes the dashboard: the level locks to the organization\'s value, and unlocks with the personal value back', async () => {
+    const b = bus();
+    const settingsGet = getter(ok({ preset: 'relaxed' }), managed({ preset: 'strict' }), ok({ preset: 'relaxed' }));
+    await mountWith(fakeApi({ settingsGet }), b);
+    expect((byId('preset-relaxed') as HTMLInputElement).checked).toBe(true);
+    expect(byId('locked-note')).toBeNull();
+    expect(b.size()).toBe(1);
+    await b.fire();
+    expect(settingsGet).toHaveBeenCalledTimes(2);
+    expect((byId('preset-strict') as HTMLInputElement).checked).toBe(true);
+    expect(byId('preset-strict')!.matches(':disabled')).toBe(true);
+    expect(byId('locked-note')!.textContent).toBe('Set by your organization');
+    expect(byId('policy-simple')).not.toBeNull();
+    await b.fire();
+    expect((byId('preset-relaxed') as HTMLInputElement).checked).toBe(true);
+    expect(byId('locked-note')).toBeNull();
+  });
+
+  it('a live refresh that fails keeps what is shown; changes during a read read once more, in order', async () => {
+    const b = bus();
+    let release: (a: SettingsGetAnswer | undefined) => void = () => undefined;
+    const answers: (SettingsGetAnswer | undefined | 'wait')[] = [ok(), 'wait', managed({ preset: 'strict' })];
+    let i = 0;
+    const settingsGet = vi.fn<FirewallApi['settingsGet']>(() => {
+      const a = answers[Math.min(i++, answers.length - 1)];
+      return a === 'wait' ? new Promise((r) => (release = r)) : Promise.resolve(a);
+    });
+    await mountWith(fakeApi({ settingsGet }), b);
+    await b.fire();
+    await b.fire();
+    await b.fire();
+    expect(settingsGet).toHaveBeenCalledTimes(2);
+    await act(async () => release(undefined));
+    await flush();
+    // The failed read kept the view; the changes meanwhile gave exactly one more read.
+    expect(settingsGet).toHaveBeenCalledTimes(3);
+    expect(byId('dashboard-error')).toBeNull();
+    expect((byId('preset-strict') as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('policy notice in Simple mode (and Advanced), not in a browser never managed, not twice on the Policy section', async () => {
+    await mount(fakeApi({ settingsGet: getter(managed({}, BROKEN)) }));
+    expect(byId('policy-notice')!.textContent).toBe(POLICY_NOTICE);
+    expect(byId('policy-notice')!.getAttribute('role')).toBe('alert');
+    render(null, root);
+    await mount(fakeApi({ settingsGet: getter(managed({ advanced: true }, BROKEN)) }), { section: 'policy', scanTab: null });
+    expect(byId('policy-notice')).toBeNull();
+    expect(byId('policy-issue')).not.toBeNull();
+    await click(byId('nav-log'));
+    expect(byId('policy-notice')).not.toBeNull();
+    render(null, root);
+    await mount(fakeApi({ settingsGet: getter({ ...ok(), policy: NEVER_MANAGED_WITH_ISSUE } as SettingsGetAnswer) }));
+    expect(byId('policy-notice')).toBeNull();
+    expect(text()).not.toMatch(/organization/i);
+  });
+
+  it('the notice shows over unreadable settings too', async () => {
+    await mount(fakeApi({ settingsGet: getter(invalid({ policy: READ_FAILED })) }));
+    expect(byId('policy-notice')).not.toBeNull();
+  });
+
+  it('the subscription ends with the page', async () => {
+    const b = bus();
+    await mountWith(fakeApi({ settingsGet: getter(ok()) }), b);
+    expect(b.size()).toBe(1);
+    render(null, root);
+    expect(b.size()).toBe(0);
   });
 });

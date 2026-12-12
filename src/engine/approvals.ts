@@ -99,6 +99,8 @@ interface Entry {
  */
 export class ApprovalManager {
   private readonly entries = new Map<string, Entry>();
+  /** Windows of answered approvals kept open until `closeAnswered` (at most one per answer being handled). */
+  private readonly kept = new Map<string, number>();
   private readonly deps: ApprovalDeps;
 
   constructor(deps: ApprovalDeps) {
@@ -141,9 +143,20 @@ export class ApprovalManager {
     return e ? { ...e.req } : null;
   }
 
-  /** False if the approval is unknown or already decided. */
-  answer(approvalId: string, choice: Choice): boolean {
-    return this.settle(approvalId, choice);
+  /**
+   * False if the approval is unknown or already decided. `keepWindow`: the approval window answered
+   * and may still have something to say (see `Engine.approvalOutcome`): its window is not closed now
+   * but kept for `closeAnswered`, which the caller must call.
+   */
+  answer(approvalId: string, choice: Choice, opts: { keepWindow?: boolean } = {}): boolean {
+    return this.settle(approvalId, choice, opts.keepWindow === true);
+  }
+
+  /** After `answer(..., { keepWindow: true })`: closes the kept window (`close`) or leaves it to the person, and forgets it. */
+  closeAnswered(approvalId: string, close: boolean): void {
+    const windowId = this.kept.get(approvalId);
+    this.kept.delete(approvalId);
+    if (close && windowId !== undefined) this.close(windowId);
   }
 
   /**
@@ -172,14 +185,17 @@ export class ApprovalManager {
     for (const id of ids) this.settle(id, 'timeout');
   }
 
-  private settle(approvalId: string, outcome: Choice | 'timeout'): boolean {
+  private settle(approvalId: string, outcome: Choice | 'timeout', keepWindow = false): boolean {
     const e = this.entries.get(approvalId);
     if (!e) return false;
     this.entries.delete(approvalId);
     const clearTimer = this.deps.clearTimeout;
     clearTimer(e.timer);
     e.resolve(outcome);
-    if (e.windowId !== undefined) this.close(e.windowId);
+    if (e.windowId !== undefined) {
+      if (keepWindow) this.kept.set(approvalId, e.windowId);
+      else this.close(e.windowId);
+    }
     this.reportCount(e.req.tabId);
     return true;
   }

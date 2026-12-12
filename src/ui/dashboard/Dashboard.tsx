@@ -18,26 +18,30 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { LogFilter } from '../../engine/log';
 import type { SettingsPatch, WriteResult } from '../../engine/settings';
-import { LOCKABLE_FIELDS, LOCKED_TEXT } from '../../shared/locks';
+import type { PolicyState } from '../../engine/policy-state';
+import { LOCKABLE_FIELDS, LOCKED_TEXT, lockedFields, type LockableField, type Locks } from '../../shared/locks';
 import type { SettingsGetAnswer, SettingsView } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
 import type { download as saveFile } from '../shared/download';
 import { Boundary, BOUNDARY_TEXT } from '../shared/Boundary';
+import { policyHasProblem, policyShown } from '../shared/policy';
 import { FOOTER_TEXT } from '../shared/text';
 import { ImportExport } from './ImportExport';
 import { LogView } from './LogView';
 import { Overview } from './Overview';
+import { PolicySimple, PolicyView } from './PolicyView';
 import { Rules, RULES_TEXT, type RulesDraft, type RulesDraftSlot } from './Rules';
 import { ScanView } from './ScanView';
-import { READ_ONLY_NOTE } from './shell-text';
+import { DRAFT_LOCKED, NOT_USED_TEXT, POLICY_NOTICE, READ_ONLY_NOTE, USER_OVERRIDE_OFF } from './shell-text';
 import { SettingsView as SettingsSection } from './SettingsView';
 import { Sites } from './Sites';
 
-export { READ_ONLY_NOTE };
+export { DRAFT_LOCKED, NOT_USED_TEXT, POLICY_NOTICE, READ_ONLY_NOTE, USER_OVERRIDE_OFF };
 
-export type Section = 'overview' | 'sites' | 'log' | 'rules' | 'scan' | 'import-export' | 'settings';
+/** `policy`: Advanced only, and offered only in a browser that is or was managed (`policyShown`). */
+export type Section = 'overview' | 'sites' | 'log' | 'rules' | 'scan' | 'import-export' | 'settings' | 'policy';
 export const SIMPLE_SECTIONS: readonly Section[] = Object.freeze(['overview', 'sites', 'settings'] as const);
-export const ADVANCED_SECTIONS: readonly Section[] = Object.freeze(['overview', 'sites', 'log', 'rules', 'scan', 'import-export', 'settings'] as const);
+export const ADVANCED_SECTIONS: readonly Section[] = Object.freeze(['overview', 'sites', 'log', 'rules', 'scan', 'import-export', 'settings', 'policy'] as const);
 export const SECTION_LABELS: Record<Section, string> = Object.freeze({
   overview: 'Overview',
   sites: 'Sites',
@@ -46,6 +50,7 @@ export const SECTION_LABELS: Record<Section, string> = Object.freeze({
   scan: 'Scan',
   'import-export': 'Import and export',
   settings: 'Settings',
+  policy: 'Policy',
 });
 
 /** Whether a section needs readable settings. The rest work (with `view: null`) when they are not. */
@@ -57,8 +62,10 @@ export const NEEDS_SETTINGS: Record<Section, boolean> = Object.freeze({
   scan: true,
   'import-export': false,
   settings: true,
+  policy: false,
 });
-const NO_SETTINGS_SECTIONS: readonly Section[] = ADVANCED_SECTIONS.filter((s) => !NEEDS_SETTINGS[s]);
+/** Without settings the mode is not known: only the sections every mode has that need none (not Policy, which is Advanced). */
+const NO_SETTINGS_SECTIONS: readonly Section[] = ADVANCED_SECTIONS.filter((s) => !NEEDS_SETTINGS[s] && s !== 'policy');
 
 export const DASHBOARD_ERROR = 'The firewall is not responding. Your sites keep working; try again in a moment.';
 export const CONFLICT_NOTICE = 'Settings changed elsewhere; showing the latest. Try again.';
@@ -83,6 +90,8 @@ export const SHELL_TEXT = Object.freeze({
   backupUnavailable: 'The old settings cannot be saved as a file.',
   reset: 'Reset settings',
   resetConfirm: 'Reset all settings to the defaults? This cannot be undone.',
+  /** Under any policy lock (P17c): what the reset leaves as it is, by name. */
+  resetConfirmLocked: (kept: string) => `Reset your settings to the defaults? Settings your organization sets stay as they are: ${kept}. This cannot be undone.`,
   resetYes: 'Yes, reset',
   unsavedRules: 'Unsaved rule changes',
   unsavedRulesSimple: 'Unsaved rule changes: switch to Advanced to see and save them.',
@@ -90,10 +99,32 @@ export const SHELL_TEXT = Object.freeze({
   cancel: 'Cancel',
 });
 
+/** The names of the settings a reset keeps because a lock holds them. */
+export const RESET_KEPT_NAMES: Readonly<Record<LockableField, string>> = Object.freeze({
+  preset: 'Protection level',
+  userRules: 'your rules',
+  siteActions: 'your choices for sites',
+  decoys: 'Trap tools',
+  logRetentionDays: 'how long the log is kept',
+});
+
+/** The reset confirmation: under locks it says which settings stay as they are. */
+export function resetConfirmText(locks: Locks | undefined): string {
+  let held: LockableField[] = [];
+  try {
+    held = locks === undefined ? [] : lockedFields(locks);
+  } catch {
+    held = [];
+  }
+  return held.length === 0 ? SHELL_TEXT.resetConfirm : SHELL_TEXT.resetConfirmLocked(held.map((k) => RESET_KEPT_NAMES[k]).join(', '));
+}
+
 export interface DashboardProps {
   api: FirewallApi;
   initial: { section: Section | null; scanTab: number | null };
   download: typeof saveFile;
+  /** Calls back when the worker says the organization's policy changed; returns the unsubscribe (main.tsx: `subscribePolicyChanges`). */
+  subscribePolicy(onChange: () => void): () => void;
 }
 
 /** A write's refusals the calling section tells the person about itself: the shell shows no notice for them. */
@@ -120,6 +151,8 @@ export interface SectionProps {
   setLogFilter?(filter: LogFilter): void;
   /** Saves a file (the shell's `download`). */
   download?: typeof saveFile;
+  /** The organization's policy as the last settings answer gave it; null when none did. Shown only when `policyShown`. */
+  policy?: PolicyState | null;
 }
 
 const isSection = (x: string): x is Section => (ADVANCED_SECTIONS as readonly string[]).includes(x);
@@ -204,7 +237,7 @@ const WriteLocked = () => (
   </p>
 );
 
-type ResetResult = 'locked' | 'policy' | 'reset-failed' | 'backup-failed' | null;
+type ResetResult = 'policy' | 'reset-failed' | 'backup-failed' | null;
 
 /** The stored settings fail validation: say so, offer a backup of the old value and a reset. */
 function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; api: FirewallApi; download: DashboardProps['download']; reload(): void }) {
@@ -239,7 +272,8 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
     setBusy(false);
     setConfirming(false);
     if (r?.ok === true) return reload();
-    setResult(r?.ok === false && r.error === 'locked' ? 'locked' : r?.ok === false && r.error === 'policy' ? 'policy' : 'reset-failed');
+    // A reset under locks keeps the locked fields (it is never refused for them).
+    setResult(r?.ok === false && r.error === 'policy' ? 'policy' : 'reset-failed');
   };
 
   return (
@@ -264,7 +298,7 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
       </div>
       {confirming && (
         <div class="row" data-testid="reset-confirmation">
-          <p>{SHELL_TEXT.resetConfirm}</p>
+          <p data-testid="reset-confirm-text">{resetConfirmText(answer.locks)}</p>
           <button type="button" data-testid="settings-reset-confirm" disabled={busy} onClick={() => void reset()}>
             {SHELL_TEXT.resetYes}
           </button>
@@ -273,9 +307,6 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
           </button>
         </div>
       )}
-      <div role="status" data-testid="reset-status">
-        {result === 'locked' && <WriteLocked />}
-      </div>
       {result === 'policy' && <PolicyError />}
       {result === 'backup-failed' && (
         <p class="notice" role="alert" data-testid="backup-error">
@@ -293,7 +324,14 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
 
 const Footer = () => <footer data-testid="footer">{FOOTER_TEXT}</footer>;
 
-export function Dashboard({ api, initial, download }: DashboardProps) {
+/** The policy an answer carries (ready or invalid settings); null when it carries none. */
+function policyOf(state: State): PolicyState | null {
+  if (state.kind === 'ready') return state.view.policy ?? null;
+  if (state.kind === 'invalid') return state.answer.policy ?? null;
+  return null;
+}
+
+export function Dashboard({ api, initial, download, subscribePolicy }: DashboardProps) {
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [notice, setNotice] = useState<Notice>(null);
   const [busy, setBusy] = useState(false);
@@ -365,6 +403,37 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
     void load();
   }, []);
 
+  // The organization's policy changed: read the settings again, keeping what is shown (and every
+  // section's local work) when that read fails. One read at a time; a change during it reads once
+  // more after it, so answers never land out of order and nothing loops. Focus is not touched.
+  const policyReading = useRef<'idle' | 'reading' | 'again'>('idle');
+  useEffect(() => {
+    let live = true;
+    const reread = async (): Promise<void> => {
+      if (policyReading.current !== 'idle') {
+        policyReading.current = 'again';
+        return;
+      }
+      do {
+        policyReading.current = 'reading';
+        const next = stateOf(await ask(() => api.settingsGet()));
+        if (!live) return;
+        if (next.kind === 'ready' || next.kind === 'invalid') setState(next);
+      } while ((policyReading.current as string) === 'again');
+      policyReading.current = 'idle';
+    };
+    let off: () => void = () => undefined;
+    try {
+      off = subscribePolicy(() => void reread());
+    } catch {
+      // no live refresh; Try again and a reload still read the policy
+    }
+    return () => {
+      live = false;
+      off();
+    };
+  }, []);
+
   const write = async (patch: SettingsPatch, opts: WriteOptions = {}): Promise<WriteResult> => {
     const view = viewRef.current;
     if (view === null) return NOT_READY;
@@ -413,13 +482,20 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   const retry = (): void => void reload();
   const view = state.kind === 'ready' ? state.view : null;
   const advanced = view?.settings.advanced === true;
-  const offered = view === null ? NO_SETTINGS_SECTIONS : advanced ? ADVANCED_SECTIONS : SIMPLE_SECTIONS;
+  const policy = policyOf(state);
+  const managedOnce = policyShown(policy);
+  // The Policy section exists only for a browser that is or was managed.
+  const offered = (view === null ? NO_SETTINGS_SECTIONS : advanced ? ADVANCED_SECTIONS : SIMPLE_SECTIONS).filter((s) => s !== 'policy' || managedOnce);
   // Without settings, a section that needs them and that the URL did not name gives way to the first one that needs none (the log): never an empty page.
-  const shown: Section = view === null && !fromUrl && NEEDS_SETTINGS[section] ? NO_SETTINGS_SECTIONS[0]! : section;
+  // The Policy section in a browser never managed (a deep link) is not there: the overview, or the log without settings.
+  const asked: Section = section === 'policy' && !managedOnce ? (view === null ? NO_SETTINGS_SECTIONS[0]! : 'overview') : section;
+  const shown: Section = view === null && (!fromUrl || asked === 'policy') && (NEEDS_SETTINGS[asked] || asked === 'policy') ? NO_SETTINGS_SECTIONS[0]! : asked;
   // Without settings, a section that needs them is not shown at all; with them, one outside the mode is read-only.
   const showSection = view !== null || !NEEDS_SETTINGS[shown];
   const readOnly = view !== null && !offered.includes(shown);
-  const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab, rulesDraft: { value: rulesDraft, set: setRulesDraft }, logFilter, setLogFilter, download };
+  const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab, rulesDraft: { value: rulesDraft, set: setRulesDraft }, logFilter, setLogFilter, download, policy };
+  // One notice, in both modes, wherever the person is; the Policy section says the details itself.
+  const policyNotice = policyHasProblem(policy) && !(showSection && shown === 'policy');
 
   return (
     <main class="dashboard">
@@ -436,6 +512,11 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
       )}
       {state.kind === 'invalid' && <SettingsInvalid answer={state.answer} api={api} download={download} reload={retry} />}
       {view !== null && notice === 'policy' && <PolicyError />}
+      {policyNotice && (
+        <p class="alert" role="alert" data-testid="policy-notice">
+          {POLICY_NOTICE}
+        </p>
+      )}
       {/* Always in the page, so a notice put in it is announced. */}
       <div role="status" data-testid="shell-status">
         {view !== null && notice === 'locked' && <WriteLocked />}
@@ -497,6 +578,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
           {view === null ? SHELL_TEXT.unsavedRulesKept : SHELL_TEXT.unsavedRulesSimple}
         </p>
       )}
+      {view !== null && !advanced && <PolicySimple policy={policy} />}
       {rulesLockDropped && rulesLocked && (
         <p class="alert" role="alert" data-testid="rules-lock-dropped">
           {RULES_TEXT.lockDropped}
@@ -535,6 +617,13 @@ export function SectionView({ section, ...props }: { section: Section } & Sectio
     return view === null ? null : (
       <Boundary failedText={BOUNDARY_TEXT.section}>
         <ScanView {...props} />
+      </Boundary>
+    );
+  // Policy needs no settings; it renders only the policy (nothing in a browser never managed).
+  if (section === 'policy')
+    return (
+      <Boundary failedText={BOUNDARY_TEXT.section}>
+        <PolicyView policy={props.policy ?? null} />
       </Boundary>
     );
   // Settings needs settings (NEEDS_SETTINGS); its lists are worker data, so a failure shows a notice.

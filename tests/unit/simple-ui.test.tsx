@@ -12,6 +12,9 @@ import { SITES_TEXT } from '../../src/ui/dashboard/Sites';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { LIST_FAILED } from '../../src/ui/shared/plain';
 import { fakeApi } from '../helpers/fake-api';
+import { KILL_NOT_APPLIED, MANAGED, OVERRIDE_OFF } from '../helpers/policy-states';
+import { NOT_USED_TEXT, USER_OVERRIDE_OFF } from '../../src/ui/dashboard/shell-text';
+import type { PolicyState } from '../../src/engine/policy-state';
 
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 7, ...over });
 const ok = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks, managedRules: [], policy: UNMANAGED });
@@ -87,7 +90,7 @@ async function mount(over: Partial<{ [K in keyof FirewallApi]: unknown }> = {}, 
     ...(over as object),
   });
   await act(async () => {
-    render(<Dashboard api={api} initial={{ section, scanTab: null }} download={vi.fn()} />, root);
+    render(<Dashboard api={api} initial={{ section, scanTab: null }} download={vi.fn()} subscribePolicy={() => () => undefined} />, root);
   });
   await flush();
   return api;
@@ -656,5 +659,63 @@ describe('read-only', () => {
     expect(write).not.toHaveBeenCalled();
     expect(api.killSwitchHost).not.toHaveBeenCalled();
     expect(api.settingsWrite).not.toHaveBeenCalled();
+  });
+});
+
+describe('Sites under the organization policy (Task 6)', () => {
+  const withPolicy = (answer: SettingsGetAnswer, policy: PolicyState, locks: Partial<Locks> = {}): SettingsGetAnswer => ({ ...answer, policy, locks: { ...ALL_UNLOCKED, ...locks } }) as SettingsGetAnswer;
+
+  it('USER_OVERRIDE_OFF under disableUserOverride, not otherwise; a site allow is listed and marked as not used', async () => {
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test'), site('b.test')))) }, 'sites', withPolicy(ok({ siteActions: [{ site: 'a.test', action: 'allow' }, { site: 'b.test', action: 'block' }] }), OVERRIDE_OFF, { userRules: true, siteActions: true }));
+    expect(byId('user-override-off')!.textContent).toBe(USER_OVERRIDE_OFF);
+    const marks = [...root.querySelectorAll<HTMLElement>('[data-testid="site-not-used"]')];
+    expect(marks.map((m) => m.textContent)).toEqual([NOT_USED_TEXT]);
+    const select = root.querySelector<HTMLSelectElement>('[data-testid="site-action"]')!;
+    expect(select.value).toBe('allow');
+    expect(select.getAttribute('aria-describedby')).toContain(marks[0]!.id);
+    expect(select.matches(':disabled')).toBe(true);
+    render(null, root);
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))) }, 'sites', ok({ siteActions: [{ site: 'a.test', action: 'allow' }] }));
+    expect(byId('user-override-off')).toBeNull();
+    expect(byId('site-not-used')).toBeNull();
+  });
+
+  it('the organization switches tools off but its rule could not be applied: no checked "Tools on" beside "Set by your organization", the person may switch them off', async () => {
+    const killSwitchHost = vi.fn<FirewallApi['killSwitchHost']>(() => Promise.resolve({ ok: true }));
+    await mount(
+      { sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('example.test', { killSwitchLocked: true })))), killSwitchHost },
+      'sites',
+      withPolicy(ok(), KILL_NOT_APPLIED, { killSwitchHosts: ['example.test'] }),
+    );
+    const box = root.querySelector<HTMLInputElement>('[data-testid="site-tools-on"]')!;
+    expect(box.checked).toBe(true);
+    expect(box.matches(':disabled')).toBe(false);
+    expect(byId('locked-note')).toBeNull();
+    const note = byId('site-org-not-applied')!;
+    expect(note.textContent).toBe(SITES_TEXT.orgNotApplied);
+    expect(box.getAttribute('aria-describedby')).toContain(note.id);
+    await click(box);
+    expect(killSwitchHost).toHaveBeenCalledWith('example.test', true);
+  });
+
+  it('the same, once the person switched them off: off, locked (the worker refuses turning them on), and said truly', async () => {
+    await mount(
+      { sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('example.test', { killSwitchLocked: true, killSwitch: true, killSwitchBy: 'person' })))) },
+      'sites',
+      withPolicy(ok(), KILL_NOT_APPLIED, { killSwitchHosts: ['example.test'] }),
+    );
+    expect(root.querySelector<HTMLInputElement>('[data-testid="site-tools-on"]')!.checked).toBe(false);
+    expect(byId('locked-note')).not.toBeNull();
+    expect(byId('site-org-not-applied')!.textContent).toBe(SITES_TEXT.orgNotAppliedOff);
+  });
+
+  it('with the organization rule in force: locked as before, no "could not be applied"', async () => {
+    await mount(
+      { sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('example.test', { killSwitchLocked: true, killSwitch: true, killSwitchBy: 'organization' })))) },
+      'sites',
+      withPolicy(ok(), MANAGED, { killSwitchHosts: ['example.test'] }),
+    );
+    expect(byId('locked-note')).not.toBeNull();
+    expect(byId('site-org-not-applied')).toBeNull();
   });
 });

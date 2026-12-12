@@ -7,7 +7,7 @@
  * here is on the call path: a failure answers the page and changes no decision. Writes that a
  * lock covers are refused (`locked`), and a policy that cannot be read refuses them too.
  */
-import { isPageRequest, MAX_GRANTS_LISTED, MAX_PINS_LISTED, MAX_SITES_LISTED, FAIL_OPEN_FLAG_COUNT, FAIL_OPEN_SCAN_MAX, RAW_SETTINGS_MAX_BYTES } from '../shared/page-api';
+import { APPROVAL_NOTE_WAIT_MS, isPageRequest, MAX_GRANTS_LISTED, MAX_PINS_LISTED, MAX_SITES_LISTED, FAIL_OPEN_FLAG_COUNT, FAIL_OPEN_SCAN_MAX, RAW_SETTINGS_MAX_BYTES } from '../shared/page-api';
 import type { FailOpenSite, PageKind, PageRequest, PageResponses, SettingsGetAnswer, SiteSummary } from '../shared/page-api';
 import type { Locks } from '../shared/locks';
 import type { InactiveReason } from '../shared/types';
@@ -21,8 +21,8 @@ import { buildScanReport, type ScanReport } from './scan';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SettingsWriter } from './settings';
 
 export interface PageApiDeps {
-  engine: Pick<Engine, 'status' | 'setKillSwitch' | 'scanInput'>;
-  approvals: Pick<ApprovalManager, 'get' | 'answer'>;
+  engine: Pick<Engine, 'status' | 'setKillSwitch' | 'scanInput'> & Partial<Pick<Engine, 'approvalOutcome'>>;
+  approvals: Pick<ApprovalManager, 'get' | 'answer'> & Partial<Pick<ApprovalManager, 'closeAnswered'>>;
   /** The worker's cached settings (what calls are decided with). */
   settings(): Promise<LoadedSettings>;
   writer: SettingsWriter;
@@ -236,7 +236,25 @@ const HANDLERS: Handlers = {
     return d.engine.status(r.tabId, origin === undefined ? { locked } : { origin, locked });
   },
   'approval-get': async (r, d) => d.approvals.get(r.id),
-  'approval-answer': async (r, d) => d.approvals.answer(r.id, r.choice),
+  'approval-answer': async (r, d) => {
+    // An allow may still be turned into a block by a policy that changed while the person was asked,
+    // or applied once only: the window is told (and left open to say so) instead of closing as allowed.
+    const closeAnswered = d.approvals.closeAnswered?.bind(d.approvals);
+    const outcome = r.choice === 'deny' || closeAnswered === undefined ? null : (d.engine.approvalOutcome?.(r.id) ?? null);
+    if (outcome === null || closeAnswered === undefined) return d.approvals.answer(r.id, r.choice);
+    if (!d.approvals.answer(r.id, r.choice, { keepWindow: true })) return false;
+    let note: Awaited<typeof outcome> = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      note = await Promise.race([outcome, new Promise<null>((done) => (timer = setTimeout(() => done(null), APPROVAL_NOTE_WAIT_MS)))]);
+    } catch {
+      note = null;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      closeAnswered(r.id, note === null);
+    }
+    return note === null ? true : { ok: true, note };
+  },
   'kill-switch': async (r, d) => {
     let locked: readonly string[] = [];
     if (!r.on) {

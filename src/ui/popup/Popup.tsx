@@ -12,8 +12,10 @@ import { useEffect, useState } from 'preact/hooks';
 import type { StatusView } from '../../engine/engine';
 import { MAX_PERSON_KILL_SWITCHES } from '../../engine/killswitch';
 import { LOCKED_TEXT } from '../../shared/locks';
+import type { PolicyState } from '../../engine/policy-state';
 import type { PageResponses } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
+import { killSwitchNotApplied, policyHasProblem } from '../shared/policy';
 import { FOOTER_TEXT, inactiveText, POPUP_NOT_RESPONDING, shown, shownInline } from '../shared/text';
 
 export const UNWRAPPED_ALERT = "A tool on this page bypassed the firewall. Use the kill switch to stop this site's tools.";
@@ -32,6 +34,16 @@ export const KILL_SWITCH_NO_PAGE = 'There is no website in this tab to switch of
 export const KILL_SWITCH_FULL = `You have switched off tools on ${MAX_PERSON_KILL_SWITCHES.toLocaleString('en-US')} sites, the most allowed. Turn one back on in the dashboard, under Sites, to add another.`;
 /** The organization keeps the site switched off, and the person's own switch for it (or a parent host) is on too. */
 export const KILL_SWITCH_ALSO_YOURS = 'You switched it off yourself too.';
+/** Part of the organization's policy could not be used (only in a browser that is or was managed). */
+export const POPUP_POLICY_NOTICE = "Part of your organization's policy could not be used. See the dashboard.";
+/** The organization's list names this site, but its rule could not be installed. */
+export const POPUP_KILL_SWITCH_NOT_APPLIED = 'Your organization switches tools off on this site, but this could not be applied.';
+export const POPUP_KILL_SWITCH_NOT_APPLIED_ON = "This site's tools are not switched off.";
+export const POPUP_KILL_SWITCH_NOT_APPLIED_YOURS = 'They are off because you switched them off, and your organization does not let you turn them back on.';
+/** The switch is on, but this open page still has its tools: they stay usable until it is reloaded. */
+export const POPUP_RELOAD_HINT = 'Reload the page for this to take effect.';
+/** The installed switches could not be read: neither on nor off is claimed. */
+export const KILL_SWITCH_UNKNOWN = 'The firewall could not check whether tools are switched off on this site.';
 
 /** What the popup says when a toggle did not take. */
 export function killSwitchError(r: PageResponses['kill-switch'] | undefined): string {
@@ -67,6 +79,8 @@ export interface PopupProps {
   openDashboard(): void;
   /** Opens the dashboard's Scan section for the tab. */
   openScan(tabId: number): void;
+  /** Calls back when the organization's policy changed (`subscribePolicyChanges`); returns the unsubscribe. */
+  subscribePolicy?(onChange: () => void): () => void;
 }
 
 const count = (x: unknown): number => (typeof x === 'number' && Number.isFinite(x) && x >= 0 ? Math.floor(x) : 0);
@@ -76,12 +90,15 @@ const KILL_SWITCH_ON = 'Kill switch on for this site';
 
 /** The status line, its explanation, whether to show the grey `!`, and a second kill-switch line. */
 function statusLine(v: StatusView): { text: string; explain?: string; bang: boolean; alsoKillSwitch?: boolean } {
+  const unknown = v.killSwitchUnknown === true;
   // A cause that fails open always wins: calls run unchecked, whatever else greyed the tab first.
   const failOpen = typeof v.failOpen === 'object' && v.failOpen !== null ? v.failOpen : null;
   if (failOpen !== null) {
     const t = inactiveText(failOpen.reason, failOpen.detail, { failOpen: true });
-    return { text: t.headline, explain: t.explain, bang: true, alsoKillSwitch: v.killSwitch === true || v.status === 'kill-switch' };
+    return { text: t.headline, explain: t.explain, bang: true, alsoKillSwitch: !unknown && (v.killSwitch === true || v.status === 'kill-switch') };
   }
+  // The switches could not be read: the last known state is not claimed (KILL_SWITCH_UNKNOWN says so below).
+  if (unknown && (v.killSwitch === true || v.status === 'kill-switch')) return { text: KILL_SWITCH_UNKNOWN, bang: true };
   if (v.killSwitch === true || v.status === 'kill-switch') return { text: KILL_SWITCH_ON, bang: false };
   if (v.status === 'inactive') {
     const t = inactiveText(v.reason, v.detail);
@@ -93,17 +110,25 @@ function statusLine(v: StatusView): { text: string; explain?: string; bang: bool
 
 /** The parent host whose switch covers this tab's host, or null. */
 const viaOf = (v: StatusView): string | null => (v.killSwitch === true && typeof v.killSwitchVia === 'string' && v.killSwitchVia !== '' ? v.killSwitchVia : null);
-/** The site is off and the organization keeps it so: its switch cannot be turned off here. */
-const lockedOf = (v: StatusView): boolean => v.killSwitch === true && v.killSwitchLocked === true;
+/** The organization's installed rule switches this site off (not only the person's own switch). */
+const orgInForce = (v: StatusView): boolean => v.killSwitchBy === 'organization' || v.killSwitchBy === 'both';
+/** The site is off and the organization's rule keeps it so: its switch cannot be turned off here. */
+const lockedOf = (v: StatusView): boolean => v.killSwitch === true && v.killSwitchLocked === true && orgInForce(v);
+/** The organization's list names the site but its rule is not installed (the worker reports it could not be applied). */
+const notAppliedOf = (v: StatusView, policy: PolicyState | null): boolean => v.killSwitchLocked === true && !orgInForce(v) && killSwitchNotApplied(policy);
+
+/** On by the person's own switch while the organization's list (not applied) names the site: the worker refuses turning it off. */
+const refusedOff = (v: StatusView, policy: PolicyState | null): boolean => v.killSwitch === true && notAppliedOf(v, policy);
 
 type State = { kind: 'loading' } | { kind: 'no-tab' } | { kind: 'not-responding' } | { kind: 'ready'; view: StatusView };
 
-export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProps) {
+export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePolicy }: PopupProps) {
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Advanced mode only adds a button: settings the worker cannot give mean Simple.
   const [advanced, setAdvanced] = useState(false);
+  const [policy, setPolicy] = useState<PolicyState | null>(null);
 
   const load = async (): Promise<void> => {
     if (tabId === null) return setState({ kind: 'no-tab' });
@@ -119,19 +144,35 @@ export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProp
     void load();
   }, [tabId]);
 
+  const readSettings = async (): Promise<void> => {
+    try {
+      const a = await api.settingsGet();
+      setAdvanced(a?.ok === true && a.settings.advanced === true);
+      setPolicy(typeof a === 'object' && a !== null && 'policy' in a && typeof a.policy === 'object' ? a.policy : null);
+    } catch {
+      setAdvanced(false);
+    }
+  };
+
   useEffect(() => {
-    void (async () => {
-      try {
-        const a = await api.settingsGet();
-        setAdvanced(a?.ok === true && a.settings.advanced === true);
-      } catch {
-        setAdvanced(false);
-      }
-    })();
+    void readSettings();
   }, []);
 
+  // The organization's policy changed: read the status and the policy again (focus stays where it is).
+  useEffect(() => {
+    if (subscribePolicy === undefined) return;
+    try {
+      return subscribePolicy(() => {
+        void load();
+        void readSettings();
+      });
+    } catch {
+      return undefined;
+    }
+  }, [tabId]);
+
   const toggle = async (): Promise<void> => {
-    if (busy || tabId === null || state.kind !== 'ready' || viaOf(state.view) !== null || lockedOf(state.view)) return;
+    if (busy || tabId === null || state.kind !== 'ready' || viaOf(state.view) !== null || lockedOf(state.view) || state.view.killSwitchUnknown === true || refusedOff(state.view, policy)) return;
     setBusy(true);
     setError(null);
     let r: PageResponses['kill-switch'] | undefined;
@@ -184,6 +225,11 @@ export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProp
   const locked = lockedOf(v);
   // A parent host the organization switched off is not one the dashboard can change: only its note shows.
   const via = locked ? null : viaOf(v);
+  const unknown = v.killSwitchUnknown === true;
+  const notApplied = !unknown && notAppliedOf(v, policy);
+  const yoursRefused = !unknown && refusedOff(v, policy);
+  // The switch is on but this page was loaded before: its tools are still there until a reload.
+  const needsReload = !unknown && on && count(v.tools) > 0;
 
   return (
     <main class="popup">
@@ -221,9 +267,37 @@ export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProp
           </ul>
         </div>
       )}
-      <button type="button" data-testid="kill-switch" disabled={busy || via !== null || locked} onClick={() => void toggle()}>
-        {on ? 'Turn kill switch off' : 'Kill switch for this site'}
-      </button>
+      {policyHasProblem(policy) && (
+        <p class="alert" role="alert" data-testid="policy-notice">
+          {POPUP_POLICY_NOTICE}
+        </p>
+      )}
+      {notApplied && (
+        <p class="alert" id="kill-switch-not-applied" data-testid="kill-switch-not-applied">
+          {POPUP_KILL_SWITCH_NOT_APPLIED} {on ? POPUP_KILL_SWITCH_NOT_APPLIED_YOURS : POPUP_KILL_SWITCH_NOT_APPLIED_ON}
+        </p>
+      )}
+      {needsReload && (
+        <p class="explain" data-testid="kill-switch-reload">
+          {POPUP_RELOAD_HINT}
+        </p>
+      )}
+      {unknown && line.text !== KILL_SWITCH_UNKNOWN && (
+        <p class="notice" data-testid="kill-switch-unknown">
+          {KILL_SWITCH_UNKNOWN}
+        </p>
+      )}
+      {!unknown && (
+        <button
+          type="button"
+          data-testid="kill-switch"
+          disabled={busy || via !== null || locked || yoursRefused}
+          aria-describedby={yoursRefused ? 'kill-switch-not-applied' : undefined}
+          onClick={() => void toggle()}
+        >
+          {on ? 'Turn kill switch off' : 'Kill switch for this site'}
+        </button>
+      )}
       {locked && <p data-testid="kill-switch-locked">{LOCKED_TEXT}</p>}
       {locked && v.killSwitchBy === 'both' && (
         <p class="explain" data-testid="kill-switch-also-yours">

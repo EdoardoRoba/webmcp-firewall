@@ -15,7 +15,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { render, type ComponentChildren } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { UNMANAGED } from '../../src/engine/policy-state';
+import { UNMANAGED, type PolicyState } from '../../src/engine/policy-state';
+import { BROKEN, KILL_NOT_APPLIED, MANAGED, ONCE_MANAGED, OVERRIDE_OFF, policyState, READ_FAILED } from '../helpers/policy-states';
 import type { ApprovalRequest } from '../../src/engine/approvals';
 import type { LogEvent, LogPage, LogPageQuery } from '../../src/engine/log';
 import type { ScanReport, ScanTool } from '../../src/engine/scan';
@@ -134,8 +135,10 @@ async function type(el: HTMLElement | null, value: string) {
 
 const T0 = Date.UTC(2026, 11, 12, 10, 30);
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 7, ...over });
-const ok = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks, managedRules: [], policy: UNMANAGED });
-const advanced = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED) => ok({ advanced: true, ...over }, locks);
+const ok = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED, policy: PolicyState = UNMANAGED): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks, managedRules: [], policy });
+const advanced = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED, policy: PolicyState = UNMANAGED) => ok({ advanced: true, ...over }, locks, policy);
+const PRESET_LOCK: Locks = { ...ALL_UNLOCKED, preset: true, killSwitchHosts: ['example.test'] };
+const OVERRIDE_LOCKS: Locks = { ...ALL_UNLOCKED, userRules: true, siteActions: true };
 const LOCKED: Locks = { preset: true, userRules: true, siteActions: true, decoys: true, logRetentionDays: true, killSwitchHosts: ['locked.test'] };
 const site = (s: string, over: Partial<SiteSummary> = {}): SiteSummary => ({ site: s, host: s.replace(/:\d+$/, ''), killSwitch: false, killSwitchVia: null, killSwitchLocked: false, killSwitchBy: null, action: null, pins: 2, lastSeen: 5, ...over });
 
@@ -220,17 +223,17 @@ function dashboardApi(answer: SettingsGetAnswer | (() => Promise<SettingsGetAnsw
 }
 
 async function dashboard(api: Fake = dashboardApi(), section: Section | null = null, scanTab: number | null = null, download: () => void = vi.fn()) {
-  await mount(<Dashboard api={api} initial={{ section, scanTab }} download={download} />);
+  await mount(<Dashboard api={api} initial={{ section, scanTab }} download={download} subscribePolicy={() => () => undefined} />);
   return api;
 }
 
 const refuse = (api: Fake, error: Exclude<WriteResult, { ok: true }>['error'] | 'no-answer') =>
   api.settingsWrite.mockImplementation(() => Promise.resolve(error === 'no-answer' ? undefined : ({ ok: false, error, errors: ['the value was refused'] } as WriteResult)));
 
-async function popup(view: Parameters<typeof statusView>[0] | 'none' | 'pending', opts: { advanced?: boolean; tabId?: number | null; toggle?: PageResponses['kill-switch'] } = {}) {
+async function popup(view: Parameters<typeof statusView>[0] | 'none' | 'pending', opts: { advanced?: boolean; tabId?: number | null; toggle?: PageResponses['kill-switch']; policy?: PolicyState } = {}) {
   const api = fakeApi({});
   api.status.mockImplementation(() => (view === 'pending' ? new Promise(() => undefined) : Promise.resolve(view === 'none' ? undefined : statusView(view))));
-  api.settingsGet.mockImplementation(() => Promise.resolve(opts.advanced === true ? advanced() : ok()));
+  api.settingsGet.mockImplementation(() => Promise.resolve(opts.advanced === true ? advanced({}, ALL_UNLOCKED, opts.policy) : ok({}, ALL_UNLOCKED, opts.policy)));
   if (opts.toggle !== undefined) api.killSwitch.mockImplementation(() => Promise.resolve(opts.toggle));
   await mount(<Popup api={api} tabId={opts.tabId === undefined ? 42 : opts.tabId} reload={vi.fn()} openDashboard={vi.fn()} openScan={vi.fn()} />);
   // A toggle the worker refused: the popup says why.
@@ -256,11 +259,17 @@ function request(over: Partial<ApprovalRequest> = {}): ApprovalRequest {
   };
 }
 
-async function approval(req: ApprovalRequest | null | undefined | 'pending', answer?: () => void) {
+async function approval(req: ApprovalRequest | null | undefined | 'pending', answer?: () => void, opts: { reply?: PageResponses['approval-answer']; policyChange?: PolicyState } = {}) {
   const api = fakeApi({});
   api.approvalGet.mockImplementation(() => (req === 'pending' ? new Promise(() => undefined) : Promise.resolve(req)));
-  api.approvalAnswer.mockImplementation(() => Promise.resolve(true));
-  await mount(<Approval id="ap-1" api={api} now={() => Date.now()} close={answer ?? (() => undefined)} />);
+  api.approvalAnswer.mockImplementation(() => Promise.resolve(opts.reply ?? true));
+  api.settingsGet.mockImplementation(() => Promise.resolve(ok({}, ALL_UNLOCKED, opts.policyChange ?? UNMANAGED)));
+  let fire = (): void => undefined;
+  await mount(<Approval id="ap-1" api={api} now={() => Date.now()} close={answer ?? (() => undefined)} subscribePolicy={(f) => ((fire = f), () => undefined)} />);
+  if (opts.policyChange !== undefined) {
+    await act(async () => fire());
+    await flush();
+  }
   return api;
 }
 
@@ -323,16 +332,14 @@ const SCREENS: Screen[] = [
     },
   },
   {
-    name: 'shell: settings invalid, reset refused by a lock',
+    name: 'shell: settings invalid under locks, reset confirmation open',
     simple: true,
     advancedParts: LOG_WITHOUT_SETTINGS,
-    regions: { 'write-locked': 'status' },
+    shows: ['reset-confirm-text', 'policy-notice'],
     setup: async () => {
-      const api = dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: {}, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
-      api.settingsReset.mockImplementation(() => Promise.resolve({ ok: false, error: 'locked' }));
+      const api = dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: {}, locks: LOCKED, managedRules: [], policy: BROKEN });
       await dashboard(api);
       await click(byId('settings-reset'));
-      await click(byId('settings-reset-confirm'));
     },
   },
   {
@@ -758,6 +765,58 @@ const SCREENS: Screen[] = [
     },
   },
 
+
+  // The organization's policy (Task 6): the Policy section, the shell notice, the Simple block, the not-used marks.
+  { name: 'Advanced: Policy, managed', shows: ['policy-fields', 'policy-personal-kept'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, MANAGED)), 'policy').then(() => undefined) },
+  { name: 'Advanced: Policy, once managed, none now', shows: ['policy-summary'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, ALL_UNLOCKED, ONCE_MANAGED)), 'policy').then(() => undefined) },
+  { name: 'Advanced: Policy, issues under their fields', shows: ['policy-issue'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, BROKEN)), 'policy').then(() => undefined) },
+  { name: 'Advanced: Policy, the whole policy unreadable', shows: ['policy-whole'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, READ_FAILED)), 'policy').then(() => undefined) },
+  { name: 'Advanced: Policy, the kill-switch list not applied', shows: ['policy-kill-switch-failed'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, KILL_NOT_APPLIED)), 'policy').then(() => undefined) },
+  { name: 'Advanced: a section with the policy notice', shows: ['policy-notice'], simple: false, regions: { 'policy-notice': 'alert' }, setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, BROKEN)), 'log').then(() => undefined) },
+  { name: 'Simple: Overview, managed (the short policy block, the level locked)', shows: ['policy-simple', 'locked-note'], simple: true, setup: () => dashboard(dashboardApi(ok({}, PRESET_LOCK, MANAGED))).then(() => undefined) },
+  { name: 'Simple: Overview, the policy notice', shows: ['policy-notice', 'policy-simple'], simple: true, regions: { 'policy-notice': 'alert' }, setup: () => dashboard(dashboardApi(ok({}, PRESET_LOCK, BROKEN))).then(() => undefined) },
+  { name: 'Simple: Overview, once managed', shows: ['policy-simple'], simple: true, setup: () => dashboard(dashboardApi(ok({}, ALL_UNLOCKED, ONCE_MANAGED))).then(() => undefined) },
+  {
+    name: 'Simple: Sites under disableUserOverride (a site allow not used)',
+    shows: ['user-override-off', 'site-not-used', 'locked-note'],
+    simple: true,
+    setup: () => dashboard(dashboardApi(ok({ siteActions: [{ site: 'shop.test', action: 'allow' }] }, OVERRIDE_LOCKS, OVERRIDE_OFF)), 'sites').then(() => undefined),
+  },
+  {
+    name: 'Simple: Sites, the organization list not applied',
+    shows: ['site-org-not-applied'],
+    simple: true,
+    setup: async () => {
+      const api = dashboardApi(ok({}, { ...ALL_UNLOCKED, killSwitchHosts: ['org.test'] }, KILL_NOT_APPLIED));
+      api.sitesList.mockImplementation(() => Promise.resolve({ ok: true, items: [site('org.test', { killSwitchLocked: true }), site('mine.test', { killSwitchLocked: true, killSwitch: true, killSwitchBy: 'person' })] }));
+      await dashboard(api, 'sites');
+    },
+  },
+  { name: 'Simple: Settings under disableUserOverride (session allows not used)', shows: ['grants-not-used'], simple: true, setup: () => dashboard(dashboardApi(ok({}, OVERRIDE_LOCKS, OVERRIDE_OFF)), 'settings').then(() => undefined) },
+  {
+    name: 'Advanced: Rules under disableUserOverride (an allow rule not used)',
+    shows: ['user-override-off', 'rule-not-used'],
+    simple: false,
+    setup: () =>
+      dashboard(dashboardApi(advanced({ userRules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: 'shop.test', tool: 'transfer', action: 'allow' }] } }, OVERRIDE_LOCKS, OVERRIDE_OFF)), 'rules').then(() => undefined),
+  },
+  {
+    name: 'Simple: Settings, a typed retention the organization now sets',
+    shows: ['log-retention-message'],
+    simple: true,
+    regions: { 'log-retention-message': 'status' },
+    setup: async () => {
+      let answer = ok();
+      let fire = (): void => undefined;
+      const api = dashboardApi(() => Promise.resolve(answer));
+      await mount(<Dashboard api={api} initial={{ section: 'settings', scanTab: null }} download={vi.fn()} subscribePolicy={(f) => ((fire = f), () => undefined)} />);
+      await type(byId('log-retention'), '12');
+      answer = ok({ logRetentionDays: 90 }, { ...ALL_UNLOCKED, logRetentionDays: true }, policyState({ logRetentionDays: 90 }));
+      await act(async () => fire());
+      await flush();
+    },
+  },
+
   // The popup (Simple unless the settings say Advanced).
   { name: 'popup: loading', simple: true, setup: () => popup('pending') },
   { name: 'popup: no tab', simple: true, setup: () => popup({}, { tabId: null }) },
@@ -782,6 +841,13 @@ const SCREENS: Screen[] = [
   ...['stale-frame', 'unknown-registration', 'replay-truncated', 'relay-stopped', 'queue-truncated', 'decoy-restore-late', 'calls-evicted', 'form-raced:pay', 'form-respondwith:pay', 'other detail'].map(
     (detail): Screen => ({ name: `popup: inactive detail (${detail})`, simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail }) }),
   ),
+
+  { name: 'popup: the policy notice', shows: ['policy-notice'], simple: true, regions: { 'policy-notice': 'alert' }, setup: () => popup({}, { policy: BROKEN }) },
+  { name: 'popup: the organization list not applied, tools on', shows: ['kill-switch-not-applied', 'kill-switch'], simple: true, setup: () => popup({ killSwitchLocked: true }, { policy: KILL_NOT_APPLIED }) },
+  { name: 'popup: the organization list not applied, off by the person', shows: ['kill-switch-not-applied'], simple: true, setup: () => popup({ killSwitch: true, status: 'kill-switch', killSwitchBy: 'person', killSwitchLocked: true }, { policy: KILL_NOT_APPLIED }) },
+  { name: 'popup: kill switch on, page not reloaded yet', shows: ['kill-switch-reload'], simple: true, setup: () => popup({ killSwitch: true, status: 'kill-switch', killSwitchBy: 'organization', killSwitchLocked: true, tools: 2 }) },
+  { name: 'popup: kill switch could not be checked', shows: ['kill-switch-unknown'], simple: true, setup: () => popup({ killSwitchUnknown: true }) },
+  { name: 'popup: kill switch could not be checked, last known on', simple: true, setup: () => popup({ killSwitch: true, status: 'kill-switch', killSwitchUnknown: true }) },
 
   // The approval window (mode-independent: seen in Simple mode too).
   { name: 'approval: loading', simple: true, setup: () => approval('pending').then(() => undefined) },
@@ -821,6 +887,29 @@ const SCREENS: Screen[] = [
     setup: () => approval(request({ findings: [{ kind: 'canary-echo', reason: 'marker' }, { kind: 'incomplete-input', reason: '' }], caller: 'page-first-party', noGrant: true, thirdParty: false })).then(() => undefined),
   },
   { name: 'approval: no grant offered under the organization policy', simple: true, setup: () => approval(request({ noGrant: true, noGrantByPolicy: true })).then(() => undefined) },
+  {
+    name: 'approval: the policy changed while open (no remembered choice now)',
+    shows: ['approval-policy-changed', 'no-grant-by-policy'],
+    simple: true,
+    regions: { 'approval-policy-changed': 'status' },
+    setup: () => approval(request(), undefined, { policyChange: OVERRIDE_OFF }).then(() => undefined),
+  },
+  ...(['policy-blocked', 'not-remembered'] as const).map(
+    (note): Screen => ({
+      name: `approval: answered, ${note}`,
+      shows: ['answer-note', 'answer-close'],
+      simple: true,
+      regions: { 'answer-note': 'status' },
+      setup: async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        await approval(request(), undefined, { reply: { ok: true, note } });
+        await act(async () => {
+          vi.advanceTimersByTime(1000);
+        });
+        await click(byId('allow-once'));
+      },
+    }),
+  ),
   { name: 'approval: a stand-in tool, inline code', simple: true, setup: () => approval(request({ standIn: true, ownerScript: null })).then(() => undefined) },
 ];
 
@@ -1105,7 +1194,8 @@ describe('the checks catch what they look for', () => {
 describe('headings follow the nav, in both modes (2)', () => {
   for (const [mode, sections, answer] of [
     ['Simple', SIMPLE_SECTIONS, ok()],
-    ['Advanced', ADVANCED_SECTIONS, advanced()],
+    ['Advanced', ADVANCED_SECTIONS.filter((s) => s !== 'policy'), advanced()],
+    ['Advanced, managed', ADVANCED_SECTIONS, advanced({}, ALL_UNLOCKED, MANAGED)],
   ] as const) {
     it(`${mode}: each nav link shows a section whose h2 is that link's text`, async () => {
       await dashboard(dashboardApi(answer));
@@ -1327,5 +1417,14 @@ describe('the stylesheet', () => {
     // The other is the 1 px of a visually hidden table head (narrow card layout), not a layout width.
     expect(fixed).toEqual(['main.popup width: 340px', 'table.stack thead width: 1px']);
     expect(css).toMatch(/main\.dashboard\s*\{[^}]*max-width:\s*960px/);
+  });
+});
+
+describe('the Policy section on narrow windows (Task 6)', () => {
+  it('under 480 px its fields stack, each name above its value, like the table cards', () => {
+    const css = readFileSync('src/ui/shared/ui.css', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const narrow = [...css.matchAll(/@media \(max-width: 480px\) \{([\s\S]*?)\n\}/g)].map((m) => m[1]).join('\n');
+    expect(narrow).toMatch(/dl\.policy-facts\s*\{\s*display:\s*block;/);
+    expect(narrow).toMatch(/dl\.policy-facts > div\s*\{\s*display:\s*block;/);
   });
 });
