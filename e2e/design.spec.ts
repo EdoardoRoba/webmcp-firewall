@@ -334,10 +334,10 @@ test('design: the approval window at 320 px, Deny focused and filled @design', a
 });
 
 /**
- * The approval window at its real size (sw.ts opens it 440 x 600; the page gets about 560 px of
+ * The approval window at its real size (sw.ts opens it 440 x 720; the page gets about 680 px of
  * height under the popup window's title bar, so the check uses the smaller figure).
  */
-const APPROVAL_WINDOW = { width: 440, height: 560 } as const;
+const APPROVAL_WINDOW = { width: 440, height: 680 } as const;
 
 /** Registers a tool on the page with the given name and description (the page's own script). */
 function registerTool(page: Page, name: string, description: string): Promise<void> {
@@ -431,6 +431,91 @@ test('design: marks stacked on a tool name are clipped to their row @design', as
   });
   expect(siteClear).toBe(true);
   await approval.screenshot({ path: `${DIR}design-approval-marks.png` });
+  await approvals.answer(approval, 'deny');
+  await call;
+});
+
+/** A call of transfer_test registered by tools.js loaded with a 500-character query: its script URL is long. */
+async function longScriptAsk(context: import('@playwright/test').BrowserContext): Promise<{ agent: CdpAgent; call: Promise<unknown> }> {
+  const tools = await context.newPage();
+  const agent = await CdpAgent.attach(tools);
+  await tools.goto(fixtureUrl('empty.html'));
+  await tools.addScriptTag({ url: fixtureUrl(`tools.js?${'q'.repeat(480)}`) });
+  await agent.waitForTool('transfer_test');
+  return { agent, call: agent.invoke('transfer_test', { amount: 120, payee: 'p-alice', note: 'Invoice 1042' }) };
+}
+
+test('design: at its real size an ordinary ask shows the first line of the arguments without scrolling (fix round 1, I3) @design', async ({ context, approvals }) => {
+  const tools = await context.newPage();
+  const agent = await CdpAgent.attach(tools);
+  await tools.goto(fixtureUrl('tools.html'));
+  await agent.waitForTool('transfer_test');
+  const call = agent.invoke('transfer_test', { amount: 120, payee: 'p-alice', note: 'Invoice 1042' });
+  const approval = await approvals.next();
+  await approval.setViewportSize(APPROVAL_WINDOW);
+  await settle(approval);
+  expect(await approval.evaluate(() => window.scrollY)).toBe(0);
+  // The first line of the arguments box lies above the answer bar.
+  const firstLine = await approval.evaluate(() => {
+    const pre = document.querySelector('[data-testid="args"]')!;
+    const bar = document.querySelector('.answer-bar')!.getBoundingClientRect();
+    const r = pre.getBoundingClientRect();
+    const line = parseFloat(getComputedStyle(pre).lineHeight);
+    return { top: r.top, firstLineBottom: r.top + parseFloat(getComputedStyle(pre).paddingTop) + line, barTop: bar.top };
+  });
+  expect(firstLine.top).toBeGreaterThan(0);
+  expect(firstLine.firstLineBottom).toBeLessThanOrEqual(firstLine.barTop);
+  await expect(approval.getByTestId('deny')).toBeFocused();
+  await approvals.answer(approval, 'deny');
+  await call;
+});
+
+test('design: a 500-character script URL scrolls in its own two-line box and leaves the reasons in view (fix round 1, I3) @design', async ({ context, approvals }) => {
+  const { call } = await longScriptAsk(context);
+  const approval = await approvals.next();
+  await approval.setViewportSize(APPROVAL_WINDOW);
+  await settle(approval);
+  const owner = approval.getByTestId('owner-script');
+  expect((await owner.textContent())!.length).toBeGreaterThan(450);
+  expect(await owner.evaluate((e) => ({ scrolls: e.scrollHeight > e.clientHeight, lines: Math.round(e.clientHeight / parseFloat(getComputedStyle(e).lineHeight)) }))).toEqual({ scrolls: true, lines: 2 });
+  // The Why box is in view, above the bar.
+  const why = await approval.evaluate(() => {
+    const w = document.querySelector('[data-testid="why"]')!.getBoundingClientRect();
+    const bar = document.querySelector('.answer-bar')!.getBoundingClientRect();
+    return { top: w.top, bottom: w.bottom, barTop: bar.top };
+  });
+  expect(why.top).toBeGreaterThan(0);
+  expect(why.bottom).toBeLessThanOrEqual(why.barTop);
+  await approval.screenshot({ path: `${DIR}design-approval-long-script.png` });
+  // The scroller is reachable from the keyboard: Shift+Tab from Deny goes back to it (the arguments are short and do not scroll).
+  await expect(approval.getByTestId('deny')).toBeFocused();
+  await approval.keyboard.press('Shift+Tab');
+  await expect(owner).toBeFocused();
+  await approval.keyboard.press('Tab');
+  await expect(approval.getByTestId('deny')).toBeFocused();
+  await approvals.answer(approval, 'deny');
+  await call;
+});
+
+test('design: in a window too short for the bar, the bar scrolls with the page and Deny keeps the focus (fix round 1, I4) @design', async ({ context, approvals }) => {
+  const tools = await context.newPage();
+  const agent = await CdpAgent.attach(tools);
+  await tools.goto(fixtureUrl('tools.html'));
+  await agent.waitForTool('transfer_test');
+  const call = agent.invoke('transfer_test', { amount: 120, payee: 'p-alice', note: 'Invoice 1042' });
+  const approval = await approvals.next();
+  await approval.setViewportSize({ width: 440, height: 400 });
+  await settle(approval);
+  const state = await approval.evaluate(() => ({
+    scrolls: document.documentElement.scrollHeight > window.innerHeight,
+    position: getComputedStyle(document.querySelector('.answer-bar')!).position,
+    padding: getComputedStyle(document.documentElement).scrollPaddingBottom,
+  }));
+  expect(state).toEqual({ scrolls: true, position: 'static', padding: 'auto' });
+  await expect(approval.getByTestId('deny')).toBeFocused();
+  // Tall again: sticky, and the scroll padding keeps a focused control clear of the bar.
+  await approval.setViewportSize(APPROVAL_WINDOW);
+  expect(await approval.evaluate(() => ({ position: getComputedStyle(document.querySelector('.answer-bar')!).position, padding: getComputedStyle(document.documentElement).scrollPaddingBottom }))).toEqual({ position: 'sticky', padding: '224px' });
   await approvals.answer(approval, 'deny');
   await call;
 });

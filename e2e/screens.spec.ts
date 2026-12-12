@@ -21,8 +21,8 @@ test.skip(process.env.FIREWALL_SCREENS !== '1', 'screenshots: set FIREWALL_SCREE
 
 const DIR = fileURLToPath(new URL('./.artifacts/screens/', import.meta.url));
 const NARROW = { width: 320, height: 720 };
-/** The approval window's real size (sw.ts opens it 440 x 600; about 560 px are the page's under the title bar). */
-const APPROVAL_WINDOW = { width: 440, height: 560 } as const;
+/** The approval window's real size (sw.ts opens it 440 x 720; about 680 px are the page's under the title bar). */
+const APPROVAL_WINDOW = { width: 440, height: 680 } as const;
 
 /**
  * The whole page at `width`, in the light theme (`<name>.png`) and the dark one (`<name>-dark.png`).
