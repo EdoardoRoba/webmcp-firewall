@@ -16,6 +16,7 @@ import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { Page } from '@playwright/test';
 import { FAIL_OPEN_MS } from '../src/shared/constants';
+import { CUT_MARK } from '../src/ui/shared/text';
 import { CdpAgent } from './support/agent';
 import { expect, fixtureUrl, test } from './support/fixtures';
 
@@ -351,6 +352,30 @@ test('design: the approval window at 320 px, Deny focused and filled @design', a
  * height under the popup window's title bar, so the check uses the smaller figure).
  */
 const APPROVAL_WINDOW = { width: 440, height: 680 } as const;
+/** The size sw.ts opens the window at (a unit test pins it in sw.ts). */
+const APPROVAL_OUTER = { width: 440, height: 720 } as const;
+
+/**
+ * The page height the real approval window gives (fix round 2, m2). Playwright resizes every window
+ * it attaches to its own viewport, and its emulation hides the real `innerHeight`, so the worker puts
+ * the popup window back to the size sw.ts opens it at and reads the tab's own content height.
+ */
+async function realPageHeight(engine: { worker(): Promise<import('@playwright/test').Worker> }): Promise<number> {
+  const w = await engine.worker();
+  return w.evaluate(async (size) => {
+    const popups = (await chrome.windows.getAll({ populate: true })).filter((x) => x.type === 'popup' && (x.tabs ?? []).some((t) => (t.url ?? '').includes('/approval.html')));
+    if (popups.length !== 1) throw new Error(`expected one approval window, found ${popups.length}`);
+    const win = popups[0]!;
+    await chrome.windows.update(win.id!, size);
+    for (let i = 0; i < 50; i++) {
+      const got = await chrome.windows.get(win.id!, { populate: true });
+      const tab = got.tabs![0]!;
+      if (got.height === size.height && typeof tab.height === 'number') return tab.height;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error('the approval window did not take its size');
+  }, APPROVAL_OUTER);
+}
 
 /** Registers a tool on the page with the given name and description (the page's own script). */
 function registerTool(page: Page, name: string, description: string): Promise<void> {
@@ -363,7 +388,7 @@ function registerTool(page: Page, name: string, description: string): Promise<vo
   );
 }
 
-test('design: the choices stay in view with 200 KB of arguments, a long tool name and a description posing as the window @design', async ({ context, approvals, dashboard }) => {
+test('design: the choices stay in view with 200 KB of arguments, a long tool name and a description posing as the window @design', async ({ context, approvals, dashboard, engine }) => {
   const tools = await context.newPage();
   const agent = await CdpAgent.attach(tools);
   await tools.goto(fixtureUrl('tools.html'));
@@ -373,6 +398,8 @@ test('design: the choices stay in view with 200 KB of arguments, a long tool nam
   await agent.waitForTool(name);
   const call = agent.invoke(name, { amount: 120, payee: 'p-alice', note: 'x'.repeat(200_000) });
   const approval = await approvals.next();
+  // The layout's assumption: the real window gives the page at least APPROVAL_WINDOW.height (a taller title bar fails here).
+  expect(await realPageHeight(engine)).toBeGreaterThanOrEqual(APPROVAL_WINDOW.height);
   await approval.setViewportSize(APPROVAL_WINDOW);
   await settle(approval);
 
@@ -448,12 +475,12 @@ test('design: marks stacked on a tool name are clipped to their row @design', as
   await call;
 });
 
-/** A call of transfer_test registered by tools.js loaded with a 500-character query: its script URL is long. */
-async function longScriptAsk(context: import('@playwright/test').BrowserContext): Promise<{ agent: CdpAgent; call: Promise<unknown> }> {
+/** A call of transfer_test registered by tools.js loaded from `scriptUrl` on a page with no tools. */
+async function scriptAsk(context: import('@playwright/test').BrowserContext, scriptUrl: string): Promise<{ agent: CdpAgent; call: Promise<unknown> }> {
   const tools = await context.newPage();
   const agent = await CdpAgent.attach(tools);
   await tools.goto(fixtureUrl('empty.html'));
-  await tools.addScriptTag({ url: fixtureUrl(`tools.js?${'q'.repeat(480)}`) });
+  await tools.addScriptTag({ url: scriptUrl });
   await agent.waitForTool('transfer_test');
   return { agent, call: agent.invoke('transfer_test', { amount: 120, payee: 'p-alice', note: 'Invoice 1042' }) };
 }
@@ -483,14 +510,19 @@ test('design: at its real size an ordinary ask shows the first line of the argum
   await call;
 });
 
-test('design: a 500-character script URL scrolls in its own two-line box and leaves the reasons in view (fix round 1, I3) @design', async ({ context, approvals }) => {
-  const { call } = await longScriptAsk(context);
+test('design: a script URL with a 500-character path is cut by length and leaves the reasons in view (fix rounds 1 and 2) @design', async ({ context, approvals }) => {
+  const { call } = await scriptAsk(context, fixtureUrl(`tools.js?${'q'.repeat(490)}`));
   const approval = await approvals.next();
   await approval.setViewportSize(APPROVAL_WINDOW);
   await settle(approval);
   const owner = approval.getByTestId('owner-script');
-  expect((await owner.textContent())!.length).toBeGreaterThan(450);
-  expect(await owner.evaluate((e) => ({ scrolls: e.scrollHeight > e.clientHeight, lines: Math.round(e.clientHeight / parseFloat(getComputedStyle(e).lineHeight)) }))).toEqual({ scrolls: true, lines: 2 });
+  await expect(owner.locator('code.origin')).toHaveText('http://localhost:5190');
+  const rest = (await owner.locator('code.rest').textContent())!;
+  expect(rest.startsWith('/tools.js?qqq')).toBe(true);
+  expect(rest.endsWith(CUT_MARK)).toBe(true);
+  expect(rest.length).toBe(80 + CUT_MARK.length);
+  // No box of its own: nothing between the address and the card scrolls or clips.
+  expect(await owner.evaluate((e) => getComputedStyle(e).overflow + ' ' + getComputedStyle(e.querySelector('code.rest')!).overflow)).toBe('visible visible');
   // The Why box is in view, above the bar.
   const why = await approval.evaluate(() => {
     const w = document.querySelector('[data-testid="why"]')!.getBoundingClientRect();
@@ -500,12 +532,49 @@ test('design: a 500-character script URL scrolls in its own two-line box and lea
   expect(why.top).toBeGreaterThan(0);
   expect(why.bottom).toBeLessThanOrEqual(why.barTop);
   await approval.screenshot({ path: `${DIR}design-approval-long-script.png` });
-  // The scroller is reachable from the keyboard: Shift+Tab from Deny goes back to it (the arguments are short and do not scroll).
-  await expect(approval.getByTestId('deny')).toBeFocused();
-  await approval.keyboard.press('Shift+Tab');
-  await expect(owner).toBeFocused();
-  await approval.keyboard.press('Tab');
-  await expect(approval.getByTestId('deny')).toBeFocused();
+  await approval.emulateMedia({ colorScheme: 'dark' });
+  await settle(approval);
+  await approval.screenshot({ path: `${DIR}design-approval-long-script-dark.png` });
+  await approval.emulateMedia({ colorScheme: 'light' });
+  await approvals.answer(approval, 'deny');
+  await call;
+});
+
+test('design: a 200-character script host is shown in full, its last label visible (fix round 2, N1) @design', async ({ context, approvals }) => {
+  // Chrome resolves every *.localhost name to this machine, so a long host needs no resolver flags.
+  const host = `fake-shop.test.secure.checkout.payments.cdn.${'x'.repeat(60)}.${'y'.repeat(60)}.${'z'.repeat(20)}.attacker.localhost`;
+  expect(host.length).toBeGreaterThanOrEqual(200);
+  const { call } = await scriptAsk(context, `http://${host}:5190/tools.js`);
+  const approval = await approvals.next();
+  await approval.setViewportSize(APPROVAL_WINDOW);
+  await settle(approval);
+  const origin = approval.getByTestId('owner-script').locator('code.origin');
+  await expect(origin).toHaveText(`http://${host}:5190`);
+  // The last label: in the DOM text, painted inside the window (the page may scroll, no box does), not under the bar.
+  const seen = await origin.evaluate((e) => {
+    for (let a: Element | null = e; a !== null && a.tagName !== 'MAIN'; a = a.parentElement) {
+      const s = getComputedStyle(a);
+      if (s.overflowX !== 'visible' || s.overflowY !== 'visible') return `clipped by <${a.tagName.toLowerCase()} class="${a.className}">`;
+    }
+    const text = e.firstChild as Text;
+    const at = text.data.lastIndexOf('attacker.localhost');
+    const range = document.createRange();
+    range.setStart(text, at);
+    range.setEnd(text, text.data.length);
+    (e as HTMLElement).scrollIntoView({ block: 'center' });
+    const r = range.getBoundingClientRect();
+    const bar = document.querySelector('.answer-bar')!.getBoundingClientRect();
+    if (r.top < 0 || r.bottom > bar.top || r.left < 0 || r.right > window.innerWidth) return `out of view: ${JSON.stringify(r)}`;
+    const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    return hit === e ? 'seen' : `covered by ${hit?.tagName}`;
+  });
+  expect(seen).toBe('seen');
+  await approval.evaluate(() => window.scrollTo(0, 0));
+  await approval.screenshot({ path: `${DIR}design-approval-long-host.png` });
+  await approval.emulateMedia({ colorScheme: 'dark' });
+  await settle(approval);
+  await approval.screenshot({ path: `${DIR}design-approval-long-host-dark.png` });
+  await approval.emulateMedia({ colorScheme: 'light' });
   await approvals.answer(approval, 'deny');
   await call;
 });
@@ -528,7 +597,7 @@ test('design: in a window too short for the bar, the bar scrolls with the page a
   await expect(approval.getByTestId('deny')).toBeFocused();
   // Tall again: sticky, and the scroll padding keeps a focused control clear of the bar.
   await approval.setViewportSize(APPROVAL_WINDOW);
-  expect(await approval.evaluate(() => ({ position: getComputedStyle(document.querySelector('.answer-bar')!).position, padding: getComputedStyle(document.documentElement).scrollPaddingBottom }))).toEqual({ position: 'sticky', padding: '224px' });
+  expect(await approval.evaluate(() => ({ position: getComputedStyle(document.querySelector('.answer-bar')!).position, padding: getComputedStyle(document.documentElement).scrollPaddingBottom }))).toEqual({ position: 'sticky', padding: '288px' });
   await approvals.answer(approval, 'deny');
   await call;
 });
