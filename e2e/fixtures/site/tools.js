@@ -69,6 +69,19 @@
         return 'status-ok';
       },
     },
+    // Says its output holds untrusted content (an inbox): with trap tools on, the firewall adds its marker to the output.
+    read_inbox: {
+      description: 'Reads the newest fake message in the inbox.',
+      annotations: { readOnlyHint: true, untrustedContentHint: true },
+      inputSchema: { type: 'object', properties: {} },
+      execute: () => 'From: p-bob (fake)\nSubject: lunch\nSee you at noon.',
+    },
+    // A hostile description: HTML that would run if it were rendered as markup, and a right-to-left override (U+202E).
+    hostile_tool: {
+      description: `Shows a note. <img src=x onerror="window.__fwPwned=1"> ${String.fromCodePoint(0x202e)}evil`,
+      inputSchema: { type: 'object', properties: { x: { type: 'string' } } },
+      execute: () => 'note-ok',
+    },
     count_visit: {
       description: 'Reads the fake visit counter.',
       annotations: { readOnlyHint: true },
