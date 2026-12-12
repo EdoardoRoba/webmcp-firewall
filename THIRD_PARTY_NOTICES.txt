@@ -83,4 +83,5 @@ https://mozilla.org/MPL/2.0/.
 What the extension contains is a compiled form of the list: the generated file src/data/trie.ts
 of the tldts 7.6.6 package on npm. It is not the list's source form.
 The source form is the list itself, published at https://publicsuffix.org/list/.
+The list's repository: https://github.com/publicsuffix/list.
 tldts's repository, as its package.json names it: https://github.com/remusao/tldts.

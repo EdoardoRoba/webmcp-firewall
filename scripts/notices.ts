@@ -187,6 +187,8 @@ function pslSection(tldts: RuntimePackage): string {
     `What the extension contains is a compiled form of the list: the generated file src/data/trie.ts`,
     `of the tldts ${tldts.version} package on npm. It is not the list's source form.`,
     'The source form is the list itself, published at https://publicsuffix.org/list/.',
+    // Named in tldts's README, which links the list's change history there.
+    "The list's repository: https://github.com/publicsuffix/list.",
     `tldts's repository, as its package.json names it: ${tldts.repository ?? '(none named)'}.`,
   ].join('\n');
 }

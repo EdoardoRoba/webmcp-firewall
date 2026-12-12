@@ -149,9 +149,12 @@ describe('third-party notices', () => {
     expect(section).toMatch(/source form/i);
     expect(section).toContain('compiled form of the list');
     expect(section).toContain('The source form is the list itself, published at https://publicsuffix.org/list/.');
-    // Only URLs checked offline: the list's page, the MPL page, and the repositories from package.json files.
+    // Final wave A7: the list's repository, which tldts's README links (its change history is there).
+    expect(readFileSync('node_modules/tldts/README.md', 'utf8')).toContain('https://github.com/publicsuffix/list/commits/');
+    expect(section).toContain("The list's repository: https://github.com/publicsuffix/list.");
+    // Only URLs checked offline: the list's page and repository, the MPL page, and the repositories from package.json files.
     const urls = [...text.matchAll(/https:\/\/[^\s)]+/g)].map((m) => m[0].replace(/[.,]$/, ''));
-    const known = new Set(['https://publicsuffix.org/list/', 'https://mozilla.org/MPL/2.0/', ...runtimePackages().map((p) => p.repository)]);
+    const known = new Set(['https://publicsuffix.org/list/', 'https://github.com/publicsuffix/list', 'https://mozilla.org/MPL/2.0/', ...runtimePackages().map((p) => p.repository)]);
     for (const u of urls) expect(known.has(u), u).toBe(true);
     expect(section).toContain('src/data/trie.ts');
   });
