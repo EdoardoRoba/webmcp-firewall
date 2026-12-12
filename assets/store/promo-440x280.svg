@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 280" width="440" height="280">
+  <rect width="440" height="280" fill="#1d4fa8"/>
+  <g transform="translate(14 60) scale(1.2)">
+    <path d="M64 16 L108 32 V62 C108 90 90 108 64 116 C38 108 20 90 20 62 V32 Z" fill="#ffffff"/>
+    <rect x="40" y="56" width="48" height="16" rx="8" fill="#1d4fa8"/>
+  </g>
+  <g fill="#ffffff" font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Roboto, &quot;Noto Sans&quot;, &quot;Helvetica Neue&quot;, Arial, sans-serif">
+    <text x="166" y="126" font-size="28" font-weight="700">WebMCP Firewall</text>
+    <text x="166" y="158" font-size="16" font-weight="400">Allow, ask or block what AI</text>
+    <text x="166" y="180" font-size="16" font-weight="400">assistants do on web pages</text>
+  </g>
+</svg>

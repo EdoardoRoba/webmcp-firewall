@@ -1,0 +1,31 @@
+{
+  "promoSourceSha256": "50e2f2b1d7193f6d4af623cd65579a64e30fad1cc604f7aeeb7730437a8e0212",
+  "takenOn": "2026-12-12",
+  "shots": [
+    {
+      "file": "screenshot-1-approval.png",
+      "caption": "Asks you before an AI assistant moves money or sends something"
+    },
+    {
+      "file": "screenshot-2-overview.png",
+      "caption": "Blocks requests that look like an attack, and says why"
+    },
+    {
+      "file": "screenshot-3-popup.png",
+      "caption": "See at a glance what the firewall did on this page"
+    },
+    {
+      "file": "screenshot-4-log.png",
+      "caption": "A complete local log for people who want the details"
+    },
+    {
+      "file": "screenshot-5-scan-dark.png",
+      "caption": "Scan a site to see each tool and who added it"
+    }
+  ],
+  "screenshots": {
+    "platform": "darwin",
+    "chromeVersion": "158.0.8127.107",
+    "build": "production"
+  }
+}
