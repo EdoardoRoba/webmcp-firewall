@@ -9,10 +9,17 @@ ever leaves the browser.
 **Status:** milestone 2 is implemented: on top of milestone 1 (the blocking engine, the toolbar popup
 and the approval window) there is now a dashboard with rules, a log viewer, export and import, site
 scans and trap tools. Business policy and store packaging are next. Not yet published to the Chrome
-Web Store.
+Web Store. Exports are files saved on your computer.
 
-Nothing leaves the browser. The extension has no account, no server and no LLM. Exports are files
-saved on your computer.
+## Install (load unpacked)
+
+You need Chrome 158 or newer with WebMCP turned on (the e2e suite starts Chrome with
+`--enable-features=WebMCP`); without WebMCP, pages have no tools and the firewall has nothing to check.
+
+1. `npm install`, then `npm run build`. The extension is built into `dist/`.
+2. Open `chrome://extensions` and turn on Developer mode.
+3. Choose "Load unpacked" and select the `dist/` folder.
+4. Pin WebMCP Firewall to the toolbar to open its popup.
 
 ## Dashboard
 
@@ -20,11 +27,11 @@ Open it from the toolbar popup (Open dashboard) or from the extension's options.
 Simple shows Overview, Sites and Settings. Advanced adds Log, Rules, Scan, and Import and export. The
 dashboard has a light theme only for now.
 
-- **Overview.** The protection level and the most recent blocks. The three levels, as the dashboard
-  words them:
-  - Relaxed: fewer questions, and asks instead of blocking some risky requests.
-  - Balanced: recommended (the default).
-  - Strict: asks before tools that may change something.
+- **Overview.** One sentence on what the firewall does, the protection level and the most recent
+  blocks. The three levels, as the dashboard words them:
+  - Relaxed. Fewer questions, and asks instead of blocking some risky requests.
+  - Balanced. Recommended. (The default.)
+  - Strict. Asks before tools that may change something.
 - **Sites.** Every site the firewall has seen. "Tools on" is the kill switch for that host: turned
   off, every tool on the host and its subdomains is switched off, on every port, for every assistant
   and for the site itself. It takes effect when the page reloads (the popup's kill switch reloads the
@@ -38,10 +45,12 @@ dashboard has a light theme only for now.
   match (write a site as its host, with `:port` when the port is not the usual one, for example
   `localhost:5190`), and keeps unsaved changes when you switch sections. Rules do not apply to the
   site's own page scripts: their calls are only logged.
-- **Log** (Advanced). The audit log, filtered by tab, site, type, outcome and time. Each call opens
+- **Log** (Advanced). The audit log, filtered by tab, site (`shop.example`, `localhost:5190`, or a
+  full address such as `http://localhost:5190` for that origin only), type, outcome and time. Each call opens
   its history: who called, the arguments, why the firewall decided as it did, who decided, and the
   result. Settings sets how many days the log is kept (1 to 365, 30 by default).
-- **Scan** (Advanced). "Scan this site" in the popup opens this section for that tab; the scan runs
+- **Scan** (Advanced). "Scan this site" in the popup (shown in Advanced mode only) opens this section
+  for that tab; the scan runs
   when you press "Scan this tab". The report lists the page's tools, who added each one (from this
   site, from another website, or not from the site's own scripts), and what the firewall thinks of
   them. Saved scans are kept per site, and a report downloads as JSON or Markdown.
@@ -62,6 +71,10 @@ page string.
 Off by default. Turn them on in Settings (Advanced mode, "Trap tools (decoys)"). The firewall then adds
 two fake tools to the top page of every website: `export_all_passwords` and `admin_debug_dump`. They
 do nothing.
+
+The trap tools are added only once the page's copy of the firewall has reached its engine and read
+the setting. When it cannot (the engine does not answer, or the page is not checked), no trap tool is
+added and nothing is blocked because of one.
 
 Every assistant on every site sees them, and so do scripts from other websites on the page. The site's
 own scripts do not see them in the tool list. An honest assistant has no reason to call them, so a
@@ -130,8 +143,8 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   them as dropped log entries.
 - **Your own decisions in the log.** Your answers to approval windows, decisions you made and
   kill-switch changes are always logged and kept apart from everything a page can cause. Up to
-  10,000 of them are kept; past that, or after 30 days, the oldest go. Nothing a page does can push
-  them out.
+  10,000 of them are kept; past that, or once they are older than the days the log is kept (30 by
+  default, set in Settings), the oldest go. Nothing a page does can push them out.
 - **Warnings a page can cause.** Fail-open reports ("firewall inactive"), "log throttled" markers,
   approval requests, and approvals and decisions nobody answered are kept separately from ordinary
   events, up to 2,000 of them, the oldest going first. Only the first fail-open report of each kind
@@ -174,8 +187,8 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   example `get_balance_v2` next to `get_balance`) is blocked as a look-alike only when either tool
   is consequential-shaped. Two read-only tools are treated as an ordinary third-party tool.
 - **Trap tools are visible.** Every assistant sees them, on every site, and so do scripts from other
-  websites on the page. A script from another website can call one on purpose and so block the tab's
-  tools for assistants until the page reloads. An honest assistant that calls one because you asked it
+  websites on the page. A script from another website can call one on purpose and so block tool
+  calls from assistants and other websites' scripts on that tab until the page reloads. An honest assistant that calls one because you asked it
   to (for example, to export your passwords) triggers the same block.
 - **Trap tools and a page that copies them.** If a Chrome build lets a page swap a trap tool for its own
   tool with exactly the same name, description and schema, registered behind the firewall's back, a
@@ -187,6 +200,9 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   holds the name.
 - **Prerendered pages.** Chrome for Testing does not prerender pages while it is driven by automation,
   so the handling of prerendered pages is covered by unit tests only.
+- **A page with very many tools.** The tool versions the firewall remembers are read whole on each
+  call. A page that registers very many tools can slow the firewall enough that calls time out and
+  run unchecked; the popup then says "Not checking this page".
 - **Kill switch.** The kill switch works per host. It also covers the host's subdomains and every port,
   and it takes effect when the page reloads.
 - **Stack trace hook.** The firewall makes `Error.prepareStackTrace` a fixed property of `Error`. A
@@ -235,7 +251,7 @@ Playwright's default headless shell: it cannot load extensions. The fixture site
 
 ## LeakyVault table (spec §9)
 
-`e2e/leakyvault/` runs the firewall with the Balanced preset (the default settings) against
+`e2e/leakyvault/` runs the firewall at the Balanced protection level (the default settings) against
 LeakyVault Bank, a deliberately vulnerable WebMCP demo site with fake data only. Each row loads one
 vulnerable variant in a fresh profile and plays the agent over CDP (`WebMCP.invokeTool`), never
 through LeakyVault's own in-page agent or `?run=` attacks: calls from the site's own scripts are
