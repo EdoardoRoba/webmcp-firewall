@@ -35,6 +35,7 @@ import { cut, findingText, inactiveText, PARTIAL_HEADLINE, shown, shownInline } 
 import type { SectionProps } from './Dashboard';
 import { READ_ONLY_NOTE } from './shell-text';
 import { StackCell } from '../shared/StackCell';
+import { EMPTY_HELP, EmptyState } from '../shared/EmptyState';
 
 /** Every page-written cell (and the `data-tool` name) is cut to this many characters. */
 export const SCAN_CELL_CHARS = 300;
@@ -511,9 +512,9 @@ export function ScanView({ api, readOnly, scanTab, download, lead }: SectionProp
       )}
       <p class="explain">{T.intro}</p>
       {scanTab === null ? (
-        <p class="empty-state" data-testid="scan-no-tab">
-          {T.noTab}
-        </p>
+        <EmptyState testid="scan-no-tab" title={T.noTab}>
+          {EMPTY_HELP.scanNoTab}
+        </EmptyState>
       ) : (
         <div class="row main-actions">
           {latest === null && <p>{T.ready}</p>}

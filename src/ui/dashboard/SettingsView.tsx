@@ -28,6 +28,7 @@ import type { SectionProps } from './Dashboard';
 import { PinSites } from './PinSites';
 import { DRAFT_LOCKED, NOT_USED_TEXT } from './shell-text';
 import { StackCell } from '../shared/StackCell';
+import { EMPTY_HELP, EmptyState } from '../shared/EmptyState';
 
 /** Rows rendered per list at most. */
 export const MAX_ROWS_SHOWN = 200;
@@ -229,6 +230,8 @@ function ActionList<I>(props: {
   title: string;
   help: ComponentChildren;
   empty: string;
+  /** What will appear in the empty list, under `empty` (Task 7). */
+  emptyHelp?: string;
   rowId: string;
   buttonId: string;
   button: string;
@@ -320,7 +323,11 @@ function ActionList<I>(props: {
           </button>
         </div>
       )}
-      {list.kind === 'ready' && list.items.length === 0 && <p class="empty-state">{props.empty}</p>}
+      {list.kind === 'ready' && list.items.length === 0 && (
+        <EmptyState testid={`${props.id}-empty`} title={props.empty}>
+          {props.emptyHelp}
+        </EmptyState>
+      )}
       {cut && (
         <p class="notice" data-testid={`${props.id}-truncated`}>
           {T.truncated(shownItems.length)}
@@ -398,6 +405,7 @@ export function SettingsView({ api, view, write, readOnly, policy, lead }: Omit<
         title={T.grantsTitle}
         help={T.grantsHelp}
         empty={T.grantsEmpty}
+        emptyHelp={EMPTY_HELP.grants}
         rowId="grant-row"
         buttonId="grant-revoke"
         button={T.remove}

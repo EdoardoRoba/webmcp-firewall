@@ -36,7 +36,7 @@ import { Overview } from './Overview';
 import { PolicySimple, PolicyView } from './PolicyView';
 import { Rules, RULES_TEXT, type RulesDraft, type RulesDraftSlot } from './Rules';
 import { ScanView } from './ScanView';
-import { DRAFT_LOCKED, NOT_USED_TEXT, POLICY_NOTICE, POLICY_NOTICE_SEE, READ_ONLY_NOTE, USER_OVERRIDE_OFF } from './shell-text';
+import { DRAFT_LOCKED, NOT_USED_TEXT, POLICY_NOTICE, POLICY_NOTICE_SEE, READ_ONLY_NOTE, SETTINGS_INVALID, USER_OVERRIDE_OFF } from './shell-text';
 import { SettingsView as SettingsSection } from './SettingsView';
 import { Sites } from './Sites';
 
@@ -73,7 +73,8 @@ const NO_SETTINGS_SECTIONS: readonly Section[] = ADVANCED_SECTIONS.filter((s) =>
 
 export const DASHBOARD_ERROR = 'The firewall is not responding. Your sites keep working; try again in a moment.';
 export const CONFLICT_NOTICE = 'Settings changed elsewhere; showing the latest. Try again.';
-export const SETTINGS_INVALID = 'The firewall could not read your settings, so it is not checking tool calls right now.';
+// Kept in shell-text.ts so the welcome page shows it without loading the dashboard.
+export { SETTINGS_INVALID } from './shell-text';
 export const POLICY_ERROR = 'Some settings could not be read, so changes are paused. Your sites keep working; try again in a moment.';
 export const WRITE_ERROR = 'The change could not be saved. Your sites keep working; try again in a moment.';
 export const WRITE_INVALID = 'That change was not accepted.';
@@ -346,7 +347,15 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
   );
 }
 
-const Footer = () => <footer data-testid="footer">{FOOTER_TEXT}</footer>;
+/** The tamper line, then the welcome page (Task 7): a fixed link to an extension page, opened in a new tab. */
+const Footer = () => (
+  <footer data-testid="footer">
+    {FOOTER_TEXT}{' '}
+    <a href="welcome.html" target="_blank" rel="noopener" data-testid="open-welcome">
+      What the firewall does
+    </a>
+  </footer>
+);
 
 /** The policy an answer carries (ready or invalid settings); null when it carries none. */
 function policyOf(state: State): PolicyState | null {

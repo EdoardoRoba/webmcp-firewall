@@ -23,6 +23,7 @@ import { LIST_FAILED, plainBlock } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { GREY_DENY_NOTICE } from './shell-text';
+import { EMPTY_HELP, EmptyState } from '../shared/EmptyState';
 
 /** Every string Overview shows (checked against the jargon list). */
 export const OVERVIEW_TEXT = Object.freeze({
@@ -192,7 +193,11 @@ function RecentBlocks({ api }: Pick<SectionProps, 'api'>) {
           </button>
         </div>
       )}
-      {recent.kind === 'ready' && rows.length === 0 && !partial && <p class="empty-state">{OVERVIEW_TEXT.empty}</p>}
+      {recent.kind === 'ready' && rows.length === 0 && !partial && (
+        <EmptyState testid="recent-blocks-empty" title={OVERVIEW_TEXT.empty}>
+          {EMPTY_HELP.recentBlocks}
+        </EmptyState>
+      )}
       <ul class="recent" aria-labelledby="recent-title" data-testid="recent-blocks">
         {rows.map((e) => {
           const t = when(e.t);

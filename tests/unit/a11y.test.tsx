@@ -30,6 +30,8 @@ import { Approval } from '../../src/ui/approval/Approval';
 import { ADVANCED_SECTIONS, Dashboard, SECTION_LABELS, SIMPLE_SECTIONS, type Section } from '../../src/ui/dashboard/Dashboard';
 import { RULES_TEXT } from '../../src/ui/dashboard/Rules';
 import { Popup } from '../../src/ui/popup/Popup';
+import { EMPTY_HELP } from '../../src/ui/shared/EmptyState';
+import { Welcome } from '../../src/ui/welcome/Welcome';
 import { JARGON } from '../../src/ui/shared/plain';
 import { argsText } from '../../src/ui/shared/text';
 import { fakeApi, statusView } from '../helpers/fake-api';
@@ -276,6 +278,12 @@ async function approval(req: ApprovalRequest | null | undefined | 'pending', ans
   return api;
 }
 
+async function welcome(answer: SettingsGetAnswer | (() => Promise<SettingsGetAnswer | undefined>)) {
+  const api = fakeApi({});
+  api.settingsGet.mockImplementation(() => (typeof answer === 'function' ? answer() : Promise.resolve(answer)));
+  await mount(<Welcome api={api} openDashboard={vi.fn()} subscribePolicy={() => () => undefined} />);
+}
+
 // ---- the screens ------------------------------------------------------------------------------
 
 interface Screen {
@@ -295,6 +303,8 @@ interface Screen {
   describes?: Record<string, string>;
   /** The test id of the element that must have the focus once the state is set up. */
   focused?: string;
+  /** Text an element must hold (an empty state's help, Task 7): test id → the text. */
+  says?: Record<string, string>;
   setup(): Promise<void>;
 }
 
@@ -380,6 +390,8 @@ const SCREENS: Screen[] = [
   { name: 'Simple: Overview', shows: ['recent-block', 'preset'], simple: true, setup: () => dashboard().then(() => undefined) },
   {
     name: 'Simple: Overview, nothing blocked',
+    shows: ['recent-blocks-empty'],
+    says: { 'recent-blocks-empty': EMPTY_HELP.recentBlocks },
     simple: true,
     setup: async () => {
       const api = dashboardApi();
@@ -422,6 +434,8 @@ const SCREENS: Screen[] = [
   },
   {
     name: 'Simple: Sites, empty',
+    shows: ['sites-empty'],
+    says: { 'sites-empty': EMPTY_HELP.sites },
     simple: true,
     setup: async () => {
       const api = dashboardApi();
@@ -443,11 +457,14 @@ const SCREENS: Screen[] = [
   { name: 'Simple: Settings, trap tools on', shows: ['decoys-simple', 'grant-row', 'pin-row'], simple: true, setup: () => dashboard(dashboardApi(ok({ decoys: true })), 'settings').then(() => undefined) },
   {
     name: 'Simple: Settings, lists empty',
+    shows: ['grants-empty', 'pins-empty', 'pin-sites-empty'],
+    says: { 'grants-empty': EMPTY_HELP.grants, 'pin-sites-empty': EMPTY_HELP.pinSites },
     simple: true,
     setup: async () => {
       const api = dashboardApi();
       api.grantsList.mockImplementation(() => Promise.resolve({ ok: true, items: [] }));
       api.pinsList.mockImplementation(() => Promise.resolve({ ok: true, items: [] }));
+      api.pinsSites.mockImplementation(() => Promise.resolve({ ok: true, items: [] }));
       await dashboard(api, 'settings');
     },
   },
@@ -657,7 +674,7 @@ const SCREENS: Screen[] = [
   { name: 'Advanced: Sites', simple: false, setup: () => dashboard(dashboardApi(advanced()), 'sites').then(() => undefined) },
   { name: 'Advanced: Settings', shows: ['decoys-switch'], simple: false, setup: () => dashboard(dashboardApi(advanced({ decoys: true })), 'settings').then(() => undefined) },
   { name: 'Advanced: Settings, locked', shows: ['locked-note', 'decoys-switch'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, LOCKED)), 'settings').then(() => undefined) },
-  { name: 'Advanced: Rules, empty', simple: false, regions: { 'rules-status': 'status', 'test-result': 'status' }, setup: () => dashboard(dashboardApi(advanced()), 'rules').then(() => undefined) },
+  { name: 'Advanced: Rules, empty', shows: ['rules-empty'], says: { 'rules-empty': EMPTY_HELP.rules }, simple: false, regions: { 'rules-status': 'status', 'test-result': 'status' }, setup: () => dashboard(dashboardApi(advanced()), 'rules').then(() => undefined) },
   {
     name: 'Advanced: Rules, list, editor open with errors, organization rules', shows: ['rule-editor', 'managed-rule-row', 'rule-warning'],
     simple: false,
@@ -735,7 +752,7 @@ const SCREENS: Screen[] = [
     },
   },
   { name: 'Advanced: Import and export, locked', shows: ['locked-note'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, LOCKED)), 'import-export').then(() => undefined) },
-  { name: 'Advanced: Scan, no tab, saved sites', shows: ['scan-sites', 'scan-no-tab'], simple: false, regions: { 'scan-status': 'status' }, setup: () => dashboard(dashboardApi(advanced()), 'scan').then(() => undefined) },
+  { name: 'Advanced: Scan, no tab, saved sites', shows: ['scan-sites', 'scan-no-tab'], says: { 'scan-no-tab': EMPTY_HELP.scanNoTab }, simple: false, regions: { 'scan-status': 'status' }, setup: () => dashboard(dashboardApi(advanced()), 'scan').then(() => undefined) },
   {
     name: 'Advanced: Scan, a report with a cut notice and history', shows: ['scan-incomplete', 'scan-decoy', 'scan-history-item', 'scan-notes'],
     simple: false,
@@ -982,6 +999,34 @@ const SCREENS: Screen[] = [
           argsShown: argsText({ note: 'x'.repeat(200_000) }),
         }),
       ).then(() => undefined),
+  },
+
+  // The log: a filter that matches nothing says what to try (Task 7).
+  {
+    name: 'Advanced: Log, a filter that matches nothing',
+    shows: ['log-status', 'log-empty-help'],
+    says: { 'log-status': 'No log entries match.', 'log-empty-help': EMPTY_HELP.logFiltered },
+    simple: false,
+    regions: { 'log-status': 'status' },
+    setup: async () => {
+      const api = dashboardApi(advanced());
+      await dashboard(api, 'log');
+      api.logPage.mockImplementation(() => Promise.resolve(page([])));
+      await type(byId('log-filter-outcome'), 'block');
+      await click(byId('log-apply'));
+    },
+  },
+
+  // The welcome page (Task 7): plain words, one h1, the level in force.
+  { name: 'welcome', shows: ['welcome-level', 'welcome-does-note', 'welcome-open-dashboard', 'footer'], simple: true, setup: () => welcome(ok()) },
+  { name: 'welcome: level set by the organization', shows: ['welcome-level', 'locked-note'], says: { 'welcome-level': 'Strict', 'locked-note': LOCKED_TEXT }, simple: true, setup: () => welcome(ok({ preset: 'strict' }, LOCKED, MANAGED)) },
+  { name: 'welcome: settings cannot be read', shows: ['welcome-level'], simple: true, setup: () => welcome(() => Promise.resolve(undefined)) },
+  {
+    name: 'welcome: stored settings cannot be used',
+    shows: ['welcome-settings-invalid'],
+    regions: { 'welcome-settings-invalid': 'alert' },
+    simple: true,
+    setup: () => welcome({ ok: false, error: 'invalid', errors: ['x'], rev: 1, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED }),
   },
 ];
 
@@ -1237,6 +1282,12 @@ describe.each(SCREENS)('$name', (screen) => {
         expect(ids, control).toContain(target!.id);
       }
       if (screen.focused !== undefined) expect(document.activeElement).toBe(byId(screen.focused));
+    });
+
+  if (screen.says !== undefined)
+    it('each named element holds its text (an empty state says what will appear there)', async () => {
+      await screen.setup();
+      for (const [id, want] of Object.entries(screen.says ?? {})) expect(textOf(byId(id)), id).toContain(want);
     });
 
   it('tables have scoped header cells; ids are unique and every id reference resolves (8)', async () => {

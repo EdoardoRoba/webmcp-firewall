@@ -14,6 +14,7 @@ import { LOG_TEXT, LOG_UI_MAX_ROWS, LOG_UI_PAGE, parseLocalDate, parseSite, pars
 import { ENTRY_TEXT, TRACE_TEXT, traceView } from '../../src/ui/dashboard/Trace';
 import { NOT_REMEMBERED_TEXT } from '../../src/ui/dashboard/log-text';
 import { BOUNDARY_TEXT, Boundary } from '../../src/ui/shared/Boundary';
+import { EMPTY_HELP } from '../../src/ui/shared/EmptyState';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { DIFF_MAX_CHARS, DIFF_MAX_LINES, DIFF_TEXT, lineDiff } from '../../src/ui/shared/diff';
 import { CUT_MARK, FAIL_OPEN, FAIL_OPEN_PAST, inactiveText } from '../../src/ui/shared/text';
@@ -114,6 +115,17 @@ describe('log viewer', () => {
     expect(root.querySelector('section h2')!.textContent).toBe('Log');
     expect(text()).toContain(LOG_TEXT.timeZone);
     expect(byId('log-status')!.textContent).toBe(LOG_TEXT.empty);
+    // An empty log with no filter: nothing to widen or clear, so no hint (Task 7).
+    expect(byId('log-empty-help')).toBeNull();
+  });
+
+  it('a filter that matches nothing says what to try, under the status line (Task 7)', async () => {
+    await mount();
+    await type('log-filter-outcome', 'block');
+    await click(byId('log-apply'));
+    expect(byId('log-status')!.textContent).toBe(LOG_TEXT.empty);
+    expect(byId('log-empty-help')!.textContent).toBe(EMPTY_HELP.logFiltered);
+    expect(byId('log-status')!.nextElementSibling).toBe(byId('log-empty-help'));
   });
 
   it('shows rows in a real table with header cells and named row buttons', async () => {

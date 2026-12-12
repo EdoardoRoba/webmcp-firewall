@@ -39,6 +39,7 @@ import { shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { NOT_USED_TEXT, READ_ONLY_NOTE, USER_OVERRIDE_OFF } from './shell-text';
 import { StackCell } from '../shared/StackCell';
+import { EMPTY_HELP, EmptyState } from '../shared/EmptyState';
 
 const MAX_RULES = RULESET_LIMITS.maxRules;
 const MAX_CHARS = RULESET_LIMITS.maxStringChars;
@@ -579,7 +580,9 @@ export function Rules({ view, write, readOnly, rulesDraft, policy, lead }: Omit<
       <Locked locked={locked} describedBy={overrideOff ? 'rules-user-override-off' : undefined}>
         <fieldset class="plain" disabled={readOnly || busy}>
           {working.length === 0 ? (
-            <p class="empty-state" data-testid="rules-empty">{RULES_TEXT.empty}</p>
+            <EmptyState testid="rules-empty" title={RULES_TEXT.empty}>
+              {EMPTY_HELP.rules}
+            </EmptyState>
           ) : (
             <Boundary failedText={BOUNDARY_TEXT.rules}>
               <table class="log stack rules" aria-labelledby="rules-yours" data-testid="rules-list">

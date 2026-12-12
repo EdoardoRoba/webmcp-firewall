@@ -31,6 +31,7 @@ import { READ_ONLY_NOTE } from './shell-text';
 import { policyShown } from '../shared/policy';
 import { EntryDetails, isTraced, Trace } from './Trace';
 import { StackCell } from '../shared/StackCell';
+import { EMPTY_HELP } from '../shared/EmptyState';
 
 export { rowSummary } from './log-text';
 
@@ -355,6 +356,12 @@ export function LogView({ api, view, readOnly, setLogFilter, policy, lead }: Sec
       <p class={status === LOG_TEXT.empty || status === LOG_TEXT.noneYet ? 'empty-state' : 'explain'} role="status" aria-live="polite" data-testid="log-status">
         {status}
       </p>
+      {/* Task 7: a filter that matched nothing says what to try (not for an empty log with no filter). */}
+      {status === LOG_TEXT.empty && Object.values(filterRef.current).some((v) => v !== undefined) && (
+        <p class="explain empty-help" data-testid="log-empty-help">
+          {EMPTY_HELP.logFiltered}
+        </p>
+      )}
       {failed && (
         <div class="row">
           <p class="alert" role="alert" data-testid="log-error">

@@ -11,6 +11,7 @@ const PAGES = {
   popup: 'src/ui/popup/index.html',
   approval: 'src/ui/approval/index.html',
   dashboard: 'src/ui/dashboard/index.html',
+  welcome: 'src/ui/welcome/index.html',
 } as const;
 
 /** Moves `src/ui/<name>/index.html` to `<name>.html`. Asset URLs are root-absolute, so they still resolve. */

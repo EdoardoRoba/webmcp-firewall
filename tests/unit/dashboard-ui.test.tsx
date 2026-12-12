@@ -110,6 +110,15 @@ describe('Dashboard', () => {
     expect(byId('footer')!.textContent).toContain('tamper-evident');
   });
 
+  it('the footer links to the welcome page in a new tab, a fixed link (Task 7, preflight P33)', async () => {
+    await mount(fakeApi({ settingsGet: getter(ok()) }));
+    const link = byId('open-welcome')!;
+    expect(link.tagName).toBe('A');
+    expect(link.closest('footer')).toBe(byId('footer'));
+    expect(link.textContent).toBe('What the firewall does');
+    expect([link.getAttribute('href'), link.getAttribute('target'), link.getAttribute('rel')]).toEqual(['welcome.html', '_blank', 'noopener']);
+  });
+
   it('advanced mode shows all seven sections (no Policy in a browser never managed)', async () => {
     await mount(fakeApi({ settingsGet: getter(ok({ advanced: true })) }));
     expect(navShown()).toEqual(ADVANCED_SECTIONS.filter((s) => s !== 'policy'));

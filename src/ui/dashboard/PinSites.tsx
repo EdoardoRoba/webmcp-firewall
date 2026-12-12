@@ -15,6 +15,7 @@ import type { FirewallApi } from '../shared/api';
 import { LIST_FAILED } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import { StackCell } from '../shared/StackCell';
+import { EMPTY_HELP, EmptyState } from '../shared/EmptyState';
 
 /** Rows rendered at most. */
 export const MAX_SITE_ROWS = 200;
@@ -172,9 +173,10 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
         </div>
       )}
       {list.kind === 'ready' && shown.length === 0 && (
-        <p class="empty-state" data-testid="pin-sites-empty">
-          {q === '' ? T.empty : T.noMatch}
-        </p>
+        // A search that matches nothing is not an empty list: no help then.
+        <EmptyState testid="pin-sites-empty" title={q === '' ? T.empty : T.noMatch}>
+          {q === '' ? EMPTY_HELP.pinSites : undefined}
+        </EmptyState>
       )}
       {cut && (
         <p class="notice" data-testid="pin-sites-truncated">

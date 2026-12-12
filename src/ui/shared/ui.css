@@ -1351,3 +1351,71 @@ main.approval .description {
   color: var(--fg);
   font-variant-numeric: tabular-nums;
 }
+/* ---- The welcome page and the empty states (Task 7). Welcome-only rules are under main.welcome. ---- */
+/* An empty list's block: its sentence as the title, then what will appear there. */
+.empty-state > p {
+  margin: 0;
+}
+.empty-state > .empty-title {
+  font-weight: 600;
+  color: var(--fg);
+}
+.empty-state > .empty-title + .explain {
+  margin-top: var(--space-1);
+}
+/* The log's hint under its empty status line (the status line is the live region, kept as it is). */
+.empty-help {
+  margin-top: 0;
+  text-align: center;
+}
+/* The welcome page: one centred column, the app mark above the title, each list a panel. */
+main.welcome {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-4);
+}
+main.welcome .welcome-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+  text-align: center;
+}
+main.welcome h1 {
+  font: 700 var(--text-2xl) var(--font-sans);
+  margin: 0;
+}
+main.welcome .welcome-intro {
+  margin: var(--space-4) 0 var(--space-5);
+  font: var(--text-lg) var(--font-sans);
+}
+main.welcome h2 {
+  font: 700 var(--text-lg) var(--font-sans);
+  margin: 0 0 var(--space-2);
+}
+main.welcome .panel ul {
+  margin: 0;
+  padding-left: 1.25em;
+}
+main.welcome .panel li + li {
+  margin-top: var(--space-1);
+}
+main.welcome .panel ul + .explain {
+  margin-top: var(--space-3);
+}
+main.welcome .row.main-actions {
+  justify-content: center;
+  margin-top: var(--space-5);
+}
+main.welcome footer {
+  margin-top: var(--space-6);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--line-subtle);
+}
+/* The level set by the organization: the locked box holds the level's name, then its note. */
+main.welcome .locked > p {
+  margin: 0;
+}
+main.welcome .locked > .notice {
+  margin-top: var(--space-1);
+}

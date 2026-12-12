@@ -20,3 +20,5 @@ export const NOT_USED_TEXT = Object.freeze({
 export const DRAFT_LOCKED = 'Your organization now sets this. Your unsaved change was not saved.';
 /** Under the protection level and the Sites choices while the policy blocks calls that need approval (`greyCaseAction: 'deny'`). */
 export const GREY_DENY_NOTICE = 'Your organization blocks calls that need your approval, so you are not asked: those calls are blocked.';
+/** Settings that cannot be used: the engine lets calls through unchecked (the dashboard shell and the welcome page). */
+export const SETTINGS_INVALID = 'The firewall could not read your settings, so it is not checking tool calls right now.';

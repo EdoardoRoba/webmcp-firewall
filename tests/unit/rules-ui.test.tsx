@@ -15,6 +15,7 @@ import { draftOf, RULE_EDIT_TEXT, rulesKey, warningForBrowser } from '../../src/
 import { fakeApi } from '../helpers/fake-api';
 import { MANAGED, OVERRIDE_OFF } from '../helpers/policy-states';
 import { NOT_USED_TEXT, USER_OVERRIDE_OFF } from '../../src/ui/dashboard/shell-text';
+import { EMPTY_HELP } from '../../src/ui/shared/EmptyState';
 
 /** The warnings as a browser never managed shows them (no clause about an organization's rules). */
 const W = Object.fromEntries(Object.entries(RULE_EDIT_TEXT.warnings).map(([k, v]) => [k, warningForBrowser(v, false)!])) as Record<keyof typeof RULE_EDIT_TEXT.warnings, string>;
@@ -118,7 +119,9 @@ describe('rule editor', () => {
     expect(text()).not.toMatch(/organization/i);
     expect(RULES_TEXT.managedFacts).toContain("Your organization's rules, if any, are checked first.");
     expect(RULES_TEXT.facts).toContain('An Allow rule lets a call through even when the protection level would block it.');
-    expect(byId('rules-empty')!.textContent).toBe(RULES_TEXT.empty);
+    // The empty state: the list's sentence as its title, then what a rule does (Task 7).
+    expect(byId('rules-empty')!.querySelector('.empty-title')!.textContent).toBe(RULES_TEXT.empty);
+    expect(byId('rules-empty')!.querySelector('.explain')!.textContent).toBe(EMPTY_HELP.rules);
     expect(byId('managed-rules')).toBeNull();
   });
 

@@ -26,6 +26,7 @@ import { LIST_FAILED } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { GREY_DENY_NOTICE, NOT_USED_TEXT, USER_OVERRIDE_OFF } from './shell-text';
+import { EMPTY_HELP, EmptyState } from '../shared/EmptyState';
 
 /** `data-site` holds at most this many characters of the site key. */
 const DATA_SITE_CHARS = 300;
@@ -222,7 +223,11 @@ export function Sites({ api, view, write, readOnly, policy, lead }: Omit<Section
           </button>
         </div>
       )}
-      {list.kind === 'ready' && list.items.length === 0 && <p class="empty-state">{SITES_TEXT.empty}</p>}
+      {list.kind === 'ready' && list.items.length === 0 && (
+        <EmptyState testid="sites-empty" title={SITES_TEXT.empty}>
+          {EMPTY_HELP.sites}
+        </EmptyState>
+      )}
       {list.kind === 'ready' && list.truncated && (
         <p class="notice" data-testid="sites-truncated">
           {SITES_TEXT.truncated(list.items.length)}
