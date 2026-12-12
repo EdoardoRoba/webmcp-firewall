@@ -28,6 +28,8 @@ import {
   PINS_STORE_FULL_DETAIL,
   PINS_THIRD_PARTY_FULL_DETAIL,
   POLICY_NOT_READ_DETAIL,
+  POLICY_CHANGED_REASON,
+  DENIED_REASON,
   type EngineDeps,
   type Sender,
 } from '../../src/engine/engine';
@@ -608,6 +610,68 @@ describe('Engine: the organization policy (milestone 3)', () => {
     void h.send(call('c2', 'r', TRANSFER_ARGS));
     await flush();
     expect(h.verdicts('c2')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+  });
+
+  it('an approval open when the policy turns stricter: the person\'s allow does not override a managed block that now applies', async () => {
+    const p = policyWorld();
+    p.set({ preset: 'strict' });
+    const h = harness({ policy: p.source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    // While the window is open the organization adds a block rule.
+    p.set({ preset: 'strict', rules: JSON.stringify({ format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: 'transfer_*', action: 'block', note: 'no transfers' }] }) });
+    p.source.invalidate();
+    h.approvals.answer('a-1', 'allow-site');
+    await flush();
+    expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'block', reason: `${POLICY_CHANGED_REASON}: no transfers`, decidedBy: 'managed-rule' });
+    // The person's answer is logged as given; no session grant is stored for a call the policy blocks.
+    expect((await h.log.query({ types: ['approval'] })).map((e) => e.type === 'approval' && e.choice)).toEqual(['allow-site']);
+    expect(await h.deps.grants.has('localhost:5180|transfer_funds')).toBe(false);
+  });
+
+  it('an approval open when the policy changes without blocking the call: the person\'s allow stands', async () => {
+    const p = policyWorld();
+    p.set({ preset: 'strict' });
+    const h = harness({ policy: p.source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    p.set({ preset: 'balanced', decoys: true });
+    p.source.invalidate();
+    h.approvals.answer('a-1', 'allow-once');
+    await flush();
+    expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'allow', decidedBy: 'person' });
+  });
+
+  it('a deny stays a deny whatever the policy turns to', async () => {
+    const p = policyWorld();
+    p.set({ preset: 'strict' });
+    const h = harness({ policy: p.source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    p.set({ preset: 'relaxed' });
+    p.source.invalidate();
+    h.approvals.answer('a-1', 'deny');
+    await flush();
+    expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'block', reason: DENIED_REASON, decidedBy: 'person' });
+  });
+
+  it('with the same policy the answer is not decided again (the person\'s own later changes do not undo it)', async () => {
+    const p = policyWorld();
+    p.set({ preset: 'strict' });
+    const h = harness({ policy: p.source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    const getState = vi.spyOn(p.source, 'getState');
+    p.source.invalidate(); // re-read, same policy
+    h.approvals.answer('a-1', 'allow-once');
+    await flush();
+    expect(getState).toHaveBeenCalled();
+    expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'allow', decidedBy: 'person' });
   });
 
   it('the policy level wins over the stored one, and the stored settings are not changed', async () => {

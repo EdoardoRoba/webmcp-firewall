@@ -58,6 +58,7 @@
  * inactive report keeps the tab grey until the next top navigation.
  */
 import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL } from '../shared/constants';
+import { canonicalJson } from '../shared/canonical';
 import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
@@ -71,7 +72,7 @@ import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogSt
 import { canaryFrom, decoyCandidate, DECOY_EARLIER, DECOY_RESTORE_LATE_DETAIL, trapFindings } from './decoys';
 import { addCanary, filterOutput, needsSpotlight } from './output-filter';
 import { pinHash, type PinnedDef, type PinStore, type PutResult } from './pins';
-import { effectiveSettings, POLICY_READ_TEXT, UNMANAGED, type PolicyState } from './policy';
+import { effectiveSettings, POLICY_READ_TEXT, UNMANAGED, type ManagedPolicy, type PolicyState } from './policy';
 import { PRESETS, type Preset } from './presets';
 import { siteKey, type Rule } from './rules';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SiteAction } from './settings';
@@ -253,6 +254,11 @@ export const UNKNOWN_TOOL = '(unknown tool)';
 export const LIST_TRUNCATED = '(list truncated)';
 export const MORE_UNWRAPPED = '(more)';
 export const DENIED_REASON = 'denied by the person using this browser';
+/**
+ * The person allowed a call, but the organization's policy changed while they were asked and now
+ * blocks it: the policy wins (the block's own reason follows this text).
+ */
+export const POLICY_CHANGED_REASON = "your organization's policy changed while you were asked and now blocks this call";
 export const OPAQUE_PREFIX = 'opaque:';
 // The engine-error details that do not fail open live in shared/constants (the popup reads them too).
 export { APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL };
@@ -425,6 +431,8 @@ interface Pending {
   noGrant: boolean;
   standIn: boolean;
   tid: string;
+  /** The effective policy the decision was made with (an answer is checked against the one in force then). */
+  policy: ManagedPolicy;
 }
 
 /** Filled while a call is decided, so the catch-all keeps an outcome already worked out. */
@@ -1809,7 +1817,7 @@ export class Engine {
     if (standIn) this.markInactive(from.tabId, rec, from.origin, 'engine-error', 'unknown-registration');
 
     await this.restoredOrLate();
-    const { settings, managed } = await this.withHeartbeat(key, m.callId, send, this.loadInputs(from, rec));
+    const { settings, managed, policy } = await this.withHeartbeat(key, m.callId, send, this.loadInputs(from, rec));
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
     const preset = PRESETS[settings.settings.preset];
     const grantKey = `${site}|${reg.tool.name}`;
@@ -1834,7 +1842,7 @@ export class Engine {
     const decision = this.decideOn(findings, errors, preset, reg, site, m.args, caller, managed, settings.settings.userRules.rules, siteAction, granted, grantKey, from, rec);
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
     const callerOrigin = caller === 'page-third-party' ? scriptOrigin(m.callerScript) : null;
-    await this.conclude({ kind: 'call', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args: m.args, pin, decision, caller, callerOrigin, noGrant, standIn, tid }, send);
+    await this.conclude({ kind: 'call', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args: m.args, pin, decision, caller, callerOrigin, noGrant, standIn, tid, policy }, send);
   }
 
   private async onFormSubmit(m: FormMsg, from: Sender, rec: TabRecord, send: Reply, progress: Progress, raw: Reply): Promise<void> {
@@ -1851,7 +1859,7 @@ export class Engine {
     this.log(from.tabId, rec, from.origin, { type: 'form-submit', toolName: cleanText(m.toolName, NAME_CHARS), agentInvoked: m.agentInvoked, tid }, budgetOf(caller));
 
     await this.restoredOrLate();
-    const { settings, managed } = await this.withHeartbeat(key, m.callId, send, this.loadInputs(from, rec));
+    const { settings, managed, policy } = await this.withHeartbeat(key, m.callId, send, this.loadInputs(from, rec));
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
     const preset = PRESETS[settings.settings.preset];
     const grantKey = `${site}|${reg.tool.name}`;
@@ -1869,7 +1877,7 @@ export class Engine {
     const siteAction = isOpaque(from.origin) ? null : siteActionFor(settings.settings, site);
     const decision = this.decideOn(findings, errors, preset, reg, site, args, caller, managed, settings.settings.userRules.rules, siteAction, granted, grantKey, from, rec);
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
-    await this.conclude({ kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args, pin: null, decision, caller, callerOrigin: null, noGrant, standIn: false, tid }, send);
+    await this.conclude({ kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args, pin: null, decision, caller, callerOrigin: null, noGrant, standIn: false, tid, policy }, send);
   }
 
   /** The settings the engine runs with (the policy applied): see `loadInputs`. */
@@ -1886,7 +1894,7 @@ export class Engine {
    * source that rejects (the worker's never does) counts as no policy and greys the tab when there
    * is one to grey. Never rejects.
    */
-  private async loadInputs(from?: Sender, rec?: TabRecord): Promise<{ settings: LoadedSettings; managed: Rule[] }> {
+  private async loadInputs(from?: Sender, rec?: TabRecord): Promise<{ settings: LoadedSettings; managed: Rule[]; policy: ManagedPolicy }> {
     const [stored, state] = await Promise.all([this.loadStored(), this.policyState(from, rec)]);
     // Decided before the policy was read, in a profile that has had one, and with no last valid one:
     // the person's settings apply (fail open, visibly: spec §3). Greyed as some checks off, once per
@@ -1900,7 +1908,7 @@ export class Engine {
     } catch (e) {
       settings = { ok: false, error: `settings could not be read: ${describe(e)}` };
     }
-    return { settings, managed: state.policy.rules?.rules ?? [] };
+    return { settings, managed: state.policy.rules?.rules ?? [], policy: state.policy };
   }
 
   /**
@@ -2068,7 +2076,8 @@ export class Engine {
     this.log(p.tabId, rec, p.origin, { type: 'approval-requested', approvalId, callId: p.callId, tool: cleanText(p.reg.tool.name, NAME_CHARS), tid: p.tid }, 'always');
     this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason, ...pinnedFor(decision.findings, p.pin), tid: p.tid }, p.reg.tool.name, p.caller);
     const w: Waiting = { approvalId, tid: p.tid, final: Promise.resolve(null as unknown as FinalVerdict), cancelled: false };
-    w.final = choice.then((c) => this.personDecided(p, w, c));
+    // An allow is checked against the policy in force when it lands (it may have changed meanwhile).
+    w.final = choice.then(async (c) => this.personDecided(p, w, c, (c === 'allow-once' || c === 'allow-site') && !w.cancelled ? await this.policyRecheck(p) : null));
     this.waiting.set(p.key, w);
     this.badge(p.tabId);
     const a = this.attached.get(p.key);
@@ -2124,8 +2133,46 @@ export class Engine {
     return a ? a.joiners : [];
   }
 
-  /** Never rejects: an internal failure here denies (the hook's cap would deny anyway). */
-  private personDecided(p: Pending, w: Waiting, c: Choice | 'timeout'): FinalVerdict {
+  /**
+   * The person allowed a call while its approval was open; the organization's policy may have
+   * changed since it was decided. With the same effective policy: null (their answer stands). With
+   * another one, the call is decided again with what is in force now (its own findings, the
+   * effective settings and managed rules of the current policy; no session grant, as the person is
+   * answering): a block wins over the person's allow (`policyBlock`). An ask or an allow leaves their
+   * answer standing, and so does anything that cannot be read (their answer is what the call would
+   * get without the firewall's check). Never rejects.
+   */
+  private async policyRecheck(p: Pending): Promise<Decision | null> {
+    try {
+      const state = await this.deps.policy.getState();
+      if (state.policy === p.policy || canonicalJson(state.policy) === canonicalJson(p.policy)) return null;
+      const settings = effectiveSettings(await this.loadStored(), state.policy);
+      if (!settings.ok) return null;
+      const documentOrigin = p.kind === 'form' ? p.origin : p.reg.documentOrigin;
+      const action = isOpaque(documentOrigin) ? null : siteActionFor(settings.settings, p.site);
+      const again = decide({
+        findings: p.decision.findings,
+        preset: PRESETS[settings.settings.preset],
+        reg: p.reg,
+        site: p.site,
+        args: p.args,
+        caller: p.caller,
+        managedRules: state.policy.rules?.rules ?? [],
+        userRules: settings.settings.userRules.rules,
+        grants: new Set(),
+        siteAction: p.standIn && action === 'allow' ? null : action,
+      });
+      return again.outcome === 'block' && again.decidedBy !== 'fail-open' ? again : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Never rejects: an internal failure here denies (the hook's cap would deny anyway). `policyBlock`:
+   * the person allowed, but the policy in force now blocks the call (see `policyRecheck`).
+   */
+  private personDecided(p: Pending, w: Waiting, c: Choice | 'timeout', policyBlock: Decision | null = null): FinalVerdict {
     if (this.waiting.get(p.key) === w) {
       this.waiting.delete(p.key);
       this.detach(p.key);
@@ -2141,7 +2188,9 @@ export class Engine {
       // Answered: a person's action; a timeout nobody answered is page-caused (kept).
       this.log(p.tabId, p.rec, p.origin, { type: 'approval', approvalId: w.approvalId, callId: p.callId, choice, tid: p.tid }, choice === 'timeout' ? 'always' : 'person');
       let verdict: FinalVerdict;
-      if (choice === 'allow-once' || choice === 'allow-site') {
+      if ((choice === 'allow-once' || choice === 'allow-site') && policyBlock !== null) {
+        verdict = { outcome: 'block', reason: `${POLICY_CHANGED_REASON}: ${policyBlock.reason}`, decidedBy: policyBlock.decidedBy };
+      } else if (choice === 'allow-once' || choice === 'allow-site') {
         verdict = { outcome: 'allow', decidedBy: 'person' };
         if (choice === 'allow-site') {
           this.deps.grants.add(`${p.site}|${p.reg.tool.name}`).catch((e) => this.markInactive(p.tabId, p.rec, p.origin, 'engine-error', `grant store: ${describe(e)}`));

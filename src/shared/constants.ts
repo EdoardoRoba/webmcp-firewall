@@ -41,6 +41,14 @@ export const STORAGE_KEYS = {
    * field (engine/policy.ts). Never cleared by the extension (a settings reset leaves it).
    */
   policyEverManaged: 'policy.everManaged.v1',
+  /**
+   * chrome.storage.session: the fingerprint of the effective policy last seen by this browser
+   * session's workers (`{ fp, relevant }`, engine/policy-sync.ts), so a `policy` log row is written
+   * once per change of the effective policy, not once per worker start.
+   */
+  policyLogged: 'policy.logged.v1',
+  /** chrome.storage.session: when the first worker of this browser session started (engine/policy-sync.ts). */
+  policySessionStart: 'policy.sessionStart.v1',
 } as const;
 /** `firewall_inactive` details (engine-error) when a tab's approval caps are reached. */
 export const APPROVALS_CANCELLED_DETAIL = 'approvals-cancelled';

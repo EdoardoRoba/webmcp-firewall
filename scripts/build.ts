@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { build } from 'vite';
 import { contentScriptConfig, pagesConfig, type BuildOptions } from '../vite.config';
 import { writeExtensionFiles } from './extension-files';
-import { filesWithTestHooks, TEST_HOOKS_MARKER } from './test-hooks-check';
+import { filesWithTestHooks, TEST_HOOKS_MARKERS } from './test-hooks-check';
 
 const test = process.argv.includes('--test');
 const options: BuildOptions = { outDir: test ? 'dist-test' : 'dist', testHooks: test };
@@ -20,10 +20,10 @@ for (const file of ['hook.js', 'relay.js']) {
   }
 }
 
-// The e2e-only worker hooks (stall, kill, boot id) must never ship.
+// The e2e-only worker hooks (stall, kill, boot id, the policy seam) must never ship.
 if (!test) {
   const leaked = filesWithTestHooks(options.outDir);
-  if (leaked.length > 0) throw new Error(`production build contains ${TEST_HOOKS_MARKER}: ${leaked.join(', ')}`);
+  if (leaked.length > 0) throw new Error(`production build contains test hooks (${TEST_HOOKS_MARKERS.join(', ')}): ${leaked.join(', ')}`);
 }
 
 const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };

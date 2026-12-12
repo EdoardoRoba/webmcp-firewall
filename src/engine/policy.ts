@@ -26,9 +26,11 @@
  * Error texts carry no field name (the field is a separate member), use plain words, quote no
  * policy string longer than 64 characters and are at most `maxIssueChars` long.
  */
+import { canonicalJson } from '../shared/canonical';
 import { LOG_RETENTION_DAYS_DEFAULT, STORAGE_KEYS } from '../shared/constants';
 import { JSON_MAX_DEPTH, scanJsonText } from '../shared/json-scan';
 import { ALL_UNLOCKED, type Locks } from '../shared/locks';
+import { sha256Hex, utf16Bytes } from '../shared/sha256';
 import type { PresetName } from '../shared/types';
 import { isHost, plainHost } from './killswitch';
 import { UNMANAGED, type LastValidFrom, type PolicyState } from './policy-state';
@@ -551,8 +553,17 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
   };
 
   const fromNow = (): LastValidFrom => (last.known ? last.from : 'none');
-  const make = (policy: ManagedPolicy, issues: PolicyIssue[], readAt: number | null, readError: string | null, from: LastValidFrom, delivered: boolean): PolicyState =>
-    stateOf(policy, issues, readAt, readError, from, delivered || from !== 'none', (ever ?? assumedEver) === true);
+  const priorNow = (): ManagedPolicy | null => (last.known ? last.policy : null);
+  /**
+   * `confirmed`: the read returned a field, or a NON-EMPTY last valid policy existed before it (an
+   * empty one may itself be a read Chrome answered before it handed the policy over). Once a state
+   * of this worker is confirmed, every later one is (a later empty read is a removal).
+   */
+  const make = (policy: ManagedPolicy, issues: PolicyIssue[], readAt: number | null, readError: string | null, from: LastValidFrom, delivered: boolean, prior: ManagedPolicy | null): PolicyState => {
+    const confirmed = delivered || (from !== 'none' && prior !== null && Object.keys(prior).length > 0);
+    if (confirmed) confirmedByCaller = true;
+    return stateOf(policy, issues, readAt, readError, from, confirmed, (ever ?? assumedEver) === true);
+  };
 
   // ---- ever managed (chrome.storage.local), read once per worker ----
 
@@ -621,7 +632,7 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
   const notReadYet = (): PolicyState => {
     const policy = last.known && last.policy !== null ? structuredClone(last.policy) : {};
     const kept = Object.keys(policy).length > 0 ? 'last-valid' : 'unset';
-    return make(policy, [{ field: 'policy', error: POLICY_READ_TEXT.notReadYet, kept }], lastReadAt, POLICY_READ_TEXT.notReadYet, fromNow(), false);
+    return make(policy, [{ field: 'policy', error: POLICY_READ_TEXT.notReadYet, kept }], lastReadAt, POLICY_READ_TEXT.notReadYet, fromNow(), false, priorNow());
   };
 
   /** `complete` false: a state the next call reads again (the managed read failed, or the last valid policy was needed and unreadable). */
@@ -657,7 +668,7 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
         }
       }
     }
-    const state = make(fb.policy, issues, readAt, read.ok ? null : `${POLICY_READ_TEXT.readFailed}: ${read.error}`, from, delivered);
+    const state = make(fb.policy, issues, readAt, read.ok ? null : `${POLICY_READ_TEXT.readFailed}: ${read.error}`, from, delivered, lv.known ? lv.policy : null);
     return { state, complete: read.ok && !lastValidLost };
   }
 
@@ -675,7 +686,7 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
     const entry: Entry = { gen, settled: null, late: false, answer: Promise.resolve(UNMANAGED) };
     const loading = load(gen).then(
       (r) => r,
-      (e: unknown) => ({ state: make(notReadYet().policy, [], lastReadAt, `${POLICY_READ_TEXT.readFailed}: ${describeError(e)}`, fromNow(), false), complete: false }),
+      (e: unknown) => ({ state: make(notReadYet().policy, [], lastReadAt, `${POLICY_READ_TEXT.readFailed}: ${describeError(e)}`, fromNow(), false, priorNow()), complete: false }),
     );
     void loading.then((r) => {
       entry.settled = r;
@@ -738,6 +749,44 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
       confirmedByCaller = true;
     },
   };
+}
+
+// ---- what a `policy` log row records -----------------------------------------------------------
+
+/** Issues about this browser's own storage or a read still under way, not about the organization's policy. */
+const NOT_POLICY_ISSUES: ReadonlySet<string> = new Set([POLICY_READ_TEXT.notSaved, POLICY_READ_TEXT.notReadYet]);
+
+/** What a `policy` log row says: whether a policy is in force, the fields it sets, and its issues (never values). */
+export interface PolicySummary {
+  managed: boolean;
+  /** The fields the effective policy sets, in `POLICY_FIELDS` order. */
+  fields: PolicyField[];
+  /** `${field}: ${error}`, at most `POLICY_LIMITS.maxIssues`, each at most `maxIssueChars`; storage and not-read-yet issues left out. */
+  issues: string[];
+}
+
+export function policySummary(s: PolicyState): PolicySummary {
+  return {
+    managed: s.managed,
+    fields: POLICY_FIELDS.filter((f) => Object.hasOwn(s.policy, f)),
+    issues: s.issues
+      .filter((i) => !NOT_POLICY_ISSUES.has(i.error))
+      .slice(0, L.maxIssues)
+      .map((i) => cut(`${i.field}: ${i.error}`)),
+  };
+}
+
+/**
+ * What decides whether the effective policy changed (a new `policy` log row and a `policy-changed`
+ * broadcast): the summary plus a SHA-256 of the effective VALUES (canonical JSON), so a change of
+ * value (strict to relaxed, one more rule) counts, while the row itself still names fields only.
+ * `readAt`, `confirmed`, `lastValidFrom` and `everManaged` are left out: a re-read of the same
+ * policy is no change. `extra`: other effects that belong to the policy's outcome (Task 5: whether
+ * the kill-switch rule could be applied), so their failure is logged once per change, not per wake.
+ */
+export function policyFingerprint(s: PolicyState, extra: Readonly<Record<string, string | number | boolean | null>> = {}): string {
+  const values = sha256Hex(utf16Bytes(canonicalJson(s.policy)));
+  return JSON.stringify({ ...policySummary(s), values, extra: canonicalJson(extra) });
 }
 
 // ---- log retention ------------------------------------------------------------------------------

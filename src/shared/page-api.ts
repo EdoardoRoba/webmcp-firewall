@@ -210,6 +210,7 @@ export const LOG_EVENT_TYPES = [
   'settings-write',
   'settings-reset',
   'pins-migrated',
+  'policy',
 ] as const satisfies readonly LogEvent['type'][];
 // Compile-time: every event type is listed (a new one must be added here to be filterable).
 const ALL_TYPES_LISTED: [Exclude<LogEvent['type'], (typeof LOG_EVENT_TYPES)[number]>] extends [never] ? true : never = true;
@@ -277,5 +278,41 @@ export async function sendPage<K extends PageKind>(req: Extract<PageRequest, { k
     return (await chrome.runtime.sendMessage(req)) as PageResponses[K] | undefined;
   } catch {
     return undefined;
+  }
+}
+
+// ---- broadcasts from the worker ------------------------------------------------------------------
+
+/**
+ * Sent by the worker (`chrome.runtime.sendMessage`, which reaches this extension's own pages and no
+ * content script) when the organization's effective policy changed: an open page reads
+ * `settings-get` again. It carries no policy content.
+ */
+export interface PolicyChangedMessage {
+  kind: 'policy-changed';
+}
+
+export const POLICY_CHANGED: PolicyChangedMessage = Object.freeze({ kind: 'policy-changed' });
+
+/** Exactly `{ kind: 'policy-changed' }`. Never throws. */
+export function isPolicyChanged(m: unknown): m is PolicyChangedMessage {
+  try {
+    return isPlainObject(m) && m.kind === 'policy-changed' && Object.keys(m).length === 1;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A `policy-changed` message an extension page should act on: the shape, sent by this extension
+ * (`selfId`) and not from a tab (a content script can also reach extension pages with
+ * `chrome.runtime.sendMessage`; the worker has no tab). Acting on it only re-reads `settings-get`,
+ * so a forged one costs one read. Never throws.
+ */
+export function isPolicyChangedFromWorker(m: unknown, sender: chrome.runtime.MessageSender | undefined, selfId: string): boolean {
+  try {
+    return isPolicyChanged(m) && sender !== undefined && sender !== null && sender.id === selfId && sender.tab === undefined;
+  } catch {
+    return false;
   }
 }

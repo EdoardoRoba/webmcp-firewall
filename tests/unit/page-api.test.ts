@@ -14,7 +14,10 @@ import {
   FAIL_OPEN_FLAG_COUNT,
   FAIL_OPEN_SCAN_MAX,
   isPageRequest,
+  isPolicyChanged,
+  isPolicyChangedFromWorker,
   MAX_SITES_LISTED,
+  POLICY_CHANGED,
   RAW_SETTINGS_MAX_BYTES,
   type PageKind,
   type PageRequest,
@@ -463,13 +466,15 @@ describe('settings', () => {
     expect(w.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
   });
 
-  it('settings-reset writes the defaults, refreshes the cache, and refuses under a lock', async () => {
+  it('settings-reset writes the defaults, refreshes the cache, and keeps locked fields under a lock', async () => {
     const w = world();
     w.local.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', rev: 4 });
     expect(await w.ask({ kind: 'settings-reset' })).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, rev: 5 } });
     expect(w.onSettingsWritten).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, rev: 5 });
+    w.local.data.set(STORAGE_KEYS.settings, { ...DEFAULT_SETTINGS, decoys: true, preset: 'strict', rev: 5 });
     w.policyState.locks = { ...ALL_UNLOCKED, decoys: true };
-    expect(await w.ask({ kind: 'settings-reset' })).toMatchObject({ ok: false, error: 'locked' });
+    expect(await w.ask({ kind: 'settings-reset' })).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, decoys: true, rev: 6 } });
+    expect(w.onSettingsWritten).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, decoys: true, rev: 6 });
   });
 
   it('settings-get answers the settings, the locks and the managed rules', async () => {
@@ -970,15 +975,17 @@ describe('carried fixes (Task 8)', () => {
     expect(r1.ok).toBe(true);
     // Refused writes log nothing.
     expect((await w.ask({ kind: 'settings-write', baseRev: 0, patch: { preset: 'relaxed' } })).ok).toBe(false);
+    // Under a lock the reset keeps the locked level: only the person's own fields are logged as changed.
     w.policyState.locks = { ...ALL_UNLOCKED, preset: true };
-    expect((await w.ask({ kind: 'settings-reset' })).ok).toBe(false);
+    expect((await w.ask({ kind: 'settings-reset' })).ok).toBe(true);
     w.policyState.locks = ALL_UNLOCKED;
     expect((await w.ask({ kind: 'settings-reset' })).ok).toBe(true);
     await flush();
     const rows = (await w.log.query({ types: ['settings-write', 'settings-reset'] })).reverse();
     expect(rows).toEqual([
       expect.objectContaining({ type: 'settings-write', fields: ['preset', 'userRules'], person: true, tabId: null, origin: null }),
-      expect.objectContaining({ type: 'settings-reset', fields: ['preset', 'userRules'], person: true }),
+      expect.objectContaining({ type: 'settings-reset', fields: ['userRules'], person: true }),
+      expect.objectContaining({ type: 'settings-reset', fields: ['preset'], person: true }),
     ]);
     expect(JSON.stringify(rows)).not.toContain(secret);
     expect(JSON.stringify(rows)).not.toContain('strict');
@@ -1031,5 +1038,34 @@ describe('Task 8 fix round 1: answers and person rows', () => {
     const rows = (await w.log.query({ types: ['settings-write'] })).reverse();
     // Y changed the preset (strict → balanced); compared with the rev-0 read it would look unchanged.
     expect(rows.map((e) => e.type === 'settings-write' && e.fields)).toEqual([['preset'], ['preset']]);
+  });
+});
+
+describe('policy-changed broadcast (Task 3b)', () => {
+  it('isPolicyChanged accepts exactly { kind: "policy-changed" }', () => {
+    expect(isPolicyChanged(POLICY_CHANGED)).toBe(true);
+    expect(isPolicyChanged({ kind: 'policy-changed' })).toBe(true);
+    expect(isPolicyChanged({ kind: 'policy-changed', policy: { preset: 'strict' } })).toBe(false);
+    expect(isPolicyChanged({ kind: 'status' })).toBe(false);
+    expect(isPolicyChanged(null)).toBe(false);
+    expect(isPolicyChanged('policy-changed')).toBe(false);
+    expect(Object.keys(POLICY_CHANGED)).toEqual(['kind']);
+  });
+
+  it('isPolicyChangedFromWorker accepts it only from this extension and not from a tab (a content script)', () => {
+    const id = 'abcdefghijklmnopabcdefghijklmnop';
+    expect(isPolicyChangedFromWorker(POLICY_CHANGED, { id, url: `chrome-extension://${id}/sw.js` }, id)).toBe(true);
+    expect(isPolicyChangedFromWorker(POLICY_CHANGED, { id, tab: { id: 1 } as chrome.tabs.Tab, url: 'https://example.test/' }, id)).toBe(false);
+    expect(isPolicyChangedFromWorker(POLICY_CHANGED, { id: 'other' }, id)).toBe(false);
+    expect(isPolicyChangedFromWorker(POLICY_CHANGED, undefined, id)).toBe(false);
+    expect(isPolicyChangedFromWorker({ kind: 'policy-changed', x: 1 }, { id }, id)).toBe(false);
+  });
+
+  it('a policy-changed message sent to the worker is not a request: no answer, no effect', () => {
+    const w = world();
+    const sendResponse = vi.fn();
+    expect(isPageRequest(POLICY_CHANGED)).toBe(false);
+    expect(pageMessageListener(w.deps, SELF)(POLICY_CHANGED, POPUP, sendResponse)).toBe(false);
+    expect(sendResponse).not.toHaveBeenCalled();
   });
 });

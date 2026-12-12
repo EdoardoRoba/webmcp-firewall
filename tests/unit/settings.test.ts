@@ -345,11 +345,43 @@ describe('settingsWriter', () => {
     expect(await settingsWriter(s.area, noManagedPolicy).reset()).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, rev: 1 } });
   });
 
-  it('reset is refused under a lock', async () => {
+  it('reset keeps locked fields', async () => {
     const s = fakeStorageArea();
-    s.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', rev: 5 });
-    expect(await settingsWriter(s.area, policy({ userRules: true, decoys: true })).reset()).toEqual({ ok: false, error: 'locked', errors: ['userRules', 'decoys'] });
-    expect(s.data.get(STORAGE_KEYS.settings)).toEqual({ preset: 'paranoid', rev: 5 });
+    s.data.set(STORAGE_KEYS.settings, { preset: 'strict', decoys: true, logRetentionDays: 90, advanced: true, rev: 5 });
+    const r = await settingsWriter(s.area, policy({ preset: true })).reset();
+    // The person's own fields go back to the defaults; the locked level keeps its stored value.
+    expect(r).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'strict', rev: 6 } });
+    expect(s.data.get(STORAGE_KEYS.settings)).toEqual({ ...DEFAULT_SETTINGS, preset: 'strict', rev: 6 });
+  });
+
+  it('reset under locks keeps every locked field, the person rules and site choices included', async () => {
+    const s = fakeStorageArea();
+    const sites = [{ site: 'a.test', action: 'allow' as const }];
+    s.data.set(STORAGE_KEYS.settings, { preset: 'relaxed', userRules: RULES, siteActions: sites, decoys: true, rev: 1 });
+    const r = await settingsWriter(s.area, policy({ userRules: true, siteActions: true, decoys: true })).reset();
+    expect(r).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, userRules: RULES, siteActions: sites, decoys: true, rev: 2 } });
+  });
+
+  it('reset under locks repairs an invalid unlocked field', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', decoys: true, rev: 5 });
+    expect((await loadSettings(s.area)).ok).toBe(false);
+    const r = await settingsWriter(s.area, policy({ decoys: true })).reset();
+    expect(r).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, decoys: true, rev: 6 } });
+    expect(await loadSettings(s.area)).toEqual(r);
+  });
+
+  it('reset under locks gives a locked field that fails its check its default (never a stored broken value)', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', logRetentionDays: 9999, rev: 2 });
+    const r = await settingsWriter(s.area, policy({ preset: true, logRetentionDays: true })).reset();
+    expect(r).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, rev: 3 } });
+  });
+
+  it('reset under locks over a stored value that is not an object writes the defaults', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.settings, 'garbage');
+    expect(await settingsWriter(s.area, policy({ preset: true })).reset()).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, rev: 1 } });
   });
 
   it('reset is serialised with writes', async () => {

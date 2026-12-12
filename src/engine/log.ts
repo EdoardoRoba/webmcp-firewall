@@ -77,7 +77,7 @@ export function capForLog<T>(v: T): T | TruncatedField {
 /**
  * `person`: a person's own action (an answered approval: deny, allow once, allow for the site; a
  * verdict a person decided; a kill-switch change; a pins reset, grant revoke, settings write or reset), and the
- * firewall's own start-up rows no page causes (`pins-migrated`). Trimmed by age, past LOG_MAX_PERSON_EVENTS of
+ * firewall's own rows no page causes (`pins-migrated`, `policy`). Trimmed by age, past LOG_MAX_PERSON_EVENTS of
  * them (oldest first), or past LOG_MAX_EVENTS when nothing else is left (see the file header). Nothing a page can cause carries it.
  * `keep`: a never-throttled event a page can cause (the first `firewall_inactive` of each reason,
  * `log-throttled` markers, `approval-requested`, approvals and verdicts nobody answered (timeout,
@@ -150,6 +150,14 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
    * person class, which pages cannot push out.
    */
   | { type: 'pins-migrated'; migrated: number; dropped: number; discarded: boolean }
+  /**
+   * The organization's effective policy changed (or is in force at the first worker of a browser
+   * session): whether one is in force, the fields it sets and its issues (`${field}: ${error}`, at
+   * most 20, each at most 300 characters), never its values or rules. Written once per change
+   * (engine/policy-sync.ts), never for a browser that has never had a policy. Not page-caused:
+   * stored in the person class, which pages cannot push out.
+   */
+  | { type: 'policy'; managed: boolean; fields: string[]; issues: string[] }
 );
 
 /**

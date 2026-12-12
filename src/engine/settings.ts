@@ -219,8 +219,11 @@ export interface SettingsWriter {
   /**
    * Writes `DEFAULT_SETTINGS` with `rev` one past the stored one (1 when the stored value has no
    * readable rev, or its rev is the largest safe integer), also over a stored value that fails
-   * validation. Refused with `locked` while any lock is on, `policy` when the locks cannot be read,
-   * `storage` when the stored value cannot be read or written. Never rejects.
+   * validation. Under policy locks it resets only what the person owns: each locked field keeps its
+   * stored value when that passes its check, else it gets its default (a broken locked field is
+   * repaired, never loosened: the policy's value is what applies while the lock is on, and the
+   * person's own value returns when the policy stops setting the field). Refused with `policy` when
+   * the locks cannot be read, `storage` when the stored value cannot be read or written. Never rejects.
    */
   reset(): Promise<WriteResult>;
   /** The stored settings, in order with writes and resets. Never rejects. */
@@ -303,8 +306,6 @@ export function settingsWriter(area: chrome.storage.StorageArea, policy: PolicyS
       serial(async (): Promise<WriteResult> => {
         const locks = await locksOf();
         if (isResult(locks)) return locks;
-        const locked = lockedFields(locks);
-        if (locked.length > 0) return { ok: false, error: 'locked', errors: locked };
         let raw: unknown;
         try {
           raw = await readRaw(area);
@@ -313,7 +314,14 @@ export function settingsWriter(area: chrome.storage.StorageArea, policy: PolicyS
           return storageFailure(e);
         }
         const rev = revOf(raw) ?? 0;
-        return store({ ...structuredClone(DEFAULT_SETTINGS), rev: rev < Number.MAX_SAFE_INTEGER ? rev + 1 : 1 });
+        // Under locks: what the person owns goes back to the defaults; a locked field keeps its stored
+        // value when that passes its check (else its default), so a reset writes no locked field.
+        const kept: Obj = {};
+        for (const k of lockedFields(locks)) {
+          const v = isObj(raw) ? raw[k] : undefined;
+          if (v !== undefined && FIELD_CHECKS[k](v) === null) kept[k] = structuredClone(v);
+        }
+        return store({ ...structuredClone(DEFAULT_SETTINGS), ...kept, rev: rev < Number.MAX_SAFE_INTEGER ? rev + 1 : 1 });
       }, storageFailure),
     read: () =>
       serial(

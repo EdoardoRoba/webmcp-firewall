@@ -34,9 +34,11 @@ export interface PolicyState {
   /**
    * The policy is known to be the one Chrome delivers, not one it has not handed over yet (at
    * browser start a cloud policy can arrive after the first read, which then reads as empty): the
-   * read returned at least one field, or a last valid policy existed (`lastValidFrom`), or the
-   * source was told so (`confirm()`). Destructive effects of an absent field (pruning the log,
-   * removing the policy's kill-switch rule) wait for it.
+   * read returned at least one field, or a non-empty last valid policy existed (`lastValidFrom`;
+   * an empty one may be a read Chrome answered before it handed the policy over), or the source
+   * was told so (`confirm()`: a `chrome.storage.onChanged` event for the managed area, or the
+   * worker's later re-read, see policy-sync.ts). Once true in a worker it stays true. Destructive
+   * effects of an absent field (pruning the log, removing the policy's kill-switch rule) wait for it.
    */
   confirmed: boolean;
   /**

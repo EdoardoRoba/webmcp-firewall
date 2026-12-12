@@ -23,6 +23,8 @@ import {
   type ManagedPolicy,
   type PolicyError,
   type PolicyState,
+  policyFingerprint,
+  policySummary,
 } from '../../src/engine/policy';
 import { UNMANAGED as UNMANAGED_STATE } from '../../src/engine/policy-state';
 import { DEFAULT_SETTINGS, type Settings } from '../../src/engine/settings';
@@ -1008,17 +1010,36 @@ describe('managedPolicySource', () => {
     const first = source({ session });
     // First worker of the browser session, empty managed area: not confirmed.
     expect(await first.src.getState()).toMatchObject({ lastValidFrom: 'none', confirmed: false, managed: false });
-    // A later read of the same worker: an earlier read set a last valid policy (empty): confirmed.
+    // A later read of the same worker: the earlier read set an EMPTY last valid policy, which may
+    // itself be a read Chrome answered before it handed the policy over: still not confirmed.
     first.src.invalidate();
-    expect(await first.src.getState()).toMatchObject({ lastValidFrom: 'this-worker', confirmed: true });
+    expect(await first.src.getState()).toMatchObject({ lastValidFrom: 'this-worker', confirmed: false });
     await flush();
-    // A restarted worker in the same browser session finds the saved copy.
+    // A restarted worker in the same browser session finds the saved (empty) copy: not confirmed either.
     const second = source({ session });
-    expect(await second.src.getState()).toMatchObject({ lastValidFrom: 'session', confirmed: true });
+    expect(await second.src.getState()).toMatchObject({ lastValidFrom: 'session', confirmed: false });
     // A read that returned a field is confirmed on its own, even a broken one.
     const third = source();
     third.setManaged({ preset: 'turbo' });
     expect(await third.src.getState()).toMatchObject({ lastValidFrom: 'none', confirmed: true });
+  });
+
+  it('a non-empty last valid policy confirms an empty read (a removal), and confirmed then stays for the worker', async () => {
+    const session = fakeStorageArea();
+    const s = source({ session });
+    s.setManaged({ preset: 'strict' });
+    expect((await s.src.getState()).confirmed).toBe(true);
+    s.setManaged({});
+    s.src.invalidate();
+    expect(await s.src.getState()).toMatchObject({ managed: false, lastValidFrom: 'this-worker', confirmed: true });
+    // The last valid policy is empty now; this worker already knew the policy was delivered.
+    s.src.invalidate();
+    expect((await s.src.getState()).confirmed).toBe(true);
+    await flush();
+    // A restarted worker whose saved copy is non-empty: confirmed.
+    const session2 = fakeStorageArea();
+    session2.data.set(KEY, { preset: 'strict' });
+    expect(await source({ session: session2 }).src.getState()).toMatchObject({ lastValidFrom: 'session', confirmed: true, managed: false });
   });
 
   describe('a profile that never had a policy, and one that had', () => {
@@ -1339,5 +1360,48 @@ describe('effective settings and retention', () => {
       throw new Error('x');
     }, () => 1);
     expect(() => throwing.apply({ ok: true, settings: stored }, state({}))).not.toThrow();
+  });
+});
+
+describe('policyFingerprint and policySummary (the policy log row)', () => {
+  const st = (p: Partial<PolicyState>): PolicyState => ({ ...UNMANAGED, readAt: 1, confirmed: true, ...p });
+
+  it('a change of value counts, not only of field names (P10)', () => {
+    const strict = st({ managed: true, policy: { preset: 'strict' } });
+    const relaxed = st({ managed: true, policy: { preset: 'relaxed' } });
+    expect(policySummary(strict)).toEqual(policySummary(relaxed));
+    expect(policyFingerprint(strict)).not.toBe(policyFingerprint(relaxed));
+    const rules = (tool: string) => st({ managed: true, policy: { rules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool, action: 'block' }] } } });
+    expect(policyFingerprint(rules('a'))).not.toBe(policyFingerprint(rules('b')));
+  });
+
+  it('ignores when it was read, whether it is confirmed, where the last valid policy came from and key order', () => {
+    const a = st({ managed: true, policy: { preset: 'strict', decoys: true }, readAt: 5, confirmed: false, lastValidFrom: 'none', everManaged: false });
+    const b = st({ managed: true, policy: { decoys: true, preset: 'strict' }, readAt: 99, confirmed: true, lastValidFrom: 'session', everManaged: true });
+    expect(policyFingerprint(a)).toBe(policyFingerprint(b));
+  });
+
+  it('issues count; storage and not-read-yet issues do not (they are this browser, not the policy)', () => {
+    const base = st({ managed: true, policy: { preset: 'strict' } });
+    const broken = st({ ...base, issues: [{ field: 'decoys', error: 'must be true or false', kept: 'unset' }] });
+    const notSaved = st({ ...base, issues: [{ field: 'policy', error: POLICY_READ_TEXT.notSaved, kept: 'unset' }] });
+    expect(policyFingerprint(broken)).not.toBe(policyFingerprint(base));
+    expect(policyFingerprint(notSaved)).toBe(policyFingerprint(base));
+    expect(policySummary(broken)).toEqual({ managed: true, fields: ['preset'], issues: ['decoys: must be true or false'] });
+  });
+
+  it('the summary names fields in policy order, never values, and is bounded', () => {
+    const many = Array.from({ length: 40 }, (_, i) => ({ field: 'preset' as const, error: `e${i} ${'x'.repeat(400)}`, kept: 'unset' as const }));
+    const sum = policySummary(st({ managed: true, policy: { disableUserOverride: true, preset: 'strict', killSwitchSites: ['secret.example.test'] }, issues: many }));
+    expect(sum.fields).toEqual(['preset', 'killSwitchSites', 'disableUserOverride']);
+    expect(JSON.stringify(sum.fields)).not.toContain('secret');
+    expect(sum.issues).toHaveLength(POLICY_LIMITS.maxIssues);
+    for (const i of sum.issues) expect(i.length).toBeLessThanOrEqual(POLICY_LIMITS.maxIssueChars);
+  });
+
+  it('extra effects of the policy (Task 5) count', () => {
+    const s0 = st({ managed: true, policy: { killSwitchSites: ['example.test'] } });
+    expect(policyFingerprint(s0, { killSwitchApplied: false })).not.toBe(policyFingerprint(s0, { killSwitchApplied: true }));
+    expect(policyFingerprint(s0)).toBe(policyFingerprint(s0, {}));
   });
 });

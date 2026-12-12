@@ -372,6 +372,11 @@ describe('rowSummary', () => {
     expect(rowSummary({ ...at, type: 'grants-revoke', key: 'a.test|refund' })).toMatchObject({ type: 'Grant revoked', tool: 'a.test|refund' });
     expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: 9000, dropped: 12, discarded: false })).toMatchObject({ type: 'Remembered tool versions moved', site: '', outcome: '9000 kept, 12 not kept' });
     expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: 0, dropped: 0, discarded: true }).outcome).toBe('The old list could not be read and was removed');
+    expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'policy', managed: true, fields: ['preset', 'killSwitchSites'], issues: [] })).toMatchObject({ type: 'Organization policy read', site: '', tool: '', outcome: 'Sets: Protection level, Kill switch on for' });
+    expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'policy', managed: true, fields: ['preset'], issues: ['decoys: must be true or false'] }).outcome).toBe('Sets: Protection level; 1 problem');
+    expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'policy', managed: false, fields: [], issues: ['preset: x', 'rules: y'] }).outcome).toBe('No policy in force; 2 problems');
+    // A malformed row still shows.
+    expect(rowSummary({ t: T0, tabId: null, origin: null, type: 'policy', fields: 'x', issues: null } as unknown as LogEvent).outcome).toBe('No policy in force');
     expect(rowSummary({ ...at, type: 'firewall_inactive', reason: 'engine-error', detail: 'pins-full' })).toMatchObject({ type: 'Firewall inactive', outcome: 'Some checks off' });
     // M4: said as what happened to the tools (kill switch on = tools off), as the Sites section names it.
     expect(rowSummary({ ...at, type: 'kill-switch', site: 'a.test', on: false })).toMatchObject({ type: 'Kill switch', outcome: 'Tools turned on for a.test' });

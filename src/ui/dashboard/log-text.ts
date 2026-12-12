@@ -5,6 +5,7 @@
  * to a fixed length; the callers render the results as Preact text nodes only.
  */
 import { siteOfOrigin, type LogEvent } from '../../engine/log';
+import { POLICY_FIELD_LABELS } from '../../engine/policy';
 import { CUT_MARK, headUnits } from '../../shared/args-text';
 import type { CallerKind, Outcome } from '../../shared/types';
 import { inactiveText, shownInline, visible, visibleInline } from '../shared/text';
@@ -38,6 +39,7 @@ export const TYPE_LABELS: Record<LogEvent['type'], string> = Object.freeze({
   'settings-write': 'Settings saved',
   'settings-reset': 'Settings reset',
   'pins-migrated': 'Remembered tool versions moved',
+  policy: 'Organization policy read',
 });
 
 export const OUTCOME_LABELS: Record<Outcome, string> = Object.freeze({ allow: 'Allowed', ask: 'Asked', block: 'Blocked' });
@@ -211,9 +213,21 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
       const lost = count(e.dropped);
       return { tool: '', outcome: `${moved ?? 0} kept, ${lost ?? 0} not kept` };
     }
+    case 'policy':
+      return { tool: '', outcome: policyOutcome(e) };
     default:
       return { tool: '', outcome: '' };
   }
+}
+
+/** A `policy` row: the fields set (as the Policy section labels them) and how many have a problem. Never its values. */
+function policyOutcome(e: Record<string, unknown>): string {
+  const fields = Array.isArray(e.fields) ? (e.fields as unknown[]) : [];
+  const names = fields.slice(0, MAX_FIELD_NAMES).map((f) => (typeof f === 'string' && Object.hasOwn(POLICY_FIELD_LABELS, f) ? POLICY_FIELD_LABELS[f as keyof typeof POLICY_FIELD_LABELS] : fieldText(f, 60)));
+  const more = fields.length > MAX_FIELD_NAMES ? ` and ${fields.length - MAX_FIELD_NAMES} more` : '';
+  const set = e.managed === true && names.length > 0 ? `Sets: ${names.join(', ')}${more}` : 'No policy in force';
+  const n = Array.isArray(e.issues) ? e.issues.length : 0;
+  return n === 0 ? set : `${set}; ${n === 1 ? '1 problem' : `${n} problems`}`;
 }
 
 /** One table row's cells. Pure; every page string through `shownInline`, cut to CELL_CHARS. Never throws. */
