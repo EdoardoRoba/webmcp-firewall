@@ -7,12 +7,14 @@
  * really holds, and only then writes `release/webmcp-firewall-<version>.zip` and
  * `release/webmcp-firewall-<version>.zip.sha256`. It prints the path, the size and the sha256.
  * On any problem it writes no zip (and removes an older one of the same name), prints the
- * problems and exits 1. Run alone on a `dist/` that holds a test build or stray files, the check
- * refuses it. No network.
+ * problems and exits 1. No network.
  *
- * The same commit packaged with the same Node version gives the same bytes. Another Node version
- * can ship another zlib build that deflates to other bytes with the same content (scripts/zip.ts),
- * so the output names the Node and zlib versions next to the sha256.
+ * Run it through `npm run package` only. This file packages whatever `dist/` holds: run alone
+ * after an older build, or after editing `dist/` by hand, it zips that, and the check refuses only
+ * what it can see (a test build, a stray file, a wrong version), not a stale but clean build.
+ *
+ * The zip stores its files uncompressed (scripts/zip.ts), so the same commit gives the same bytes,
+ * and the same sha256, on any machine and any Node version.
  */
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
@@ -105,6 +107,5 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(
     for (const p of r.problems) console.error(`  - ${p}`);
     process.exit(1);
   }
-  // The zip's bytes depend on the zlib build, so a sha256 compares only with one made by the same Node.
-  process.stdout.write(`Packaged ${r.zipPath} (${r.size} bytes)\nsha256 ${r.sha256}\nwrote ${r.shaPath}\nmade with Node ${process.version} (zlib ${process.versions.zlib})\n`);
+  process.stdout.write(`Packaged ${r.zipPath} (${r.size} bytes)\nsha256 ${r.sha256}\nwrote ${r.shaPath}\nmade with Node ${process.version}\n`);
 }
