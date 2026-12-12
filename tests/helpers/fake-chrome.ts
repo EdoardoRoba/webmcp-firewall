@@ -38,6 +38,11 @@ export function fakeStorageArea(): FakeStorageArea {
       check();
       data.clear();
     },
+    /** Chrome 130+ `StorageArea.getKeys`. */
+    async getKeys() {
+      check();
+      return [...data.keys()];
+    },
   };
   fake.area = area as unknown as chrome.storage.StorageArea;
   return fake;

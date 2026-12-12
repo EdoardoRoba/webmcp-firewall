@@ -3,6 +3,7 @@
  * names, details, finding reasons): callers render the results as Preact text nodes only.
  */
 import { CUT_MARK, headUnits, invisibleToken, visible } from '../../shared/args-text';
+import { NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS } from '../../shared/constants';
 import { invisiblePattern } from '../../shared/invisible';
 import type { Finding } from '../../shared/types';
 
@@ -74,6 +75,10 @@ export const FAIL_OPEN_PAST = "Tool calls there ran without the firewall's check
 export const NOT_CHECKING = 'Not checking this page';
 /** A stale frame's grey (not failing open): calls are still decided, and the frame reconnects. */
 const STALE_HEADLINE = 'Part of this page is reconnecting to the firewall';
+/** A grey where only some checks are off (PARTIAL_CHECK_DETAILS): calls are still decided by the rest. */
+export const PARTIAL_HEADLINE = 'Some checks are off on this page';
+/** The status line (log, entry details) of such a grey. */
+export const PARTIAL_STATUS = 'Some checks off';
 
 const REASONS: Record<string, string> = {
   timeout: `The firewall did not answer in time. ${FAIL_OPEN}`,
@@ -93,6 +98,8 @@ const DETAILS: Record<string, string> = {
   'decoy-restore-late': 'The firewall restarted and was slow to restore that a trap tool had been used on this page. Tool calls made in that moment may not have been blocked for it.',
   'calls-evicted': 'Too many tool calls were running on this page at once, so the firewall lost track of some of them. Their results and side effects were not checked.',
   'liar store full': "The firewall's list of tools that changed data while saying they only read it is full. A tool that did so on this page is not remembered, so its later calls are not treated as suspect.",
+  'pins-full':
+    'The firewall remembers at most 200 tool versions per site, 1,000 for a site and its subdomains together, and 10,000 in all. Some tools on this page are not remembered, so a later change to them is not noticed. Other checks still run.',
 };
 
 const APPROVAL_CAP_DETAILS = new Set(['approvals-cancelled', 'approvals-capped', 'approvals-rate']);
@@ -107,9 +114,6 @@ function formDetail(detail: string): string | null {
   return null;
 }
 
-/** engine-error details that grey the tab without failing open (engine.ts NOT_FAIL_OPEN_DETAILS). */
-const NOT_FAIL_OPEN_DETAILS = new Set([...APPROVAL_CAP_DETAILS, 'stale-frame']);
-
 /**
  * Status line and explanation for an inactive tab. Unknown reasons and details are shown raw, as
  * visible text. `failOpen`: the cause is known to fail open (StatusView.failOpen), so neither the
@@ -121,8 +125,9 @@ export function inactiveText(reason: unknown, detail?: unknown, opts: { failOpen
   if (opts.failOpen !== true && r === 'engine-error' && APPROVAL_CAP_DETAILS.has(d)) {
     return { status: APPROVALS_BLOCKED, headline: APPROVALS_BLOCKED, explain: "The firewall is still on: this page's calls that need approval are blocked until it is reloaded.", blocking: true };
   }
-  const status = `Inactive: ${shown(r)}`;
-  const headline = opts.failOpen !== true && r === 'engine-error' && d === 'stale-frame' ? STALE_HEADLINE : NOT_CHECKING;
+  const partial = opts.failOpen !== true && r === 'engine-error' && PARTIAL_CHECK_DETAILS.has(d);
+  const status = partial ? PARTIAL_STATUS : `Inactive: ${shown(r)}`;
+  const headline = partial ? PARTIAL_HEADLINE : opts.failOpen !== true && r === 'engine-error' && d === 'stale-frame' ? STALE_HEADLINE : NOT_CHECKING;
   const base = Object.hasOwn(REASONS, r) ? REASONS[r]! : `The firewall stopped checking this page. ${FAIL_OPEN}`;
   let explain = base;
   if (d !== '') {

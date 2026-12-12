@@ -201,11 +201,19 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   holds the name.
 - **Prerendered pages.** Chrome for Testing does not prerender pages while it is driven by automation,
   so the handling of prerendered pages is covered by unit tests only.
-- **A page with very many tools.** The tool versions the firewall remembers are read whole on each
-  call, and they are kept in one store for every site with no size limit. A page that registers very
-  many tools can therefore slow the firewall on every site, not only its own, enough that calls time
-  out and run unchecked; the popup then says "Not checking this page". The slow-down lasts until the
-  remembered versions are forgotten in Settings. A limit is planned for the next milestone.
+- **Remembered tool versions are capped.** The firewall remembers at most 200 tool versions (and
+  about 1 MB of their text) per site, 100 sites, 1,000 versions and about 4 MB for one website and
+  its subdomains together, and 2,000 sites and 10,000 versions in all. Past that, new tools are not
+  remembered, so a later change to them is not noticed; the popup says "Some checks are off on this
+  page". A version already remembered is never forgotten to make room, so one site cannot push out
+  another's. Forget versions in Settings to make room. Names that the public suffix list treats as
+  separate websites (each `*.github.io` name, for example) count as separate websites, so many such
+  names can still share out the limit for all sites.
+- **Remembered tool versions from an earlier version.** On its first start after the update, the
+  firewall moves the versions it remembered into the new layout, oldest first, within the limits
+  above. A version that does not fit, or cannot be read, is not kept, and the log says how many
+  ("Remembered tool versions moved"). Such a tool is remembered again the next time a page registers
+  it, so its version at that moment is trusted as new: a change made before then is not noticed.
 - **Kill switch.** The kill switch works per host. It also covers the host's subdomains and every port,
   and it takes effect when the page reloads.
 - **Stack trace hook.** The firewall makes `Error.prepareStackTrace` a fixed property of `Error`. A

@@ -57,7 +57,7 @@
  * so a grey it caused clears on the current top document's next live message (A3). Any other
  * inactive report keeps the tab grey until the next top navigation.
  */
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON } from '../shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PINS_FULL_DETAIL, STALE_FRAME_DETAIL } from '../shared/constants';
 import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
@@ -70,7 +70,7 @@ import { coveringHost, plainHost, type KillSwitch } from './killswitch';
 import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogStore } from './log';
 import { canaryFrom, decoyCandidate, DECOY_EARLIER, DECOY_RESTORE_LATE_DETAIL, trapFindings } from './decoys';
 import { addCanary, filterOutput, needsSpotlight } from './output-filter';
-import { pinHash, type PinnedDef, type PinStore } from './pins';
+import { pinHash, type PinnedDef, type PinStore, type PutResult } from './pins';
 import { PRESETS, type Preset } from './presets';
 import { siteKey, type Rule } from './rules';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SiteAction } from './settings';
@@ -228,10 +228,6 @@ const COMPACT_REASON_CHARS = 200;
 const MAX_REMOVED_TABS = 256;
 /** `stripped` entries logged per registration (each cleaned and cut). */
 const MAX_STRIPPED_LOGGED = 50;
-/** `firewall_inactive` detail (engine-error) logged once per tab when a stale frame first sends. */
-export const STALE_FRAME_DETAIL = 'stale-frame';
-/** `firewall_inactive` detail (engine-error) when a proven liar cannot be kept: the liar set is full (MAX_STORED_KEYS). */
-export const LIAR_STORE_FULL_DETAIL = 'liar store full';
 /** What `onHookMessage` resolves to when the port should be closed (its relay reconnects and replays). */
 export const RECONNECT = 'reconnect';
 /** Names a reconcile list keeps (the hook caps at the same number). */
@@ -252,14 +248,10 @@ export { TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, 
 export const UNKNOWN_TOOL = '(unknown tool)';
 export const LIST_TRUNCATED = '(list truncated)';
 export const MORE_UNWRAPPED = '(more)';
-/** `firewall_inactive` details (engine-error) when a tab's approval caps are reached. */
-export const APPROVALS_CANCELLED_DETAIL = 'approvals-cancelled';
-export const APPROVALS_CAPPED_DETAIL = 'approvals-capped';
-export const APPROVALS_RATE_DETAIL = 'approvals-rate';
 export const DENIED_REASON = 'denied by the person using this browser';
 export const OPAQUE_PREFIX = 'opaque:';
-/** engine-error details that grey the tab without failing open: calls are still blocked, or the grey heals itself. */
-export const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, STALE_FRAME_DETAIL]);
+// The engine-error details that do not fail open live in shared/constants (the popup reads them too).
+export { APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PINS_FULL_DETAIL, STALE_FRAME_DETAIL };
 
 /**
  * The never-throttled slot of a `firewall_inactive` row (its first per tab and top document, its
@@ -324,6 +316,8 @@ interface TabRecord {
   staleFrames: Set<string>;
   /** A proven liar could not be kept because the liar set is full (greyed and logged once, A6). */
   liarStoreFull: boolean;
+  /** A tool of the tab could not be pinned because the pin store's cap for it is reached (greyed and logged once). */
+  pinsFull: boolean;
   /** Some inactive report other than stale-frame was made (then the grey is never cleared on heal). */
   otherInactive: boolean;
   /** Approval windows opened, and approvals cancelled by the hook, on this tab (fix round 4). */
@@ -652,6 +646,7 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
     registrationsIncomplete: false,
     opaqueLiars: new Set(),
     liarStoreFull: false,
+    pinsFull: false,
     cancelled: 0,
     logBudget: { page: 0, 'third-party': 0, external: 0, 'tool-lied': 0, compact: 0 },
     logDropped: 0,
@@ -703,8 +698,12 @@ export class Engine {
   private readonly approvalRateLogged = new Map<number, number>();
   /** Recently removed tabs (bounded): a late connect or message must not bring a record back. */
   private readonly removedTabs = new Set<number>();
-  /** Trust-on-first-use pin writes, one at a time, so the first registration wins. */
-  private pinQueue: Promise<unknown> = Promise.resolve();
+  /**
+   * Trust-on-first-use pin work per site, one at a time within a site (a get then a put), sites never waiting for
+   * each other (the first registration wins; a page flooding its own site's pins does not delay another site's). An entry is
+   * deleted when its chain settles, so the map holds only sites with pin work in flight.
+   */
+  private readonly pinQueues = new Map<string, Promise<void>>();
 
   private readonly memory: TabMemory;
   /**
@@ -1047,9 +1046,9 @@ export class Engine {
       const pins = new Map<string, PinnedDef | null>();
       const hashes = new Map<string, string>();
       const liars = new Set<string>();
-      // Two storage reads in all, whatever the number of tools: every pin, then every liar mark
-      // (`list` answers the stored keys in today's form, as `has` matches them).
-      const pinOf = await this.deps.pins.snapshot();
+      // Two storage reads in all, whatever the number of tools: the pins of the tab's own sites
+      // only, then every liar mark (`list` answers the stored keys in today's form, as `has` matches them).
+      const pinOf = await this.deps.pins.snapshot([...new Set(regs.filter((r) => !isOpaque(r.documentOrigin)).map((r) => siteOf(r.documentOrigin)))]);
       const liarKeys = new Set(await this.deps.liars.list());
       for (const r of regs) {
         const opaque = isOpaque(r.documentOrigin);
@@ -1649,15 +1648,27 @@ export class Engine {
         return;
       }
       if (existing !== null) return;
+      let stored: PutResult;
       try {
         const hash = await pinHash(reg.tool, reg.script);
-        await this.deps.pins.put(site, reg.tool.name, { hash, tool: reg.tool, ownerOrigin: reg.script, pinnedAt: this.deps.now() });
+        stored = await this.deps.pins.put(site, reg.tool.name, { hash, tool: reg.tool, ownerOrigin: reg.script, pinnedAt: this.deps.now() });
       } catch (e) {
         this.markInactive(from.tabId, rec, from.origin, 'engine-error', `pin store: ${describe(e)}`);
+        return;
+      }
+      // A full store keeps no new pin, so a later change to this tool is not noticed: never silent,
+      // greyed (not failing open: every other check runs) and logged once per tab.
+      if (stored !== 'stored' && !rec.pinsFull) {
+        rec.pinsFull = true;
+        this.markInactive(from.tabId, rec, from.origin, 'engine-error', PINS_FULL_DETAIL);
       }
     };
-    const next = this.pinQueue.then(run);
-    this.pinQueue = next.catch(() => undefined);
+    const next = (this.pinQueues.get(site) ?? Promise.resolve()).then(run);
+    const tail = next.catch(() => undefined);
+    this.pinQueues.set(site, tail);
+    void tail.then(() => {
+      if (this.pinQueues.get(site) === tail) this.pinQueues.delete(site);
+    });
     return next;
   }
 

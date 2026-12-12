@@ -73,7 +73,7 @@ export interface Engine {
   killWorker(page: Page, opts?: { wait?: boolean }): Promise<void>;
   /** The worker's `__fwTest.bootId`. */
   bootId(): Promise<string>;
-  /** Stored pins (chrome.storage.local), keyed `${site}|${tool}`. */
+  /** Stored pins (chrome.storage.local, every `pins.v2:` site entry), flattened to keys `${site}|${tool}`. */
   pins(): Promise<Record<string, unknown>>;
 }
 
@@ -212,7 +212,16 @@ function engineFor(context: BrowserContext, extensionId: string): Engine {
       );
     },
     bootId,
-    pins: () => evaluate(async (key) => ((await chrome.storage.local.get(key))[key] ?? {}) as Record<string, unknown>, STORAGE_KEYS.pins),
+    pins: () =>
+      evaluate(async (prefix) => {
+        const all = (await chrome.storage.local.get(null)) as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        for (const [key, entry] of Object.entries(all)) {
+          if (!key.startsWith(prefix) || typeof entry !== 'object' || entry === null) continue;
+          for (const [tool, pin] of Object.entries(entry)) out[`${key.slice(prefix.length)}|${tool}`] = pin;
+        }
+        return out;
+      }, STORAGE_KEYS.pinSitePrefix),
   };
 }
 

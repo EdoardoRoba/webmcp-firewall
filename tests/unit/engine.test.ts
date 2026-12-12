@@ -24,13 +24,14 @@ import {
   senderFrom,
   STALE_FRAME_DETAIL,
   LIAR_STORE_FULL_DETAIL,
+  PINS_FULL_DETAIL,
   type EngineDeps,
   type Sender,
 } from '../../src/engine/engine';
 import { dnrKillSwitch } from '../../src/engine/killswitch';
 import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
 import { END_MARKER } from '../../src/engine/output-filter';
-import { memoryPinStore, storagePinStore, type PinStore } from '../../src/engine/pins';
+import { memoryPinStore, PIN_LIMITS, storagePinStore, type PinStore } from '../../src/engine/pins';
 import { memoryTabMemory, storedTabMemory } from '../../src/engine/tab-memory';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
 import { APPROVAL_RATE_WINDOW_MS, APPROVAL_TIMEOUT_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
@@ -896,7 +897,8 @@ describe('Engine: failures fail open, visibly (E1, E11)', () => {
         put: (s, t, p) => pins.put(s, t, p),
         list: (s, n) => pins.list(s, n),
         remove: (s, t) => pins.remove(s, t),
-        snapshot: () => pins.snapshot(),
+        snapshot: (sites) => pins.snapshot(sites),
+        sites: (n) => pins.sites(n),
       },
     });
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
@@ -1238,10 +1240,11 @@ describe('Engine: fix round 1', () => {
         get: () => {
           throw new Error('sync');
         },
-        put: async () => undefined,
+        put: async () => 'stored' as const,
         snapshot: async () => () => null,
         list: async () => [],
         remove: async () => 0,
+        sites: async () => [],
       },
     });
     await early.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
@@ -2139,10 +2142,11 @@ describe('Engine: final review 1 (deep input never allows silently)', () => {
         get: () => {
           throw new Error('sync');
         },
-        put: async () => undefined,
+        put: async () => 'stored' as const,
         snapshot: async () => () => null,
         list: async () => [],
         remove: async () => 0,
+        sites: async () => [],
       },
     });
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
@@ -3021,7 +3025,7 @@ describe('Engine: M2 task 8 (scan input is a read)', () => {
       pins: {
         ...store,
         get: (site, tool) => (failing.on ? Promise.reject(new Error('gone')) : store.get(site, tool)),
-        snapshot: () => (failing.on ? Promise.reject(new Error('gone')) : store.snapshot()),
+        snapshot: (sites) => (failing.on ? Promise.reject(new Error('gone')) : store.snapshot(sites)),
       },
     });
     await broken.send(register(TOOLS.get_balance));
@@ -3089,6 +3093,73 @@ describe('Engine: M2 task 8 carried fixes', () => {
   });
 });
 
+describe('Engine: bounded pin store (M3 task 1)', () => {
+  const A: Sender = { tabId: 1, frameId: 0, documentId: 'doc-a', origin: 'https://a.test' };
+  const B: Sender = { tabId: 2, frameId: 0, documentId: 'doc-b', origin: 'https://b.test' };
+
+  it('another site\'s pin is not queued behind a flood', async () => {
+    const base = memoryPinStore();
+    const held: (() => void)[] = [];
+    const resolvedFor: string[] = [];
+    const pins: PinStore = {
+      ...base,
+      put: (site, tool, p) =>
+        site === 'a.test'
+          ? new Promise((resolve) => held.push(() => resolve(base.put(site, tool, p))))
+          : base.put(site, tool, p).then((r) => (resolvedFor.push(`${site}|${tool}`), r)),
+    };
+    const h = harness({ pins });
+    for (let i = 0; i < 1000; i++) void h.send(register({ ...TOOLS.get_balance, name: `flood_${i}` }, { regId: `a${i}` }), A);
+    await flush();
+    void h.send(register(TOOLS.get_balance, { regId: 'b1' }), B);
+    await flush();
+    expect(resolvedFor).toEqual(['b.test|get_balance']);
+    expect(await base.get('b.test', 'get_balance')).not.toBeNull();
+    // a.test's pin work runs one at a time: its first put is still held, nothing of a.test is stored.
+    expect(held).toHaveLength(1);
+    expect(await base.list('a.test')).toEqual([]);
+    for (const release of held) release();
+  }, 60_000);
+
+  it('a full pin store greys the tab once, not fail-open', async () => {
+    const base = memoryPinStore();
+    const h = harness({ pins: { ...base, put: async () => 'site-full' } });
+    await h.send(register(TOOLS.get_balance, { regId: 'g' }));
+    await h.send(register(TOOLS.add_payee, { regId: 'p' }));
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    await flush();
+    const rows = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive');
+    expect(rows).toMatchObject([{ reason: 'engine-error', detail: PINS_FULL_DETAIL, keep: true }]);
+    const status = await h.engine.status(7);
+    expect(status).toMatchObject({ status: 'inactive', reason: 'engine-error', detail: PINS_FULL_DETAIL });
+    expect(status.failOpen).toBeNull();
+    // The next call is still decided by its checks (a transfer asks), not let through.
+    void h.send(call('c1', 'r', TRANSFER_ARGS, { name: 'transfer_funds' }));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+  });
+
+  it('a store-full answer greys the same way, and a later real fail-open still logs and wins', async () => {
+    const base = memoryPinStore();
+    const h = harness({ pins: { ...base, put: async () => 'store-full' } });
+    await h.send(register(TOOLS.get_balance, { regId: 'g' }));
+    await h.send(register(TOOLS.add_payee, { regId: 'p' }));
+    await flush();
+    void h.send(call('u1', 'nope', {}, { name: 'mystery' }));
+    await flush();
+    const rows = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive');
+    expect(rows.map((e) => e.type === 'firewall_inactive' && e.detail)).toEqual([PINS_FULL_DETAIL, 'unknown-registration']);
+    expect((await h.engine.status(7)).failOpen).toMatchObject({ reason: 'engine-error', detail: 'unknown-registration' });
+  });
+
+  it('the per-site pin queue holds only sites with pin work in flight', async () => {
+    const h = harness();
+    for (let i = 0; i < 20; i++) await h.send(register({ ...TOOLS.get_balance, name: `t${i}` }, { regId: `q${i}` }), { ...A, origin: `https://s${i}.test` });
+    await flush();
+    expect((h.engine as unknown as { pinQueues: Map<string, unknown> }).pinQueues.size).toBe(0);
+  });
+});
+
 describe('Engine: M2 task 8 fix round 1', () => {
   it('a kill-switch change that changed nothing is not logged', async () => {
     const h = harness();
@@ -3105,17 +3176,37 @@ describe('Engine: M2 task 8 fix round 1', () => {
     const reads = { n: 0 };
     const counted = (a: chrome.storage.StorageArea): chrome.storage.StorageArea =>
       ({ ...a, get: (k?: unknown) => (reads.n++, (a.get as (k?: unknown) => Promise<unknown>)(k)) }) as unknown as chrome.storage.StorageArea;
-    const h = harness({ pins: storagePinStore(counted(local.area)), liars: storedKeySet(counted(session.area), STORAGE_KEYS.lying) });
+    // Caps raised so all 2,000 tools of the one site are pinned (the default caps grey the tab, and a grey tab is not scanned).
+    const limits = { ...PIN_LIMITS, perSite: MAX_REGISTRATIONS_PER_TAB, perDomainPins: MAX_REGISTRATIONS_PER_TAB, perSiteChars: PIN_LIMITS.totalChars, perDomainChars: PIN_LIMITS.totalChars };
+    const snapshotOf: (readonly string[])[] = [];
+    const store = storagePinStore(counted(local.area), limits);
+    const h = harness({ pins: { ...store, snapshot: (sites) => (snapshotOf.push(sites), store.snapshot(sites)) }, liars: storedKeySet(counted(session.area), STORAGE_KEYS.lying) });
     for (let i = 0; i < MAX_REGISTRATIONS_PER_TAB; i++) await h.send(register({ ...TOOLS.get_balance, name: `tool_${i}`, description: 'd'.repeat(200) }, { regId: `t${i}` }));
     await flush();
-    expect(Object.keys(local.data.get(STORAGE_KEYS.pins) as object)).toHaveLength(MAX_REGISTRATIONS_PER_TAB);
+    expect(Object.keys(local.data.get(`${STORAGE_KEYS.pinSitePrefix}localhost:5180`) as object)).toHaveLength(MAX_REGISTRATIONS_PER_TAB);
     reads.n = 0;
     const got = await h.engine.scanInput(7);
     expect(got.ok && got.input.regs.length).toBe(MAX_REGISTRATIONS_PER_TAB);
     expect(got.ok && got.input.pins.get('t1999')).toMatchObject({ tool: { name: 'tool_1999' } });
-    // Exactly two storage reads: the pins entry and the liar entry.
+    // Exactly two storage reads: the tab's one site entry and the liar entry.
+    expect(snapshotOf).toEqual([['localhost:5180']]);
     expect(reads.n).toBe(2);
   }, 60_000);
+
+  it('scan reads only the tab\'s sites', async () => {
+    const base = memoryPinStore();
+    const asked: (readonly string[])[] = [];
+    const h = harness({ pins: { ...base, snapshot: (sites) => (asked.push([...sites]), base.snapshot(sites)) } });
+    const PARTNER: Sender = { tabId: 7, frameId: 5, documentId: 'doc-partner', origin: 'http://127.0.0.1:5181' };
+    await h.send(register(TOOLS.get_balance, { regId: 'top' }));
+    await h.send(register(TOOLS.add_payee, { regId: 'top2' }));
+    await h.send(register(TOOLS.add_payee, { regId: 'sub', script: PARTNER_SCRIPT }), PARTNER);
+    await base.put('elsewhere.test', 'get_balance', { hash: 'h', tool: TOOLS.get_balance, ownerOrigin: null, pinnedAt: 1 });
+    await flush();
+    const got = await h.engine.scanInput(7);
+    expect(got.ok).toBe(true);
+    expect(asked).toEqual([['localhost:5180', '127.0.0.1:5181']]);
+  });
 
   it('a cross-site subframe tool is looked up under its own site for its pin and its liar mark', async () => {
     const h = harness();

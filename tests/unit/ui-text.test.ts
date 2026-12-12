@@ -1,16 +1,47 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { lineDiff } from '../../src/ui/shared/diff';
-import { ARG_HEAD_CHARS, ARG_MAX_NODES, ARG_STRING_CHARS, ARG_TAIL_CHARS, ARGS_MAX_CHARS, argsText, cut, findingText, inactiveText, visible, visibleInline } from '../../src/ui/shared/text';
+import { ARG_HEAD_CHARS, ARG_MAX_NODES, ARG_STRING_CHARS, ARG_TAIL_CHARS, ARGS_MAX_CHARS, argsText, cut, findingText, inactiveText, NOT_CHECKING, PARTIAL_HEADLINE, PARTIAL_STATUS, visible, visibleInline } from '../../src/ui/shared/text';
+import { NOT_FAIL_OPEN_DETAILS as ENGINE_NOT_FAIL_OPEN } from '../../src/engine/engine';
+import { NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS } from '../../src/shared/constants';
 
 describe('inactiveText', () => {
   it('keeps the brief\'s status line for a timeout', () => {
-    expect(inactiveText('engine-error', 'liar store full', { failOpen: true }).explain).toContain('is full');
+    expect(inactiveText('engine-error', 'liar store full').explain).toContain('is full');
     expect(inactiveText('timeout')).toMatchObject({ status: 'Inactive: timeout', headline: 'Not checking this page', blocking: false });
     // M5: the popup's line (headline) never carries the raw code; the log's (status) does.
     expect(inactiveText('<b>new-reason</b>').headline).toBe('Not checking this page');
     expect(inactiveText('engine-error', 'stale-frame').headline).toBe('Part of this page is reconnecting to the firewall');
     expect(inactiveText('engine-error', 'stale-frame', { failOpen: true }).headline).toBe('Not checking this page');
     expect(inactiveText('engine-error', 'approvals-capped').headline).toBe(inactiveText('engine-error', 'approvals-capped').status);
+  });
+
+  it('pins-full: some checks are off, not "not checking", with the cap sentence', () => {
+    const t = inactiveText('engine-error', 'pins-full');
+    expect(t.headline).toBe(PARTIAL_HEADLINE);
+    expect(t.status).toBe(PARTIAL_STATUS);
+    expect(t.blocking).toBe(false);
+    expect(t.explain).toBe(
+      'The firewall remembers at most 200 tool versions per site, 1,000 for a site and its subdomains together, and 10,000 in all. Some tools on this page are not remembered, so a later change to them is not noticed. Other checks still run.',
+    );
+  });
+
+  it('liar store full: the same partial headline', () => {
+    expect(inactiveText('engine-error', 'liar store full')).toMatchObject({ headline: PARTIAL_HEADLINE, status: PARTIAL_STATUS, blocking: false });
+  });
+
+  it('a partial detail on a tab that fails open (a hook report can carry any detail) is not trusted', () => {
+    for (const d of ['pins-full', 'liar store full']) {
+      const t = inactiveText('engine-error', d, { failOpen: true });
+      expect(t.headline).toBe(NOT_CHECKING);
+      expect(t.status).toBe('Inactive: engine-error');
+      expect(t.explain).toContain(`Detail: ${d}`);
+    }
+  });
+
+  it('the engine and the UI use one not-fail-open set, which holds the partial details', () => {
+    expect(ENGINE_NOT_FAIL_OPEN).toBe(NOT_FAIL_OPEN_DETAILS);
+    for (const d of PARTIAL_CHECK_DETAILS) expect(NOT_FAIL_OPEN_DETAILS.has(d)).toBe(true);
+    expect([...PARTIAL_CHECK_DETAILS].sort()).toEqual(['liar store full', 'pins-full']);
   });
 
   it.each(['channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error'])('explains %s', (reason) => {

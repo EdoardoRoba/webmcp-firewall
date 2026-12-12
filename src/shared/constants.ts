@@ -21,7 +21,12 @@ export const LOG_MAX_EVENTS = 50_000;
 export const PORT_NAME = 'webmcp-firewall';
 export const STORAGE_KEYS = {
   settings: 'settings.v1',
+  /** The single-entry pin store of earlier versions: read once at start to migrate, then removed (engine/pins.ts). */
   pins: 'pins.v1',
+  /** One entry per site: this prefix + the site key, a map tool -> pinned definition. */
+  pinSitePrefix: 'pins.v2:',
+  /** Per site: pin count, JSON length of its entry and latest pinnedAt (`{ [site]: { n, chars, last } }`). */
+  pinIndex: 'pins.v2.index',
   killSwitch: 'killswitch.v1',
   /** chrome.storage.session */
   lying: 'lying.v1',
@@ -30,6 +35,33 @@ export const STORAGE_KEYS = {
   /** chrome.storage.session, one entry per tab (`${tabMemory}:${tabId}`): see engine/tab-memory.ts */
   tabMemory: 'tabmem.v1',
 } as const;
+/** `firewall_inactive` details (engine-error) when a tab's approval caps are reached. */
+export const APPROVALS_CANCELLED_DETAIL = 'approvals-cancelled';
+export const APPROVALS_CAPPED_DETAIL = 'approvals-capped';
+export const APPROVALS_RATE_DETAIL = 'approvals-rate';
+/** `firewall_inactive` detail (engine-error) logged once per tab when a stale frame first sends. */
+export const STALE_FRAME_DETAIL = 'stale-frame';
+/** `firewall_inactive` detail (engine-error) when a proven liar cannot be kept: the liar set is full (MAX_STORED_KEYS). */
+export const LIAR_STORE_FULL_DETAIL = 'liar store full';
+/** `firewall_inactive` detail (engine-error) when a tool of the tab is not remembered: the pin store's cap for it is reached. */
+export const PINS_FULL_DETAIL = 'pins-full';
+/**
+ * engine-error details where only some checks are off on the page: every other check still runs,
+ * so the tab is greyed but not failing open (the popup says "Some checks are off on this page").
+ */
+export const PARTIAL_CHECK_DETAILS: ReadonlySet<string> = new Set([PINS_FULL_DETAIL, LIAR_STORE_FULL_DETAIL]);
+/**
+ * engine-error details that grey the tab without failing open: calls are still blocked (approval
+ * caps), the grey heals itself (stale frame), or only some checks are off (PARTIAL_CHECK_DETAILS).
+ * The one set the engine and the UI both use.
+ */
+export const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([
+  APPROVALS_CANCELLED_DETAIL,
+  APPROVALS_CAPPED_DETAIL,
+  APPROVALS_RATE_DETAIL,
+  STALE_FRAME_DETAIL,
+  ...PARTIAL_CHECK_DETAILS,
+]);
 /** `inactive.detail` the relay sends when its replay lost registrations past its caps. */
 export const REPLAY_TRUNCATED_DETAIL = 'replay-truncated';
 /** Approvals a tab may cancel (the page stopped waiting) per top navigation; then its asks block with no window. */

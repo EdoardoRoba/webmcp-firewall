@@ -15,7 +15,7 @@ import type { ApprovalManager } from './approvals';
 import { cleanText, NOT_FAIL_OPEN_DETAILS, sameHost, type Engine } from './engine';
 import { coveringHost, plainHost, type KillSwitch } from './killswitch';
 import { isPlainSiteKey, LOG_PAGE_MAX, MAX_SCAN_SITES, type LogCursor, type LogEvent, type LogStore, type ScanStore } from './log';
-import type { PinStore, PinView } from './pins';
+import type { PinSiteSummary, PinStore } from './pins';
 import { buildScanReport, type ScanReport } from './scan';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SettingsWriter } from './settings';
 
@@ -220,9 +220,6 @@ function hostOfSite(site: string): string {
 const SITE_LOG_CHARS = 300;
 const NAME_LOG_CHARS = 256;
 
-/** Pins read to count them per site for `sites-list` (one storage entry, already read whole). */
-const SITES_PIN_SCAN = 50_000;
-
 const HANDLERS: Handlers = {
   status: async (r, d) => d.engine.status(r.tabId),
   'approval-get': async (r, d) => d.approvals.get(r.id),
@@ -296,10 +293,11 @@ const HANDLERS: Handlers = {
   'sites-list': async (_r, d) => {
     const locks = await locksOf(d);
     if (locks === null) return { ok: false, error: 'policy' };
-    let pins: PinView[];
+    // Pin counts come from the pin index (one small entry), never from the pins themselves.
+    let pinSites: PinSiteSummary[];
     let hosts: string[];
     try {
-      [pins, hosts] = await Promise.all([d.pins.list(undefined, SITES_PIN_SCAN), d.killSwitch.list()]);
+      [pinSites, hosts] = await Promise.all([d.pins.sites(), d.killSwitch.list()]);
     } catch {
       return { ok: false, error: 'storage' };
     }
@@ -321,10 +319,10 @@ const HANDLERS: Handlers = {
       }
       return e;
     };
-    for (const p of pins) {
+    for (const p of pinSites) {
       const e = entry(p.site);
-      e.pins++;
-      e.lastSeen = Math.max(e.lastSeen ?? -Infinity, p.pinnedAt);
+      e.pins = p.count;
+      e.lastSeen = p.lastPinnedAt;
     }
     for (const a of actions) entry(a.site).action = a.action;
     const covered = new Set([...sites.values()].map((e) => e.host));
@@ -336,7 +334,7 @@ const HANDLERS: Handlers = {
       e.killSwitchVia = via !== null && via !== plainHost(e.host) ? via : null;
     }
     const all = [...sites.values()].sort((a, b) => (a.site < b.site ? -1 : a.site > b.site ? 1 : 0));
-    const truncated = all.length > MAX_SITES_LISTED || pins.length >= SITES_PIN_SCAN;
+    const truncated = all.length > MAX_SITES_LISTED;
     return { ok: true, items: all.slice(0, MAX_SITES_LISTED), ...(truncated ? { truncated: true as const } : {}) };
   },
   'pins-list': async (r, d) => {

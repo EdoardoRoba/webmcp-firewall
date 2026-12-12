@@ -123,7 +123,18 @@ const approvals = new ApprovalManager({
 
 const log = idbLogStore();
 const policy = noManagedPolicy;
-const pins = storagePinStore(chrome.storage.local);
+/**
+ * The pin store migrates the single-entry store of earlier versions on its first use; whichever
+ * operation's migration succeeds, one log row says when versions were lost (dropped or unreadable):
+ * those tools are remembered again on their next registration, so a change before then is trusted
+ * as new. In the person class: no page can cause it, and pages cannot push it out.
+ */
+const pins = storagePinStore(chrome.storage.local, undefined, {
+  onMigrated: (r) => {
+    if (r.dropped === 0 && !r.discarded) return;
+    log.append({ t: Date.now(), tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: r.migrated, dropped: r.dropped, discarded: r.discarded }).catch(ignore);
+  },
+});
 const grants = storedKeySet(chrome.storage.session, STORAGE_KEYS.grants);
 const killSwitch = dnrKillSwitch(chrome.declarativeNetRequest, chrome.storage.local);
 const engine = new Engine({
@@ -141,6 +152,9 @@ const engine = new Engine({
   ids: () => crypto.randomUUID(),
 });
 engineRef = engine;
+
+// Migrate the pins at start (a failure is retried by the next pin operation).
+pins.migrate().catch(ignore);
 
 // Pruned with the stored retention (the default when the settings cannot be read).
 settings()

@@ -368,6 +368,9 @@ describe('rowSummary', () => {
     expect(rowSummary({ ...at, type: 'settings-reset', fields: ['preset'] })).toMatchObject({ type: 'Settings reset', outcome: 'Changed: Protection level' });
     expect(rowSummary({ ...at, type: 'pins-reset', site: 'a.test', tool: null, removed: 4 })).toMatchObject({ type: 'Pins reset', tool: '', outcome: '4 removed' });
     expect(rowSummary({ ...at, type: 'grants-revoke', key: 'a.test|refund' })).toMatchObject({ type: 'Grant revoked', tool: 'a.test|refund' });
+    expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: 9000, dropped: 12, discarded: false })).toMatchObject({ type: 'Remembered tool versions moved', site: '', outcome: '9000 kept, 12 not kept' });
+    expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: 0, dropped: 0, discarded: true }).outcome).toBe('The old list could not be read and was removed');
+    expect(rowSummary({ ...at, type: 'firewall_inactive', reason: 'engine-error', detail: 'pins-full' })).toMatchObject({ type: 'Firewall inactive', outcome: 'Some checks off' });
     // M4: said as what happened to the tools (kill switch on = tools off), as the Sites section names it.
     expect(rowSummary({ ...at, type: 'kill-switch', site: 'a.test', on: false })).toMatchObject({ type: 'Kill switch', outcome: 'Tools turned on for a.test' });
     expect(rowSummary({ ...at, type: 'kill-switch', site: 'a.test', on: true })).toMatchObject({ type: 'Kill switch', outcome: 'Tools turned off for a.test' });

@@ -194,6 +194,7 @@ export const LOG_EVENT_TYPES = [
   'grants-revoke',
   'settings-write',
   'settings-reset',
+  'pins-migrated',
 ] as const satisfies readonly LogEvent['type'][];
 // Compile-time: every event type is listed (a new one must be added here to be filterable).
 const ALL_TYPES_LISTED: [Exclude<LogEvent['type'], (typeof LOG_EVENT_TYPES)[number]>] extends [never] ? true : never = true;

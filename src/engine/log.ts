@@ -88,7 +88,8 @@ function utf8Length(s: string): number {
 
 /**
  * `person`: a person's own action (an answered approval: deny, allow once, allow for the site; a
- * verdict a person decided; a kill-switch change; a pins reset, grant revoke, settings write or reset). Trimmed by age, past LOG_MAX_PERSON_EVENTS of
+ * verdict a person decided; a kill-switch change; a pins reset, grant revoke, settings write or reset), and the
+ * firewall's own start-up rows no page causes (`pins-migrated`). Trimmed by age, past LOG_MAX_PERSON_EVENTS of
  * them (oldest first), or past LOG_MAX_EVENTS when nothing else is left (see the file header). Nothing a page can cause carries it.
  * `keep`: a never-throttled event a page can cause (the first `firewall_inactive` of each reason,
  * `log-throttled` markers, `approval-requested`, approvals and verdicts nobody answered (timeout,
@@ -150,6 +151,14 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
   /** A person saved or reset the settings: the names of the fields that changed, never their values (rules can hold private data). */
   | { type: 'settings-write'; fields: string[] }
   | { type: 'settings-reset'; fields: string[] }
+  /**
+   * The firewall moved the remembered tool versions of an earlier version to one entry per site
+   * (logged at start, only when some were not kept or the old store was unreadable). `dropped`:
+   * versions not kept (past a cap, or malformed); a dropped tool is remembered again on its next
+   * registration, so a change made before then is trusted as new. Not page-caused: stored in the
+   * person class, which pages cannot push out.
+   */
+  | { type: 'pins-migrated'; migrated: number; dropped: number; discarded: boolean }
 );
 
 /**

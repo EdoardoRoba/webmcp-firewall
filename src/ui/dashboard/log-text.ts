@@ -37,6 +37,7 @@ export const TYPE_LABELS: Record<LogEvent['type'], string> = Object.freeze({
   'grants-revoke': 'Grant revoked',
   'settings-write': 'Settings saved',
   'settings-reset': 'Settings reset',
+  'pins-migrated': 'Remembered tool versions moved',
 });
 
 export const OUTCOME_LABELS: Record<Outcome, string> = Object.freeze({ allow: 'Allowed', ask: 'Asked', block: 'Blocked' });
@@ -203,6 +204,12 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
     case 'settings-write':
     case 'settings-reset':
       return { tool: '', outcome: fieldNames(e.fields) };
+    case 'pins-migrated': {
+      if (e.discarded === true) return { tool: '', outcome: 'The old list could not be read and was removed' };
+      const moved = count(e.migrated);
+      const lost = count(e.dropped);
+      return { tool: '', outcome: `${moved ?? 0} kept, ${lost ?? 0} not kept` };
+    }
     default:
       return { tool: '', outcome: '' };
   }

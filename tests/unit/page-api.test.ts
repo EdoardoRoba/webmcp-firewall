@@ -299,7 +299,7 @@ function spyDeps(answer: () => unknown) {
     settings: spy('settings'),
     writer: { write: spy('writer.write'), reset: spy('writer.reset'), read: spy('writer.read') },
     policy: { getManaged: spy('policy.getManaged'), getLocks: spy('policy.getLocks') },
-    pins: { get: spy('pins.get'), snapshot: spy('pins.snapshot'), put: spy('pins.put'), list: spy('pins.list'), remove: spy('pins.remove') },
+    pins: { get: spy('pins.get'), snapshot: spy('pins.snapshot'), put: spy('pins.put'), list: spy('pins.list'), remove: spy('pins.remove'), sites: spy('pins.sites') },
     killSwitch: { isOn: spy('killSwitch.isOn'), set: spy('killSwitch.set'), list: spy('killSwitch.list') },
     grants: { has: spy('grants.has'), add: spy('grants.add'), list: spy('grants.list'), remove: spy('grants.remove') },
     log: { append: spy('log.append'), query: spy('log.query'), prune: spy('log.prune'), page: spy('log.page'), trace: spy('log.trace') },
@@ -649,8 +649,27 @@ describe('sites, pins, grants', () => {
   it('pins-list of an empty store is an empty list, a failing store is storage', async () => {
     const w = world();
     expect(await w.ask({ kind: 'pins-list' })).toEqual({ ok: true, items: [] });
-    w.local.data.set(STORAGE_KEYS.pins, 'corrupted');
+    await w.deps.pins.put('localhost:5180', 'x', { hash: 'h', tool: TOOLS.get_balance, ownerOrigin: null, pinnedAt: 1 });
+    w.local.data.set(`${STORAGE_KEYS.pinSitePrefix}localhost:5180`, 'corrupted');
     expect(await w.ask({ kind: 'pins-list' })).toEqual({ ok: false, error: 'storage' });
+    expect(await w.ask({ kind: 'pins-list', site: 'localhost:5180' })).toEqual({ ok: false, error: 'storage' });
+  });
+
+  it('sites-list counts pins from the index (pins.sites), never by listing the pins', async () => {
+    const w = world();
+    const pin = { hash: 'h', tool: TOOLS.get_balance, ownerOrigin: null, pinnedAt: 5 };
+    await w.deps.pins.put('a.test', 'x', pin);
+    await w.deps.pins.put('a.test', 'y', { ...pin, pinnedAt: 9 });
+    await w.deps.pins.put('b.test', 'x', pin);
+    const sites = vi.spyOn(w.deps.pins, 'sites');
+    const list = vi.spyOn(w.deps.pins, 'list');
+    const r = await w.ask({ kind: 'sites-list' });
+    expect(sites).toHaveBeenCalledTimes(1);
+    expect(list).not.toHaveBeenCalled();
+    expect(r.ok && r.items.map((i) => [i.site, i.pins, i.lastSeen])).toEqual([
+      ['a.test', 2, 9],
+      ['b.test', 1, 5],
+    ]);
   });
 
   it('grants-revoke removes the grant: the next call is asked again', async () => {

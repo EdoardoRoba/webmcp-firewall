@@ -29,7 +29,7 @@ import type { StatusView } from '../../engine/engine';
 import type { Finding, PresetName } from '../../shared/types';
 import { download as saveFile } from '../shared/download';
 import { SCAN_INCOMPLETE, scanJson, scanMarkdown, scanPartyText } from '../shared/export';
-import { cut, findingText, inactiveText, shown, shownInline } from '../shared/text';
+import { cut, findingText, inactiveText, PARTIAL_HEADLINE, shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { READ_ONLY_NOTE } from './shell-text';
 
@@ -180,7 +180,8 @@ function inactiveSentence(v: StatusView | null | undefined): string {
   if (failOpen !== null) return `${T.inactive} ${inactiveText(failOpen.reason, failOpen.detail, { failOpen: true }).explain}`;
   if (v.status !== 'inactive') return T.inactiveUnknown;
   const t = inactiveText(v.reason, v.detail);
-  return `${t.blocking ? T.inactiveBlocking : T.inactive} ${t.explain}`;
+  // Approval caps still block; a partial grey still checks: neither tab is "not checking".
+  return `${t.blocking || t.headline === PARTIAL_HEADLINE ? T.inactiveBlocking : T.inactive} ${t.explain}`;
 }
 
 const ERRORS: Record<Exclude<ScanError, 'inactive'>, string> = { 'no-answer': T.noAnswer, 'no-page': T.noPage, settings: T.settings, storage: T.storage, failed: T.failed };
