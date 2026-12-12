@@ -1,11 +1,12 @@
 /**
  * The toolbar popup: the tab's firewall status, call counts, unwrapped-tool alert and the
- * per-site kill switch. Tool names come from the page: rendered as Preact text nodes only.
+ * per-site kill switch, and buttons to the dashboard (and, in Advanced mode, a scan of this tab).
+ * Tool names come from the page: rendered as Preact text nodes only.
  */
 import { useEffect, useState } from 'preact/hooks';
 import type { StatusView } from '../../engine/engine';
 import type { FirewallApi } from '../shared/api';
-import { inactiveText, POPUP_NOT_RESPONDING, shown } from '../shared/text';
+import { FOOTER_TEXT, inactiveText, POPUP_NOT_RESPONDING, shown } from '../shared/text';
 
 export const UNWRAPPED_ALERT = "A tool on this page bypassed the firewall. Use the kill switch to stop this site's tools.";
 /** Unwrapped names listed at most (the engine keeps 50 plus a "(more)" entry). */
@@ -30,6 +31,9 @@ export interface PopupProps {
   api: FirewallApi;
   tabId: number | null;
   reload(tabId: number): void;
+  openDashboard(): void;
+  /** Opens the dashboard's Scan section for the tab. */
+  openScan(tabId: number): void;
 }
 
 const count = (x: unknown): number => (typeof x === 'number' && Number.isFinite(x) && x >= 0 ? Math.floor(x) : 0);
@@ -56,9 +60,11 @@ function statusLine(v: StatusView): { text: string; explain?: string; bang: bool
 
 type State = { kind: 'loading' } | { kind: 'no-tab' } | { kind: 'not-responding' } | { kind: 'ready'; view: StatusView };
 
-export function Popup({ api, tabId, reload }: PopupProps) {
+export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProps) {
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [busy, setBusy] = useState(false);
+  // Advanced mode only adds a button: settings the worker cannot give mean Simple.
+  const [advanced, setAdvanced] = useState(false);
 
   const load = async (): Promise<void> => {
     if (tabId === null) return setState({ kind: 'no-tab' });
@@ -74,6 +80,17 @@ export function Popup({ api, tabId, reload }: PopupProps) {
     void load();
   }, [tabId]);
 
+  useEffect(() => {
+    void (async () => {
+      try {
+        const a = await api.settingsGet();
+        setAdvanced(a?.ok === true && a.settings.advanced === true);
+      } catch {
+        setAdvanced(false);
+      }
+    })();
+  }, []);
+
   const toggle = async (): Promise<void> => {
     if (busy || tabId === null || state.kind !== 'ready') return;
     setBusy(true);
@@ -88,9 +105,19 @@ export function Popup({ api, tabId, reload }: PopupProps) {
   };
 
   const footer = (
-    <footer data-testid="footer">
-      The firewall is tamper-evident, not tamper-proof: a hostile page can try to get around it, and the firewall reports what it notices. Nothing leaves your browser.
-    </footer>
+    <>
+      <div class="buttons">
+        {advanced && tabId !== null && (
+          <button type="button" data-testid="scan-site" onClick={() => openScan(tabId)}>
+            Scan this site
+          </button>
+        )}
+        <button type="button" data-testid="open-dashboard" onClick={openDashboard}>
+          Open dashboard
+        </button>
+      </div>
+      <footer data-testid="footer">{FOOTER_TEXT}</footer>
+    </>
   );
 
   if (state.kind !== 'ready') {

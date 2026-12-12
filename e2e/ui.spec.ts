@@ -46,6 +46,28 @@ test('popup shows the fixture tab\'s status and tool count', async ({ context, e
   await expect(popup.getByTestId('footer')).toContainText('tamper-evident');
 });
 
+test('the dashboard loads its settings under the extension CSP, and the popup links to it', async ({ context, engine, extensionId }) => {
+  await fixturePage(context);
+  const tabId = await engine.tabId(FIXTURE);
+  const popup = await context.newPage();
+  await popup.goto(`chrome-extension://${extensionId}/popup.html?tab=${tabId}`);
+  await expect(popup.getByTestId('open-dashboard')).toBeVisible();
+  await expect(popup.getByTestId('scan-site')).toHaveCount(0);
+
+  const errors: string[] = [];
+  const dashboard = await context.newPage();
+  dashboard.on('pageerror', (e) => errors.push(e.message));
+  dashboard.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+  await dashboard.goto(`chrome-extension://${extensionId}/dashboard.html?scan=${tabId}#scan`);
+  await expect(dashboard.getByTestId('mode-simple')).toBeChecked();
+  await expect(dashboard.getByTestId('nav-overview')).toHaveText('Overview');
+  await expect(dashboard.getByRole('heading', { level: 2 })).toHaveText('Scan');
+  await expect(dashboard.getByTestId('read-only')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('deny in the approval window blocks the page-side call', async ({ context, approvals }) => {
   const page = await fixturePage(context);
   const result = callStripProbe(page);

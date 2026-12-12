@@ -2,11 +2,15 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { StatusView } from '../../src/engine/engine';
+import { DEFAULT_SETTINGS } from '../../src/engine/settings';
+import { ALL_UNLOCKED } from '../../src/shared/locks';
+import type { SettingsGetAnswer } from '../../src/shared/page-api';
 import { findTabId, Popup } from '../../src/ui/popup/Popup';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { fakeApi as baseFakeApi, statusView } from '../helpers/fake-api';
 
 const view = statusView;
+const answer = (advanced: boolean): SettingsGetAnswer => ({ ok: true, settings: { ...structuredClone(DEFAULT_SETTINGS), advanced }, locks: ALL_UNLOCKED, managedRules: [] });
 
 function fakeApi(...given: [StatusView | undefined | Error] | []) {
   const v = given.length > 0 ? given[0] : view();
@@ -26,9 +30,9 @@ async function flush() {
   });
 }
 
-async function mount(api: FirewallApi, reload = vi.fn(), tabId: number | null = 42) {
+async function mount(api: FirewallApi, reload = vi.fn(), tabId: number | null = 42, open = { openDashboard: vi.fn(), openScan: vi.fn() }) {
   await act(async () => {
-    render(<Popup api={api} tabId={tabId} reload={reload} />, root);
+    render(<Popup api={api} tabId={tabId} reload={reload} openDashboard={open.openDashboard} openScan={open.openScan} />, root);
   });
   await flush();
   return reload;
@@ -150,10 +154,54 @@ describe('Popup', () => {
     expect(text()).not.toContain('dropped');
   });
 
-  it('says tamper-evident in the footer and has no dashboard button', async () => {
+  it('says tamper-evident in the footer', async () => {
     await mount(fakeApi());
     expect(byId('footer')!.textContent).toContain('tamper-evident');
-    expect(text().toLowerCase()).not.toContain('dashboard');
+  });
+
+  it('Open dashboard calls openDashboard', async () => {
+    const open = { openDashboard: vi.fn(), openScan: vi.fn() };
+    await mount(fakeApi(), vi.fn(), 42, open);
+    const button = byId('open-dashboard')!;
+    expect(button.tagName).toBe('BUTTON');
+    expect(button.textContent).toBe('Open dashboard');
+    await act(async () => button.click());
+    expect(open.openDashboard).toHaveBeenCalledTimes(1);
+    expect(open.openScan).not.toHaveBeenCalled();
+  });
+
+  it.each([['no tab', null], ['a worker that does not answer', 42]] as const)('Open dashboard is shown with %s', async (_l, tabId) => {
+    await mount(fakeApi(undefined), vi.fn(), tabId);
+    expect(byId('open-dashboard')).not.toBeNull();
+    expect(byId('scan-site')).toBeNull();
+  });
+
+  it('Scan this site shown only in advanced and calls openScan(tabId)', async () => {
+    const simple = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), settingsGet: vi.fn(() => Promise.resolve(answer(false))) });
+    await mount(simple);
+    expect(byId('scan-site')).toBeNull();
+    render(null, root);
+
+    // Settings the worker cannot give: no Scan button either.
+    await mount(fakeApi());
+    expect(byId('scan-site')).toBeNull();
+    render(null, root);
+
+    const open = { openDashboard: vi.fn(), openScan: vi.fn() };
+    const advanced = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), settingsGet: vi.fn(() => Promise.resolve(answer(true))) });
+    await mount(advanced, vi.fn(), 42, open);
+    const button = byId('scan-site')!;
+    expect(button.tagName).toBe('BUTTON');
+    expect(button.textContent).toBe('Scan this site');
+    await act(async () => button.click());
+    expect(open.openScan).toHaveBeenCalledWith(42);
+    expect(open.openDashboard).not.toHaveBeenCalled();
+  });
+
+  it('no Scan this site without a tab, even in advanced', async () => {
+    const advanced = baseFakeApi({ settingsGet: vi.fn(() => Promise.resolve(answer(true))) });
+    await mount(advanced, vi.fn(), null);
+    expect(byId('scan-site')).toBeNull();
   });
 
   it.each([['undefined', undefined], ['a rejection', new Error('gone')]] as const)('shows not-responding when status gives %s', async (_l, v) => {

@@ -27,6 +27,10 @@ export const SHORT_CHARS = 500;
 /** Descriptions are cut to this length. */
 export const DESCRIPTION_CHARS = 4000;
 
+/** The footer of the popup and the dashboard. */
+export const FOOTER_TEXT =
+  'The firewall is tamper-evident, not tamper-proof: a hostile page can try to get around it, and the firewall reports what it notices. Nothing leaves your browser.';
+
 export const NOT_RESPONDING = 'The firewall is not responding. If it has stopped, this call may run unchecked.';
 export const POPUP_NOT_RESPONDING = 'The firewall is not responding.';
 export const EXPIRED = 'This request has already been answered or has expired.';

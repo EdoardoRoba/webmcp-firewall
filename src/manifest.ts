@@ -24,6 +24,8 @@ export function manifest(version: string): chrome.runtime.ManifestV3 {
     host_permissions: ['<all_urls>'],
     background: { service_worker: 'sw.js', type: 'module' },
     action: { default_popup: 'popup.html', default_title: 'WebMCP Firewall' },
+    // The dashboard. No web_accessible_resources and no externally_connectable: no page can frame or message it.
+    options_page: 'dashboard.html',
     // Order matters: the ISOLATED relay must be in place before the MAIN-world hook runs.
     content_scripts: [contentScript('relay.js', 'ISOLATED'), contentScript('hook.js', 'MAIN')],
   };
