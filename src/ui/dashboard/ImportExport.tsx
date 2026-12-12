@@ -106,6 +106,7 @@ function filterText(f: LogFilter): string | null {
   const parts: string[] = [];
   if (typeof f.tabId === 'number') parts.push(`tab ${f.tabId}`);
   if (typeof f.origin === 'string') parts.push(`site ${shownInline(f.origin)}`);
+  if (typeof f.site === 'string') parts.push(`site ${shownInline(f.site)}`);
   if (Array.isArray(f.types)) parts.push(`type ${f.types.map((t) => (Object.hasOwn(TYPE_LABELS, t) ? TYPE_LABELS[t] : shownInline(String(t)))).join(' or ')}`);
   if (typeof f.outcome === 'string' && Object.hasOwn(OUTCOME_LABELS, f.outcome)) parts.push(`outcome ${OUTCOME_LABELS[f.outcome]}`);
   const date = (t: number) => {

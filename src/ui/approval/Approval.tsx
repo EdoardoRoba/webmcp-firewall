@@ -62,9 +62,9 @@ const str = (x: unknown): string => (typeof x === 'string' ? x : '');
 
 /** Who started the call, in words (final review 3): not the tool's owner, which has its own row. */
 export const CALLER_TEXT: Record<string, string> = {
-  external: 'an outside assistant, or page code that hid where it came from',
-  'page-third-party': 'a third-party script on this page',
-  'page-first-party': "a script of this site",
+  external: 'an outside caller (an AI assistant, or page code that hid where it came from)',
+  'page-third-party': 'a script from another website',
+  'page-first-party': "this site's own script",
 };
 const callerText = (c: unknown): string => (typeof c === 'string' && Object.hasOwn(CALLER_TEXT, c) ? CALLER_TEXT[c]! : 'unknown');
 

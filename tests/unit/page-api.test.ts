@@ -202,6 +202,8 @@ describe('isPageRequest', () => {
     expect(isPageRequest({ kind: 'pins-list' })).toBe(true);
     expect(isPageRequest({ kind: 'pins-reset', site: 'a.test' })).toBe(true);
     expect(isPageRequest({ kind: 'log-page', query: { pageSize: 1 } })).toBe(true);
+    expect(isPageRequest({ kind: 'log-page', query: { pageSize: 1, site: 'localhost:5190' } })).toBe(true);
+    expect(isPageRequest({ kind: 'log-page', query: { pageSize: 1, site: 5 } })).toBe(false);
     expect(isPageRequest({ kind: 'log-trace', tid: 't', tabId: 3 })).toBe(true);
     expect(isPageRequest({ kind: 'settings-write', baseRev: 2, patch: {} })).toBe(true);
   });

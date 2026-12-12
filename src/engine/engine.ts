@@ -1076,6 +1076,7 @@ export class Engine {
           unwrapped: [...rec.unwrapped],
           guardedForms: [...guarded],
           listsIncomplete: rec.truncatedDocs.size > 0,
+          killSwitchVia: rec.killSwitch === true ? rec.killSwitchVia : null,
           topFrameId: 0,
         },
       };

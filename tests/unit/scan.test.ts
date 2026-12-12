@@ -32,6 +32,7 @@ function input(regs: Registration[], over: Partial<ScanInput> = {}): ScanInput {
     unwrapped: [],
     guardedForms: [],
     listsIncomplete: false,
+    killSwitchVia: null,
     topFrameId: 0,
     ...over,
   };
@@ -207,6 +208,13 @@ describe('buildScanReport', () => {
     const r = buildScanReport(input([reg(TOOLS.get_balance)], { status: 'kill-switch' }), NOW);
     expect(r.status).toBe('kill-switch');
     expect(r.notes.some((x) => /kill switch/i.test(x))).toBe(true);
+  });
+
+  it('M4: a tab switched off by a parent host\'s kill switch names that host in the note', () => {
+    const r = buildScanReport(input([reg(TOOLS.get_balance)], { status: 'kill-switch', killSwitchVia: 'example.test' }), NOW);
+    expect(r.notes).toContain('The kill switch is on for example.test and its subdomains, which include this site: its tools are switched off from the next page load.');
+    const own = buildScanReport(input([reg(TOOLS.get_balance)], { status: 'kill-switch' }), NOW);
+    expect(own.notes).toContain('The kill switch is on for this site: its tools are switched off from the next page load.');
   });
 
   it('never throws on a hostile registration (a getter that throws)', () => {

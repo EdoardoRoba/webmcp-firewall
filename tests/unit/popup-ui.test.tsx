@@ -5,8 +5,9 @@ import type { StatusView } from '../../src/engine/engine';
 import { DEFAULT_SETTINGS } from '../../src/engine/settings';
 import { ALL_UNLOCKED } from '../../src/shared/locks';
 import type { SettingsGetAnswer } from '../../src/shared/page-api';
-import { findTabId, Popup } from '../../src/ui/popup/Popup';
+import { findTabId, Popup, POPUP_IDLE_INTRO } from '../../src/ui/popup/Popup';
 import type { FirewallApi } from '../../src/ui/shared/api';
+import { inactiveText } from '../../src/ui/shared/text';
 import { fakeApi as baseFakeApi, statusView } from '../helpers/fake-api';
 
 const view = statusView;
@@ -55,10 +56,12 @@ describe('Popup', () => {
     expect(byId('counts')!.textContent).toBe('3 tools / 2 allowed / 1 asked / 4 blocked');
   });
 
-  it('shows Inactive: timeout with !', async () => {
+  it('M5: an inactive tab shows "Not checking this page" with !, and the plain reason; never the raw code', async () => {
     await mount(fakeApi(view({ status: 'inactive', reason: 'timeout' })));
-    expect(byId('status')!.textContent).toContain('Inactive: timeout');
-    expect(byId('status')!.textContent).toContain('!');
+    expect(byId('status')!.textContent).toBe('! Not checking this page');
+    expect(text()).toContain(inactiveText('timeout').explain);
+    expect(text()).not.toContain('Inactive');
+    expect(text()).not.toContain('timeout');
   });
 
   it('words approval caps as still blocking', async () => {
@@ -69,7 +72,7 @@ describe('Popup', () => {
 
   it('I1: cap first, then a hook-error: the fail-open cause wins', async () => {
     await mount(fakeApi(view({ status: 'inactive', reason: 'engine-error', detail: 'approvals-capped', failOpen: { reason: 'hook-error', detail: 'register' } })));
-    expect(byId('status')!.textContent).toContain('Inactive: hook-error');
+    expect(byId('status')!.textContent).toContain('Not checking this page');
     expect(byId('status')!.textContent).toContain('!');
     expect(text()).not.toContain('further requests are blocked');
     expect(text()).not.toContain('still on');
@@ -77,19 +80,20 @@ describe('Popup', () => {
 
   it('I1: hook-error first, then a cap: still the fail-open cause', async () => {
     await mount(fakeApi(view({ status: 'inactive', reason: 'hook-error', failOpen: { reason: 'hook-error' } })));
-    expect(byId('status')!.textContent).toContain('Inactive: hook-error');
+    expect(byId('status')!.textContent).toContain('Not checking this page');
     expect(text()).not.toContain('further requests are blocked');
   });
 
   it('I1: stale-frame first, then stack-tampered: no "reconnects on its own"', async () => {
     await mount(fakeApi(view({ status: 'inactive', reason: 'engine-error', detail: 'stale-frame', failOpen: { reason: 'stack-tampered', detail: 'register' } })));
-    expect(byId('status')!.textContent).toContain('Inactive: stack-tampered');
+    expect(byId('status')!.textContent).toContain('Not checking this page');
+    expect(text()).toContain(inactiveText('stack-tampered', 'register', { failOpen: true }).explain);
     expect(text()).not.toContain('reconnects on its own');
   });
 
   it('round 2: kill switch on and a fail-open cause show both lines', async () => {
     await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true, failOpen: { reason: 'hook-error' } })));
-    expect(byId('status')!.textContent).toContain('Inactive: hook-error');
+    expect(byId('status')!.textContent).toContain('Not checking this page');
     expect(byId('kill-switch-status')!.textContent).toBe('Kill switch on for this site');
     expect(byId('kill-switch')!.textContent).toBe('Turn kill switch off');
   });
@@ -102,6 +106,9 @@ describe('Popup', () => {
   it('shows No WebMCP tools on this page when idle', async () => {
     await mount(fakeApi(view({ status: 'idle', tools: 0 })));
     expect(byId('status')!.textContent).toBe('No WebMCP tools on this page');
+    // M7: one sentence on what the firewall does, only when the page has no tools.
+    expect(byId('intro')!.textContent).toBe(POPUP_IDLE_INTRO);
+    expect(POPUP_IDLE_INTRO).toBe('The firewall checks tool calls on pages that have WebMCP tools.');
   });
 
   it('shows the unwrapped alert with the names, and none for []', async () => {
@@ -141,7 +148,7 @@ describe('Popup', () => {
     const button = byId('kill-switch') as HTMLButtonElement;
     expect(button.textContent).toBe('Turn kill switch off');
     expect(button.disabled).toBe(true);
-    expect(byId('kill-switch-via')!.textContent).toBe('Off because example⟨U+202E⟩.test is off. Change it in the dashboard.');
+    expect(byId('kill-switch-via')!.textContent).toBe('Off because example⟨U+202E⟩.test is off. Change it in the dashboard, under Sites.');
     await act(async () => button.click());
     await flush();
     expect(api.killSwitch).not.toHaveBeenCalled();

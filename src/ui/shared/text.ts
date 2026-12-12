@@ -58,15 +58,22 @@ export const shownInline = (s: string, max = SHORT_CHARS): string => visibleInli
 const asText = (x: unknown): string => (typeof x === 'string' ? x : x === undefined || x === null ? '' : String(x));
 
 export interface InactiveText {
-  /** The status line. */
+  /** The status line with the raw reason (the log and the entry details). */
   status: string;
+  /** The popup's status line (M5): plain words, never the raw reason. */
+  headline: string;
   /** One sentence on what it means. */
   explain: string;
   /** The tab is grey but its calls are still blocked (approval caps), not failing open. */
   blocking: boolean;
 }
 
-const FAIL_OPEN = "Tool calls on this page run without the firewall's checks.";
+export const FAIL_OPEN = "Tool calls on this page run without the firewall's checks.";
+/** FAIL_OPEN for a history (Fail-open history): what happened then, not what holds now. */
+export const FAIL_OPEN_PAST = "Tool calls there ran without the firewall's checks.";
+export const NOT_CHECKING = 'Not checking this page';
+/** A stale frame's grey (not failing open): calls are still decided, and the frame reconnects. */
+const STALE_HEADLINE = 'Part of this page is reconnecting to the firewall';
 
 const REASONS: Record<string, string> = {
   timeout: `The firewall did not answer in time. ${FAIL_OPEN}`,
@@ -85,6 +92,7 @@ const DETAILS: Record<string, string> = {
   'queue-truncated': 'The firewall lost some reports from this page while it was out of contact. Tool calls there may not have been fully checked.',
   'decoy-restore-late': 'The firewall restarted and was slow to restore that a trap tool had been used on this page. Tool calls made in that moment may not have been blocked for it.',
   'calls-evicted': 'Too many tool calls were running on this page at once, so the firewall lost track of some of them. Their results and side effects were not checked.',
+  'liar store full': "The firewall's list of tools that changed data while saying they only read it is full. A tool that did so on this page is not remembered, so its later calls are not treated as suspect.",
 };
 
 const APPROVAL_CAP_DETAILS = new Set(['approvals-cancelled', 'approvals-capped', 'approvals-rate']);
@@ -111,9 +119,10 @@ export function inactiveText(reason: unknown, detail?: unknown, opts: { failOpen
   const r = asText(reason) || 'unknown';
   const d = asText(detail);
   if (opts.failOpen !== true && r === 'engine-error' && APPROVAL_CAP_DETAILS.has(d)) {
-    return { status: APPROVALS_BLOCKED, explain: "The firewall is still on: this page's calls that need approval are blocked until it is reloaded.", blocking: true };
+    return { status: APPROVALS_BLOCKED, headline: APPROVALS_BLOCKED, explain: "The firewall is still on: this page's calls that need approval are blocked until it is reloaded.", blocking: true };
   }
   const status = `Inactive: ${shown(r)}`;
+  const headline = opts.failOpen !== true && r === 'engine-error' && d === 'stale-frame' ? STALE_HEADLINE : NOT_CHECKING;
   const base = Object.hasOwn(REASONS, r) ? REASONS[r]! : `The firewall stopped checking this page. ${FAIL_OPEN}`;
   let explain = base;
   if (d !== '') {
@@ -121,7 +130,7 @@ export function inactiveText(reason: unknown, detail?: unknown, opts: { failOpen
     const known = !trusted ? null : Object.hasOwn(DETAILS, d) ? DETAILS[d]! : formDetail(d);
     explain = known ?? `${base} Detail: ${shown(d)}`;
   }
-  return { status, explain, blocking: false };
+  return { status, headline, explain, blocking: false };
 }
 
 /** The "Why" line for one finding. */

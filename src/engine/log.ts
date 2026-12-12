@@ -202,10 +202,15 @@ export interface LogQuery {
   limit?: number;
 }
 
-/** What `page()` filters on; every field is matched exactly. `outcome` matches events that have one. */
+/**
+ * What `page()` filters on; every field is matched exactly. `outcome` matches events that have one.
+ * `site`: a site key (`siteKey`), matched against the site key of an http(s) `origin`, so one site
+ * covers both schemes. It reads no index of its own.
+ */
 export interface LogFilter {
   tabId?: number;
   origin?: string;
+  site?: string;
   types?: LogEvent['type'][];
   outcome?: Outcome;
   /** Only events with `t >= since`. */
@@ -285,7 +290,7 @@ function cleanPageQuery(q: unknown): CleanPageQuery | null {
     if (q === null || typeof q !== 'object') return null;
     const r = q as Record<string, unknown>;
     const filter: LogFilter = {};
-    const { tabId, origin, types, outcome, since, until, before, pageSize } = r;
+    const { tabId, origin, site, types, outcome, since, until, before, pageSize } = r;
     if (tabId !== undefined) {
       if (!isTabId(tabId)) return null;
       filter.tabId = tabId;
@@ -293,6 +298,10 @@ function cleanPageQuery(q: unknown): CleanPageQuery | null {
     if (origin !== undefined) {
       if (typeof origin !== 'string') return null;
       filter.origin = origin;
+    }
+    if (site !== undefined) {
+      if (typeof site !== 'string') return null;
+      filter.site = site;
     }
     let typeSet: Set<string> | null = null;
     if (types !== undefined) {
@@ -330,11 +339,22 @@ function cleanPageQuery(q: unknown): CleanPageQuery | null {
   }
 }
 
+/** The site key of an http(s) origin, or null for any other value. Never throws. */
+export function siteOfOrigin(origin: unknown): string | null {
+  if (typeof origin !== 'string' || !(origin.startsWith('http://') || origin.startsWith('https://'))) return null;
+  try {
+    return siteKey(new URL(origin).origin);
+  } catch {
+    return null;
+  }
+}
+
 function matchesPage(e: LogEvent, q: CleanPageQuery): boolean {
   const f = q.filter;
   if (e.t < q.lower || e.t > q.upper) return false;
   if (f.tabId !== undefined && e.tabId !== f.tabId) return false;
   if (f.origin !== undefined && e.origin !== f.origin) return false;
+  if (f.site !== undefined && siteOfOrigin(e.origin) !== f.site) return false;
   if (q.types !== null && !q.types.has(e.type)) return false;
   if (f.outcome !== undefined && !('outcome' in e && e.outcome === f.outcome)) return false;
   return true;

@@ -781,6 +781,8 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     const badge = h.badges.at(-1);
     expect(badge).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
     expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, killSwitchVia: 'example.test', status: 'kill-switch' });
+    const scan = await h.engine.scanInput(7);
+    expect(scan.ok && scan.input.killSwitchVia).toBe('example.test');
   });
 
   it('a tab with no tools is idle; one with tools is active and counts verdicts', async () => {

@@ -3,6 +3,8 @@ import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LogEvent, LogPage, LogPageQuery, LoggedTool } from '../../src/engine/log';
 import { APPROVALS_RATE_REASON, TIMEOUT_REASON } from '../../src/shared/constants';
+import { DEFAULT_SETTINGS } from '../../src/engine/settings';
+import { ALL_UNLOCKED } from '../../src/shared/locks';
 import { FAIL_OPEN_SCAN_MAX } from '../../src/shared/page-api';
 import type { FailOpenSite, PageResponses } from '../../src/shared/page-api';
 import { SectionView } from '../../src/ui/dashboard/Dashboard';
@@ -12,7 +14,7 @@ import { ENTRY_TEXT, TRACE_TEXT, traceView } from '../../src/ui/dashboard/Trace'
 import { BOUNDARY_TEXT, Boundary } from '../../src/ui/shared/Boundary';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { DIFF_MAX_CHARS, DIFF_MAX_LINES, DIFF_TEXT, lineDiff } from '../../src/ui/shared/diff';
-import { CUT_MARK, inactiveText } from '../../src/ui/shared/text';
+import { CUT_MARK, FAIL_OPEN, FAIL_OPEN_PAST, inactiveText } from '../../src/ui/shared/text';
 import { fakeApi } from '../helpers/fake-api';
 
 const RLO = String.fromCodePoint(0x202e);
@@ -119,7 +121,7 @@ describe('log viewer', () => {
     expect(all('log-row')).toHaveLength(1);
     const button = all('log-row')[0]!.querySelector('button')!;
     expect(button.getAttribute('aria-label')).toBe(`Show the call history of ${new Date(T0).toLocaleString()}, Decision`);
-    expect(all('log-row')[0]!.textContent).toContain('https://shop.test');
+    expect(all('log-row')[0]!.textContent).toContain('shop.test');
     expect(all('log-row')[0]!.textContent).toContain('Blocked');
     expect(byId('log-status')!.textContent).toBe('Showing 1 entry.');
   });
@@ -150,6 +152,15 @@ describe('log viewer', () => {
     expect(api.logPage.mock.calls.at(-1)![0]).toEqual({ outcome: 'block', origin: 'https://shop.test', tabId: 3, types: ['verdict-compact'], pageSize: LOG_UI_PAGE });
   });
 
+  it('I2: a site written as the table shows it (no scheme) is sent as a site key', async () => {
+    const api = await mount();
+    await type('log-filter-site', ' Localhost:5190 ');
+    await click(byId('log-apply'));
+    expect(api.logPage.mock.calls.at(-1)![0]).toEqual({ site: 'localhost:5190', pageSize: LOG_UI_PAGE });
+    expect(byId('log-filter-site-note')).toBeNull();
+    expect(byId('log-filter-site')!.getAttribute('placeholder')).toBe('for example shop.example');
+  });
+
   it('dates from the From and To inputs are sent as local times', async () => {
     const api = await mount();
     await type('log-filter-since', '2026-12-01T08:00');
@@ -160,7 +171,7 @@ describe('log viewer', () => {
 
   it('a site, tab or date that cannot be used is left out, visibly', async () => {
     const api = await mount();
-    await type('log-filter-site', 'shop.test');
+    await type('log-filter-site', 'shop.test/a path');
     await type('log-filter-tab', '-1');
     await click(byId('log-apply'));
     expect(api.logPage.mock.calls.at(-1)![0]).toEqual({ pageSize: LOG_UI_PAGE });
@@ -169,7 +180,10 @@ describe('log viewer', () => {
     for (const bad of ['-1', '1.5', '3e2', '0x10', '99999999999999999999', ' ', '']) expect(parseTab(bad)).toBeNull();
     expect(parseTab(' 12 ')).toBe(12);
     expect(parseSite('javascript:alert(1)')).toBeNull();
-    expect(parseSite('http://a.test:8080/x')).toBe('http://a.test:8080');
+    expect(parseSite('http://a.test:8080/x')).toEqual({ origin: 'http://a.test:8080' });
+    expect(parseSite('a.test:8080')).toEqual({ site: 'a.test:8080' });
+    expect(parseSite('A.Test')).toEqual({ site: 'a.test' });
+    for (const bad of ['a.test/x', 'a.test?q', 'user@a.test', 'a b', 'a.test:99999']) expect(parseSite(bad)).toBeNull();
     expect(parseLocalDate('')).toBeNull();
     expect(parseLocalDate('not a date')).toBeNull();
     expect(parseLocalDate('2026-12-01T08:00')).toBe(new Date(2026, 11, 1, 8, 0).getTime());
@@ -346,11 +360,17 @@ describe('hostile strings', () => {
 describe('rowSummary', () => {
   const at = { t: T0, tabId: 1, origin: 'https://a.test' } as const;
   it('names every row type in words, and an unknown one by its type name', () => {
-    expect(rowSummary({ ...at, type: 'settings-write', fields: ['preset', `user${RLO}Rules`], person: true })).toMatchObject({ type: 'Settings saved', outcome: 'Changed: preset, user⟨U+202E⟩Rules' });
-    expect(rowSummary({ ...at, type: 'settings-reset', fields: ['preset'] })).toMatchObject({ type: 'Settings reset', outcome: 'Changed: preset' });
+    // M6: the UI's own names for the settings; a name the UI does not know is shown as text.
+    expect(rowSummary({ ...at, type: 'settings-write', fields: ['preset', `user${RLO}Rules`], person: true })).toMatchObject({ type: 'Settings saved', outcome: 'Changed: Protection level, user⟨U+202E⟩Rules' });
+    expect(rowSummary({ ...at, type: 'settings-reset', fields: ['preset', 'userRules', 'siteActions', 'decoys', 'logRetentionDays', 'advanced'], person: true }).outcome).toBe(
+      'Changed: Protection level, Rules, Site settings, Trap tools, Keep the log for (days), Dashboard mode',
+    );
+    expect(rowSummary({ ...at, type: 'settings-reset', fields: ['preset'] })).toMatchObject({ type: 'Settings reset', outcome: 'Changed: Protection level' });
     expect(rowSummary({ ...at, type: 'pins-reset', site: 'a.test', tool: null, removed: 4 })).toMatchObject({ type: 'Pins reset', tool: '', outcome: '4 removed' });
     expect(rowSummary({ ...at, type: 'grants-revoke', key: 'a.test|refund' })).toMatchObject({ type: 'Grant revoked', tool: 'a.test|refund' });
-    expect(rowSummary({ ...at, type: 'kill-switch', site: 'a.test', on: false })).toMatchObject({ type: 'Kill switch', outcome: 'Turned off for a.test' });
+    // M4: said as what happened to the tools (kill switch on = tools off), as the Sites section names it.
+    expect(rowSummary({ ...at, type: 'kill-switch', site: 'a.test', on: false })).toMatchObject({ type: 'Kill switch', outcome: 'Tools turned on for a.test' });
+    expect(rowSummary({ ...at, type: 'kill-switch', site: 'a.test', on: true })).toMatchObject({ type: 'Kill switch', outcome: 'Tools turned off for a.test' });
     expect(rowSummary({ ...at, type: 'form-submit', toolName: 'checkout', agentInvoked: true })).toMatchObject({ type: 'Form submitted', tool: 'checkout', outcome: 'By the assistant' });
     expect(rowSummary({ ...at, type: 'tool-lied', name: 'read_only', effect: 'fetch', ambiguous: false })).toMatchObject({ type: 'Tool lied', tool: 'read_only', outcome: 'fetch' });
     expect(rowSummary({ ...at, type: 'firewall_inactive', reason: 'channel', detail: 'stale-frame' })).toMatchObject({ type: 'Firewall inactive', outcome: inactiveText('channel', 'stale-frame').status });
@@ -358,7 +378,10 @@ describe('rowSummary', () => {
     expect(rowSummary({ ...at, type: 'approval', approvalId: 'a', callId: 'c', choice: 'allow-site' })).toMatchObject({ type: 'Approval', outcome: 'Allowed on this site' });
     expect(rowSummary({ ...at, type: 'verdict-compact', callId: 'c', tool: 'x', caller: 'external', outcome: 'ask', decidedBy: 'preset' })).toMatchObject({ type: 'Decision (short form)', outcome: 'Asked' });
     const future = rowSummary({ ...at, type: `future${RLO}-row` } as unknown as LogEvent);
-    expect(future).toEqual({ time: new Date(T0).toLocaleString(), site: 'https://a.test', type: 'future⟨U+202E⟩-row', tool: '', outcome: '' });
+    expect(future).toEqual({ time: new Date(T0).toLocaleString(), site: 'a.test', type: 'future⟨U+202E⟩-row', tool: '', outcome: '' });
+    // I2: the site key, as every other screen shows it; an origin that is not http(s) as it is.
+    expect(rowSummary({ ...at, origin: 'http://localhost:5190', type: 'firewall_inactive', reason: 'timeout' }).site).toBe('localhost:5190');
+    expect(rowSummary({ ...at, origin: 'opaque:doc-1', type: 'firewall_inactive', reason: 'timeout' }).site).toBe('opaque:doc-1');
     expect(() => rowSummary({ type: 'call', t: 'x', origin: 5, tool: { bad: true } } as unknown as LogEvent)).not.toThrow();
   });
 
@@ -405,7 +428,7 @@ describe('trace', () => {
     await open(rows, { ok: true, items: rows });
     expect(byId('trace-diff')).toBeNull();
     expect(byId('trace-verdict')!.textContent).toBe('Allowed');
-    expect(byId('trace-decided-by')!.textContent).toBe('Preset (protection level)');
+    expect(byId('trace-decided-by')!.textContent).toBe('Protection level');
     expect(byId('trace-result')!.textContent).toBe('Succeeded: balance: 10');
   });
 
@@ -453,7 +476,7 @@ describe('trace', () => {
     expect(byId('entry')!.textContent).toContain(explain.explain);
     expect(byId('entry')!.textContent).toContain('odd⟨U+202E⟩detail');
     await click(all('log-row')[1]!.querySelector('button'));
-    expect(byId('entry')!.textContent).toContain('preset, userRules');
+    expect(byId('entry')!.textContent).toContain('Protection level, Rules');
     await click(all('log-row')[2]!.querySelector('button'));
     expect(byId('entry')!.textContent).toContain('shop.a.test');
     expect(byId('entry')!.textContent).toContain(ENTRY_TEXT.on);
@@ -505,7 +528,7 @@ describe('trace', () => {
     const rows = [...asked(), ev(4, { type: 'approval', t: T0 + 3, tabId: 3, origin: 'https://bank.test', tid: 'T7', approvalId: 'a7', callId: 'c7', choice: 'cancelled', keep: true })];
     await open(rows, { ok: true, items: rows });
     expect(byId('trace-verdict')!.textContent).toBe(TRACE_TEXT.cancelled);
-    expect(byId('trace-decided-by')!.textContent).toBe(`${TRACE_TEXT.noFinal} (asked because of: Preset (protection level))`);
+    expect(byId('trace-decided-by')!.textContent).toBe(`${TRACE_TEXT.noFinal} (asked because of: Protection level)`);
   });
 
   it('an approval asked for with no answer and no later verdict says no final decision was recorded', async () => {
@@ -523,7 +546,7 @@ describe('trace', () => {
       ev(5, { ...base, t: T0 + 4, type: 'verdict', callId: 'c7', outcome: 'block', findings: [], decidedBy: 'timeout', reason: TIMEOUT_REASON, tool: 'get_balance' }),
     ];
     await open(rows, { ok: true, items: rows });
-    expect(byId('trace-decided-by')!.textContent).toBe('No answer within 2 minutes');
+    expect(byId('trace-decided-by')!.textContent).toBe('No answer in 2 minutes');
     expect(byId('trace-verdict')!.textContent).toBe(`Asked, then Blocked: ${TIMEOUT_REASON}`);
   });
 
@@ -671,22 +694,47 @@ describe('fail-open history', () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]!.textContent).toContain('https://⟨U+202E⟩flaky.test');
     expect(rows[0]!.textContent).toContain('5');
-    expect(rows[0]!.textContent).toContain(inactiveText('channel', undefined, { failOpen: true }).explain);
-    expect(rows[0]!.textContent).toContain(inactiveText('stack-tampered', undefined, { failOpen: true }).explain);
+    expect(rows[0]!.textContent).toContain(inactiveText('channel', undefined, { failOpen: true }).explain.replace(FAIL_OPEN, FAIL_OPEN_PAST));
+    // A history says what happened then: never the present "run without".
+    expect(rows[0]!.textContent).toContain("Tool calls there ran without the firewall's checks.");
+    expect(rows[0]!.textContent).not.toContain('run without');
+    expect(rows[0]!.textContent).toContain(inactiveText('stack-tampered', undefined, { failOpen: true }).explain.replace(FAIL_OPEN, FAIL_OPEN_PAST));
     expect(FAIL_OPEN_TEXT.truncated).toContain(FAIL_OPEN_SCAN_MAX.toLocaleString('en-US'));
     expect(rows[0]!.querySelector('[data-testid="fail-open-flag"]')!.textContent).toBe('Keeps failing open');
     expect(rows[1]!.querySelector('[data-testid="fail-open-flag"]')).toBeNull();
   });
 
+  it('I3: the history looks back min(30 days, log retention) and says so; with no settings it says the log may keep less', async () => {
+    const failOpenHistory = vi.fn<FirewallApi['failOpenHistory']>(() => Promise.resolve(noFailOpen()));
+    const api = fakeApi({ logPage: vi.fn<FirewallApi['logPage']>(() => Promise.resolve(page([]))), failOpenHistory });
+    const view = { settings: { ...structuredClone(DEFAULT_SETTINGS), rev: 1, advanced: true, logRetentionDays: 7 }, locks: ALL_UNLOCKED, managedRules: [] };
+    const before = Date.now();
+    await act(async () => {
+      render(<SectionView section="log" api={api} view={view} refresh={vi.fn()} write={vi.fn()} readOnly={false} scanTab={null} />, root);
+    });
+    await flush();
+    expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.intro(7));
+    expect(FAIL_OPEN_TEXT.intro(7)).toContain('in the last 7 days');
+    expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.empty(7));
+    const since = failOpenHistory.mock.calls[0]![0];
+    expect(since).toBeGreaterThanOrEqual(before - 7 * 86_400_000);
+    expect(since).toBeLessThan(before - 6 * 86_400_000);
+    render(null, root);
+    await mount();
+    expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.intro(null));
+    expect(FAIL_OPEN_TEXT.intro(null)).toContain('in the last 30 days, or as far back as the log keeps entries if that is less');
+    expect(FAIL_OPEN_TEXT.intro(90)).toContain('in the last 30 days.');
+  });
+
   it('an empty history and a failed one are told apart', async () => {
     await mount();
-    expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.empty);
+    expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.empty(null));
     render(null, root);
     let n = 0;
     const failOpenHistory = vi.fn<FirewallApi['failOpenHistory']>(() => Promise.resolve(n++ === 0 ? { ok: false, error: 'storage' } : { ok: true, items: [site()], truncated: true }));
     await mount({ failOpenHistory });
     expect(byId('fail-open-error')!.textContent).toBe(LOG_TEXT.failed);
-    expect(byId('fail-open')!.textContent).not.toContain(FAIL_OPEN_TEXT.empty);
+    expect(byId('fail-open')!.textContent).not.toContain(FAIL_OPEN_TEXT.empty(null));
     await click(byId('fail-open-retry'));
     expect(all('fail-open-site')).toHaveLength(1);
     expect(byId('fail-open-truncated')!.textContent).toBe(FAIL_OPEN_TEXT.truncated);

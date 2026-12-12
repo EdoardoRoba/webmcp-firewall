@@ -17,8 +17,10 @@ export const UNWRAPPED_ALERT = "A tool on this page bypassed the firewall. Use t
  */
 export const DECOY_ALERT =
   "A trap tool was used on this page. The firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it. If you did not expect this, use the kill switch.";
+/** M7: what the firewall does, said once, on a page with no tools (the popup a new person opens first). */
+export const POPUP_IDLE_INTRO = 'The firewall checks tool calls on pages that have WebMCP tools.';
 /** A subdomain switched off by a parent host's switch: the popup cannot change that one. */
-export const killSwitchViaText = (host: string): string => `Off because ${shownInline(host)} is off. Change it in the dashboard.`;
+export const killSwitchViaText = (host: string): string => `Off because ${shownInline(host)} is off. Change it in the dashboard, under Sites.`;
 /** Unwrapped names listed at most (the engine keeps 50 plus a "(more)" entry). */
 const MAX_NAMES = 51;
 
@@ -57,12 +59,12 @@ function statusLine(v: StatusView): { text: string; explain?: string; bang: bool
   const failOpen = typeof v.failOpen === 'object' && v.failOpen !== null ? v.failOpen : null;
   if (failOpen !== null) {
     const t = inactiveText(failOpen.reason, failOpen.detail, { failOpen: true });
-    return { text: t.status, explain: t.explain, bang: true, alsoKillSwitch: v.killSwitch === true || v.status === 'kill-switch' };
+    return { text: t.headline, explain: t.explain, bang: true, alsoKillSwitch: v.killSwitch === true || v.status === 'kill-switch' };
   }
   if (v.killSwitch === true || v.status === 'kill-switch') return { text: KILL_SWITCH_ON, bang: false };
   if (v.status === 'inactive') {
     const t = inactiveText(v.reason, v.detail);
-    return { text: t.status, explain: t.explain, bang: true };
+    return { text: t.headline, explain: t.explain, bang: true };
   }
   if (v.status === 'idle') return { text: 'No WebMCP tools on this page', bang: false };
   return { text: 'Active', bang: false };
@@ -162,6 +164,11 @@ export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProp
         {line.text}
       </p>
       {line.explain !== undefined && <p class="explain">{line.explain}</p>}
+      {v.status === 'idle' && !line.bang && v.killSwitch !== true && (
+        <p class="explain" data-testid="intro">
+          {POPUP_IDLE_INTRO}
+        </p>
+      )}
       {line.alsoKillSwitch === true && (
         <p class="status" data-testid="kill-switch-status">
           {KILL_SWITCH_ON}

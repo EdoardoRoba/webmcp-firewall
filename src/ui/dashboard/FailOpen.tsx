@@ -7,21 +7,28 @@
 import { useEffect, useState } from 'preact/hooks';
 import { FAIL_OPEN_FLAG_COUNT, FAIL_OPEN_SCAN_MAX, MAX_SITES_LISTED, type FailOpenSite } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
-import { inactiveText } from '../shared/text';
+import { FAIL_OPEN, FAIL_OPEN_PAST, inactiveText } from '../shared/text';
 import { fieldText, LOG_FAILED, localTime } from './log-text';
 
-/** How far back the history looks. */
+/** How far back the history looks at most; less when the log keeps fewer days. */
 export const FAIL_OPEN_DAYS = 30;
 const DAY_MS = 86_400_000;
 const MAX_REASONS = 10;
 
+/** I3: the days the history covers, as text: min(30, retention), or, with no settings, both bounds said. */
+const lastDays = (retention: number | null): string =>
+  retention === null ? `in the last ${FAIL_OPEN_DAYS} days, or as far back as the log keeps entries if that is less` : `in the last ${lookBackDays(retention)} ${lookBackDays(retention) === 1 ? 'day' : 'days'}`;
+
+/** min(30, retention): the log holds nothing older than its retention. */
+export const lookBackDays = (retention: number | null): number => (retention !== null && Number.isSafeInteger(retention) && retention > 0 ? Math.min(FAIL_OPEN_DAYS, retention) : FAIL_OPEN_DAYS);
+
 export const FAIL_OPEN_TEXT = Object.freeze({
   title: 'Fail-open history',
-  intro: `Sites where the firewall stopped checking tool calls in the last ${FAIL_OPEN_DAYS} days. Calls there ran without its checks.`,
+  intro: (retention: number | null) => `Sites where the firewall stopped checking tool calls ${lastDays(retention)}. Calls there ran without its checks.`,
   columns: ['Site', 'Times', 'Last time', 'Why'] as readonly string[],
   loading: 'Loading…',
   retry: 'Try again',
-  empty: `The firewall did not fail open on any site in the last ${FAIL_OPEN_DAYS} days.`,
+  empty: (retention: number | null) => `The firewall did not fail open on any site ${lastDays(retention)}.`,
   truncated: `Only the latest ${FAIL_OPEN_SCAN_MAX.toLocaleString('en-US')} entries were checked; there may be more.`,
   flag: 'Keeps failing open',
   flagHint: `Keeps failing open: ${FAIL_OPEN_FLAG_COUNT} or more times in the last 24 hours.`,
@@ -30,18 +37,20 @@ export const FAIL_OPEN_TEXT = Object.freeze({
 /** A fail-open reason in words: the popup's own explanation (`inactiveText`); an unknown reason is shown as text. */
 const reasonWords = (r: unknown): string => {
   const t = inactiveText(typeof r === 'string' ? r : '', undefined, { failOpen: true });
-  return `${t.status}. ${t.explain}`;
+  // A history: "ran", not "run" (the page may be checked again now).
+  return `${t.status}. ${t.explain.replace(FAIL_OPEN, FAIL_OPEN_PAST)}`;
 };
 
 type State = { kind: 'loading' } | { kind: 'failed' } | { kind: 'ready'; items: FailOpenSite[]; truncated: boolean };
 
-export function FailOpen({ api, now = Date.now }: { api: FirewallApi; now?: () => number }) {
+/** `retentionDays`: the log's retention from settings, or null when they are not loaded. */
+export function FailOpen({ api, retentionDays = null, now = Date.now }: { api: FirewallApi; retentionDays?: number | null; now?: () => number }) {
   const [state, setState] = useState<State>({ kind: 'loading' });
   const load = async (): Promise<void> => {
     setState({ kind: 'loading' });
     let a: unknown;
     try {
-      a = await api.failOpenHistory(now() - FAIL_OPEN_DAYS * DAY_MS);
+      a = await api.failOpenHistory(now() - lookBackDays(retentionDays) * DAY_MS);
     } catch {
       a = undefined;
     }
@@ -52,12 +61,12 @@ export function FailOpen({ api, now = Date.now }: { api: FirewallApi; now?: () =
   };
   useEffect(() => {
     void load();
-  }, []);
+  }, [retentionDays]);
 
   return (
     <div data-testid="fail-open">
       <h3 id="fail-open-title">{FAIL_OPEN_TEXT.title}</h3>
-      <p class="notice">{FAIL_OPEN_TEXT.intro}</p>
+      <p class="notice">{FAIL_OPEN_TEXT.intro(retentionDays)}</p>
       {state.kind === 'loading' && <p class="notice">{FAIL_OPEN_TEXT.loading}</p>}
       {state.kind === 'failed' && (
         <div class="row">
@@ -69,7 +78,7 @@ export function FailOpen({ api, now = Date.now }: { api: FirewallApi; now?: () =
           </button>
         </div>
       )}
-      {state.kind === 'ready' && state.items.length === 0 && <p>{FAIL_OPEN_TEXT.empty}</p>}
+      {state.kind === 'ready' && state.items.length === 0 && <p>{FAIL_OPEN_TEXT.empty(retentionDays)}</p>}
       {state.kind === 'ready' && state.truncated && (
         <p class="notice" data-testid="fail-open-truncated">
           {FAIL_OPEN_TEXT.truncated}

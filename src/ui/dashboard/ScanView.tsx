@@ -69,7 +69,7 @@ export const SCAN_TEXT = Object.freeze({
   snapshot: 'Tools can change after a scan.',
   status: {
     active: 'The firewall was checking this tab.',
-    'kill-switch': 'The kill switch was on for this site.',
+    'kill-switch': "This site's tools were turned off (kill switch).",
     idle: 'The firewall had seen no WebMCP tools on this tab.',
   } as Readonly<Record<string, string>>,
   unknownStatus: (s: string) => `Tab status: ${s}`,

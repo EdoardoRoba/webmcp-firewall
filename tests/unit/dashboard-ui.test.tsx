@@ -200,6 +200,51 @@ describe('Dashboard', () => {
     expect(byId('dashboard-error')).toBeNull();
   });
 
+  it('M2: Try again after a write keeps the section mounted (its local work stays) while the settings reload', async () => {
+    let release!: (a: SettingsGetAnswer) => void;
+    let n = 0;
+    const settingsGet = vi.fn<FirewallApi['settingsGet']>(() => (n++ === 0 ? Promise.resolve(ok({ advanced: true })) : new Promise((r) => (release = r))));
+    const settingsWrite = vi.fn<FirewallApi['settingsWrite']>(() => Promise.resolve(undefined));
+    await mount(fakeApi({ settingsGet, settingsWrite }), { section: 'log', scanTab: null });
+    const input = byId('log-filter-site') as HTMLInputElement;
+    await act(async () => {
+      input.value = 'shop.test';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(byId('mode-simple'));
+    expect(byId('dashboard-error')).not.toBeNull();
+    await click(root.querySelector<HTMLElement>('[data-testid="dashboard-error"] button'));
+    // Reloading: the section is still there, with what the person typed.
+    expect(byId('log-filter-site')).toBe(input);
+    expect(input.value).toBe('shop.test');
+    await act(async () => release(ok({ advanced: true, rev: 8 })));
+    await flush();
+    expect(byId('dashboard-error')).toBeNull();
+    expect((byId('log-filter-site') as HTMLInputElement).value).toBe('shop.test');
+  });
+
+  it('M2: a reload that still gets no answer keeps the section and says so again', async () => {
+    const settingsGet = getter(ok({ advanced: true }), undefined);
+    await mount(fakeApi({ settingsGet, settingsWrite: vi.fn<FirewallApi['settingsWrite']>(() => Promise.resolve(undefined)) }), { section: 'log', scanTab: null });
+    const input = byId('log-filter-site');
+    await click(byId('mode-simple'));
+    await click(root.querySelector<HTMLElement>('[data-testid="dashboard-error"] button'));
+    expect(settingsGet).toHaveBeenCalledTimes(2);
+    expect(byId('dashboard-error')).not.toBeNull();
+    expect(byId('log-filter-site')).toBe(input);
+    expect(byId('mode-advanced')).not.toBeNull();
+  });
+
+  it('M3: a notice is cleared when the person goes to another section', async () => {
+    const settingsGet = getter(ok(), ok({ rev: 9 }));
+    const settingsWrite = vi.fn<FirewallApi['settingsWrite']>(() => Promise.resolve({ ok: false, error: 'conflict' } satisfies WriteResult));
+    await mount(fakeApi({ settingsGet, settingsWrite }));
+    await click(byId('mode-advanced'));
+    expect(byId('conflict-notice')).not.toBeNull();
+    await click(byId('nav-sites'));
+    expect(byId('conflict-notice')).toBeNull();
+  });
+
   it.each([
     ['no answer', undefined],
     ['a rejection', new Error('gone')],

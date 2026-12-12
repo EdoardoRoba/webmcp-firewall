@@ -48,6 +48,7 @@ function lv04Report(at = AT): ScanReport {
     unwrapped: ['ghost_tool'],
     guardedForms: ['pay_form'],
     listsIncomplete: false,
+    killSwitchVia: null,
     topFrameId: 0,
   };
   const r = buildScanReport(input, at);

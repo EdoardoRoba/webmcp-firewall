@@ -9,7 +9,7 @@ import { OVERVIEW_TEXT } from '../../src/ui/dashboard/Overview';
 import { SETTINGS_TEXT } from '../../src/ui/dashboard/SettingsView';
 import { SITES_TEXT } from '../../src/ui/dashboard/Sites';
 import { ANSWERED_TITLE, APPROVAL_TITLE, CALLER_TEXT, CLOSED_TITLE } from '../../src/ui/approval/Approval';
-import { DECOY_ALERT, killSwitchViaText, UNWRAPPED_ALERT } from '../../src/ui/popup/Popup';
+import { DECOY_ALERT, killSwitchViaText, POPUP_IDLE_INTRO, UNWRAPPED_ALERT } from '../../src/ui/popup/Popup';
 import { BOUNDARY_TEXT } from '../../src/ui/shared/Boundary';
 import { DIFF_TEXT } from '../../src/ui/shared/diff';
 import { CAP_TEXT, JARGON, LIST_FAILED, NOT_ASKED_TEXT, PLAIN_DECIDED_BY, PLAIN_FALLBACK, PLAIN_FINDING, plainBlock } from '../../src/ui/shared/plain';
@@ -58,11 +58,11 @@ describe('plain text', () => {
   it('decided-by texts', () => {
     expect(PLAIN_DECIDED_BY).toEqual({
       person: 'you said no',
-      timeout: 'nobody answered within 2 minutes',
+      timeout: 'nobody answered in 2 minutes',
       'user-rule': 'one of your rules',
       'site-list': 'your setting for this site',
       'managed-rule': "your organization's rule",
-      decoy: 'a trap tool was used on this page, so its tools are blocked until you reload it',
+      decoy: "a trap tool was used on this page, so the firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it",
     });
   });
 
@@ -70,9 +70,9 @@ describe('plain text', () => {
     const shell = [CONFLICT_NOTICE, WRITE_ERROR, WRITE_INVALID, POLICY_ERROR, DASHBOARD_ERROR, READ_ONLY_NOTE, SETTINGS_INVALID, BACKUP_ERROR, RESET_ERROR, FOOTER_TEXT, ...Object.values(SECTION_LABELS), ...strings(SHELL_TEXT)];
     // The popup and the approval window are seen in Simple mode too.
     const reasons = ['timeout', 'channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error'];
-    const details = ['stale-frame', 'unknown-registration', 'replay-truncated', 'relay-stopped', 'queue-truncated', 'decoy-restore-late', 'calls-evicted', 'form-raced:pay', 'form-respondwith:pay', 'approvals-capped'];
+    const details = ['stale-frame', 'unknown-registration', 'replay-truncated', 'relay-stopped', 'queue-truncated', 'decoy-restore-late', 'calls-evicted', 'form-raced:pay', 'form-respondwith:pay', 'approvals-capped', 'liar store full'];
     const inactive = [...reasons.map((r) => inactiveText(r)), ...details.flatMap((d) => [inactiveText('engine-error', d), inactiveText('engine-error', d, { failOpen: true })])].flatMap((t) => [t.status, t.explain]);
-    const windows = [DECOY_ALERT, UNWRAPPED_ALERT, killSwitchViaText('example.test'), POPUP_NOT_RESPONDING, NOT_RESPONDING, EXPIRED, APPROVALS_BLOCKED, ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, APPROVAL_TITLE, CLOSED_TITLE, ANSWERED_TITLE, ...Object.values(CALLER_TEXT), ...strings(BOUNDARY_TEXT), DIFF_TEXT.legend, DIFF_TEXT.cut, DIFF_TEXT.storedPart(1000), DIFF_TEXT.oneStored('first-seen', 1000), DIFF_TEXT.oneStored('current', 1000), DIFF_TEXT.past, DIFF_TEXT.storedSame, DIFF_TEXT.hidden, ...inactive];
+    const windows = [DECOY_ALERT, UNWRAPPED_ALERT, POPUP_IDLE_INTRO, killSwitchViaText('example.test'), POPUP_NOT_RESPONDING, NOT_RESPONDING, EXPIRED, APPROVALS_BLOCKED, ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, APPROVAL_TITLE, CLOSED_TITLE, ANSWERED_TITLE, ...Object.values(CALLER_TEXT), ...strings(BOUNDARY_TEXT), DIFF_TEXT.legend, DIFF_TEXT.cut, DIFF_TEXT.storedPart(1000), DIFF_TEXT.oneStored('first-seen', 1000), DIFF_TEXT.oneStored('current', 1000), DIFF_TEXT.past, DIFF_TEXT.storedSame, DIFF_TEXT.hidden, ...inactive];
     const all = [...Object.values(PLAIN_FINDING), ...Object.values(PLAIN_DECIDED_BY), PLAIN_FALLBACK, CAP_TEXT, NOT_ASKED_TEXT, LIST_FAILED, LOCKED_TEXT, ...strings(OVERVIEW_TEXT), ...strings(SITES_TEXT), ...strings(SETTINGS_TEXT), ...windows, ...shell];
     expect(all.length).toBeGreaterThan(120);
     for (const s of all) {
@@ -95,11 +95,13 @@ describe('plainBlock', () => {
 
   it('a person deny, and the other decided-by texts', () => {
     expect(plainBlock(verdict({ decidedBy: 'person', findings: [finding('taint')] }))).toBe('Blocked because you said no.');
-    expect(plainBlock(verdict({ decidedBy: 'timeout', reason: TIMEOUT_REASON }))).toBe('Blocked because nobody answered within 2 minutes.');
+    expect(plainBlock(verdict({ decidedBy: 'timeout', reason: TIMEOUT_REASON }))).toBe('Blocked because nobody answered in 2 minutes.');
     expect(plainBlock(verdict({ decidedBy: 'user-rule', reason: 'my note' }))).toBe('Blocked because one of your rules.');
     expect(plainBlock(verdict({ decidedBy: 'managed-rule', reason: 'rule' }))).toBe("Blocked because your organization's rule.");
     expect(plainBlock(verdict({ decidedBy: 'site-list', reason: SITE_LIST_REASON }))).toBe('Blocked because your setting for this site.');
-    expect(plainBlock(verdict({ decidedBy: 'decoy', findings: [finding('decoy-called')] }))).toBe('Blocked because a trap tool was used on this page, so its tools are blocked until you reload it.');
+    expect(plainBlock(verdict({ decidedBy: 'decoy', findings: [finding('decoy-called')] }))).toBe("Blocked because a trap tool was used on this page, so the firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it.");
+    // M1: the finding says the same (true for a third-party script caller too), never "the assistant used".
+    expect(PLAIN_FINDING['decoy-called']).toBe(PLAIN_DECIDED_BY.decoy);
   });
 
   it('names the finding that decided, not the first one listed', () => {

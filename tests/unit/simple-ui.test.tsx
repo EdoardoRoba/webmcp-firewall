@@ -106,9 +106,20 @@ describe('Overview: protection level', () => {
   it('shows the three levels with the current one checked', async () => {
     await mount();
     expect(root.querySelector('[data-testid="preset"] legend')!.textContent).toBe('Protection level');
-    expect(byId('preset-relaxed')!.closest('label')!.textContent).toContain('Relaxed: fewer questions, and asks instead of blocking some risky requests');
-    expect(byId('preset-balanced')!.closest('label')!.textContent).toContain('Balanced: recommended');
-    expect(byId('preset-strict')!.closest('label')!.textContent).toContain('Strict: asks before tools that may change something');
+    // V4: one level per line, its description under its name, both inside the label.
+    const label = (p: string) => byId(`preset-${p}`)!.closest('label')!;
+    expect(label('relaxed').querySelector('.name')!.textContent).toBe('Relaxed');
+    expect(label('relaxed').querySelector('.sub')!.textContent).toBe('Fewer questions, and asks instead of blocking some risky requests.');
+    expect(label('balanced').querySelector('.name')!.textContent).toBe('Balanced');
+    expect(label('balanced').querySelector('.sub')!.textContent).toBe('Recommended.');
+    expect(label('strict').querySelector('.name')!.textContent).toBe('Strict');
+    expect(label('strict').querySelector('.sub')!.textContent).toBe('Asks before tools that may change something.');
+    expect(label('strict').classList.contains('choice')).toBe(true);
+    // M7: one plain sentence on what the firewall does, above the controls.
+    expect(byId('intro')!.textContent).toBe(OVERVIEW_TEXT.intro);
+    expect(OVERVIEW_TEXT.intro).toBe(
+      "WebMCP Firewall checks what AI assistants and other websites' scripts ask the tools of web pages to do. There is nothing to do until a call is blocked or you are asked.",
+    );
     expect((byId('preset-balanced') as HTMLInputElement).checked).toBe(true);
   });
 
@@ -186,7 +197,7 @@ describe('Overview: recent blocks', () => {
     expect(items[0]!.textContent).toContain('Blocked because you said no.');
     expect(items[1]!.querySelector('[data-testid="recent-tool"]')!.textContent).toBe('refund');
     expect(items[1]!.querySelector('[data-testid="recent-site"]')!.textContent).toBe(OVERVIEW_TEXT.unknownSite);
-    expect(items[1]!.textContent).toContain('Blocked because nobody answered within 2 minutes.');
+    expect(items[1]!.textContent).toContain('Blocked because nobody answered in 2 minutes.');
   });
 
   it('the two lists merge newest first by time, then sequence, and keep 20', async () => {
@@ -323,10 +334,14 @@ describe('Sites', () => {
     expect(row('b.test:8080')!.querySelector('th[scope="row"]')!.textContent).toBe('b.test:8080');
     expect(inRow<HTMLInputElement>('a.test', 'site-tools-on').checked).toBe(true);
     expect(inRow('a.test', 'site-tools-on').closest('label')!.textContent).toContain('Tools on');
-    expect(row('b.test:8080')!.textContent).toContain(SITES_TEXT.killHelp('b.test'));
-    expect(SITES_TEXT.killHelp('b.test')).toBe(
-      'Turning this off switches off every tool on b.test and its subdomains, for every assistant and for the site itself. It applies to every port of b.test and takes effect when you reload the page.',
+    // M4, M7: the kill-switch help is said once, above the table, and names the popup's control.
+    expect(byId('kill-help')!.textContent).toBe(SITES_TEXT.killHelp);
+    expect(SITES_TEXT.killHelp).toBe(
+      "Tools on is the same control as the kill switch in the toolbar popup. Turning it off switches off every tool on that site and its subdomains, on every port, for every assistant and for the site itself. It takes effect when you reload the page.",
     );
+    expect(row('b.test:8080')!.textContent).not.toContain(SITES_TEXT.killHelp);
+    expect(root.textContent!.split(SITES_TEXT.killHelp)).toHaveLength(2);
+    expect(inRow('a.test', 'site-tools-on').getAttribute('aria-describedby')).toBe('kill-help');
     const select = inRow<HTMLSelectElement>('a.test', 'site-action');
     expect([...select.options].map((o) => o.textContent)).toEqual(['Normal', "Don't ask me", 'Always ask', 'Block assistants']);
     expect(select.value).toBe('');
@@ -340,7 +355,7 @@ describe('Sites', () => {
       'You are usually asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you already allowed this site during this visit. The site\'s own page is not asked about.',
     );
     expect(SITES_TEXT.blockHelp).toBe(
-      "Blocks every request from an assistant or another website to this site's tools, unless one of your own rules allows it. The site's own page can still use its tools; to switch them off completely, turn off Tools on.",
+      "Blocks every request to this site's tools from an assistant or from another website's script, unless one of your own rules allows it. The site's own scripts can still use its tools; to switch them off completely, turn off Tools on.",
     );
   });
 
@@ -376,6 +391,7 @@ describe('Sites', () => {
     const why = inRow('shop.example.test', 'site-inherited');
     expect(why.textContent).not.toContain('\u202E');
     expect(why.textContent).toMatch(/^Off because .*example\.test is off\.$/);
+    expect(box.getAttribute('aria-describedby')).toBe(`kill-help ${why.id}`);
     await click(box);
     expect(killSwitchHost).not.toHaveBeenCalled();
     expect(inRow<HTMLInputElement>('example.test', 'site-tools-on').matches(':disabled')).toBe(false);

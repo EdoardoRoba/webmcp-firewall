@@ -24,10 +24,14 @@ import type { SectionProps } from './Dashboard';
 /** Every string Overview shows (checked against the jargon list). */
 export const OVERVIEW_TEXT = Object.freeze({
   title: 'Overview',
+  intro: "WebMCP Firewall checks what AI assistants and other websites' scripts ask the tools of web pages to do. There is nothing to do until a call is blocked or you are asked.",
   level: 'Protection level',
-  relaxed: 'Relaxed: fewer questions, and asks instead of blocking some risky requests',
-  balanced: 'Balanced: recommended',
-  strict: 'Strict: asks before tools that may change something',
+  relaxed: 'Relaxed',
+  relaxedHelp: 'Fewer questions, and asks instead of blocking some risky requests.',
+  balanced: 'Balanced',
+  balancedHelp: 'Recommended.',
+  strict: 'Strict',
+  strictHelp: 'Asks before tools that may change something.',
   recent: 'Recent blocks',
   empty: 'Nothing was blocked recently.',
   partial: 'Only the latest part of the log was checked; there may be more blocks.',
@@ -122,8 +126,12 @@ function ProtectionLevel({ view, write, readOnly }: { view: SettingsView } & Pic
       <fieldset data-testid="preset" disabled={readOnly || busy}>
         <legend>{OVERVIEW_TEXT.level}</legend>
         {LEVELS.map((p) => (
-          <label key={p}>
-            <input type="radio" name="preset" data-testid={`preset-${p}`} checked={view.settings.preset === p} onChange={() => void choose(p)} /> {OVERVIEW_TEXT[p]}
+          <label key={p} class="choice">
+            <input type="radio" name="preset" data-testid={`preset-${p}`} checked={view.settings.preset === p} onChange={() => void choose(p)} />
+            <span>
+              <span class="name">{OVERVIEW_TEXT[p]}</span>
+              <span class="sub">{OVERVIEW_TEXT[`${p}Help`]}</span>
+            </span>
           </label>
         ))}
       </fieldset>
@@ -214,6 +222,7 @@ export function Overview({ api, view, write, readOnly }: Omit<SectionProps, 'vie
   return (
     <section aria-labelledby="section-title">
       <h2 id="section-title">{OVERVIEW_TEXT.title}</h2>
+      <p data-testid="intro">{OVERVIEW_TEXT.intro}</p>
       <ProtectionLevel view={view} write={write} readOnly={readOnly} />
       <RecentBlocks api={api} />
     </section>

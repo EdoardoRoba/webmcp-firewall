@@ -105,7 +105,7 @@ test('a subdomain under a switched-off parent host shows the switch on and disab
   const subTab = await engine.tabId(SUB);
   const subPopup = await context.newPage();
   await subPopup.goto(`chrome-extension://${extensionId}/popup.html?tab=${subTab}`);
-  await expect(subPopup.getByTestId('kill-switch-via')).toHaveText('Off because localhost is off. Change it in the dashboard.');
+  await expect(subPopup.getByTestId('kill-switch-via')).toHaveText('Off because localhost is off. Change it in the dashboard, under Sites.');
   await expect(subPopup.getByTestId('kill-switch')).toHaveText('Turn kill switch off');
   await expect(subPopup.getByTestId('kill-switch')).toBeDisabled();
 });

@@ -217,7 +217,7 @@ const cursor: Guard = (v) => isPlainObject(v) && exact(v, { t: finite, seq: fini
 const types: Guard = (v) => Array.isArray(v) && v.length > 0 && v.length <= LOG_EVENT_TYPES.length && v.every(oneOf(LOG_EVENT_TYPES));
 const logQuery: Guard = (v) =>
   isPlainObject(v) &&
-  exact(v, { pageSize: finite }, { tabId, origin: str(MAX_REQUEST_STRING), types, outcome: oneOf(OUTCOMES), since: finite, until: finite, before: cursor });
+  exact(v, { pageSize: finite }, { tabId, origin: str(MAX_REQUEST_STRING), site: str(MAX_REQUEST_STRING), types, outcome: oneOf(OUTCOMES), since: finite, until: finite, before: cursor });
 
 const SHAPES: Record<PageKind, { required: Record<string, Guard>; optional?: Record<string, Guard> }> = {
   status: { required: { tabId } },

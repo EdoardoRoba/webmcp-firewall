@@ -4,7 +4,7 @@
  * `TruncatedField`. Every string taken from a row goes through `shownInline`/`visible` and is cut
  * to a fixed length; the callers render the results as Preact text nodes only.
  */
-import type { LogEvent } from '../../engine/log';
+import { siteOfOrigin, type LogEvent } from '../../engine/log';
 import { CUT_MARK, headUnits } from '../../shared/args-text';
 import type { CallerKind, Outcome } from '../../shared/types';
 import { inactiveText, shownInline, visible, visibleInline } from '../shared/text';
@@ -131,9 +131,19 @@ export interface RowSummary {
 const count = (n: unknown): number | null => (typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : null);
 const MAX_FIELD_NAMES = 30;
 
+/** M6: settings field names as the dashboard labels them; the stored row keeps the field names. */
+const FIELD_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  preset: 'Protection level',
+  userRules: 'Rules',
+  siteActions: 'Site settings',
+  decoys: 'Trap tools',
+  logRetentionDays: 'Keep the log for (days)',
+  advanced: 'Dashboard mode',
+});
+
 function fieldNames(fields: unknown): string {
   if (!Array.isArray(fields)) return '';
-  const names = (fields as unknown[]).slice(0, MAX_FIELD_NAMES).map((f) => fieldText(f, 60));
+  const names = (fields as unknown[]).slice(0, MAX_FIELD_NAMES).map((f) => (typeof f === 'string' && Object.hasOwn(FIELD_LABELS, f) ? FIELD_LABELS[f]! : fieldText(f, 60)));
   const more = fields.length > MAX_FIELD_NAMES ? ` and ${fields.length - MAX_FIELD_NAMES} more` : '';
   return `Changed: ${names.join(', ')}${more}`;
 }
@@ -170,7 +180,8 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
     case 'firewall_inactive':
       return { tool: '', outcome: inactiveText(typeof e.reason === 'string' ? e.reason : '', typeof e.detail === 'string' ? e.detail : undefined).status };
     case 'kill-switch':
-      return { tool: '', outcome: `${e.on === true ? 'Turned on' : 'Turned off'} for ${fieldText(e.site)}` };
+      // M4: the kill switch on means the tools are off, as the Sites section's "Tools on" says it.
+      return { tool: '', outcome: `${e.on === true ? 'Tools turned off' : 'Tools turned on'} for ${fieldText(e.site)}` };
     case 'log-throttled': {
       // `dropped` counts rows the budget dropped and rows the store refused.
       const n = count(e.dropped);
@@ -201,7 +212,8 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
 export function rowSummary(e: LogEvent): RowSummary {
   try {
     const r = e as unknown as Record<string, unknown>;
-    const site = typeof r.origin === 'string' && r.origin !== '' ? shownInline(r.origin, CELL_CHARS) : '';
+    // I2: the site key, as every other screen names a site; the origin is in the entry's details.
+    const site = typeof r.origin === 'string' && r.origin !== '' ? shownInline(siteOfOrigin(r.origin) ?? r.origin, CELL_CHARS) : '';
     let d = { tool: '', outcome: '' };
     try {
       d = details(r);

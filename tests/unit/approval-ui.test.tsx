@@ -101,18 +101,18 @@ describe('Approval', () => {
 
   it('says who requested the call, apart from who registered the tool (final review 3)', async () => {
     await mount(fakeApi(request({ caller: 'external', ownerScript: 'http://localhost:5180/app.js', thirdParty: false })));
-    expect(byId('caller')!.textContent).toBe('an outside assistant, or page code that hid where it came from');
+    expect(byId('caller')!.textContent).toBe('an outside caller (an AI assistant, or page code that hid where it came from)');
     expect(byId('owner-badge')!.textContent).toBe('first party');
     expect([...root.querySelectorAll('dt')].map((d) => d.textContent)).toEqual(['Site', 'Tool', 'Requested by', 'Tool registered by']);
     render(null, root);
     const rlo = String.fromCharCode(0x202e);
     await mount(fakeApi(request({ caller: 'page-third-party', callerOrigin: `http://127.0.0.1:5181${rlo}`, ownerScript: 'http://localhost:5180/app.js', thirdParty: false })));
-    expect(byId('caller')!.textContent).toContain('a third-party script on this page');
+    expect(byId('caller')!.textContent).toContain('a script from another website');
     expect(byId('caller-origin')!.textContent).toBe('http://127.0.0.1:5181⟨U+202E⟩');
     expect(root.querySelector('a')).toBeNull();
     render(null, root);
     await mount(fakeApi(request({ caller: 'page-third-party' })));
-    expect(byId('caller')!.textContent).toBe('a third-party script on this page');
+    expect(byId('caller')!.textContent).toBe('a script from another website');
     expect(byId('caller-origin')).toBeNull();
   });
 

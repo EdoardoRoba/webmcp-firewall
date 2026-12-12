@@ -1,8 +1,9 @@
 /**
  * Log (Advanced): the audit log, one page of LOG_UI_PAGE rows per request, filtered by a typed
  * `LogFilter`; each row opens the call's trace (Trace.tsx); below it, the fail-open history
- * (FailOpen.tsx). Needs no settings: it renders with `view: null` and reads nothing from it, so the
- * log stays readable exactly when the settings are not.
+ * (FailOpen.tsx). Needs no settings: it renders with `view: null` (it reads only the log retention,
+ * for the history's range, when they are loaded), so the log stays readable exactly when the
+ * settings are not.
  *
  * This section shows the most hostile data in the product. Every string from a row is rendered as
  * a Preact text node through `log-text.ts` (`shownInline` and friends), each cell cut to
@@ -11,13 +12,14 @@
  *
  * Bounded: "Load older" appends a page, but the table never holds more than LOG_UI_MAX_ROWS rows;
  * past it the newest rows are taken off the top, with a note. Filters are checked here before they
- * are sent: a site must be an http(s) origin, a tab a non-negative integer, a date one the input
+ * are sent: a site must be an http(s) origin or a site key, a tab a non-negative integer, a date one the input
  * can read; a value that is not is left out with a note beside its input, and a combination that
  * cannot match (From after To, an outcome on a type that has none) is not sent at all. The filter
  * shown is reported to the shell (`setLogFilter`), for the log export in Import and export.
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { LOG_SCAN_MAX, type LogCursor, type LogEvent, type LogFilter, type LogPage, type LogPageQuery } from '../../engine/log';
+import { siteKey } from '../../engine/rules';
 import { LOG_EVENT_TYPES, MAX_REQUEST_STRING } from '../../shared/page-api';
 import type { Outcome } from '../../shared/types';
 import { Boundary } from '../shared/Boundary';
@@ -40,7 +42,7 @@ export const LOG_TEXT = Object.freeze({
   filters: 'Filter the log',
   tab: 'Tab',
   site: 'Site',
-  siteHint: 'for example https://shop.example',
+  siteHint: 'for example shop.example',
   type: 'Type',
   outcome: 'Outcome',
   since: 'From',
@@ -58,7 +60,7 @@ export const LOG_TEXT = Object.freeze({
   unknownType: UNKNOWN_TYPE,
   unshown: UNSHOWN_ROW,
   dropped: `Only ${LOG_UI_MAX_ROWS.toLocaleString('en-US')} entries are kept on screen: the newest ones were taken off the top. Press Show to see the newest again.`,
-  badSite: 'This is not a valid site (write it like https://shop.example), so it was left out.',
+  badSite: 'This is not a valid site (write it like shop.example or localhost:5190), so it was left out.',
   badTab: 'A tab is a whole number of 0 or more, so this was left out.',
   badDate: 'This date could not be read, so it was left out.',
   filterInvalid: 'That filter could not be used.',
@@ -97,15 +99,23 @@ export function parseTab(s: string): number | null {
   return Number.isSafeInteger(n) ? n : null;
 }
 
-/** A site filter: the origin of an http(s) URL, or null. */
-export function parseSite(s: string): string | null {
+/**
+ * A site filter, or null: an http(s) URL gives its origin (that scheme only); a site key as the
+ * table shows it (`shop.example`, `localhost:5190`, any case) gives that site key, both schemes.
+ */
+export function parseSite(s: string): { origin: string } | { site: string } | null {
   const v = s.trim();
   if (v === '' || v.length > MAX_REQUEST_STRING) return null;
   try {
-    const u = new URL(v);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-    const o = u.origin;
-    return o !== 'null' && o.length <= MAX_REQUEST_STRING ? o : null;
+    if (/^https?:\/\//i.test(v)) {
+      const o = new URL(v).origin;
+      return o !== 'null' && o.length <= MAX_REQUEST_STRING ? { origin: o } : null;
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) return null;
+    const u = new URL(`http://${v}`);
+    if (u.username !== '' || u.password !== '' || u.pathname !== '/' || u.search !== '' || u.hash !== '' || /[/?#@\s]/.test(v)) return null;
+    const site = siteKey(u.origin);
+    return site !== '' && site.length <= MAX_REQUEST_STRING ? { site } : null;
   } catch {
     return null;
   }
@@ -145,7 +155,8 @@ function buildFilter(f: Form, badInput: { since: boolean; until: boolean }): { f
   if (f.site.trim() !== '') {
     const o = parseSite(f.site);
     if (o === null) notes.site = LOG_TEXT.badSite;
-    else filter.origin = o;
+    else if ('origin' in o) filter.origin = o.origin;
+    else filter.site = o.site;
   }
   const type = (LOG_EVENT_TYPES as readonly string[]).includes(f.type) ? (f.type as LogEvent['type']) : null;
   const outcome = (OUTCOMES as readonly string[]).includes(f.outcome) ? (f.outcome as Outcome) : null;
@@ -180,7 +191,7 @@ interface List {
 }
 const START: List = { phase: 'loading', rows: [], next: null, capped: false, dropped: false };
 
-export function LogView({ api, readOnly, setLogFilter }: SectionProps) {
+export function LogView({ api, view, readOnly, setLogFilter }: SectionProps) {
   const [list, setList] = useState<List>(START);
   const [form, setForm] = useState<Form>(EMPTY_FORM);
   const [notes, setNotes] = useState<Notes>({});
@@ -402,7 +413,7 @@ export function LogView({ api, readOnly, setLogFilter }: SectionProps) {
         </button>
       )}
       <Boundary>
-        <FailOpen api={api} />
+        <FailOpen api={api} retentionDays={view?.settings.logRetentionDays ?? null} />
       </Boundary>
     </section>
   );

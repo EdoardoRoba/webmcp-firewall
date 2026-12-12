@@ -412,6 +412,14 @@ describe('log export', () => {
     expect(byId('export-progress')!.textContent).toBe(IMPORT_EXPORT_TEXT.saved(3));
   });
 
+  it('I2: a site-key filter is described and sent as it is', async () => {
+    const api = logApi(rows(2));
+    await mount(viewOf(), { api, filter: { site: 'localhost:5190' } });
+    expect(byId('export-filter')!.textContent).toContain('site localhost:5190');
+    await click(byId('export-log-json'));
+    expect(api.logPage.mock.calls[0]![0]).toEqual({ site: 'localhost:5190', pageSize: 200 });
+  });
+
   it('with no filter, the whole log is exported and that is said', async () => {
     const api = logApi(rows(2));
     await mount(viewOf(), { api });

@@ -259,6 +259,22 @@ describe.each(makers)('%s: page()', (_name, maker) => {
     expect((await store.page({ outcome: 'block', types: ['verdict', 'verdict-compact'], pageSize: 10 })).events.map((e) => e.t)).toEqual([NOW + 2, NOW + 1]);
   });
 
+  it('I2: a site filter matches the site key of either scheme, and not another port or host', async () => {
+    const { store, bulk } = maker.make();
+    await bulk([
+      call(NOW + 1, { origin: 'http://localhost:5190' }),
+      call(NOW + 2, { origin: 'https://localhost:5190' }),
+      call(NOW + 3, { origin: 'http://localhost:5191' }),
+      call(NOW + 4, { origin: 'http://a.test' }),
+      call(NOW + 5, { origin: null }),
+      call(NOW + 6, { origin: 'https://a.test.' }),
+    ]);
+    expect((await store.page({ site: 'localhost:5190', pageSize: 10 })).events.map((e) => e.t)).toEqual([NOW + 2, NOW + 1]);
+    expect((await store.page({ site: 'a.test', pageSize: 10 })).events.map((e) => e.t)).toEqual([NOW + 6, NOW + 4]);
+    expect((await store.page({ site: 'a.test', origin: 'http://a.test', pageSize: 10 })).events.map((e) => e.t)).toEqual([NOW + 4]);
+    expect((await store.page({ site: 5 as unknown as string, pageSize: 10 })).events).toEqual([]);
+  });
+
   it('returns events with their seq and without internal index fields', async () => {
     const { store } = maker.make();
     const seq = await store.append({ t: NOW, tabId: 1, origin: A, type: 'approval', approvalId: 'a-1', callId: 'c-1', choice: 'deny', keep: true });

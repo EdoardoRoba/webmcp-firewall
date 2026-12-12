@@ -478,11 +478,11 @@ const SCREENS: Screen[] = [
       const api = dashboardApi(() => Promise.resolve(answer));
       await dashboard(api, 'rules');
       await addRule('shop.test', 'transfer');
-      api.settingsWrite.mockImplementation(() => Promise.resolve(undefined as never));
+      // A conflict makes the shell read the settings again, and that read gets no answer.
+      refuse(api, 'conflict');
       await click(byId('nav-overview'));
-      await click(byId('preset-strict'));
       answer = undefined;
-      await click(byId('dashboard-error')!.querySelector('button'));
+      await click(byId('preset-strict'));
     },
   },
 
@@ -1129,11 +1129,23 @@ describe('the shell without settings shows the Log', () => {
     await click(byId('mode-simple'));
     expect(textOf(root.querySelector('h2#section-title'))).toBe(SECTION_LABELS.overview);
     answer = undefined;
-    refuse(api, 'no-answer');
+    // A conflict makes the shell read the settings again, and that read gets no answer.
+    refuse(api, 'conflict');
     await click(byId('preset-strict'));
-    await click(byId('dashboard-error')!.querySelector('button'));
     expect(textOf(root.querySelector('h2#section-title'))).toBe(SECTION_LABELS.log);
     expect(byId('nav-log')!.getAttribute('aria-current')).toBe('page');
+  });
+
+  it('M2: Try again with settings shown keeps the section; a read that still fails says so over it', async () => {
+    let answer: SettingsGetAnswer | undefined = ok();
+    const api = dashboardApi(() => Promise.resolve(answer));
+    await dashboard(api);
+    refuse(api, 'no-answer');
+    await click(byId('preset-strict'));
+    answer = undefined;
+    await click(byId('dashboard-error')!.querySelector('button'));
+    expect(textOf(root.querySelector('h2#section-title'))).toBe(SECTION_LABELS.overview);
+    expect(byId('dashboard-error')).not.toBeNull();
   });
 
   it('once the settings can be read, the Overview is shown again', async () => {
@@ -1175,10 +1187,15 @@ describe('one vocabulary', () => {
   });
 
   it('the feature is "Trap tools" everywhere: "decoy" only in names the person never reads, and the Advanced switch label', () => {
-    // Test ids, settings keys and log types are not shown: hyphenated names ('decoys-switch', 'decoy-hit'),
-    // and a bare "decoy(s)" only as a test id. Anything else (a shown 'decoys' too) is caught.
+    // Test ids, settings keys and log types are not shown: these hyphenated names exactly (a new one
+    // must be added here, so a shown 'decoy-like' text is caught), and a bare "decoy(s)" only as a
+    // test id. Anything else (a shown 'decoys' too) is caught.
+    const NAMES = new Set(['decoy-called', 'decoy-hit', 'decoy-restore-late', 'decoy-alert', 'decoys-note', 'decoys-simple', 'decoys-switch', 'scan-decoy']);
     const hidden = (x: { text: string; before: string }): boolean =>
-      /^['"`][a-z]*-[a-z-]*['"`]$/.test(x.text) || (/^['"`]decoys?['"`]$/.test(x.text) && /data-testid=$/.test(x.before));
+      NAMES.has(x.text.slice(1, -1)) || (/^['"`]decoys?['"`]$/.test(x.text) && /data-testid=$/.test(x.before));
+    // Self-test: a hyphenated text that is not one of the names is caught.
+    expect(hidden({ text: "'decoy-like'", before: '' })).toBe(false);
+    expect(hidden({ text: "'decoys'", before: 'title=' })).toBe(false);
     const shown = strings.filter((x) => /decoy/i.test(x.text) && !hidden(x) && x.text !== "'Trap tools (decoys)'");
     expect(shown).toEqual([]);
   });

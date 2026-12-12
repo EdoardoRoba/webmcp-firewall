@@ -78,7 +78,6 @@ export const SHELL_TEXT = Object.freeze({
   simple: 'Simple',
   advanced: 'Advanced',
   sections: 'Dashboard sections',
-  coming: 'Coming in this milestone',
   backupHint: 'Save a copy of the old settings if you want to keep them, then reset the settings to the defaults.',
   backup: 'Save a copy of the old settings',
   backupUnavailable: 'The old settings cannot be saved as a file.',
@@ -280,27 +279,13 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
   );
 }
 
-/** Until each section's task lands. */
-function Placeholder({ section, readOnly }: { section: Section } & Pick<SectionProps, 'readOnly'>) {
-  return (
-    <section aria-labelledby="section-title">
-      <h2 id="section-title">{SECTION_LABELS[section]}</h2>
-      {readOnly && (
-        <p class="notice" data-testid="read-only">
-          {READ_ONLY_NOTE}
-        </p>
-      )}
-      <p>{SHELL_TEXT.coming}</p>
-    </section>
-  );
-}
-
 const Footer = () => <footer data-testid="footer">{FOOTER_TEXT}</footer>;
 
 export function Dashboard({ api, initial, download }: DashboardProps) {
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [notice, setNotice] = useState<Notice>(null);
   const [busy, setBusy] = useState(false);
+  const [reloading, setReloading] = useState(false);
   // The deep-linked section shows even outside the mode; the nav only ever picks offered ones.
   const [section, setSection] = useState<Section>(initial.section ?? 'overview');
   // The section came from the URL (until the nav picks one): without settings, such a section that needs them shows nothing but the notices.
@@ -346,6 +331,24 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
     await refresh();
   };
 
+  /**
+   * M2: Try again. With settings shown, they stay shown (and every section keeps its local work)
+   * while they are read again: a read that fails says so again over the same view; settings that
+   * now fail validation replace it, as they must. Without settings, a full load.
+   */
+  const reload = async (): Promise<void> => {
+    if (viewRef.current === null) return load();
+    setReloading(true);
+    const next = stateOf(await ask(() => api.settingsGet()));
+    setReloading(false);
+    if (next.kind === 'ready' || next.kind === 'invalid') {
+      setNotice(null);
+      setState(next);
+      return;
+    }
+    setNotice(next.kind === 'policy' ? 'policy' : 'not-responding');
+  };
+
   useEffect(() => {
     void load();
   }, []);
@@ -385,6 +388,8 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   const go = (s: Section): void => {
     setSection(s);
     setFromUrl(false);
+    // M3: a notice is about the section it was raised in.
+    setNotice(null);
     // A reload stays on the shown section; replaceState neither navigates nor adds history.
     try {
       history.replaceState(null, '', `#${s}`);
@@ -393,7 +398,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
     }
   };
 
-  const retry = (): void => void load();
+  const retry = (): void => void reload();
   const view = state.kind === 'ready' ? state.view : null;
   const advanced = view?.settings.advanced === true;
   const offered = view === null ? NO_SETTINGS_SECTIONS : advanced ? ADVANCED_SECTIONS : SIMPLE_SECTIONS;
@@ -407,8 +412,8 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   return (
     <main class="dashboard">
       <h1>{SHELL_TEXT.title}</h1>
-      {state.kind === 'loading' && <p class="notice">{SHELL_TEXT.loading}</p>}
-      {(state.kind === 'not-responding' || notice === 'not-responding') && <NotResponding retry={retry} />}
+      {(state.kind === 'loading' || reloading) && <p class="notice">{SHELL_TEXT.loading}</p>}
+      {!reloading && (state.kind === 'not-responding' || notice === 'not-responding') && <NotResponding retry={retry} />}
       {state.kind === 'policy' && (
         <div data-testid="policy-block">
           <PolicyError />
@@ -491,7 +496,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   );
 }
 
-/** One section by name. Each later task replaces its placeholder here. */
+/** One section by name. */
 export function SectionView({ section, ...props }: { section: Section } & SectionProps) {
   const { view } = props;
   // Overview and Sites need settings (NEEDS_SETTINGS): the shell renders them only with a view.
@@ -527,5 +532,5 @@ export function SectionView({ section, ...props }: { section: Section } & Sectio
         <SettingsSection {...props} view={view} />
       </Boundary>
     );
-  return <Placeholder section={section} readOnly={props.readOnly} />;
+  return null;
 }

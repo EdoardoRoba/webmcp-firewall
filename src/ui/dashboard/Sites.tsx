@@ -15,11 +15,11 @@
 import { useEffect, useState } from 'preact/hooks';
 import { coveringHost } from '../../engine/killswitch';
 import { MAX_SITE_ACTIONS, type SiteAction, type SiteSetting } from '../../engine/settings';
+import { headUnits } from '../../shared/args-text';
 import { LOCKED_TEXT } from '../../shared/locks';
 import type { PageResponses, SettingsView, SiteSummary } from '../../shared/page-api';
 import { Locked } from '../shared/Locked';
 import { LIST_FAILED } from '../shared/plain';
-import { headUnits } from '../../shared/args-text';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 
@@ -42,9 +42,9 @@ export const SITES_TEXT = Object.freeze({
   askHelp:
     "You are usually asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you already allowed this site during this visit. The site's own page is not asked about.",
   blockHelp:
-    "Blocks every request from an assistant or another website to this site's tools, unless one of your own rules allows it. The site's own page can still use its tools; to switch them off completely, turn off Tools on.",
-  killHelp: (host: string) =>
-    `Turning this off switches off every tool on ${host} and its subdomains, for every assistant and for the site itself. It applies to every port of ${host} and takes effect when you reload the page.`,
+    "Blocks every request to this site's tools from an assistant or from another website's script, unless one of your own rules allows it. The site's own scripts can still use its tools; to switch them off completely, turn off Tools on.",
+  killHelp:
+    'Tools on is the same control as the kill switch in the toolbar popup. Turning it off switches off every tool on that site and its subdomains, on every port, for every assistant and for the site itself. It takes effect when you reload the page.',
   inherited: (parent: string) => `Off because ${parent} is off.`,
   empty: 'No sites yet.',
   loading: 'Loading…',
@@ -177,6 +177,11 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
         </p>
       )}
       {list.kind === 'ready' && list.items.length > 0 && (
+        <p id="kill-help" class="explain" data-testid="kill-help">
+          {SITES_TEXT.killHelp}
+        </p>
+      )}
+      {list.kind === 'ready' && list.items.length > 0 && (
         <table class="sites">
           <thead>
             <tr>
@@ -187,7 +192,6 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
           </thead>
           <tbody>
             {list.items.map((s, i) => {
-              const host = shownInline(s.host);
               const via = inherited(s);
               const disabled = readOnly || busy;
               return (
@@ -204,16 +208,16 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
                           checked={s.killSwitch !== true && via === null}
                           disabled={disabled || via !== null}
                           aria-labelledby={`tools-label-${i} site-name-${i}`}
-                          aria-describedby={`kill-help-${i}`}
+                          aria-describedby={via === null ? 'kill-help' : `kill-help kill-via-${i}`}
                           onChange={(e) => void setTools(s, e.currentTarget.checked)}
                         />{' '}
                         <span id={`tools-label-${i}`}>{SITES_TEXT.toolsOn}</span>
                       </label>
-                      <p id={`kill-help-${i}`} class="explain">
-                        {via !== null && <span data-testid="site-inherited">{SITES_TEXT.inherited(shownInline(via))}</span>}
-                        {via !== null && ' '}
-                        {SITES_TEXT.killHelp(host)}
-                      </p>
+                      {via !== null && (
+                        <p id={`kill-via-${i}`} class="explain" data-testid="site-inherited">
+                          {SITES_TEXT.inherited(shownInline(via))}
+                        </p>
+                      )}
                     </Locked>
                   </td>
                   <td>

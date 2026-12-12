@@ -9,6 +9,12 @@ import type { LogEvent } from '../../engine/log';
 import { APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, TOO_MANY_PENDING } from '../../shared/constants';
 import type { DecidedBy, FindingKind } from '../../shared/types';
 
+/**
+ * M1: the popup's sentence (Popup.tsx DECOY_ALERT). True whoever called the trap tool (an assistant
+ * or another website's script), and it says the site's own calls are not the ones blocked.
+ */
+const TRAP_USED = "a trap tool was used on this page, so the firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it";
+
 export const PLAIN_FINDING: Record<FindingKind, string> = Object.freeze({
   taint: 'it copied instructions from the page',
   'third-party-lookalike': "a script from another website added a tool that imitates one of this site's tools",
@@ -19,7 +25,7 @@ export const PLAIN_FINDING: Record<FindingKind, string> = Object.freeze({
   'directive-description': "the tool's description tried to give the assistant orders",
   consequential: 'it looks like it could move money, change accounts, or send or delete things',
   'proven-liar': 'the tool said it only reads data but it changed something',
-  'decoy-called': 'the assistant used a trap tool, a sign that the page is steering it',
+  'decoy-called': TRAP_USED,
   'canary-echo': 'it repeats a hidden marker from an earlier suspicious tool output',
   'unwrapped-tool': 'a tool got around the firewall',
   'incomplete-input': 'the firewall could not read the whole request',
@@ -28,11 +34,11 @@ export const PLAIN_FINDING: Record<FindingKind, string> = Object.freeze({
 /** Who or what decided a block, when that is the clearer answer than the first finding. */
 export const PLAIN_DECIDED_BY: Partial<Record<DecidedBy, string>> = Object.freeze({
   person: 'you said no',
-  timeout: 'nobody answered within 2 minutes',
+  timeout: 'nobody answered in 2 minutes',
   'user-rule': 'one of your rules',
   'site-list': 'your setting for this site',
   'managed-rule': "your organization's rule",
-  decoy: 'a trap tool was used on this page, so its tools are blocked until you reload it',
+  decoy: TRAP_USED,
 });
 
 /** A block with no decider text and no matching finding (a compact row, an old or odd row). */

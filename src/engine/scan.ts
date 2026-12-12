@@ -85,6 +85,8 @@ export interface ScanInput {
   guardedForms: string[];
   /** A document's last tool or form list was cut or inconsistent: `unwrapped` and `guardedForms` may be incomplete. */
   listsIncomplete: boolean;
+  /** The parent host whose kill switch covers this tab (StatusView.killSwitchVia), or null. */
+  killSwitchVia: string | null;
   topFrameId: 0;
 }
 
@@ -307,7 +309,14 @@ export function buildScanReport(i: ScanInput, now: number): ScanReport | null {
       notes: [],
       truncated: false,
     };
-    if (i.status === 'kill-switch') report.notes.push('The kill switch is on for this site: its tools are switched off from the next page load.');
+    if (i.status === 'kill-switch') {
+      const via = typeof i.killSwitchVia === 'string' && i.killSwitchVia !== '' ? cleanText(i.killSwitchVia, NAME_CHARS) : null;
+      report.notes.push(
+        via === null
+          ? 'The kill switch is on for this site: its tools are switched off from the next page load.'
+          : `The kill switch is on for ${via} and its subdomains, which include this site: its tools are switched off from the next page load.`,
+      );
+    }
     if (i.listsIncomplete) {
       report.truncated = true;
       report.notes.push("A page's tool or form list was cut or inconsistent: the unwrapped tools and guarded forms listed may be incomplete.");

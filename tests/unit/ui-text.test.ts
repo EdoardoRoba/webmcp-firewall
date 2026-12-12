@@ -4,7 +4,13 @@ import { ARG_HEAD_CHARS, ARG_MAX_NODES, ARG_STRING_CHARS, ARG_TAIL_CHARS, ARGS_M
 
 describe('inactiveText', () => {
   it('keeps the brief\'s status line for a timeout', () => {
-    expect(inactiveText('timeout')).toMatchObject({ status: 'Inactive: timeout', blocking: false });
+    expect(inactiveText('engine-error', 'liar store full', { failOpen: true }).explain).toContain('is full');
+    expect(inactiveText('timeout')).toMatchObject({ status: 'Inactive: timeout', headline: 'Not checking this page', blocking: false });
+    // M5: the popup's line (headline) never carries the raw code; the log's (status) does.
+    expect(inactiveText('<b>new-reason</b>').headline).toBe('Not checking this page');
+    expect(inactiveText('engine-error', 'stale-frame').headline).toBe('Part of this page is reconnecting to the firewall');
+    expect(inactiveText('engine-error', 'stale-frame', { failOpen: true }).headline).toBe('Not checking this page');
+    expect(inactiveText('engine-error', 'approvals-capped').headline).toBe(inactiveText('engine-error', 'approvals-capped').status);
   });
 
   it.each(['channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error'])('explains %s', (reason) => {
