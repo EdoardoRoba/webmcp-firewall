@@ -580,6 +580,27 @@ describe('decoys: ownership verification', () => {
     expect(decoyRegs(h.sent).filter((r) => r.tool.name === DUMP.name)).toHaveLength(1);
   });
 
+  it('a swap while both decoys are still pending is verified once they are live', async () => {
+    vi.useFakeTimers();
+    const h = withDecoys();
+    // Native resolves each registration one macrotask after its toolchange event.
+    h.control.settleLater = true;
+    let events = 0;
+    h.mc.addEventListener('toolchange', () => {
+      // On the second decoy event, before either registration settled, the page swaps the dump decoy.
+      if (++events === 2) swap(h);
+    });
+    h.decoys.onConfig(true);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(VERIFY_MIN_MS + 200);
+    expect(h.decoys.isLiveDecoy(DUMP.name)).toBe(false);
+    expect(listed(h)).toBe(false);
+    expect(ofKind(h.sent, 'unregister').map((u) => u.regId)).toEqual(decoyRegs(h.sent).filter((r) => r.tool.name === DUMP.name).map((r) => r.regId));
+    expect(ofKind(h.sent, 'unregister')).toHaveLength(1);
+    // The other decoy is the hook's own and stays.
+    expect(h.decoys.isLiveDecoy(DECOY_TOOLS[0]!.name)).toBe(true);
+  });
+
   it('with another schema the page tool is reported at once', async () => {
     const { h } = await live();
     swap(h, { type: 'object', properties: { reason: { type: 'number' } } });

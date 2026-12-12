@@ -48,8 +48,12 @@ export interface FakeInstall {
   nativeCalls: string[];
   /** Every promise native registerTool returned, in order. */
   registerResults: Promise<undefined>[];
-  /** Set `rejectNextRegister` to make the next registerTool reject with that value. */
-  control: { rejectNextRegister: unknown };
+  /**
+   * Set `rejectNextRegister` to make the next registerTool reject with that value. Set
+   * `settleLater` to resolve each registration one macrotask after its toolchange event (as Chrome
+   * may), instead of at once.
+   */
+  control: { rejectNextRegister: unknown; settleLater?: boolean };
 }
 
 export function installFakeModelContext(win: Window & typeof globalThis = window): FakeInstall {
@@ -91,6 +95,7 @@ export function installFakeModelContext(win: Window & typeof globalThis = window
         changed(this);
       });
       changed(this);
+      if (control.settleLater === true) return new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 0));
       return resolved(undefined);
     }
 

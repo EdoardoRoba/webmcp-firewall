@@ -35,7 +35,8 @@ import type { DecoyGate, RegistrationPatches } from './register';
  * back (an unpatched realm's native calls) that copies all three is caught by ownership
  * verification: every `toolchange` the hook did not cause (its own decoy registrations and aborts
  * and the page registrations made through its patch are counted; a registration is counted when
- * native resolves it, so a refused one explains nothing) marks the live decoys unverified. At most
+ * native resolves it, so a refused one explains nothing) marks the live decoys unverified (one
+ * that arrives while decoys are still pending is verified once they have settled). At most
  * once per VERIFY_MIN_MS the hook then aborts its own registrations, reads native getTools through
  * its captures and, for a name still listed, knows that entry is not its own: the name is retired
  * (never registered again on this document), `unregister` is sent and the reconciler re-reports, so
@@ -195,16 +196,38 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
     return false;
   };
 
-  const check = (): void => {
-    if (balance <= pending) return;
-    balance = pending;
-    if (!anyLive()) return;
-    unverified = true;
+  const anyPending = (): boolean => {
+    for (let i = 0; i < DEFS.length; i++) {
+      const e = entries[(DEFS[i] as Def).name];
+      if (e !== undefined && e.state === 'pending') return true;
+    }
+    return false;
+  };
+
+  /** One verification, at most once per VERIFY_MIN_MS. */
+  const arm = (): void => {
     if (timerSet) return;
     timerSet = true;
     const now = timers.now();
     const at = lastVerify + VERIFY_MIN_MS > now + VERIFY_DELAY_MS ? lastVerify + VERIFY_MIN_MS : now + VERIFY_DELAY_MS;
     timers.setTimeout(verify, at - now);
+  };
+
+  const check = (): void => {
+    if (balance <= pending) return;
+    balance = pending;
+    if (anyLive()) {
+      unverified = true;
+      arm();
+    } else if (anyPending()) {
+      // A change while the decoys are still settling: verified once none is pending (`settled`).
+      unverified = true;
+    }
+  };
+
+  /** A decoy registration settled: a change seen while decoys were pending is verified now that they are live. */
+  const settled = (): void => {
+    if (unverified && !anyPending() && anyLive()) arm();
   };
 
   /** A native registration the hook made on the top modelContext: explained once it resolves. */
@@ -281,6 +304,7 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
       } catch {
         // nothing was registered
       }
+      settled();
     };
     let result: unknown;
     try {
@@ -308,6 +332,7 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
           ok: true,
           decoy: true,
         });
+        settled();
       },
       failed,
     );
