@@ -9,7 +9,7 @@
  * bundled package does; tests/unit/notices.test.ts fails when the committed file is stale.
  */
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export interface RuntimePackage {
@@ -57,17 +57,25 @@ function packageName(specifier: string): string {
 }
 
 /**
- * The package names `src` imports (sorted, unique): static `import`/`export ... from`, side-effect
- * imports and dynamic `import()`. Relative imports, `node:` built-ins and `import type` /
- * `export type` statements (erased by the build) are left out.
+ * The package names `src` imports (sorted, unique): static `import`/`export ... from` (also after a
+ * block comment on the same line), side-effect imports, dynamic `import()` and `require()` with a
+ * quoted or plain template-literal name. Relative imports, `node:` built-ins and `import type` /
+ * `export type` statements (erased by the build) are left out. Throws on a dynamic `import()` or a
+ * `require()` whose name is not a literal (a template with `${`, a variable): the bundled package
+ * cannot be told from the text, so the notices could miss it.
  */
 export function srcImports(root: string = process.cwd()): string[] {
   const names = new Set<string>();
-  const statement = /(?:^|[;\n}])\s*(?:import|export)\s+(type\s+)?(?:[^'";]*?\sfrom\s*)?['"]([^'"]+)['"]/g;
-  const dynamic = /\bimport\(\s*['"]([^'"]+)['"]\s*\)/g;
+  const statement = /(?:^|[;\n}]|\*\/)\s*(?:import|export)\s+(type\s+)?(?:[^'";]*?\sfrom\s*)?['"]([^'"]+)['"]/g;
+  const call = /\b(?:import|require)\s*\(\s*([^)]*?)\s*\)/g;
   for (const file of sourceFiles(join(root, 'src'))) {
     const code = readFileSync(file, 'utf8');
-    const specifiers = [...[...code.matchAll(statement)].filter((m) => m[1] === undefined).map((m) => m[2]!), ...[...code.matchAll(dynamic)].map((m) => m[1]!)];
+    const specifiers = [...code.matchAll(statement)].filter((m) => m[1] === undefined).map((m) => m[2]!);
+    for (const m of code.matchAll(call)) {
+      const literal = /^(['"`])([^'"`$]+)\1$/.exec(m[1]!);
+      if (literal === null) throw new Error(`${relative(root, file)}: cannot tell which package ${m[0]} loads`);
+      specifiers.push(literal[2]!);
+    }
     for (const s of specifiers) if (!s.startsWith('.') && !s.startsWith('/') && !s.startsWith('node:')) names.add(packageName(s));
   }
   return [...names].sort();
@@ -176,9 +184,10 @@ function pslSection(tldts: RuntimePackage): string {
     `under the Mozilla Public License, version 2.0 (${PSL_LICENCE}). The licence text is at`,
     'https://mozilla.org/MPL/2.0/.',
     '',
-    'Source form: the list itself is published at https://publicsuffix.org/list/. The compiled',
-    `form this extension contains is the file src/data/trie.ts of the tldts ${tldts.version} package`,
-    `on npm (tldts's repository: ${tldts.repository ?? 'not named in its package.json'}).`,
+    `What the extension contains is a compiled form of the list: the generated file src/data/trie.ts`,
+    `of the tldts ${tldts.version} package on npm. It is not the list's source form.`,
+    'The source form is the list itself, published at https://publicsuffix.org/list/.',
+    `tldts's repository, as its package.json names it: ${tldts.repository ?? '(none named)'}.`,
   ].join('\n');
 }
 

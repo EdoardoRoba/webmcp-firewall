@@ -91,6 +91,34 @@ describe('third-party notices', () => {
     expect(() => runtimePackages(root)).toThrow(/devonly/);
   });
 
+  it('every way src can load a package is seen', () => {
+    const root = project([], {});
+    writeFileSync(
+      join(root, 'src', 'forms.ts'),
+      [
+        "/* header */ import { a } from 'after-comment';",
+        'const b = await import(`template-literal`);',
+        "const c = require('required');",
+        "const d = await import ( 'spaced/sub' );",
+        "export { e } from '@scope/re-exported/deep';",
+        "import type { T } from 'types-only';",
+        "export type { U } from 'types-only-too';",
+        "import { f } from './relative';",
+      ].join('\n'),
+    );
+    expect(srcImports(root)).toEqual(['@scope/re-exported', 'after-comment', 'required', 'spaced', 'template-literal']);
+  });
+
+  it('a dynamic import or require whose name is not a literal throws', () => {
+    for (const line of ['const m = await import(`pkg-${name}`);', 'const m = await import(name);', 'const m = require(name);']) {
+      const root = project([], {});
+      writeFileSync(join(root, 'src', 'dyn.ts'), line);
+      expect(() => srcImports(root), line).toThrow(/cannot tell which package/);
+      rmSync(root, { recursive: true, force: true });
+      dir = '';
+    }
+  });
+
   it('the output is deterministic: sorted, no timestamps, no absolute paths', () => {
     const pkgs = runtimePackages();
     const text = noticesText(pkgs);
@@ -119,6 +147,12 @@ describe('third-party notices', () => {
     expect(section).toContain(repositoryUrl(tldts.repository)!);
     // Where the source form is (MPL-2.0 section 3.2).
     expect(section).toMatch(/source form/i);
+    expect(section).toContain('compiled form of the list');
+    expect(section).toContain('The source form is the list itself, published at https://publicsuffix.org/list/.');
+    // Only URLs checked offline: the list's page, the MPL page, and the repositories from package.json files.
+    const urls = [...text.matchAll(/https:\/\/[^\s)]+/g)].map((m) => m[0].replace(/[.,]$/, ''));
+    const known = new Set(['https://publicsuffix.org/list/', 'https://mozilla.org/MPL/2.0/', ...runtimePackages().map((p) => p.repository)]);
+    for (const u of urls) expect(known.has(u), u).toBe(true);
     expect(section).toContain('src/data/trie.ts');
   });
 

@@ -80,6 +80,7 @@ code; the extension bundles that data as part of tldts. The Public Suffix List i
 under the Mozilla Public License, version 2.0 (MPL-2.0). The licence text is at
 https://mozilla.org/MPL/2.0/.
 
-Source form: the list itself is published at https://publicsuffix.org/list/. The compiled
-form this extension contains is the file src/data/trie.ts of the tldts 7.6.6 package
-on npm (tldts's repository: https://github.com/remusao/tldts).
+What the extension contains is a compiled form of the list: the generated file src/data/trie.ts
+of the tldts 7.6.6 package on npm. It is not the list's source form.
+The source form is the list itself, published at https://publicsuffix.org/list/.
+tldts's repository, as its package.json names it: https://github.com/remusao/tldts.
