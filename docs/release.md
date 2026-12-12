@@ -3,13 +3,16 @@
 Nothing in this repository publishes by itself. No workflow calls a store API, uses a secret
 (other than the token gitleaks needs to read a pull request's commits), pushes, makes a tag or makes a
 GitHub release; `tests/unit/workflows.test.ts` checks every workflow file for this. The release
-workflow only builds the extension and leaves the result for a person to download. Every step
-below that touches `main`, a tag, the Chrome Web Store or the developer account is done by hand
-by the owner.
+workflow only builds and packages the extension and leaves the result for a person to download.
+Every step below that touches `main`, a tag, the Chrome Web Store or the developer account is
+done by hand by the owner.
 
-**Status.** The packaging command, `npm run package`, which makes the store zip and checks its
-contents, is not in the repository yet. Until it is, the release workflow uploads the built
-`dist/` folder, and steps 3 to 5 cannot be done in full. No release can be cut today.
+**Status.** The packaging command is in the repository: `npm run package` makes a fresh
+production build, writes `release/webmcp-firewall-<version>.zip` and
+`release/webmcp-firewall-<version>.zip.sha256`, and prints the path, the size and the sha256. It
+checks the zip's own contents first and writes nothing if anything is wrong: a file that is not on
+its allowed list, a missing file, a test build, a source map, a remote reference, a manifest unlike
+the source one, or a prerelease version. `release/` is not committed. No release has been cut yet.
 
 ## The version
 
@@ -41,12 +44,18 @@ These are ordinary changes, made on a `feature/*` branch and merged into `develo
 2. **By hand, by the owner.** On GitHub, open Actions, choose "Release package (manual)"
    (`.github/workflows/release.yml`) and run it on `main`. It runs only when started by hand,
    and it refuses any branch but `main`. It installs with `npm ci`, runs lint, the type check and
-   the unit tests, builds, and uploads the build as a workflow artifact. It has read-only rights.
-3. **By hand, by the owner.** Download the artifact from the workflow run. Once the packaging
-   command exists, the artifact is `webmcp-firewall-<version>.zip` and the run prints its sha256.
-4. **By hand, by the owner.** On your own machine, check out the same commit of `main`, run
+   the unit tests, runs `npm run package`, and uploads the zip and its `.sha256` file as a
+   workflow artifact, kept for 14 days. It has read-only rights.
+3. **By hand, by the owner.** Download the artifact `webmcp-firewall-package` from the workflow
+   run. It holds `webmcp-firewall-<version>.zip` and `webmcp-firewall-<version>.zip.sha256`. The
+   log of the `npm run package` step prints the same sha256 and the Node version it used.
+4. **By hand, by the owner.** On your own machine, check out the same commit of `main`, use the
+   same Node version as the workflow run (its log shows it, for example `Node v22.x.y`), run
    `npm ci && npm run package`, and compare the sha256 it prints with the one from the workflow
    run. They must be equal; if they are not, stop and find out why before uploading anything.
+   The zip is the same byte for byte only with the same Node version: another Node version can
+   bring another zlib, which compresses the same files to other bytes, so the sha256 differs even
+   when the files inside are the same.
 5. **By hand, by the owner.** Sign in to the Chrome Web Store developer dashboard with the
    developer account and upload the zip, following the store checklist in
    `docs/store/CHECKLIST.md` (it is written with the store texts). Submit it for review there.

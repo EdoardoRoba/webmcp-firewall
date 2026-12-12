@@ -27,8 +27,11 @@ Milestone 4: store readiness and visual design.
 - A welcome page on a person's own first install, and empty states that say what will appear.
 - The version comes from `package.json` only and is checked for Chrome. The extension carries its
   `LICENSE` and a `THIRD_PARTY_NOTICES.txt` generated from the bundled packages.
-- This changelog, the release steps in `docs/release.md`, and a release workflow that only builds,
-  runs only by hand and only on `main`.
+- This changelog, the release steps in `docs/release.md`, and a release workflow that only builds
+  and packages, runs only by hand and only on `main`.
+- `npm run package`: a fresh production build in a deterministic store zip,
+  `release/webmcp-firewall-<version>.zip`, with its sha256. The zip's own contents are checked
+  against a list of allowed files, the pinned manifest, test hooks and remote references.
 
 ### Changed
 
