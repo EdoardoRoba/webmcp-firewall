@@ -108,7 +108,14 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
   /** An approval window was asked for (never throttled). */
   | { type: 'approval-requested'; approvalId: string; callId: string; tool: string }
   /** The person's answer, the timeout, or `cancelled` (the page stopped waiting); never throttled. */
-  | { type: 'approval'; approvalId: string; callId: string; choice: 'deny' | 'allow-once' | 'allow-site' | 'timeout' | 'cancelled' }
+  | {
+      type: 'approval';
+      approvalId: string;
+      callId: string;
+      choice: 'deny' | 'allow-once' | 'allow-site' | 'timeout' | 'cancelled';
+      /** The person chose "Allow on this site" but it was applied once: the organization's policy lets no choice be remembered (milestone 3). */
+      notRemembered?: 'policy';
+    }
   /** An ask or block decision past its caller's budget, logged without arguments or findings. */
   | { type: 'verdict-compact'; callId: string; tool: string; caller: CallerKind; outcome: Outcome; decidedBy: DecidedBy; reason?: string }
   | { type: 'form-submit'; toolName: string; agentInvoked: boolean }

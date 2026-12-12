@@ -66,14 +66,14 @@ import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnaps
 import { approvalArgs, type ApprovalManager, type Choice } from './approvals';
 import { badgeFor, type TabStatus } from './badge';
 import { formRegistration, runCallChecks, runFormChecks } from './checks';
-import { decide, type Decision } from './decide';
+import { decide, type Decision, type DecisionInput } from './decide';
 import { coveringHost, plainHost, type KillSwitch } from './killswitch';
 import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogStore } from './log';
 import { canaryFrom, decoyCandidate, DECOY_EARLIER, DECOY_RESTORE_LATE_DETAIL, trapFindings } from './decoys';
 import { addCanary, filterOutput, needsSpotlight } from './output-filter';
 import { pinHash, type PinnedDef, type PinStore, type PutResult } from './pins';
 import { effectiveSettings, POLICY_READ_TEXT, UNMANAGED, type GreyCaseAction, type ManagedPolicy, type PolicyState } from './policy';
-import { PRESETS, type Preset } from './presets';
+import { PRESETS } from './presets';
 import { siteKey, type Rule } from './rules';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SiteAction } from './settings';
 import type { ScanInput } from './scan';
@@ -442,9 +442,18 @@ interface Pending {
   tid: string;
   /** The effective policy the decision was made with (an answer is checked against the one in force then). */
   policy: ManagedPolicy;
-  /** The site rules matched instead of `site` (an opaque document with an http(s) URL), if any. */
-  ruleSite?: string;
+  /** The document that called or submitted (its id and URL site): the re-decision builds its input from it, as the first decision did. */
+  document: DecidingDocument;
 }
+
+/** `policyRecheck`'s answer: the block the policy in force now gives (or null), and whether its lock is on. */
+interface Recheck {
+  block: Decision | null;
+  locked: boolean;
+}
+
+/** The deciding document's id and URL site, copied (the Sender stays with its port). */
+const deciding = (from: Sender): DecidingDocument => ({ documentId: from.documentId, ...(from.urlSite === undefined ? {} : { urlSite: from.urlSite }) });
 
 /** Filled while a call is decided, so the catch-all keeps an outcome already worked out. */
 interface Progress {
@@ -686,6 +695,60 @@ export interface PolicyInputs {
  */
 export function policyFor(policy: ManagedPolicy): PolicyInputs {
   return { managedRules: policy.rules?.rules ?? [], greyCaseAction: policy.greyCaseAction ?? 'ask', userOverride: policy.disableUserOverride !== true };
+}
+
+/** The deciding document as a decision needs it: its id and, for a sandboxed http(s) one, its URL's site. */
+export type DecidingDocument = Pick<Sender, 'documentId' | 'urlSite'>;
+
+/**
+ * What a call or form submit is decided with, apart from its checks' findings and the grant read:
+ * the one builder for `onCall`, `onFormSubmit` and `policyRecheck` (`decisionInputFor` completes it).
+ */
+export interface DecisionScope {
+  site: string;
+  grantKey: string;
+  /** A session grant may be read (not for a stand-in or an opaque document). Under the lock it is read only so the reason can say it was not used. */
+  grantReadable: boolean;
+  /** No grant is offered or stored: a stand-in, an opaque document, or the policy's lock. */
+  noGrant: boolean;
+  /** The policy's lock (`disableUserOverride`) is why no grant is offered or used. */
+  noGrantByPolicy: boolean;
+  input: Omit<DecisionInput, 'findings' | 'args' | 'caller' | 'grants'>;
+}
+
+/**
+ * Pure. The site and grant key are the registration's document's (`opaque:<id>` for an opaque one).
+ * Rules match the document's URL site when the registration's document is opaque and is the deciding
+ * document (the call's own document; a form's registration always is). An opaque document gets no
+ * site setting and no grant; a stand-in tool no site allow and no grant (its site ask or block stays).
+ */
+export function decisionScope(o: { reg: Registration; document: DecidingDocument; standIn: boolean; inputs: PolicyInputs; settings: Settings }): DecisionScope {
+  const { reg, document, standIn, inputs, settings } = o;
+  const opaque = isOpaque(reg.documentOrigin);
+  const site = siteOf(reg.documentOrigin);
+  const action = opaque ? null : siteActionFor(settings, site);
+  const ruleSite = opaque && document.documentId === reg.documentId ? document.urlSite : undefined;
+  return {
+    site,
+    grantKey: `${site}|${reg.tool.name}`,
+    grantReadable: !standIn && !opaque,
+    noGrant: standIn || opaque || !inputs.userOverride,
+    noGrantByPolicy: !inputs.userOverride,
+    input: {
+      preset: PRESETS[settings.preset],
+      reg,
+      site,
+      ...inputs,
+      userRules: settings.userRules.rules,
+      siteAction: standIn && action === 'allow' ? null : action,
+      ...(ruleSite === undefined ? {} : { ruleSite }),
+    },
+  };
+}
+
+/** The `DecisionInput` for a scope, with the checks' findings, the arguments, the caller and whether a grant was found. Pure. */
+export function decisionInputFor(scope: DecisionScope, o: { findings: Finding[]; args: unknown; caller: CallerKind; granted: boolean }): DecisionInput {
+  return { ...scope.input, findings: o.findings, args: o.args, caller: o.caller, grants: new Set(o.granted ? [scope.grantKey] : []) };
 }
 
 /** The host the tab's kill switch applies to: the top origin's, else (opaque top) its URL host, else `fallback`'s. */
@@ -1834,7 +1897,6 @@ export class Engine {
     const { reg, standIn } = this.registrationFor(m, from, rec);
     const caller = this.callerOf(m, from, rec);
     const site = siteOf(reg.documentOrigin);
-    const noGrant = standIn || isOpaque(reg.documentOrigin);
     this.track(key, { tid, tabId: from.tabId, documentId: from.documentId, origin: from.origin, startedAt: this.deps.now(), reg, caller, site, running: false });
     this.log(
       from.tabId,
@@ -1859,19 +1921,15 @@ export class Engine {
     await this.restoredOrLate();
     const { settings, inputs, policy } = await this.withHeartbeat(key, m.callId, send, this.loadInputs(from, rec));
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
-    const preset = PRESETS[settings.settings.preset];
-    const grantKey = `${site}|${reg.tool.name}`;
-    // Under disableUserOverride the person's "allow on this site" is not used, so none is offered.
-    const noGrantHere = noGrant || !inputs.userOverride;
-    // A sandboxed document's own call: rules match its URL's site (the stand-in's document is the caller's).
-    const ruleSite = isOpaque(reg.documentOrigin) && from.documentId === reg.documentId ? from.urlSite : undefined;
+    const scope = decisionScope({ reg, document: from, standIn, inputs, settings: settings.settings });
+    const { grantKey } = scope;
     const fail = (what: string) => (e: unknown) => this.markInactive(from.tabId, rec, from.origin, 'engine-error', `${what}: ${describe(e)}`);
     const [pin, liar, granted] = await Promise.all([
       standIn || isOpaque(reg.documentOrigin) ? Promise.resolve(null) : this.deps.pins.get(site, reg.tool.name).catch((e) => (fail('pin store')(e), null)),
       isOpaque(reg.documentOrigin)
         ? Promise.resolve(rec.opaqueLiars.has(`${reg.documentId}|${reg.tool.name}`))
         : this.deps.liars.has(grantKey).catch((e) => (fail('liar store')(e), false)),
-      noGrantHere ? Promise.resolve(false) : this.deps.grants.has(grantKey).catch((e) => (fail('grant store')(e), false)),
+      scope.grantReadable ? this.deps.grants.has(grantKey).catch((e) => (fail('grant store')(e), false)) : Promise.resolve(false),
     ]);
     // A hash that cannot be computed means no pin finding (fail open), never a false change.
     const currentHash = pin === null ? '' : await pinHash(reg.tool, reg.script).catch((e) => (fail('pin hash')(e), pin.hash));
@@ -1881,13 +1939,11 @@ export class Engine {
     findings.push(...this.decoyFindings(m, from, rec, reg, standIn, caller, tid));
     // A stand-in is not the site's tool: like a session grant, the person's allow for the site does
     // not answer for it (their ask or block for the site still applies: it never loosens a call).
-    const action = isOpaque(reg.documentOrigin) ? null : siteActionFor(settings.settings, site);
-    const siteAction = standIn && action === 'allow' ? null : action;
-    const decision = this.decideOn(findings, errors, preset, reg, site, ruleSite, m.args, caller, inputs, settings.settings.userRules.rules, siteAction, granted, grantKey, from, rec);
+    const decision = this.decideOn({ input: decisionInputFor(scope, { findings, args: m.args, caller, granted }), errors, from, rec });
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
     const callerOrigin = caller === 'page-third-party' ? scriptOrigin(m.callerScript) : null;
     await this.conclude(
-      { kind: 'call', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args: m.args, pin, decision, caller, callerOrigin, noGrant: noGrantHere, standIn, tid, policy, ...(ruleSite === undefined ? {} : { ruleSite }), ...(inputs.userOverride ? {} : { noGrantByPolicy: true as const }) },
+      { kind: 'call', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args: m.args, pin, decision, caller, callerOrigin, noGrant: scope.noGrant, standIn, tid, policy, document: deciding(from), ...(scope.noGrantByPolicy ? { noGrantByPolicy: true as const } : {}) },
       send,
     );
   }
@@ -1901,21 +1957,15 @@ export class Engine {
     const reg = formRegistration(m, from, this.deps.now());
     if (isOpaque(from.origin)) reg.thirdParty = true;
     const caller: CallerKind = m.agentInvoked ? 'external' : isOpaque(from.origin) ? 'page-third-party' : 'page-first-party';
-    const site = siteOf(from.origin);
-    const noGrant = isOpaque(from.origin);
     this.log(from.tabId, rec, from.origin, { type: 'form-submit', toolName: cleanText(m.toolName, NAME_CHARS), agentInvoked: m.agentInvoked, tid }, budgetOf(caller));
 
     await this.restoredOrLate();
     const { settings, inputs, policy } = await this.withHeartbeat(key, m.callId, send, this.loadInputs(from, rec));
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
-    const preset = PRESETS[settings.settings.preset];
-    const grantKey = `${site}|${reg.tool.name}`;
-    const noGrantHere = noGrant || !inputs.userOverride;
-    // The form's registration is the submitting document's own.
-    const ruleSite = isOpaque(from.origin) ? from.urlSite : undefined;
-    const granted = noGrantHere
-      ? false
-      : await this.deps.grants.has(grantKey).catch((e) => (this.markInactive(from.tabId, rec, from.origin, 'engine-error', `grant store: ${describe(e)}`), false));
+    const scope = decisionScope({ reg, document: from, standIn: false, inputs, settings: settings.settings });
+    const granted = scope.grantReadable
+      ? await this.deps.grants.has(scope.grantKey).catch((e) => (this.markInactive(from.tabId, rec, from.origin, 'engine-error', `grant store: ${describe(e)}`), false))
+      : false;
     const { findings, errors } = runFormChecks(m, reg);
     if (m.truncated) findings.push(FORM_TRUNCATED);
     // After a decoy hit, an agent's form submit is blocked like its calls.
@@ -1924,11 +1974,10 @@ export class Engine {
       if (rec.decoyHit !== null) findings.push(DECOY_EARLIER);
     }
     const args = {};
-    const siteAction = isOpaque(from.origin) ? null : siteActionFor(settings.settings, site);
-    const decision = this.decideOn(findings, errors, preset, reg, site, ruleSite, args, caller, inputs, settings.settings.userRules.rules, siteAction, granted, grantKey, from, rec);
+    const decision = this.decideOn({ input: decisionInputFor(scope, { findings, args, caller, granted }), errors, from, rec });
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
     await this.conclude(
-      { kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args, pin: null, decision, caller, callerOrigin: null, noGrant: noGrantHere, standIn: false, tid, policy, ...(ruleSite === undefined ? {} : { ruleSite }), ...(inputs.userOverride ? {} : { noGrantByPolicy: true as const }) },
+      { kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site: scope.site, args, pin: null, decision, caller, callerOrigin: null, noGrant: scope.noGrant, standIn: false, tid, policy, document: deciding(from), ...(scope.noGrantByPolicy ? { noGrantByPolicy: true as const } : {}) },
       send,
     );
   }
@@ -2031,25 +2080,9 @@ export class Engine {
   }
 
   /** E1: decide on the findings whatever failed; failures grey the tab and are logged. */
-  private decideOn(
-    findings: Finding[],
-    errors: string[],
-    preset: Preset,
-    reg: Registration,
-    site: string,
-    ruleSite: string | undefined,
-    args: unknown,
-    caller: CallerKind,
-    inputs: PolicyInputs,
-    userRules: Rule[],
-    siteAction: SiteAction | null,
-    granted: boolean,
-    grantKey: string,
-    from: Sender,
-    rec: TabRecord,
-  ): Decision {
+  private decideOn({ input, errors, from, rec }: { input: DecisionInput; errors: string[]; from: Sender; rec: TabRecord }): Decision {
     if (errors.length > 0) this.markInactive(from.tabId, rec, from.origin, 'engine-error', errors.join('; '));
-    const decision = decide({ findings, preset, reg, site, args, caller, ...inputs, userRules, grants: new Set(granted ? [grantKey] : []), siteAction, ...(ruleSite === undefined ? {} : { ruleSite }) });
+    const decision = decide(input);
     if (decision.decidedBy === 'fail-open') this.markInactive(from.tabId, rec, from.origin, 'engine-error', decision.reason);
     return decision;
   }
@@ -2198,30 +2231,20 @@ export class Engine {
    * answer standing, and so does anything that cannot be read (their answer is what the call would
    * get without the firewall's check). Never rejects.
    */
-  private async policyRecheck(p: Pending): Promise<Decision | null> {
+  private async policyRecheck(p: Pending): Promise<Recheck> {
+    const asBefore: Recheck = { block: null, locked: p.noGrantByPolicy === true };
     try {
       const state = await this.deps.policy.getState();
-      if (state.policy === p.policy || canonicalJson(state.policy) === canonicalJson(p.policy)) return null;
+      if (state.policy === p.policy || canonicalJson(state.policy) === canonicalJson(p.policy)) return asBefore;
+      const inputs = policyFor(state.policy);
+      const locked = !inputs.userOverride;
       const settings = effectiveSettings(await this.loadStored(), state.policy);
-      if (!settings.ok) return null;
-      const documentOrigin = p.kind === 'form' ? p.origin : p.reg.documentOrigin;
-      const action = isOpaque(documentOrigin) ? null : siteActionFor(settings.settings, p.site);
-      const again = decide({
-        findings: p.decision.findings,
-        preset: PRESETS[settings.settings.preset],
-        reg: p.reg,
-        site: p.site,
-        args: p.args,
-        caller: p.caller,
-        ...policyFor(state.policy),
-        userRules: settings.settings.userRules.rules,
-        grants: new Set(),
-        siteAction: p.standIn && action === 'allow' ? null : action,
-        ...(p.ruleSite === undefined ? {} : { ruleSite: p.ruleSite }),
-      });
-      return again.outcome === 'block' && again.decidedBy !== 'fail-open' ? again : null;
+      if (!settings.ok) return { block: null, locked };
+      const scope = decisionScope({ reg: p.reg, document: p.document, standIn: p.standIn, inputs, settings: settings.settings });
+      const again = decide(decisionInputFor(scope, { findings: p.decision.findings, args: p.args, caller: p.caller, granted: false }));
+      return { block: again.outcome === 'block' && again.decidedBy !== 'fail-open' ? again : null, locked };
     } catch {
-      return null;
+      return asBefore;
     }
   }
 
@@ -2229,7 +2252,8 @@ export class Engine {
    * Never rejects: an internal failure here denies (the hook's cap would deny anyway). `policyBlock`:
    * the person allowed, but the policy in force now blocks the call (see `policyRecheck`).
    */
-  private personDecided(p: Pending, w: Waiting, c: Choice | 'timeout', policyBlock: Decision | null = null): FinalVerdict {
+  private personDecided(p: Pending, w: Waiting, c: Choice | 'timeout', recheck: Recheck | null = null): FinalVerdict {
+    const policyBlock = recheck?.block ?? null;
     if (this.waiting.get(p.key) === w) {
       this.waiting.delete(p.key);
       this.detach(p.key);
@@ -2240,10 +2264,20 @@ export class Engine {
         this.forgetCall(p.key);
         return timeout;
       }
-      // A stand-in or an opaque site never gets a session grant: "this site" would mean nothing.
-      const choice: Choice | 'timeout' = c === 'allow-site' && p.noGrant ? 'allow-once' : c;
+      // A stand-in or an opaque site never gets a session grant: "this site" would mean nothing. Nor
+      // does any call while the policy's lock (disableUserOverride) is in force, also when it arrived
+      // while the window was open: the row then says the allow was applied once, and why.
+      const locked = p.noGrantByPolicy === true || recheck?.locked === true;
+      const choice: Choice | 'timeout' = c === 'allow-site' && (p.noGrant || locked) ? 'allow-once' : c;
+      const notRemembered = c === 'allow-site' && locked;
       // Answered: a person's action; a timeout nobody answered is page-caused (kept).
-      this.log(p.tabId, p.rec, p.origin, { type: 'approval', approvalId: w.approvalId, callId: p.callId, choice, tid: p.tid }, choice === 'timeout' ? 'always' : 'person');
+      this.log(
+        p.tabId,
+        p.rec,
+        p.origin,
+        { type: 'approval', approvalId: w.approvalId, callId: p.callId, choice, ...(notRemembered ? { notRemembered: 'policy' as const } : {}), tid: p.tid },
+        choice === 'timeout' ? 'always' : 'person',
+      );
       let verdict: FinalVerdict;
       if ((choice === 'allow-once' || choice === 'allow-site') && policyBlock !== null) {
         verdict = { outcome: 'block', reason: `${POLICY_CHANGED_REASON}: ${policyBlock.reason}`, decidedBy: policyBlock.decidedBy };

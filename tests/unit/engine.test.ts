@@ -41,7 +41,7 @@ import { managedPolicySource, POLICY_NEVER_MANAGED_WAIT_MS, POLICY_READ_WAIT_MS 
 import { buildScanReport } from '../../src/engine/scan';
 import { memoryTabMemory, storedTabMemory } from '../../src/engine/tab-memory';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_TIMEOUT_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, GREY_DENY_REASON, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_TIMEOUT_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, GREY_DENY_REASON, HEARTBEAT_MS, USER_OVERRIDE_NOTE, KEPT_ROWS_PER_TAB_PER_HOUR, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
@@ -783,6 +783,102 @@ describe('Engine: the organization policy (milestone 3)', () => {
       await h.send(form(), SANDBOXED);
       await flush();
       expect(h.verdicts('f1')).toEqual([{ outcome: 'block', reason: 'mine', decidedBy: 'user-rule' }]);
+    });
+
+    // Review I1: the one builder serves every path; deny and the lock apply on each.
+    const LOCK_RULES = { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: '*', action: 'allow', note: 'mine' }] } as const;
+    const withAllowRule = (h: Harness) => {
+      h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, userRules: structuredClone(LOCK_RULES) as never } };
+    };
+
+    it('stand-in path: deny blocks it, and under the lock the person\'s allow rule does not answer for it', async () => {
+      const p = policyWorld();
+      p.set({ greyCaseAction: 'deny' });
+      const h = harness({ policy: p.source });
+      await h.send(call('c1', 'never-registered', {}, { name: 'mystery' }));
+      await flush();
+      expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: GREY_DENY_REASON, decidedBy: 'policy' }]);
+      p.set({ disableUserOverride: true });
+      p.source.invalidate();
+      withAllowRule(h);
+      void h.send(call('c2', 'never-registered', {}, { name: 'mystery' }));
+      await flush();
+      expect(h.verdicts('c2')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+      expect(h.approvals.get('a-1')).toMatchObject({ standIn: true, noGrant: true, noGrantByPolicy: true });
+    });
+
+    it('form path: under the lock the person\'s allow rule does not loosen, and the reason says so', async () => {
+      const p = policyWorld();
+      p.set({ disableUserOverride: true, preset: 'strict' });
+      const h = harness({ policy: p.source });
+      withAllowRule(h);
+      void h.send(form());
+      await flush();
+      expect(h.verdicts('f1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+      expect(await h.events('verdict')).toMatchObject([{ outcome: 'ask', decidedBy: 'preset', reason: expect.stringContaining(USER_OVERRIDE_NOTE) }]);
+      expect(h.approvals.get('a-1')).toMatchObject({ noGrantByPolicy: true });
+    });
+
+    it('call path: under the lock a grant found is not used, and the reason says so; with deny too', async () => {
+      const p = policyWorld();
+      p.set({ disableUserOverride: true });
+      const h = harness({ policy: p.source });
+      await h.deps.grants.add('localhost:5180|transfer_funds');
+      await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+      void h.send(call('c1', 'r', TRANSFER_ARGS));
+      await flush();
+      expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+      expect((await h.events('verdict'))[0]).toMatchObject({ decidedBy: 'preset', reason: expect.stringContaining(USER_OVERRIDE_NOTE) });
+      p.set({ disableUserOverride: true, greyCaseAction: 'deny' });
+      p.source.invalidate();
+      await h.send(call('c2', 'r', TRANSFER_ARGS));
+      await flush();
+      expect(h.verdicts('c2')).toEqual([{ outcome: 'block', reason: `${GREY_DENY_REASON}; ${USER_OVERRIDE_NOTE}`, decidedBy: 'policy' }]);
+    });
+
+    it('recheck path: the lock arriving while a window is open stores no grant; the allow is applied once and the row says why (review M1)', async () => {
+      const p = policyWorld();
+      const h = harness({ policy: p.source });
+      await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+      void h.send(call('c1', 'r', TRANSFER_ARGS));
+      await flush();
+      expect(h.approvals.get('a-1')?.noGrantByPolicy).toBeUndefined();
+      p.set({ disableUserOverride: true });
+      p.source.invalidate();
+      h.approvals.answer('a-1', 'allow-site');
+      await flush();
+      expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'allow', decidedBy: 'person' });
+      expect(await h.events('approval')).toMatchObject([{ choice: 'allow-once', notRemembered: 'policy' }]);
+      expect(await h.deps.grants.has('localhost:5180|transfer_funds')).toBe(false);
+    });
+
+    it('recheck path: deny arriving while a window is open blocks the person\'s allow, for a form too', async () => {
+      const p = policyWorld();
+      p.set({ preset: 'strict' });
+      const h = harness({ policy: p.source });
+      void h.send(form());
+      await flush();
+      expect(h.verdicts('f1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+      p.set({ preset: 'strict', greyCaseAction: 'deny' });
+      p.source.invalidate();
+      h.approvals.answer('a-1', 'allow-once');
+      await flush();
+      expect(h.verdicts('f1').at(-1)).toEqual({ outcome: 'block', reason: `${POLICY_CHANGED_REASON}: ${GREY_DENY_REASON}`, decidedBy: 'policy' });
+    });
+
+    it('recheck path: a sandboxed document keeps its URL site, so a managed rule for its host added meanwhile blocks the allow', async () => {
+      const p = policyWorld();
+      p.set({ preset: 'strict' });
+      const h = harness({ policy: p.source });
+      await h.send(register(TOOLS.transfer_funds, { regId: 'r' }), SANDBOXED);
+      void h.send(call('c1', 'r', TRANSFER_ARGS), SANDBOXED);
+      await flush();
+      expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+      p.set({ preset: 'strict', rules: blockRule('example.test') });
+      p.source.invalidate();
+      h.approvals.answer('a-1', 'allow-once');
+      await flush();
+      expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'block', reason: `${POLICY_CHANGED_REASON}: org block`, decidedBy: 'managed-rule' });
     });
 
     it('the engine passes greyCaseAction and userOverride from the policy state', async () => {

@@ -20,7 +20,7 @@ import type { FirewallApi } from '../shared/api';
 import { descriptionDiff, type DescriptionDiff } from '../shared/diff';
 import { DiffView } from '../shared/DiffView';
 import { argsText, ARGS_MAX_CHARS, DESCRIPTION_CHARS, findingText, inactiveText, SHORT_CHARS, shown } from '../shared/text';
-import { fieldBlock, fieldText, LOG_FAILED, localTime, outcomeLabel, rowSummary, typeLabel, UNSHOWN_ROW } from './log-text';
+import { fieldBlock, fieldText, LOG_FAILED, localTime, NOT_REMEMBERED_TEXT, outcomeLabel, rowSummary, typeLabel, UNSHOWN_ROW } from './log-text';
 
 /** Output characters shown in the Result line. */
 const RESULT_CHARS = 2000;
@@ -188,7 +188,9 @@ export function traceView(items: readonly unknown[], clicked: Row, capped = fals
     verdict = `${asked ? `Asked, then ${label}` : label}${reason === '' ? '' : `: ${reason}`}`;
     decidedBy = words(final.decidedBy);
     // The person's answer; a timeout already says itself.
-    if (final.decidedBy === 'person' && approval !== undefined && own(TRACE_TEXT.choices, approval.choice)) decidedBy = `${decidedBy} (${TRACE_TEXT.choices[approval.choice]})`;
+    if (final.decidedBy === 'person' && approval !== undefined && own(TRACE_TEXT.choices, approval.choice)) {
+      decidedBy = `${decidedBy} (${TRACE_TEXT.choices[approval.choice]}${approval.notRemembered === 'policy' ? `; ${NOT_REMEMBERED_TEXT}` : ''})`;
+    }
   }
   if (capped) {
     verdict += TRACE_TEXT.fromFirst;

@@ -45,7 +45,10 @@ export const TYPE_LABELS: Record<LogEvent['type'], string> = Object.freeze({
 export const OUTCOME_LABELS: Record<Outcome, string> = Object.freeze({ allow: 'Allowed', ask: 'Asked', block: 'Blocked' });
 
 /** Deciders the Decision row names next to its outcome (the trace names every decider). */
-export const DECIDED_BY_LABELS: Partial<Record<DecidedBy, string>> = Object.freeze({ policy: 'Your organization' });
+export const DECIDED_BY_LABELS: Partial<Record<DecidedBy, string>> = Object.freeze({ policy: 'Your organization', 'managed-rule': "Your organization's rule" });
+
+/** An approval row whose "Allow on this site" was applied once because of the organization's policy. */
+export const NOT_REMEMBERED_TEXT = "not remembered for the site: your organization's policy does not allow it";
 
 export const CHOICE_LABELS: Record<string, string> = Object.freeze({
   deny: 'Denied',
@@ -183,7 +186,10 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
     case 'approval-requested':
       return { tool: fieldText(e.tool), outcome: '' };
     case 'approval':
-      return { tool: '', outcome: own(CHOICE_LABELS, e.choice) ? CHOICE_LABELS[e.choice]! : fieldText(e.choice) };
+      return {
+        tool: '',
+        outcome: `${own(CHOICE_LABELS, e.choice) ? CHOICE_LABELS[e.choice]! : fieldText(e.choice)}${e.notRemembered === 'policy' ? ` (${NOT_REMEMBERED_TEXT})` : ''}`,
+      };
     case 'form-submit':
       return { tool: fieldText(e.toolName), outcome: e.agentInvoked === true ? 'By the assistant' : 'Not by the assistant' };
     case 'firewall_inactive':

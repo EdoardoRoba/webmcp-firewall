@@ -12,6 +12,7 @@ import { SectionView } from '../../src/ui/dashboard/Dashboard';
 import { FAIL_OPEN_TEXT } from '../../src/ui/dashboard/FailOpen';
 import { LOG_TEXT, LOG_UI_MAX_ROWS, LOG_UI_PAGE, parseLocalDate, parseSite, parseTab, rowSummary } from '../../src/ui/dashboard/LogView';
 import { ENTRY_TEXT, TRACE_TEXT, traceView } from '../../src/ui/dashboard/Trace';
+import { NOT_REMEMBERED_TEXT } from '../../src/ui/dashboard/log-text';
 import { BOUNDARY_TEXT, Boundary } from '../../src/ui/shared/Boundary';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { DIFF_MAX_CHARS, DIFF_MAX_LINES, DIFF_TEXT, lineDiff } from '../../src/ui/shared/diff';
@@ -435,6 +436,25 @@ describe('trace', () => {
     expect(rowSummary(blocked).outcome).toBe('Blocked (Your organization)');
     await open([call!, blocked], { ok: true, items: [call!, blocked] });
     expect(byId('trace-decided-by')!.textContent).toBe('Your organization (calls that need approval are blocked)');
+  });
+
+  it('a managed-rule decision names the organization in the row; other deciders stay as they were (review M3)', () => {
+    const [, ask] = lv07();
+    if (ask!.type !== 'verdict') throw new Error('fixture');
+    expect(rowSummary({ ...ask!, outcome: 'block', decidedBy: 'managed-rule', reason: 'no transfers' }).outcome).toBe("Blocked (Your organization's rule)");
+    expect(rowSummary({ ...ask!, outcome: 'allow', decidedBy: 'managed-rule' }).outcome).toBe("Allowed (Your organization's rule)");
+    expect(rowSummary({ ...ask!, outcome: 'block', decidedBy: 'preset' }).outcome).toBe('Blocked');
+    expect(rowSummary({ ...ask!, outcome: 'block', decidedBy: 'user-rule' }).outcome).toBe('Blocked');
+  });
+
+  it('an allow-on-this-site applied once under the policy says so in the row and the trace (review M1)', async () => {
+    const [call, ask] = lv07();
+    if (ask!.type !== 'verdict') throw new Error('fixture');
+    const answer: Ev = { seq: 5, type: 'approval', t: T0 + 5, tabId: 3, origin: 'https://bank.test', tid: 'T7', approvalId: 'a-1', callId: 'c7', choice: 'allow-once', notRemembered: 'policy' };
+    expect(rowSummary(answer).outcome).toBe(`Allowed once (${NOT_REMEMBERED_TEXT})`);
+    const allowed: Ev = { ...ask!, outcome: 'allow', decidedBy: 'person' };
+    await open([call!, ask!, answer, allowed], { ok: true, items: [call!, ask!, answer, allowed] });
+    expect(byId('trace-decided-by')!.textContent).toBe(`Person (Allow once; ${NOT_REMEMBERED_TEXT})`);
   });
 
   it('trace without pinned shows no diff', async () => {

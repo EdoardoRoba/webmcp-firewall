@@ -10,6 +10,11 @@ export const BLOCK_PREFIX = 'Blocked by WebMCP Firewall: ';
 export const TIMEOUT_REASON = 'no answer in 2 minutes';
 /** Block reason when the organization's policy sets `greyCaseAction: 'deny'` and the call would have asked. */
 export const GREY_DENY_REASON = 'your organization blocks calls that would need approval';
+/**
+ * Added to a decision's reason under `disableUserOverride` when the person's own rule, site setting
+ * or earlier "allow on this site" would have made the call looser and was not used.
+ */
+export const USER_OVERRIDE_NOTE = 'your own rule, site setting or earlier allow for this was not used because your organization manages them';
 /** Block reasons when a tab's approval caps are reached (engine.ts), or no approval could be asked. */
 export const TOO_MANY_PENDING = 'too many approvals are waiting on this tab';
 export const APPROVALS_CANCELLED_REASON = 'approvals on this page were cancelled repeatedly';

@@ -5,7 +5,7 @@ import type { Rule } from '../../src/engine/rules';
 import type { Registration } from '../../src/engine/tab-state';
 import type { Finding, ToolSnapshot } from '../../src/shared/types';
 import { MAX_CANONICAL_DEPTH, MAX_CANONICAL_NODES } from '../../src/shared/canonical';
-import { GREY_DENY_REASON } from '../../src/shared/constants';
+import { GREY_DENY_REASON, USER_OVERRIDE_NOTE } from '../../src/shared/constants';
 import { TOOLS } from '../fixtures/leakyvault-strings';
 import { countReads } from '../helpers/work';
 
@@ -415,7 +415,7 @@ describe('decide: the organization policy (milestone 3, Task 4)', () => {
   });
 
   it('allow rule cannot loosen under disableUserOverride', () => {
-    expect(locked({ userRules: [{ site: '*', tool: '*', action: 'allow' }], findings: [CONSEQ] })).toMatchObject({ outcome: 'ask', decidedBy: 'preset', reason: CONSEQ.reason });
+    expect(locked({ userRules: [{ site: '*', tool: '*', action: 'allow' }], findings: [CONSEQ] })).toMatchObject({ outcome: 'ask', decidedBy: 'preset', reason: `${CONSEQ.reason}; ${USER_OVERRIDE_NOTE}` });
     expect(locked({ userRules: [{ site: '*', tool: '*', action: 'allow' }], findings: [TAINT] })).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
   });
 

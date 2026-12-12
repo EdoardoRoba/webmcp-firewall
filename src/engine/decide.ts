@@ -12,7 +12,7 @@
  * total: a failing rule layer is skipped; only a failure of the whole decision gives an `allow`
  * decided by `fail-open`, which the engine reports as `firewall_inactive`.
  */
-import { GREY_DENY_REASON } from '../shared/constants';
+import { GREY_DENY_REASON, USER_OVERRIDE_NOTE } from '../shared/constants';
 import type { CallerKind, DecidedBy, Finding, FindingKind, Outcome } from '../shared/types';
 import type { GreyCaseAction } from './policy';
 import type { Preset } from './presets';
@@ -164,17 +164,24 @@ function decideUnsafe(i: DecisionInput): Decision {
   const decoy = findings.find((f) => f.kind === 'decoy-called');
   if (decoy !== undefined) return { outcome: 'block', decidedBy: 'decoy', reason: decoy.reason, findings };
   const unread = findings.some((f) => f.kind === 'incomplete-input');
-  let result = layered(i, unread, true);
+  const own = layered(i, unread, true);
+  // A session grant answers an ask, never one with unread arguments (R1).
+  const granted = !unread && own.outcome === 'ask' && i.grants.has(`${i.site}|${i.reg.tool.name}`);
+  let result = own;
+  let setAside = false;
   // disableUserOverride: the person's choices only make a call stricter. The decision without them
-  // decides unless the one with them is strictly stricter (then it says it was theirs).
+  // decides unless the one with them is strictly stricter (then it says it was theirs). When their
+  // rule, site allow or grant would have made the call looser, the reason says it was not used.
   if (!i.userOverride) {
     const without = layered(i, unread, false);
-    if (RANK[result.outcome] <= RANK[without.outcome]) result = without;
+    if (RANK[own.outcome] <= RANK[without.outcome]) result = without;
+    setAside = RANK[granted ? 'allow' : own.outcome] < RANK[result.outcome];
   }
+  const noted = (d: Decision): Decision => (setAside ? { ...d, reason: `${d.reason}; ${USER_OVERRIDE_NOTE}` } : d);
   // greyCaseAction 'deny': nobody is asked, and an earlier "allow on this site" does not answer.
-  if (result.outcome === 'ask' && i.greyCaseAction === 'deny') return { outcome: 'block', decidedBy: 'policy', reason: GREY_DENY_REASON, findings };
-  if (unread || !i.userOverride) return result;
-  if (result.outcome === 'ask' && i.grants.has(`${i.site}|${i.reg.tool.name}`)) return { ...result, outcome: 'allow', decidedBy: 'session-grant' };
+  if (result.outcome === 'ask' && i.greyCaseAction === 'deny') return noted({ outcome: 'block', decidedBy: 'policy', reason: GREY_DENY_REASON, findings });
+  if (!i.userOverride) return noted(result);
+  if (granted) return { ...result, outcome: 'allow', decidedBy: 'session-grant' };
   return result;
 }
 
