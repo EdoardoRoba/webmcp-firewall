@@ -53,7 +53,8 @@ The manifest's permissions do not grow; `tests/unit/manifest.test.ts` checks the
 
 ### Fail open, visibly
 
-When the firewall cannot check a call, the call goes ahead and the page turns grey with "!". No
+When the firewall cannot check a call, the call goes ahead and the toolbar icon turns grey with "!"
+for that tab. No
 change may hide a grey state, a fail-open, an alert or a lock.
 
 ### Tests with every change
@@ -115,6 +116,13 @@ installed Chrome for Testing, then Playwright's Chromium (`channel: 'chromium'`)
 Playwright's default headless shell: it cannot load extensions. The fixture site is served on
 `http://localhost:5190/` and, as a third-party origin, `http://127.0.0.1:5191/`.
 
+The screenshots for the Chrome Web Store are taken by `npm run store:screens`
+(`e2e/store-screens.spec.ts`, skipped unless `FIREWALL_STORE_SCREENS=1` is set). It writes them to
+the git-ignored `e2e/.artifacts/store/` for a look; with `FIREWALL_STORE_UPDATE=1` it replaces the
+committed images in `docs/store/images/` and `images.json`. The optional `e2e/policy-real.spec.ts`
+would deliver a policy through Chrome's own Linux policy loader, inside bubblewrap. It has never
+been run; it skips itself everywhere else and says why.
+
 ## LeakyVault table (spec §9)
 
 `e2e/leakyvault/` runs the firewall at the Balanced protection level (the default settings) against
@@ -166,15 +174,11 @@ tests, build and gitleaks only: LeakyVault is a separate private repository, and
 the extension on a hosted runner is not verified yet (see `.github/workflows/e2e-native.yml`).
 
 
-The screenshots for the Chrome Web Store are taken by `npm run store:screens` (`e2e/store-screens.spec.ts`,
-skipped unless `FIREWALL_STORE_SCREENS=1` is set). The optional `e2e/policy-real.spec.ts` delivers a
-policy through Chrome's own Linux policy loader, inside bubblewrap; it skips itself everywhere else
-and says why.
-
 ## Secret scanning
 
 Commits are scanned for secrets with [gitleaks](https://github.com/gitleaks/gitleaks). The pre-commit
-hook in `.githooks/pre-commit` refuses to commit if gitleaks is missing, so install it first:
+hook in `.githooks/pre-commit` refuses to commit if gitleaks is missing, so install it first (on macOS with Homebrew as below, or
+with gitleaks' install instructions for your system):
 
 ```sh
 brew install gitleaks

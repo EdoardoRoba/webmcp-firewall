@@ -173,9 +173,10 @@ not a vulnerability to report (see "What does not count" in [SECURITY.md](../SEC
 
 - **Tools are judged by their words.** Whether a tool looks consequential is decided from fixed
   keyword lists, matched against the tool's name and description and the names of its inputs (see
-  [keywords.md](keywords.md)). What the tool says about itself is not used for this. So an
-  assistant's call to a tool that only reads data, but whose name or description holds a keyword
-  such as `order` (for example `get_order_status`), is asked about at Balanced. A payment tool whose
+  [keywords.md](keywords.md)). The tool's own annotations, such as `readOnlyHint`, are not used for
+  this. A schema too large to read counts as consequential. So an assistant's call to a tool that
+  only reads data, but whose name or description holds a keyword such as `order` (for example
+  `get_order_status`), is asked about at Balanced. A payment tool whose
   name, description and input names use none of the keywords is not asked about at Balanced, unless
   another check, a rule or a site setting applies.
 - **The approval window's reasons are fixed sentences.** The "Why" list in the approval window

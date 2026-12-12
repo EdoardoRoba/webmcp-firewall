@@ -49,11 +49,11 @@ const INTERNAL_SCRIPTS: readonly string[] = Object.freeze(['prepare']);
 /** Text with fenced blocks and inline code spans removed (preflight P32: "code" is both). */
 const withoutCode = (md: string): string => md.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]*`/g, '');
 
-/** GitHub's heading anchor: lower case, punctuation dropped, spaces to `-`. */
+/** GitHub's heading anchor: lower case, punctuation but `_` and `-` dropped, spaces to `-`. */
 const anchor = (h: string): string =>
   h
     .toLowerCase()
-    .replace(/[^a-z0-9 -]/g, '')
+    .replace(/[^a-z0-9 _-]/g, '')
     .replace(/ /g, '-');
 const headings = (md: string): string[] => [...md.matchAll(/^#{1,6} (.+)$/gm)].map((m) => anchor(m[1]!));
 
@@ -62,7 +62,7 @@ function publicDocs(): string[] {
   const store = readdirSync(join(ROOT, 'docs/store'))
     .filter((n) => n.endsWith('.md'))
     .map((n) => `docs/store/${n}`);
-  return ['README.md', 'CONTRIBUTING.md', 'docs/limits.md', 'PRIVACY.md', 'SECURITY.md', ...store];
+  return ['README.md', 'CONTRIBUTING.md', 'CHANGELOG.md', 'docs/limits.md', 'docs/keywords.md', 'docs/release.md', 'PRIVACY.md', 'SECURITY.md', ...store];
 }
 
 /** Every relative link of a document, as written: `[text](target)` and `![alt](target)`, outside code. */
@@ -115,6 +115,14 @@ describe('README.md', () => {
     expect(r).toContain('`OWNER-TO-SUPPLY: store listing URL`');
     expect(r).toContain('`OWNER-TO-SUPPLY: LeakyVault repository URL`');
     expect(r).toMatch(/\bnot (available|published) yet\b|\bnot yet (available|published)\b/i);
+    // The status names package.json's version (the CHANGELOG's first heading is pinned to it too).
+    const { version } = JSON.parse(read('package.json')) as { version: string };
+    expect(r).toContain(`**Status:** version ${version}, not yet published to the Chrome Web Store.`);
+    // WebMCP explained on the first screen, in the listing's words.
+    expect(r.replace(/\s+/g, ' ')).toContain('WebMCP lets a web page hand tools to an AI assistant, such as "add to cart" or "send payment".');
+    // store:screens leaves the tree clean unless asked to replace the committed images.
+    expect(r).toContain('FIREWALL_STORE_UPDATE=1');
+    expect(read('CONTRIBUTING.md')).toContain('FIREWALL_STORE_UPDATE=1');
   });
 
   it('the README claims no more than the store texts', () => {

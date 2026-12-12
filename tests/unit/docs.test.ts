@@ -225,25 +225,29 @@ describe('docs/policy.md', () => {
  */
 describe("time values in the docs are the code's", () => {
   const fmt = (x: number): string => x.toLocaleString('en-US');
+  // Each phrase is the words around the number in its sentence, so every place a doc states the value is tied.
   const VALUES: [file: string, phrase: string, constant: string][] = [
-    ['docs/policy.md', `${POLICY_READ_WAIT_MS / 1000} seconds`, 'POLICY_READ_WAIT_MS'],
-    ['docs/policy.md', `${APPROVAL_TIMEOUT_MS / 60_000} minutes`, 'APPROVAL_TIMEOUT_MS'],
-    ['docs/limits.md', `${POLICY_READ_WAIT_MS / 1000} seconds`, 'POLICY_READ_WAIT_MS'],
-    ['docs/limits.md', `${FAIL_OPEN_MS / 1000} seconds`, 'FAIL_OPEN_MS'],
-    ['docs/limits.md', `${LOG_RETENTION_DAYS_DEFAULT} days`, 'LOG_RETENTION_DAYS_DEFAULT'],
-    ['docs/limits.md', `${fmt(LOG_MAX_EVENTS)} events`, 'LOG_MAX_EVENTS'],
+    ['docs/policy.md', `start, up to about ${POLICY_READ_WAIT_MS / 1000} seconds`, 'POLICY_READ_WAIT_MS'],
+    ['docs/policy.md', `calls also wait up to about ${POLICY_READ_WAIT_MS / 1000} seconds for the new read`, 'POLICY_READ_WAIT_MS'],
+    ['docs/policy.md', `denies the call after ${APPROVAL_TIMEOUT_MS / 60_000} minutes`, 'APPROVAL_TIMEOUT_MS'],
+    ['docs/limits.md', `the firewall waits up to about ${POLICY_READ_WAIT_MS / 1000} seconds`, 'POLICY_READ_WAIT_MS'],
+    ['docs/limits.md', `does not answer within ${FAIL_OPEN_MS / 1000} seconds`, 'FAIL_OPEN_MS'],
+    ['docs/limits.md', `then run unchecked after ${FAIL_OPEN_MS / 1000} seconds`, 'FAIL_OPEN_MS'],
+    ['docs/limits.md', `at most ${fmt(LOG_MAX_EVENTS)} events, for ${LOG_RETENTION_DAYS_DEFAULT} days by default`, 'LOG_MAX_EVENTS, LOG_RETENTION_DAYS_DEFAULT'],
+    ['docs/limits.md', `older than the days the log is kept (${LOG_RETENTION_DAYS_DEFAULT} by default`, 'LOG_RETENTION_DAYS_DEFAULT'],
+    ['README.md', `If nobody answers within ${APPROVAL_TIMEOUT_MS / 60_000} minutes`, 'APPROVAL_TIMEOUT_MS'],
+    ['README.md', `does not answer within ${FAIL_OPEN_MS / 1000} seconds`, 'FAIL_OPEN_MS'],
+    ['README.md', `at most ${fmt(LOG_MAX_EVENTS)} entries, for ${LOG_RETENTION_DAYS_DEFAULT} days by default`, 'LOG_MAX_EVENTS, LOG_RETENTION_DAYS_DEFAULT'],
+    ['README.md', `(1 to 365, ${LOG_RETENTION_DAYS_DEFAULT} days by default)`, 'LOG_RETENTION_DAYS_DEFAULT'],
   ];
   it.each(VALUES)('%s states %s (%s)', (file, phrase) => {
     const text = readFileSync(join(ROOT, file), 'utf8').replace(/\s+/g, ' ');
     expect(text).toContain(phrase);
   });
 
-  it('the README states the same values where it gives them', () => {
+  it('the README counts log items as "entries", as the listing does', () => {
     const readme = readFileSync(join(ROOT, 'README.md'), 'utf8').replace(/\s+/g, ' ');
-    expect(readme).toContain(`${APPROVAL_TIMEOUT_MS / 60_000} minutes`);
-    expect(readme).toContain(`${FAIL_OPEN_MS / 1000} seconds`);
-    expect(readme).toContain(`${fmt(LOG_MAX_EVENTS)} events`);
-    expect(readme).toContain(`${LOG_RETENTION_DAYS_DEFAULT} days by default`);
+    expect(readme).not.toMatch(/\d events\b/);
   });
 });
 

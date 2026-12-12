@@ -3,7 +3,9 @@
  * Not part of the normal runs: skipped unless FIREWALL_STORE_SCREENS=1 (tag @store), so
  * `npm run e2e:native` only reports them as skipped.
  *
- *   npm run store:screens        (builds dist/, then runs this spec)
+ *   npm run store:screens                          (builds dist/, then runs this spec; writes to the
+ *                                                  git-ignored e2e/.artifacts/store/ for a look)
+ *   FIREWALL_STORE_UPDATE=1 npm run store:screens  (overwrites docs/store/images/ and images.json)
  *
  * Build: the PRODUCTION build (dist/), the one the store gets. No shot needs a test seam: every
  * state comes from the fixture page, the CDP "assistant" (e2e/support/agent.ts) and the real UI.
@@ -17,7 +19,8 @@
  *
  * Data: fake only (p-alice, amount 120, note Invoice 1042). Times are REAL: the log, the overview's
  * recent blocks and the scan show the clock of the machine at the moment of the run, and
- * images.json records the day (`takenOn`, date only). Nothing else varies between runs.
+ * images.json records the day (`takenOn`, date only). So the shots of two runs differ wherever a
+ * time is shown, and nowhere else that the spec controls (system fonts can differ between machines).
  *
  * Native controls: Chrome on macOS draws its own controls (file chooser, date fields) in the
  * system's language whatever the locale, so no shot includes one: the Log shot is cut below its
@@ -38,14 +41,15 @@ import { writeImagesJson } from '../scripts/store-images';
 import { BLOCK_PREFIX } from '../src/shared/constants';
 import { CdpAgent } from './support/agent';
 import { expect, test, until } from './support/fixtures';
-import { SCREENSHOT_SIZE, STORE_HOSTS, STORE_IMAGES_DIR, STORE_SHOTS } from './support/store-shots';
+import { SCREENSHOT_SIZE, STORE_HOSTS, STORE_SHOTS, storeScreensTarget } from './support/store-shots';
 
 export { STORE_HOSTS, STORE_SHOTS };
 
 test.skip(process.env.FIREWALL_STORE_SCREENS !== '1', 'store images: set FIREWALL_STORE_SCREENS=1 (npm run store:screens)');
 
 const DIST_DIR = fileURLToPath(new URL('../dist/', import.meta.url));
-const OUT_DIR = fileURLToPath(new URL(`../${STORE_IMAGES_DIR}/`, import.meta.url));
+const TARGET = storeScreensTarget(process.env);
+const OUT_DIR = fileURLToPath(new URL(`../${TARGET.dir}/`, import.meta.url));
 const SHOP_PORT = 5190;
 const WIDGETS_PORT = 5191;
 const SHOP_ORIGIN = `http://${STORE_HOSTS.shop}:${SHOP_PORT}`;
@@ -317,9 +321,12 @@ test('store screenshots from the Fake Shop, production build @store', async ({ c
   const session = await context.newCDPSession(frame);
   const { product } = (await session.send('Browser.getVersion')) as { product: string };
   await session.detach();
-  writeImagesJson({
-    takenOn: today(),
-    shots: STORE_SHOTS.map((s) => ({ file: s.file, caption: s.caption })),
-    screenshots: { platform: process.platform, chromeVersion: product.replace(/^[^/]*\//, ''), build: 'production' },
-  });
+  // images.json describes the committed shots: written only when they are (FIREWALL_STORE_UPDATE=1).
+  if (TARGET.committed) {
+    writeImagesJson({
+      takenOn: today(),
+      shots: STORE_SHOTS.map((s) => ({ file: s.file, caption: s.caption })),
+      screenshots: { platform: process.platform, chromeVersion: product.replace(/^[^/]*\//, ''), build: 'production' },
+    });
+  }
 });

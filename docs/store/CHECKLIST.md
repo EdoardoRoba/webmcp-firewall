@@ -30,7 +30,7 @@ and how to undo it. The plan's own 18 decisions and 10 questions are in
 - [ ] Tests and screenshots start the browser in US English. To undo: remove the locale and `--lang` from `e2e/support/browser.ts`.
 - [ ] `.github/workflows/deploy.yml` stays the empty placeholder, and the manual release workflow `release.yml` sits beside it. To undo: delete one of them.
 - [ ] The store zip stores its files uncompressed (about 603 KB instead of 213 KB), so that the same commit gives the same sha256 on any machine. To undo: compress again in `scripts/zip.ts`, and accept that the sha256 may then differ between machines.
-- [ ] Screenshot caption 1 is "Asks you before an AI assistant uses tools that look like payments" and the promo tile says "Allow, ask or block the page tools AI assistants use", because the earlier wording promised more than a keyword check gives. To undo: change `e2e/support/store-shots.ts`, `docs/store/images/images.json` and `PROMO_TAGLINE` in `scripts/store-images.ts`, then run `npm run store:images` and `npm run store:screens`.
+- [ ] Screenshot caption 1 is "Asks you before an AI assistant uses tools that look like payments" and the promo tile says "Allow, ask or block the page tools AI assistants use", because the earlier wording promised more than a keyword check gives. To undo: change `e2e/support/store-shots.ts`, `docs/store/images/images.json` and `PROMO_TAGLINE` in `scripts/store-images.ts`, then run `npm run store:images` and `FIREWALL_STORE_UPDATE=1 npm run store:screens`.
 - [ ] Screenshot caption 4 is "Decisions are logged on your device, with the details". Earlier wordings ("A complete local log", "Every decision is logged") were not true: past a tab's log budgets, decisions are kept as short records and then only counted, and old entries are deleted. To undo: the same files as the line above.
 - [ ] Screenshot caption 5 says "Scan a site" while a scan covers the page you are on (the listing says "Scans the page you are on"). Decide whether the caption should say "page". To change: the same files as caption 1.
 - [ ] The store screenshots' shop names its read-only tool `get_shipping_status`, not `get_order_status`, because "order" makes the firewall ask about it at Balanced. To undo: rename it in the store fixture and retake the screenshots (the scan shot then shows that finding).
@@ -91,7 +91,7 @@ None of these could be checked when this page was written. Compare each with the
 ## Images
 
 - [ ] Look at every image in `docs/store/images/` at full size before you upload it.
-- [ ] To make them again: `npm run store:images` (promo tile) and `npm run store:screens` (the five screenshots, from the production build). `npm run store:images -- --check` says whether the promo tile is current.
+- [ ] To make them again: `npm run store:images` (promo tile) and `FIREWALL_STORE_UPDATE=1 npm run store:screens` (the five screenshots, from the production build; without `FIREWALL_STORE_UPDATE=1` they go to the git-ignored `e2e/.artifacts/store/` and the committed ones stay). `npm run store:images -- --check` says whether the promo tile's SVG and its hash in `images.json` are current; it does not compare the PNG.
 - [ ] Pixels differ from machine to machine (system fonts). If a native control (a file chooser or a date field) ever enters a screenshot, retake it on a machine whose system language is English; none does today.
 - [ ] Screenshot 1 shows a countdown of 2:00 or 1:59, depending on how fast the run was.
 
@@ -124,7 +124,7 @@ None of these could be checked when this page was written. Compare each with the
 
 ## After approval
 
-- [ ] Replace `OWNER-TO-SUPPLY: store listing URL` in `README.md` with the store page's address.
+- [ ] Replace the "From the Chrome Web Store" paragraph and the status line in `README.md` with the store page's address (`OWNER-TO-SUPPLY: store listing URL`), and update `tests/unit/readme.test.ts`.
 - [ ] In [docs/policy.md](../policy.md), replace the made-up extension id `abcdefghijklmnopabcdefghijklmnop` with the store's id, and change the text that says there is no fixed public id yet.
 - [ ] Tag the merged commit on `main` as `v0.4.0` and push the tag yourself, then date the `CHANGELOG.md` heading ([docs/release.md](../release.md), steps 6 and 7).
 - [ ] Try a managed policy on a real managed machine (Google Admin console, macOS, Windows or Linux): delivery by Chrome has not been tested end to end. Note in [docs/policy.md](../policy.md) what you tried.

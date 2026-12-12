@@ -10,6 +10,19 @@ export const STORE_HOSTS = Object.freeze({ shop: 'fake-shop.test', widgets: 'fak
 /** Where the images go (committed). */
 export const STORE_IMAGES_DIR = 'docs/store/images';
 
+/** Set to `1` to let `npm run store:screens` overwrite the committed screenshots and images.json. */
+export const STORE_UPDATE_ENV = 'FIREWALL_STORE_UPDATE';
+/** Where `npm run store:screens` writes otherwise (git-ignored), so a run leaves the tree clean. */
+export const STORE_PREVIEW_DIR = 'e2e/.artifacts/store';
+
+/**
+ * Where the store spec writes its screenshots, from the environment: the committed folder (and
+ * images.json with it) only when `FIREWALL_STORE_UPDATE=1`, else the git-ignored preview folder.
+ */
+export function storeScreensTarget(env: Readonly<Record<string, string | undefined>>): { dir: string; committed: boolean } {
+  return env[STORE_UPDATE_ENV] === '1' ? { dir: STORE_IMAGES_DIR, committed: true } : { dir: STORE_PREVIEW_DIR, committed: false };
+}
+
 /** The five screenshots, in store order, each with its caption (at most 12 words). */
 export const STORE_SHOTS: readonly { file: string; caption: string; dark?: boolean }[] = Object.freeze([
   { file: 'screenshot-1-approval.png', caption: 'Asks you before an AI assistant uses tools that look like payments' },

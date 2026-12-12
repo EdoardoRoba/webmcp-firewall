@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { IMAGES_JSON, PROMO_FILE, PROMO_SIZE, PROMO_SVG, SCREENSHOT_SIZE, STORE_HOSTS, STORE_IMAGES_DIR, STORE_SHOTS } from '../../e2e/support/store-shots';
+import { IMAGES_JSON, PROMO_FILE, PROMO_SIZE, PROMO_SVG, SCREENSHOT_SIZE, STORE_HOSTS, STORE_IMAGES_DIR, STORE_PREVIEW_DIR, STORE_SHOTS, storeScreensTarget } from '../../e2e/support/store-shots';
 import { decodePng, encodePngRgb } from '../../scripts/png';
 import { PROMO_TAGLINE, promoSvg } from '../../scripts/store-images';
 import { APP_ICON } from '../../src/ui/shared/app-icon';
@@ -50,6 +50,17 @@ function expectPlainPng(path: string, size: { width: number; height: number }): 
 
 const json = (): { promoSourceSha256: string; takenOn: string; shots: { file: string; caption: string }[]; screenshots: { platform: string; chromeVersion: string; build: string } } =>
   JSON.parse(readFileSync(IMAGES_JSON, 'utf8'));
+
+describe('where npm run store:screens writes', () => {
+  it('to the git-ignored preview folder by default, to the committed folder only with FIREWALL_STORE_UPDATE=1', () => {
+    expect(storeScreensTarget({})).toEqual({ dir: STORE_PREVIEW_DIR, committed: false });
+    expect(storeScreensTarget({ FIREWALL_STORE_UPDATE: '0' })).toEqual({ dir: STORE_PREVIEW_DIR, committed: false });
+    expect(storeScreensTarget({ FIREWALL_STORE_UPDATE: 'true' })).toEqual({ dir: STORE_PREVIEW_DIR, committed: false });
+    expect(storeScreensTarget({ FIREWALL_STORE_UPDATE: '1' })).toEqual({ dir: STORE_IMAGES_DIR, committed: true });
+    const ignored = readFileSync('.gitignore', 'utf8').split('\n');
+    expect(ignored.some((l) => l !== '' && STORE_PREVIEW_DIR.startsWith(l.replace(/\/$/, ''))), '.gitignore covers the preview folder').toBe(true);
+  });
+});
 
 describe('store images', () => {
   it('five screenshots at 1280 x 800', () => {

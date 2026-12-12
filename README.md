@@ -1,12 +1,13 @@
 # WebMCP Firewall
 
-WebMCP Firewall is a free, open-source Chrome extension that checks each call an AI assistant makes
-to the tools web pages offer through WebMCP, and lets the call through, asks you, or blocks it. It
-is for people who use an AI assistant in Chrome, for developers who build or test assistants and web
+WebMCP Firewall is a free, open-source Chrome extension that checks each call an AI assistant, or
+another website's script, makes to the tools web pages offer through WebMCP, and lets the call
+through, asks you, or blocks it. WebMCP lets a web page hand tools to an AI assistant, such as "add
+to cart" or "send payment". The extension is for people who use an AI assistant in Chrome, for developers who build or test assistants and web
 pages, and for organizations that manage Chrome.
 
-**Status:** milestone 4 (store readiness) is implemented. Not yet published to the Chrome Web Store.
-The changes are in [CHANGELOG.md](CHANGELOG.md).
+**Status:** version 0.4.0, not yet published to the Chrome Web Store. What changed in each version:
+[CHANGELOG.md](CHANGELOG.md).
 
 ![The approval window over a made-up shop: an outside caller asks to use the tool send_payment, the window says why it asks, shows the arguments, and offers Deny, Allow once, and Allow this tool on this site until you close the browser](docs/store/images/screenshot-1-approval.png)
 
@@ -71,7 +72,7 @@ check. You also need Node 22.12 or newer.
 ## Try it against LeakyVault
 
 LeakyVault Bank is a deliberately vulnerable WebMCP demo site with fake data only, in a separate
-repository: `OWNER-TO-SUPPLY: LeakyVault repository URL`. The e2e suite loads each of its ten
+repository that is not public yet: `OWNER-TO-SUPPLY: LeakyVault repository URL`. The e2e suite loads each of its ten
 vulnerable variants in a fresh test browser at the Balanced level and plays the assistant over the
 Chrome DevTools Protocol. With a LeakyVault checkout in a folder named `damn-vulnerable-webmcp` next
 to this repository:
@@ -186,10 +187,11 @@ The five most likely to matter to you. All of them are in [docs/limits.md](docs/
 - Calls from the site's own page scripts are only logged, and a script can make its calls look like
   the site's own.
 - A hostile page can make the firewall fail open: a call the engine does not answer within 3 seconds
-  runs unchecked, and the icon turns grey with "!".
+  runs unchecked, and the icon turns grey with "!" (in almost every case; see
+  [docs/limits.md](docs/limits.md)).
 - The kill switch works per host, covers its subdomains and every port, and takes effect when the
   page reloads.
-- The log keeps at most 50,000 events, for 30 days by default; older entries are deleted.
+- The log keeps at most 50,000 entries, for 30 days by default; older entries are deleted.
 
 ## Development
 
@@ -207,9 +209,9 @@ How to build, test and send a change: [CONTRIBUTING.md](CONTRIBUTING.md).
 | `npm run e2e:native` | Build for tests and run the Playwright e2e suite with native WebMCP |
 | `npm run package` | Build for production and write the store zip and its sha256 to `release/` |
 | `npm run notices` | Write `THIRD_PARTY_NOTICES.txt` from the packages bundled into the extension |
-| `npm run icons` | Draw the app icons from their SVG into `assets/` (`-- --check` only compares) |
-| `npm run store:images` | Draw the store promo tile into `docs/store/images/` (`-- --check` only compares) |
-| `npm run store:screens` | Build for production and take the five store screenshots into `docs/store/images/` |
+| `npm run icons` | Write the app icon's SVG, drawn from `src/ui/shared/app-icon.ts`, and its PNGs into `assets/` (needs `npm run browser:install`; `-- --check` writes nothing and names any committed file that differs) |
+| `npm run store:images` | Write the promo tile's SVG into `assets/store/` and its PNG into `docs/store/images/` (needs `npm run browser:install`; `-- --check` writes nothing and compares only the SVG and its hash in `images.json`, not the PNG) |
+| `npm run store:screens` | Build for production and take the five store screenshots into the git-ignored `e2e/.artifacts/store/`; with `FIREWALL_STORE_UPDATE=1` they replace the committed ones in `docs/store/images/` and `images.json` (needs `npm run browser:install`) |
 
 Node 22.12 or newer is required. `@puppeteer/browsers` needs it, and so does the `overrides` entry in
 `package.json`, which lifts `css-what` to 8.1 (a security fix) under `@preact/preset-vite`; that
