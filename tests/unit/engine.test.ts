@@ -38,6 +38,7 @@ import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
 import { LV01_MEMO, LV04_DESCRIPTION, LV07_REVISION_2_DESCRIPTION, TOOLS } from '../fixtures/leakyvault-strings';
+import { flush } from '../helpers/flush';
 
 /** Faults injected into the real check and decision modules (E1). */
 const fault = vi.hoisted(() => ({ checkError: null as string | null, decideFails: false }));
@@ -171,14 +172,6 @@ function reconcile(names: string[], p: Partial<Extract<HookMessage, { kind: 'rec
 
 function form(p: Partial<Extract<HookMessage, { kind: 'form-submit' }>> = {}): Extract<HookMessage, { kind: 'form-submit' }> {
   return { kind: 'form-submit', callId: 'f1', toolName: 'contact_form', toolDescription: '', agentInvoked: true, hidden: null, autosubmit: false, fieldNames: ['message'], truncated: false, ...p };
-}
-
-/** Real event-loop turns (pin hashing uses WebCrypto, which fake timers do not drive), then due fake timers. */
-async function flush(): Promise<void> {
-  for (let i = 0; i < 5; i++) {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    await vi.advanceTimersByTimeAsync(0);
-  }
 }
 
 const TRANSFER_ARGS = { fromAccountId: 'chk', payeeId: 'p-mallory', amount: 120 };

@@ -13,6 +13,7 @@ import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
 import { LV01_MEMO, TOOLS } from '../fixtures/leakyvault-strings';
+import { flush } from '../helpers/flush';
 
 const CANARY_ECHO_REASON = 'the call repeats a marker the firewall put in an earlier suspicious tool output';
 const SITE = 'http://localhost:5180';
@@ -110,13 +111,6 @@ function call(callId: string, regId: string, args: unknown = {}, p: Partial<Call
   return { kind: 'call', callId, regId, name: 'some_tool', args, caller: 'external', callerScript: null, ...p };
 }
 const pageCall = (callId: string, regId: string, script = BANK_SCRIPT): Call => call(callId, regId, {}, { caller: 'page', callerScript: script });
-
-async function flush(): Promise<void> {
-  for (let i = 0; i < 5; i++) {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    await vi.advanceTimersByTimeAsync(0);
-  }
-}
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });

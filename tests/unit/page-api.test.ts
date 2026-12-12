@@ -23,6 +23,7 @@ import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
 import { TOOLS } from '../fixtures/leakyvault-strings';
+import { flush } from '../helpers/flush';
 
 const SELF: ExtensionSelf = { id: 'fw-extension-id', baseUrl: 'chrome-extension://fw-extension-id/' };
 const POPUP: chrome.runtime.MessageSender = { id: SELF.id, url: `${SELF.baseUrl}popup.html`, origin: 'chrome-extension://fw-extension-id' };
@@ -166,13 +167,6 @@ function register(tool: ToolSnapshot, p: Partial<Extract<HookMessage, { kind: 'r
 }
 function call(callId: string, regId: string, args: unknown = {}, p: Partial<Extract<HookMessage, { kind: 'call' }>> = {}): Extract<HookMessage, { kind: 'call' }> {
   return { kind: 'call', callId, regId, name: 'transfer_funds', args, caller: 'external', callerScript: null, ...p };
-}
-
-async function flush(): Promise<void> {
-  for (let i = 0; i < 5; i++) {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    await vi.advanceTimersByTimeAsync(0);
-  }
 }
 
 const inactive = (origin: string | null, t: number, over: Partial<Extract<LogEvent, { type: 'firewall_inactive' }>> = {}): LogEvent => ({
