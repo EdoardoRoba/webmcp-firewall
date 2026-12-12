@@ -43,10 +43,29 @@ const testHooks: { stallMs: number; managed: { fail: boolean; value: unknown } |
  * `chrome.storage.session` (see `managedPolicySource`). The engine and the page API apply it over
  * the stored settings below.
  */
+/**
+ * Test build only: the seam's override is also kept in `chrome.storage.session` (key
+ * `__fwTest.managed`), so a worker restart reads it again as the real managed area would be (the
+ * managed area outlives the worker; the module variable does not). Read back once at worker start;
+ * the first managed read waits for it.
+ */
+const restoredOverride: Promise<void> | null =
+  __TEST_HOOKS__ && testHooks
+    ? chrome.storage.session
+        .get('__fwTest.managed')
+        .then((got) => {
+          const o = (got as Record<string, unknown>)['__fwTest.managed'];
+          if (testHooks.managed === null && typeof o === 'object' && o !== null && typeof (o as { fail?: unknown }).fail === 'boolean') {
+            testHooks.managed = o as { fail: boolean; value: unknown };
+          }
+        })
+        .catch(ignore)
+    : null;
 const readManaged: () => Promise<unknown> =
   __TEST_HOOKS__ && testHooks
     ? // Test build only: the seam replaces just this raw read; everything after it is the real path.
       async () => {
+        await restoredOverride;
         const o = testHooks.managed;
         if (o === null) return chrome.storage.managed.get(null);
         if (o.fail) throw new Error('the managed area could not be read (test)');
@@ -210,6 +229,8 @@ if (__TEST_HOOKS__ && testHooks) {
      */
     setManaged: async (value: unknown, opts?: { fail?: true }) => {
       testHooks.managed = opts?.fail === true ? { fail: true, value: undefined } : value === undefined ? null : { fail: false, value: structuredClone(value) };
+      // Kept for the next worker of this browser session (see restoredOverride).
+      await (testHooks.managed === null ? chrome.storage.session.remove('__fwTest.managed') : chrome.storage.session.set({ '__fwTest.managed': testHooks.managed }));
       await sync.managedChanged();
       return policy.getState();
     },
@@ -217,6 +238,8 @@ if (__TEST_HOOKS__ && testHooks) {
     policy: () => policy.getState(),
     /** The real `chrome.storage.managed.get(null)`, never the override. */
     realManaged: () => chrome.storage.managed.get(null),
+    /** Appends a row to the log as the worker would (e2e seeds old rows to see what a prune removes). */
+    appendLog: (e: LogEvent) => log.append(e),
   });
 }
 

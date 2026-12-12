@@ -79,11 +79,17 @@ export interface Engine {
   /**
    * The policy seam (`__fwTest.setManaged`): the worker's managed read answers `value` (`undefined`:
    * the real area again; `{ fail: true }` wins and the read rejects), then the same handler as a real
-   * `chrome.storage.onChanged` for the managed area runs. Resolves the policy state after it.
+   * `chrome.storage.onChanged` for the managed area runs. Resolves the policy state after it. The
+   * override is also kept in session storage, so a restarted worker (`killWorker`) reads it again,
+   * as it would read a real managed area.
    */
   setManaged(value: unknown, opts?: { fail?: true }): Promise<PolicyState>;
   /** The policy state the worker's next decision uses. */
   policy(): Promise<PolicyState>;
+  /** The real `chrome.storage.managed.get(null)` (`__fwTest.realManaged`), never the seam's override. */
+  realManaged(): Promise<unknown>;
+  /** Appends a row to the worker's log (`__fwTest.appendLog`), for example an old one a prune should remove. */
+  appendLog(e: LogEvent): Promise<number>;
 }
 
 export interface Server {
@@ -180,6 +186,8 @@ function engineFor(context: BrowserContext, extensionId: string): Engine {
       status(tabId: number): Promise<StatusView>;
       setManaged(value: unknown, opts?: { fail?: true }): Promise<PolicyState>;
       policy(): Promise<PolicyState>;
+      realManaged(): Promise<unknown>;
+      appendLog(e: LogEvent): Promise<number>;
     };
   };
   const evaluate = async <R, A>(fn: (arg: A) => R | Promise<R>, arg: A): Promise<R> => (await worker()).evaluate(fn as (arg: unknown) => R | Promise<R>, arg as unknown);
@@ -240,6 +248,8 @@ function engineFor(context: BrowserContext, extensionId: string): Engine {
       }, STORAGE_KEYS.pinSitePrefix),
     setManaged: (value, opts) => evaluate(([v, o]) => (globalThis as unknown as Hooks).__fwTest.setManaged(v, o), [value, opts] as const),
     policy: () => evaluate(() => (globalThis as unknown as Hooks).__fwTest.policy(), undefined),
+    realManaged: () => evaluate(() => (globalThis as unknown as Hooks).__fwTest.realManaged(), undefined),
+    appendLog: (e) => evaluate((row) => (globalThis as unknown as Hooks).__fwTest.appendLog(row), e),
   };
 }
 
