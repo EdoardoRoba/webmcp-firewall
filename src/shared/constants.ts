@@ -45,7 +45,7 @@ export const STORAGE_KEYS = {
   policyLastValid: 'policy.lastValid.v1',
   /**
    * chrome.storage.local: `true` once a managed read of this browser profile returned a policy
-   * field (engine/policy.ts). Never cleared by the extension (a settings reset leaves it).
+   * field (engine/policy.ts). A settings reset leaves it; `forgetManaged` removes it once the policy is confirmed gone.
    */
   policyEverManaged: 'policy.everManaged.v1',
   /**

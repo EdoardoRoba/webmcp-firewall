@@ -13,7 +13,7 @@
     </form>
     <script>
       // The page handles the submit itself. For an agent-invoked submit the firewall's guard runs
-      // first and stops the event, so this never runs (known limit, README): the form is submitted
+      // first and stops the event, so this never runs (known limit, docs/limits.md): the form is submitted
       // with the pristine submit() on allow instead.
       document.getElementById('js-transfer').addEventListener('submit', (e) => {
         document.title = 'handled';

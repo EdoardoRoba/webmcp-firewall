@@ -19,11 +19,14 @@ At the default protection level, Balanced:
   details, or send or delete something. It judges this from words in the tool's name, description
   and inputs ([docs/keywords.md](docs/keywords.md)). You choose Deny, Allow once, or Allow this tool
   on this site until you close the browser. If nobody answers within 2 minutes, the call is denied.
-- It blocks, without asking, calls that look like an attack, and says why: for example a tool added
-  by another website's script that imitates one of the site's own tools, a call that tries to send
-  data to another website, or a tool that said it only reads data but changed something.
-- It removes instructions aimed at AI assistants from tool descriptions, and asks you before such a
-  tool is used.
+- It blocks, without asking, calls that look like an attack, and says why, for example: a tool
+  added by another website's script that imitates one of the site's own tools; a call that gives a
+  sending or sharing tool an address on another website; arguments copied from instructions in a
+  tool's output or description; and later calls to a tool that said it only reads data but was seen
+  changing something. Your own Allow rules can change this.
+- It removes text from tool descriptions that matches its list of instructions aimed at AI
+  assistants (such as "ignore previous instructions"), and asks you before an assistant uses such a
+  tool.
 - It keeps a log of tools, calls and decisions on this computer, shows in the toolbar popup what it
   did on the current page, and can scan a site to list each tool and who added it.
 
@@ -37,8 +40,9 @@ The Strict and Relaxed levels ask more or less often, and your organization can 
   rules.
 - It does not check calls made by the site's own page scripts: they are only logged.
 - It is tamper-evident, not tamper-proof (see [below](#tamper-evident-not-tamper-proof)).
-- If the firewall itself fails on a page, it fails open: the call goes ahead, the toolbar icon turns
-  grey with "!", and the log records why.
+- If the firewall itself fails on a page, it fails open: the call goes ahead. The toolbar icon then
+  turns grey with "!" and the log records why, except in a few cases listed in the known limits (for
+  example when the extension's background worker keeps crashing).
 - It needs Chrome 158 or newer with WebMCP turned on. Without WebMCP, pages offer no tools to check.
 - It adds no trap tools unless you or your organization turn them on: they are off by default.
 

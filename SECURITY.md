@@ -13,7 +13,8 @@ Report it privately, so that it can be fixed before it is public:
 - or, once the repository has GitHub private vulnerability reporting turned on, use "Report a
   vulnerability" on the repository's Security tab.
 
-Do not open a public issue, pull request or discussion about it.
+Do not open a public issue, pull request or discussion about it. If neither way is available yet, open an issue that
+asks for a private contact and gives no details.
 
 Please include: the version (from `chrome://extensions`), the Chrome version, what you did, what you
 expected, what happened, and a page or script that shows it. Use made-up data only: no real names,

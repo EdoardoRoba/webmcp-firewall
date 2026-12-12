@@ -102,6 +102,22 @@ describe('the store listing', () => {
       expect(d, s).toContain(s);
   });
 
+  it('the listing and the README say the same true things about blocks, instructions and failing open', () => {
+    const flatReadme = read('README.md').replace(/\s+/g, ' ');
+    const d = DESCRIPTION();
+    for (const s of [
+      'later calls to a tool that said it only reads data but was seen changing something. Your own Allow rules can change this.',
+      'matches its list of instructions aimed at AI assistants (such as "ignore previous instructions")',
+      'except in a few cases listed in the known limits (for example when the extension\'s background worker keeps crashing)',
+      'Allow this tool on this site until you close the browser',
+    ]) {
+      expect(d, s).toContain(s);
+      expect(flatReadme, s).toContain(s);
+    }
+    expect(d).toContain('whether calls that need approval are blocked without asking');
+    expect(d).toContain('Scans the page you are on');
+  });
+
   it('the listing names every store image in upload order, with the approved captions', () => {
     const images = JSON.parse(read('docs/store/images/images.json')) as { shots: { file: string; caption: string }[] };
     const body = section(read(LISTING), '## Images');
@@ -170,22 +186,38 @@ describe('PRIVACY.md', () => {
   const KEY_SENTENCE: Record<keyof typeof STORAGE_KEYS, string> = {
     settings: 'your settings: the protection level, your rules, your choice for each site',
     pins: 'a copy of remembered tool versions from an earlier version of the firewall',
-    pinSitePrefix: 'remembered tool versions',
+    pinSitePrefix: 'remembered tool versions: for each site, each tool as the firewall remembers it',
     pinIndex: 'a short index of the sites with remembered tool versions',
-    killSwitch: 'the sites you switched off',
+    killSwitch: 'the sites you switched off with the kill switch',
     lying: 'tools caught changing something while they said they only read data',
-    grants: 'tools you allowed until you close the browser',
+    grants: "tools you allowed until you close the browser (the site and the tool's name)",
     tabMemory: 'what the firewall knows about each open tab',
     policyLastValid: "a copy of your organization's last valid policy",
-    policyEverManaged: 'whether this browser profile has ever had a policy from an organization',
+    policyEverManaged:
+      'whether this browser profile has ever had a policy from an organization (yes or no). A settings reset leaves it. The extension removes it once it confirms that the policy is gone',
     policyLogged: 'a fingerprint of the policy last written to the log',
     policySessionStart: 'when this browser session started',
   };
+  /** PRIVACY.md with every run of white space as one space, so a phrase may wrap. */
+  const flat = (): string => read(PRIVACY).replace(/\s+/g, ' ');
 
-  it('every storage key has its sentence', () => {
+  it('every storage key has its sentence, once', () => {
     expect(Object.keys(KEY_SENTENCE).sort()).toEqual(Object.keys(STORAGE_KEYS).sort());
-    const privacy = read(PRIVACY);
-    for (const [key, phrase] of Object.entries(KEY_SENTENCE)) expect(privacy, key).toContain(phrase);
+    const privacy = flat();
+    // Exactly once: deleting a key's bullet fails here even if the words recur elsewhere.
+    for (const [key, phrase] of Object.entries(KEY_SENTENCE)) expect(privacy.split(phrase).length - 1, key).toBe(1);
+  });
+
+  it("says what the organization's policy and a blocked page can see", () => {
+    const privacy = flat();
+    for (const s of [
+      'whether calls that need approval are blocked without asking',
+      'it does not copy the values or the rules',
+      'It does not read the page\'s text',
+      '"Blocked by WebMCP Firewall: " followed by the reason',
+      'The entries of the last day stay, and saved scans are not affected.',
+    ])
+      expect(privacy, s).toContain(s);
   });
 
   it('names every place data is kept, and that nothing is sent', () => {
@@ -210,6 +242,7 @@ describe('SECURITY.md', () => {
   it('names the private contact as a placeholder and promises no response time or bounty', () => {
     expect(security()).toContain('`OWNER-TO-SUPPLY: security contact`');
     expect(security()).toContain('tamper-evident, not tamper-proof');
+    expect(security()).toContain('Do not open a public issue');
     expect(security()).not.toMatch(/\b\d+\s+(business\s+)?(hours?|days?|weeks?)\b/i);
     expect(security()).not.toMatch(/\bwe will (reply|respond|answer)\b/i);
   });
@@ -269,6 +302,16 @@ describe('CHECKLIST.md', () => {
     for (const h of ['## Decisions for the owner', '## Values to supply', '## Verify on the store', '## Package', '## Store listing tab', '## Privacy practices tab', '## Distribution', '## After approval'])
       expect(checklist, h).toContain(`\n${h}\n`);
     for (const s of ['npm run package', 'npm run store:screens', 'npm run store:images', 'sha256', 'Unlisted', 'DevTools MCP', 'prerelease']) expect(checklist, s).toContain(s);
+    const flatChecklist = checklist.replace(/\s+/g, ' ');
+    for (const s of [
+      "The LeakyVault repository's older commits name a personal email address as their author. Before making it public, decide whether to rewrite its history (for example to a noreply address) or publish it as it is.",
+      'only the store listing URL may be left',
+      'How a person turns WebMCP on in stable Chrome 158',
+      'confirm that the dashboard accepts the stored (uncompressed) zip',
+      'Decisions are logged on your device, with the details',
+      'no button that empties the log',
+    ])
+      expect(flatChecklist, s).toContain(s);
   });
 });
 
