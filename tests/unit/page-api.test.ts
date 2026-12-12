@@ -341,8 +341,9 @@ function spyDeps(answer: () => unknown) {
       return answer();
     });
   const deps = {
-    engine: { status: spy('engine.status'), setKillSwitch: spy('engine.setKillSwitch'), scanInput: spy('engine.scanInput') },
-    approvals: { get: spy('approvals.get'), answer: spy('approvals.answer') },
+    // No outcome to wait for: an allow is answered as before (the note path has its own tests).
+    engine: { status: spy('engine.status'), setKillSwitch: spy('engine.setKillSwitch'), scanInput: spy('engine.scanInput'), approvalOutcome: vi.fn(() => null) },
+    approvals: { get: spy('approvals.get'), answer: spy('approvals.answer'), closeAnswered: spy('approvals.closeAnswered') },
     settings: spy('settings'),
     writer: { write: spy('writer.write'), reset: spy('writer.reset'), read: spy('writer.read') },
     policy: { getManaged: spy('policy.getManaged'), getLocks: spy('policy.getLocks'), getState: spy('policy.getState') },

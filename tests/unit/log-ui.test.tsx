@@ -84,7 +84,7 @@ async function mount(over: Partial<Pick<Fakes, 'logPage' | 'logTrace' | 'failOpe
     ...over,
   });
   await act(async () => {
-    render(<SectionView section="log" api={api} view={null} refresh={vi.fn()} write={vi.fn()} readOnly={opts.readOnly === true} scanTab={null} />, root);
+    render(<SectionView section="log" api={api} view={null} refresh={vi.fn()} write={vi.fn()} readOnly={opts.readOnly === true} scanTab={null} policy={null} />, root);
   });
   await flush();
   return api;
@@ -780,7 +780,7 @@ describe('fail-open history', () => {
     const view = { settings: { ...structuredClone(DEFAULT_SETTINGS), rev: 1, advanced: true, logRetentionDays: 7 }, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED };
     const before = Date.now();
     await act(async () => {
-      render(<SectionView section="log" api={api} view={view} refresh={vi.fn()} write={vi.fn()} readOnly={false} scanTab={null} />, root);
+      render(<SectionView section="log" api={api} view={view} refresh={vi.fn()} write={vi.fn()} readOnly={false} scanTab={null} policy={null} />, root);
     });
     await flush();
     expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.intro(7));

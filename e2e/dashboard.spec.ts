@@ -7,7 +7,7 @@ import { RULES_TEXT } from '../src/ui/dashboard/Rules';
 import { SHELL_TEXT } from '../src/ui/dashboard/Dashboard';
 import { SCAN_TEXT } from '../src/ui/dashboard/ScanView';
 import { csvHeader } from '../src/ui/shared/export';
-import { RULE_EDIT_TEXT } from '../src/ui/shared/rule-edit';
+import { RULE_EDIT_TEXT, warningForBrowser } from '../src/ui/shared/rule-edit';
 import { blockedOutput, CdpAgent, COMPLETED, outputText } from './support/agent';
 import { expect, fixtureUrl, test, type Approvals, type DashboardFixture } from './support/fixtures';
 
@@ -123,7 +123,7 @@ test('rule editor round trip in a real extension: warnings, a refused site, and 
 
   // A wide Allow rule: warned about before it is saved; cancelled here.
   await draftRule(dash, { site: SITE, tool: '*', action: 'allow' });
-  await expect(dash.getByTestId('rule-draft-warning')).toHaveText(RULE_EDIT_TEXT.warnings.everyToolOnSite);
+  await expect(dash.getByTestId('rule-draft-warning')).toHaveText(warningForBrowser(RULE_EDIT_TEXT.warnings.everyToolOnSite, false)!); // a browser never managed: no clause about an organization
   await dash.getByTestId('rule-cancel').click();
   await expect(dash.getByTestId('rule-editor')).toHaveCount(0);
 

@@ -641,7 +641,7 @@ describe('read-only', () => {
       logPage: vi.fn<FirewallApi['logPage']>(() => Promise.resolve(page())),
     });
     const write = vi.fn<SectionProps['write']>(() => Promise.resolve({ ok: false, error: 'storage' }));
-    const props: SectionProps = { api, view, refresh: () => Promise.resolve(), write, readOnly: true, scanTab: null };
+    const props: SectionProps = { api, view, refresh: () => Promise.resolve(), write, readOnly: true, scanTab: null, policy: null };
     for (const section of ['overview', 'sites'] as const) {
       await act(async () => {
         render(<SectionView section={section} {...props} />, root);
@@ -669,7 +669,7 @@ describe('Sites under the organization policy (Task 6)', () => {
     await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test'), site('b.test')))) }, 'sites', withPolicy(ok({ siteActions: [{ site: 'a.test', action: 'allow' }, { site: 'b.test', action: 'block' }] }), OVERRIDE_OFF, { userRules: true, siteActions: true }));
     expect(byId('user-override-off')!.textContent).toBe(USER_OVERRIDE_OFF);
     const marks = [...root.querySelectorAll<HTMLElement>('[data-testid="site-not-used"]')];
-    expect(marks.map((m) => m.textContent)).toEqual([NOT_USED_TEXT]);
+    expect(marks.map((m) => m.textContent)).toEqual([NOT_USED_TEXT.site]);
     const select = root.querySelector<HTMLSelectElement>('[data-testid="site-action"]')!;
     expect(select.value).toBe('allow');
     expect(select.getAttribute('aria-describedby')).toContain(marks[0]!.id);

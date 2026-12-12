@@ -42,3 +42,21 @@ export const OVERRIDE_OFF = policyState({ disableUserOverride: true });
 
 /** A browser never managed that reports an issue anyway (a session-storage problem): nothing may be shown. */
 export const NEVER_MANAGED_WITH_ISSUE: PolicyState = { ...UNMANAGED, issues: [{ field: 'policy', error: POLICY_READ_TEXT.notSaved, kept: 'unset' }] };
+
+/** The worker's read has not answered yet, nothing earlier known. */
+export const BEING_READ = policyState({}, { readAt: null, readError: POLICY_READ_TEXT.notReadYet, issues: [{ field: 'policy', error: POLICY_READ_TEXT.notReadYet, kept: 'unset' }], confirmed: false });
+
+/** The worker's read has not answered yet; the last valid policy is used meanwhile. */
+export const BEING_READ_KEPT = policyState({ preset: 'strict' }, { readError: POLICY_READ_TEXT.notReadYet, issues: [{ field: 'policy', error: POLICY_READ_TEXT.notReadYet, kept: 'last-valid' }], confirmed: false });
+
+/** The only field set is invalid, with no earlier value: nothing is in force. */
+export const ONLY_FIELD_BROKEN = policyState({}, { issues: [{ field: 'logRetentionDays', error: 'must be a whole number of days from 1 to 365', kept: 'unset' }] });
+
+/** The read failed and nothing valid was known before. */
+export const READ_FAILED_NONE = policyState(
+  {},
+  { readAt: null, readError: `${POLICY_READ_TEXT.readFailed}: Error: boom`, issues: POLICY_FIELDS.map((field): PolicyIssue => ({ field, error: POLICY_READ_TEXT.readFailed, kept: 'unset' })) },
+);
+
+/** A policy whose only field is an empty kill-switch list: managed, nothing to list. */
+export const EMPTY_KILL_LIST = policyState({ killSwitchSites: [] });

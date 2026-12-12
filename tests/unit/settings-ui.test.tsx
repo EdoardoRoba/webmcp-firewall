@@ -66,7 +66,7 @@ function apiWith(grants: Grants | 'none' | Error = { ok: true, items: [] }, pins
 /** Mounts the section alone; `write` answers ok with the patch applied (or `result`). */
 async function mount(api: FirewallApi, view: View = viewOf({ advanced: true }), result?: (p: SettingsPatch) => WriteResult) {
   const write = vi.fn<SectionProps['write']>(async (patch) => (result ? result(patch) : { ok: true, settings: { ...view.settings, ...patch, rev: view.settings.rev + 1 } as Settings }));
-  const props: SectionProps & { view: View } = { api, view, refresh: async () => undefined, write, readOnly: false, scanTab: null };
+  const props: SectionProps & { view: View } = { api, view, refresh: async () => undefined, write, readOnly: false, scanTab: null, policy: null };
   await act(async () => {
     render(<SettingsView {...props} />, root);
   });
@@ -375,7 +375,7 @@ describe('Settings under the organization policy (Task 6)', () => {
     const api = apiWith({ ok: true, items: ['shop.test|transfer'] });
     await mount(api, { ...viewOf({ advanced: true }, { userRules: true, siteActions: true }), policy: OVERRIDE_OFF });
     expect(all('grant-row')).toHaveLength(1);
-    expect(byId('grants-not-used')!.textContent).toBe(NOT_USED_TEXT);
+    expect(byId('grants-not-used')!.textContent).toBe(NOT_USED_TEXT.grant);
     // Removing one still works (it only makes things stricter).
     expect((byId('grant-revoke') as HTMLButtonElement).disabled).toBe(false);
     render(null, root);
@@ -387,7 +387,7 @@ describe('Settings under the organization policy (Task 6)', () => {
     const api = apiWith();
     const view = viewOf({ advanced: true, logRetentionDays: 30 });
     const write = vi.fn<SectionProps['write']>();
-    const props = { api, refresh: async () => undefined, write, readOnly: false, scanTab: null };
+    const props = { api, refresh: async () => undefined, write, readOnly: false, scanTab: null, policy: null };
     await act(async () => {
       render(<SettingsView {...props} view={view} />, root);
     });
@@ -402,10 +402,29 @@ describe('Settings under the organization policy (Task 6)', () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it('a lock arriving over a typed retention shows the organization\'s value even when it equals the stored one, and the note gets the focus (I4, M19)', async () => {
+    const api = apiWith();
+    const view = viewOf({ advanced: true, logRetentionDays: 30 });
+    const props = { api, refresh: async () => undefined, write: vi.fn<SectionProps['write']>(), readOnly: false, scanTab: null, policy: null };
+    await act(async () => {
+      render(<SettingsView {...props} view={view} />, root);
+    });
+    await flush();
+    await type(byId('log-retention'), '12');
+    byId('log-retention')!.focus();
+    await act(async () => {
+      render(<SettingsView {...props} view={{ ...view, locks: { ...ALL_UNLOCKED, logRetentionDays: true }, policy: MANAGED }} />, root);
+    });
+    await flush();
+    expect((byId('log-retention') as HTMLInputElement).value).toBe('30');
+    expect(byId('log-retention-message')!.textContent).toBe(DRAFT_LOCKED);
+    expect(document.activeElement).toBe(byId('retention')!.querySelector('[data-testid="locked-note"]'));
+  });
+
   it('a lock with nothing typed says nothing', async () => {
     const api = apiWith();
     const view = viewOf({ advanced: true, logRetentionDays: 30 });
-    const props = { api, refresh: async () => undefined, write: vi.fn<SectionProps['write']>(), readOnly: false, scanTab: null };
+    const props = { api, refresh: async () => undefined, write: vi.fn<SectionProps['write']>(), readOnly: false, scanTab: null, policy: null };
     await act(async () => {
       render(<SettingsView {...props} view={view} />, root);
     });

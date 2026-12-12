@@ -16,7 +16,7 @@ import { render, type ComponentChildren } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UNMANAGED, type PolicyState } from '../../src/engine/policy-state';
-import { BROKEN, KILL_NOT_APPLIED, MANAGED, ONCE_MANAGED, OVERRIDE_OFF, policyState, READ_FAILED } from '../helpers/policy-states';
+import { BEING_READ, BEING_READ_KEPT, BROKEN, EMPTY_KILL_LIST, KILL_NOT_APPLIED, MANAGED, ONCE_MANAGED, ONLY_FIELD_BROKEN, OVERRIDE_OFF, policyState, READ_FAILED } from '../helpers/policy-states';
 import type { ApprovalRequest } from '../../src/engine/approvals';
 import type { LogEvent, LogPage, LogPageQuery } from '../../src/engine/log';
 import type { ScanReport, ScanTool } from '../../src/engine/scan';
@@ -288,6 +288,10 @@ interface Screen {
   regions?: Record<string, 'status' | 'alert'>;
   /** Test ids the state shows (so a setup that stopped short fails, rather than checking less). */
   shows?: string[];
+  /** Text a control must be described by (`aria-describedby`): control test id → describing element's test id. */
+  describes?: Record<string, string>;
+  /** The test id of the element that must have the focus once the state is set up. */
+  focused?: string;
   setup(): Promise<void>;
 }
 
@@ -776,6 +780,39 @@ const SCREENS: Screen[] = [
   { name: 'Simple: Overview, managed (the short policy block, the level locked)', shows: ['policy-simple', 'locked-note'], simple: true, setup: () => dashboard(dashboardApi(ok({}, PRESET_LOCK, MANAGED))).then(() => undefined) },
   { name: 'Simple: Overview, the policy notice', shows: ['policy-notice', 'policy-simple'], simple: true, regions: { 'policy-notice': 'alert' }, setup: () => dashboard(dashboardApi(ok({}, PRESET_LOCK, BROKEN))).then(() => undefined) },
   { name: 'Simple: Overview, once managed', shows: ['policy-simple'], simple: true, setup: () => dashboard(dashboardApi(ok({}, ALL_UNLOCKED, ONCE_MANAGED))).then(() => undefined) },
+  // Fix round 1: states where an earlier sentence was false.
+  { name: 'Advanced: Policy, still being read', shows: ['policy-summary'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, ALL_UNLOCKED, BEING_READ)), 'policy').then(() => undefined) },
+  { name: 'Advanced: Policy, still being read, the last settings used meanwhile', shows: ['policy-summary', 'policy-whole', 'policy-fields'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, BEING_READ_KEPT)), 'policy').then(() => undefined) },
+  { name: 'Advanced: Policy, the only field set could not be used', shows: ['policy-summary', 'policy-issue', 'policy-admin-hint'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, ALL_UNLOCKED, ONLY_FIELD_BROKEN)), 'policy').then(() => undefined) },
+  { name: 'Simple: Overview, the policy could not be used', shows: ['policy-simple', 'policy-notice'], simple: true, regions: { 'policy-notice': 'alert' }, setup: () => dashboard(dashboardApi(ok({}, ALL_UNLOCKED, ONLY_FIELD_BROKEN))).then(() => undefined) },
+  { name: 'Simple: Overview, a policy with nothing to list', shows: ['policy-simple'], simple: true, setup: () => dashboard(dashboardApi(ok({}, ALL_UNLOCKED, EMPTY_KILL_LIST))).then(() => undefined) },
+  {
+    name: 'Advanced: the policy notice shown again after navigation (plain text, not a new alert)',
+    shows: ['policy-notice'],
+    simple: false,
+    setup: async () => {
+      await dashboard(dashboardApi(advanced({}, PRESET_LOCK, BROKEN)), 'log');
+      await click(byId('nav-policy'));
+      await click(byId('nav-log'));
+    },
+  },
+  {
+    name: 'Advanced: Settings, the retention locked while it had the focus (focus on the note)',
+    shows: ['locked-note'],
+    simple: false,
+    focused: 'locked-note',
+    setup: async () => {
+      let answer = advanced({ logRetentionDays: 30 });
+      const api = dashboardApi(() => Promise.resolve(answer));
+      let fire: () => void = () => undefined;
+      await mount(<Dashboard api={api} initial={{ section: 'settings', scanTab: null }} download={vi.fn()} subscribePolicy={(f) => ((fire = f), () => undefined)} />);
+      await type(byId('log-retention'), '12');
+      byId('log-retention')!.focus();
+      answer = advanced({ logRetentionDays: 30 }, { ...ALL_UNLOCKED, logRetentionDays: true }, policyState({ logRetentionDays: 30 }));
+      await act(async () => fire());
+      await flush();
+    },
+  },
   {
     name: 'Simple: Sites under disableUserOverride (a site allow not used)',
     shows: ['user-override-off', 'site-not-used', 'locked-note'],
@@ -847,6 +884,7 @@ const SCREENS: Screen[] = [
   { name: 'popup: the organization list not applied, off by the person', shows: ['kill-switch-not-applied'], simple: true, setup: () => popup({ killSwitch: true, status: 'kill-switch', killSwitchBy: 'person', killSwitchLocked: true }, { policy: KILL_NOT_APPLIED }) },
   { name: 'popup: kill switch on, page not reloaded yet', shows: ['kill-switch-reload'], simple: true, setup: () => popup({ killSwitch: true, status: 'kill-switch', killSwitchBy: 'organization', killSwitchLocked: true, tools: 2 }) },
   { name: 'popup: kill switch could not be checked', shows: ['kill-switch-unknown'], simple: true, setup: () => popup({ killSwitchUnknown: true }) },
+  { name: 'popup: kill switch could not be checked, last known on by the organization', simple: true, setup: () => popup({ killSwitch: true, status: 'kill-switch', killSwitchUnknown: true, killSwitchLocked: true, killSwitchBy: 'both' }, { policy: MANAGED }) },
   { name: 'popup: kill switch could not be checked, last known on', simple: true, setup: () => popup({ killSwitch: true, status: 'kill-switch', killSwitchUnknown: true }) },
 
   // The approval window (mode-independent: seen in Simple mode too).
@@ -899,7 +937,9 @@ const SCREENS: Screen[] = [
       name: `approval: answered, ${note}`,
       shows: ['answer-note', 'answer-close'],
       simple: true,
-      regions: { 'answer-note': 'status' },
+      // Focus goes to Close at once: the note is heard as its description (a status mounted with its text is not announced).
+      describes: { 'answer-close': 'answer-note' },
+      focused: 'answer-close',
       setup: async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
         await approval(request(), undefined, { reply: { ok: true, note } });
@@ -1102,6 +1142,18 @@ describe.each(SCREENS)('$name', (screen) => {
     expect(regionProblems(screen.regions ?? {})).toEqual([]);
     expect(lateStatus).toEqual([]);
   });
+
+  if (screen.describes !== undefined || screen.focused !== undefined)
+    it('the text a control needs is its description; focus lands where the state puts it', async () => {
+      await screen.setup();
+      for (const [control, by] of Object.entries(screen.describes ?? {})) {
+        const ids = (byId(control)?.getAttribute('aria-describedby') ?? '').split(/\s+/);
+        const target = byId(by);
+        expect(target, by).not.toBeNull();
+        expect(ids, control).toContain(target!.id);
+      }
+      if (screen.focused !== undefined) expect(document.activeElement).toBe(byId(screen.focused));
+    });
 
   it('tables have scoped header cells; ids are unique and every id reference resolves (8)', async () => {
     await screen.setup();

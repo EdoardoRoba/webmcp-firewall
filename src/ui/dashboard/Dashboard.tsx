@@ -24,7 +24,7 @@ import type { SettingsGetAnswer, SettingsView } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
 import type { download as saveFile } from '../shared/download';
 import { Boundary, BOUNDARY_TEXT } from '../shared/Boundary';
-import { policyHasProblem, policyShown } from '../shared/policy';
+import { policyBeingRead, policyHasProblem, policyShown } from '../shared/policy';
 import { FOOTER_TEXT } from '../shared/text';
 import { ImportExport } from './ImportExport';
 import { LogView } from './LogView';
@@ -32,11 +32,11 @@ import { Overview } from './Overview';
 import { PolicySimple, PolicyView } from './PolicyView';
 import { Rules, RULES_TEXT, type RulesDraft, type RulesDraftSlot } from './Rules';
 import { ScanView } from './ScanView';
-import { DRAFT_LOCKED, NOT_USED_TEXT, POLICY_NOTICE, READ_ONLY_NOTE, USER_OVERRIDE_OFF } from './shell-text';
+import { DRAFT_LOCKED, NOT_USED_TEXT, POLICY_NOTICE, POLICY_NOTICE_SEE, READ_ONLY_NOTE, USER_OVERRIDE_OFF } from './shell-text';
 import { SettingsView as SettingsSection } from './SettingsView';
 import { Sites } from './Sites';
 
-export { DRAFT_LOCKED, NOT_USED_TEXT, POLICY_NOTICE, READ_ONLY_NOTE, USER_OVERRIDE_OFF };
+export { DRAFT_LOCKED, NOT_USED_TEXT, POLICY_NOTICE, POLICY_NOTICE_SEE, READ_ONLY_NOTE, USER_OVERRIDE_OFF };
 
 /** `policy`: Advanced only, and offered only in a browser that is or was managed (`policyShown`). */
 export type Section = 'overview' | 'sites' | 'log' | 'rules' | 'scan' | 'import-export' | 'settings' | 'policy';
@@ -153,7 +153,7 @@ export interface SectionProps {
   /** Saves a file (the shell's `download`). */
   download?: typeof saveFile;
   /** The organization's policy as the last settings answer gave it; null when none did. Shown only when `policyShown`. */
-  policy?: PolicyState | null;
+  policy: PolicyState | null;
 }
 
 const isSection = (x: string): x is Section => (ADVANCED_SECTIONS as readonly string[]).includes(x);
@@ -205,6 +205,10 @@ async function ask<T>(f: () => Promise<T | undefined>): Promise<T | undefined> {
     return undefined;
   }
 }
+
+/** While the worker's policy read is still out: read the settings again after this long, at most this many times. */
+export const BEING_READ_RECHECK_MS = 2000;
+export const BEING_READ_CHECKS = 5;
 
 /** The settings revision a state shows: null without settings, or when the stored one is unreadable. */
 function revOf(s: State): number | null {
@@ -437,6 +441,10 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
   // section's local work) when that read fails. One read at a time; a change during it reads once
   // more after it, so answers never land out of order and nothing loops. Focus is not touched.
   const policyReading = useRef<'idle' | 'reading' | 'again'>('idle');
+  const noticeAnnounced = useRef(false);
+  const noticeMounted = useRef(false);
+  const noticeRole = useRef<'alert' | undefined>('alert');
+  const rereadRef = useRef<() => void>(() => undefined);
   useEffect(() => {
     let live = true;
     const reread = async (): Promise<void> => {
@@ -452,6 +460,7 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
       } while ((policyReading.current as string) === 'again');
       policyReading.current = 'idle';
     };
+    rereadRef.current = () => void reread();
     let off: () => void = () => undefined;
     try {
       off = subscribePolicy(() => void reread());
@@ -460,9 +469,26 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
     }
     return () => {
       live = false;
+      rereadRef.current = () => undefined;
       off();
     };
   }, []);
+
+  // The worker's policy read had not answered when these settings were read. The worker does not
+  // always say when it has (no broadcast when what it then finds is what it found before), so the
+  // page reads again a little later: at most BEING_READ_CHECKS times while it stays so.
+  const beingRead = policyBeingRead(policyOf(state));
+  const beingReadChecks = useRef(0);
+  useEffect(() => {
+    if (!beingRead) {
+      beingReadChecks.current = 0;
+      return;
+    }
+    if (beingReadChecks.current >= BEING_READ_CHECKS) return;
+    beingReadChecks.current++;
+    const t = setTimeout(() => rereadRef.current(), BEING_READ_RECHECK_MS);
+    return () => clearTimeout(t);
+  }, [beingRead, state]);
 
   const write = async (patch: SettingsPatch, opts: WriteOptions = {}): Promise<WriteResult> => {
     const view = viewRef.current;
@@ -528,6 +554,14 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
   const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab, rulesDraft: { value: rulesDraft, set: setRulesDraft }, logFilter, setLogFilter, download, policy };
   // One notice, in both modes, wherever the person is; the Policy section says the details itself.
   const policyNotice = policyHasProblem(policy) && !(showSection && shown === 'policy');
+  // M11: the notice alerts when a problem first shows; shown again after navigation (a remount),
+  // it is plain text, not a new alert. A problem that went away and came back alerts again.
+  if (!policyHasProblem(policy)) noticeAnnounced.current = false;
+  if (policyNotice && !noticeMounted.current) {
+    noticeRole.current = noticeAnnounced.current ? undefined : 'alert';
+    noticeAnnounced.current = true;
+  }
+  noticeMounted.current = policyNotice;
 
   return (
     <main class="dashboard">
@@ -545,8 +579,8 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
       {state.kind === 'invalid' && <SettingsInvalid answer={state.answer} api={api} download={download} reload={retry} />}
       {view !== null && notice === 'policy' && <PolicyError />}
       {policyNotice && (
-        <p class="alert" role="alert" data-testid="policy-notice">
-          {POLICY_NOTICE}
+        <p class="alert" role={noticeRole.current} data-testid="policy-notice">
+          {view !== null ? `${POLICY_NOTICE} ${POLICY_NOTICE_SEE}` : POLICY_NOTICE}
         </p>
       )}
       {/* Always in the page, so a notice put in it is announced. */}
@@ -610,7 +644,7 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
           {view === null ? SHELL_TEXT.unsavedRulesKept : SHELL_TEXT.unsavedRulesSimple}
         </p>
       )}
-      {view !== null && !advanced && <PolicySimple policy={policy} />}
+      {view !== null && !advanced && <PolicySimple policy={policy} reachable />}
       {rulesLockDropped && rulesLocked && (
         <div class="alert" role="alert" data-testid="rules-lock-dropped">
           <p>{RULES_TEXT.lockDropped}</p>

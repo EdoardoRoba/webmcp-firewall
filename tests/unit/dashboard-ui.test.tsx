@@ -5,11 +5,12 @@ import { UNMANAGED } from '../../src/engine/policy-state';
 import { DEFAULT_SETTINGS, type Settings, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED } from '../../src/shared/locks';
 import type { SettingsGetAnswer } from '../../src/shared/page-api';
-import { ADVANCED_SECTIONS, Dashboard, POLICY_NOTICE, NEEDS_SETTINGS, parseLocation, SECTION_LABELS, SectionView, SIMPLE_SECTIONS, withWritten, type Section, type SectionProps, type State } from '../../src/ui/dashboard/Dashboard';
+import { ADVANCED_SECTIONS, BEING_READ_CHECKS, BEING_READ_RECHECK_MS, Dashboard, POLICY_NOTICE, POLICY_NOTICE_SEE, NEEDS_SETTINGS, parseLocation, SECTION_LABELS, SectionView, SIMPLE_SECTIONS, withWritten, type Section, type SectionProps, type State } from '../../src/ui/dashboard/Dashboard';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { download } from '../../src/ui/shared/download';
 import { fakeApi } from '../helpers/fake-api';
-import { BROKEN, MANAGED, NEVER_MANAGED_WITH_ISSUE, READ_FAILED } from '../helpers/policy-states';
+import { BEING_READ, BROKEN, MANAGED, NEVER_MANAGED_WITH_ISSUE, READ_FAILED } from '../helpers/policy-states';
+import { POLICY_TEXT } from '../../src/ui/dashboard/PolicyView';
 
 const WORKER_ERROR = 'The firewall is not responding. Your sites keep working; try again in a moment.';
 const CONFLICT = 'Settings changed elsewhere; showing the latest. Try again.';
@@ -498,7 +499,7 @@ describe('settings not ready', () => {
     const api = fakeApi({ settingsGet: getter(undefined) });
     let props!: SectionProps;
     const Probe = () => {
-      props = { api, view: null, refresh: () => Promise.resolve(), write: () => Promise.resolve({ ok: false, error: 'storage' }), readOnly: false, scanTab: null };
+      props = { api, view: null, refresh: () => Promise.resolve(), write: () => Promise.resolve({ ok: false, error: 'storage' }), readOnly: false, scanTab: null, policy: null };
       return <SectionView section="log" {...props} />;
     };
     await act(async () => {
@@ -669,7 +670,7 @@ describe('the organization policy in the shell (Task 6)', () => {
 
   it('policy notice in Simple mode (and Advanced), not in a browser never managed, not twice on the Policy section', async () => {
     await mount(fakeApi({ settingsGet: getter(managed({}, BROKEN)) }));
-    expect(byId('policy-notice')!.textContent).toBe(POLICY_NOTICE);
+    expect(byId('policy-notice')!.textContent).toBe(`${POLICY_NOTICE} ${POLICY_NOTICE_SEE}`);
     expect(byId('policy-notice')!.getAttribute('role')).toBe('alert');
     render(null, root);
     await mount(fakeApi({ settingsGet: getter(managed({ advanced: true }, BROKEN)) }), { section: 'policy', scanTab: null });
@@ -677,15 +678,65 @@ describe('the organization policy in the shell (Task 6)', () => {
     expect(byId('policy-issue')).not.toBeNull();
     await click(byId('nav-log'));
     expect(byId('policy-notice')).not.toBeNull();
+    // Its first showing alerts; shown again after navigation it is plain text, not a second alert (M11).
+    expect(byId('policy-notice')!.getAttribute('role')).toBe('alert');
+    await click(byId('nav-policy'));
+    expect(byId('policy-notice')).toBeNull();
+    await click(byId('nav-log'));
+    expect(byId('policy-notice')!.getAttribute('role')).toBeNull();
+    await click(byId('nav-overview'));
+    expect(byId('policy-notice')!.getAttribute('role')).toBeNull();
     render(null, root);
     await mount(fakeApi({ settingsGet: getter({ ...ok(), policy: NEVER_MANAGED_WITH_ISSUE } as SettingsGetAnswer) }));
     expect(byId('policy-notice')).toBeNull();
     expect(text()).not.toMatch(/organization/i);
   });
 
-  it('the notice shows over unreadable settings too', async () => {
+  it('the notice shows over unreadable settings too, without pointing to a section that cannot be opened (M8)', async () => {
     await mount(fakeApi({ settingsGet: getter(invalid({ policy: READ_FAILED })) }));
-    expect(byId('policy-notice')).not.toBeNull();
+    expect(byId('policy-notice')!.textContent).toBe(POLICY_NOTICE);
+    expect(byId('nav-policy')).toBeNull();
+  });
+
+  it('a policy still being read is no problem: no notice; the page reads again a few times, then stops (I2)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const settingsGet = vi.fn(() => Promise.resolve(managed({ advanced: true }, BEING_READ)));
+      await mount(fakeApi({ settingsGet }));
+      expect(byId('policy-notice')).toBeNull();
+      expect(settingsGet).toHaveBeenCalledTimes(1);
+      for (let i = 0; i < BEING_READ_CHECKS + 3; i++) {
+        await act(async () => {
+          vi.advanceTimersByTime(BEING_READ_RECHECK_MS);
+        });
+        await flush();
+      }
+      expect(settingsGet).toHaveBeenCalledTimes(1 + BEING_READ_CHECKS);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('once the read answers, the re-reads stop and the section shows what was read (I2)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let n = 0;
+      const settingsGet = vi.fn(() => Promise.resolve(managed({ advanced: true }, n++ === 0 ? BEING_READ : MANAGED)));
+      await mount(fakeApi({ settingsGet }), { section: 'policy', scanTab: null });
+      expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.beingRead);
+      await act(async () => {
+        vi.advanceTimersByTime(BEING_READ_RECHECK_MS);
+      });
+      await flush();
+      expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.managed);
+      await act(async () => {
+        vi.advanceTimersByTime(BEING_READ_RECHECK_MS * 3);
+      });
+      await flush();
+      expect(settingsGet).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   /** settingsGet answering `answers` in turn; a 'wait' answers when the test releases it, in any order. */

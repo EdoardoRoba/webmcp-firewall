@@ -446,6 +446,14 @@ describe('Popup and the organization policy (Task 6, addendum)', () => {
     expect(byId('kill-switch')).toBeNull();
   });
 
+  it('under "could not check", nothing is said about who switched it off (M9)', async () => {
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchUnknown: true, killSwitchLocked: true, killSwitchBy: 'both' })));
+    expect(byId('status')!.textContent).toContain(KILL_SWITCH_UNKNOWN);
+    expect(byId('kill-switch-locked')).toBeNull();
+    expect(byId('kill-switch-also-yours')).toBeNull();
+    expect(byId('kill-switch-via')).toBeNull();
+  });
+
   it('policy-changed reads the status and the policy again', async () => {
     let fire = (): void => undefined;
     const a = api(view(), withPolicy(MANAGED));

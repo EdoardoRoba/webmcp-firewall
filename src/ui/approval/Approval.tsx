@@ -361,10 +361,14 @@ function AnsweredNote({ note, close, closeRef }: { note: ApprovalNote; close(): 
   return (
     <main class="approval">
       <h1>{ANSWERED_TITLE}</h1>
-      <p class="notice" role="status" data-testid="answer-note">{APPROVAL_NOTE_TEXT[note]}</p>
+      {/* Focus goes to Close at once, so the note is its description: a status mounted with its text is not announced. */}
+      <p class="notice" id="answer-note" data-testid="answer-note">
+        {APPROVAL_NOTE_TEXT[note]}
+      </p>
       <button
         type="button"
         ref={closeRef}
+        aria-describedby="answer-note"
         data-testid="answer-close"
         onClick={() => {
           try {

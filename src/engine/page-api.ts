@@ -21,8 +21,8 @@ import { buildScanReport, type ScanReport } from './scan';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SettingsWriter } from './settings';
 
 export interface PageApiDeps {
-  engine: Pick<Engine, 'status' | 'setKillSwitch' | 'scanInput'> & Partial<Pick<Engine, 'approvalOutcome'>>;
-  approvals: Pick<ApprovalManager, 'get' | 'answer'> & Partial<Pick<ApprovalManager, 'closeAnswered'>>;
+  engine: Pick<Engine, 'status' | 'setKillSwitch' | 'scanInput' | 'approvalOutcome'>;
+  approvals: Pick<ApprovalManager, 'get' | 'answer' | 'closeAnswered'>;
   /** The worker's cached settings (what calls are decided with). */
   settings(): Promise<LoadedSettings>;
   writer: SettingsWriter;
@@ -239,9 +239,8 @@ const HANDLERS: Handlers = {
   'approval-answer': async (r, d) => {
     // An allow may still be turned into a block by a policy that changed while the person was asked,
     // or applied once only: the window is told (and left open to say so) instead of closing as allowed.
-    const closeAnswered = d.approvals.closeAnswered?.bind(d.approvals);
-    const outcome = r.choice === 'deny' || closeAnswered === undefined ? null : (d.engine.approvalOutcome?.(r.id) ?? null);
-    if (outcome === null || closeAnswered === undefined) return d.approvals.answer(r.id, r.choice);
+    const outcome = r.choice === 'deny' ? null : d.engine.approvalOutcome(r.id);
+    if (outcome === null) return d.approvals.answer(r.id, r.choice);
     if (!d.approvals.answer(r.id, r.choice, { keepWindow: true })) return false;
     let note: Awaited<typeof outcome> = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -251,7 +250,7 @@ const HANDLERS: Handlers = {
       note = null;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
-      closeAnswered(r.id, note === null);
+      d.approvals.closeAnswered(r.id, note === null);
     }
     return note === null ? true : { ok: true, note };
   },

@@ -123,7 +123,7 @@ async function mount(api: FirewallApi, opts: MountOpts = {}) {
   const write = vi.fn(() => Promise.resolve({ ok: false as const, error: 'storage' as const, errors: [] }));
   await act(async () => {
     render(
-      <SectionView section="scan" view={view()} api={api} refresh={() => Promise.resolve()} write={write} readOnly={opts.readOnly === true} scanTab={opts.scanTab === undefined ? 7 : opts.scanTab} download={dl} />,
+      <SectionView section="scan" view={view()} api={api} refresh={() => Promise.resolve()} write={write} readOnly={opts.readOnly === true} scanTab={opts.scanTab === undefined ? 7 : opts.scanTab} download={dl} policy={null} />,
       root,
     );
   });

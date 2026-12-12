@@ -12,7 +12,7 @@
 import { POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_NOT_SET_HINT, POLICY_NOT_SET_TEXT, type ManagedPolicy, type PolicyField } from '../../engine/policy';
 import type { PolicyState } from '../../engine/policy-state';
 import type { PresetName } from '../../shared/types';
-import { fieldIssues, ISSUE_CHARS, killSwitchNotApplied, policyShown, wholeProblem } from '../shared/policy';
+import { fieldIssues, ISSUE_CHARS, killSwitchNotApplied, policyBeingRead, policyNoneSet, policyShown, wholeProblem } from '../shared/policy';
 import { shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { localTime } from './log-text';
@@ -27,13 +27,21 @@ const plural = (n: number, one: string, many: string): string => `${n.toLocaleSt
 export const POLICY_TEXT = Object.freeze({
   title: 'Policy',
   none: 'No organization policy is set for this browser.',
-  managed: 'Your organization manages these settings. They cannot be changed here.',
+  managed: 'Your organization sets the settings below that show a value. Those cannot be changed here. Settings shown as Not set are yours to choose.',
+  notUsable: "Your organization's policy could not be used. Details below.",
+  notUsableSimple: "Your organization's policy could not be used.",
+  beingRead: 'The policy is still being read.',
+  beingReadKept: 'The last settings that worked are used meanwhile.',
   lastRead: (t: string) => `Last read: ${t}`,
+  lastReadOk: (t: string) => `Last read successfully: ${t}`,
   neverRead: 'The policy has not been read yet.',
   readError: 'The policy could not be read the last time the firewall tried.',
-  issuesTitle: 'Could not be used',
-  keptLast: 'the last valid setting from this browser session is used',
-  keptNone: 'not set, because no valid setting is known',
+  keptLast: 'The last valid value from this browser session is used instead.',
+  keptNone: 'No earlier valid value is known, so this is not set.',
+  /** `Could not be used: <error>.` (the error is the policy model's text). */
+  issue: (error: string) => `Could not be used: ${error.replace(/[.\s]+$/u, '')}.`,
+  /** Before the chrome://policy hint (Advanced only). */
+  adminHint: (hint: string) => `For administrators: ${hint}`,
   greyAsk: 'Asked',
   greyDeny: 'Blocked, without asking',
   overrideOff: 'Can only make the firewall stricter',
@@ -48,13 +56,15 @@ export const POLICY_TEXT = Object.freeze({
   wholeKeptLast: 'The last settings that worked are still used.',
   wholeKeptNone: 'No earlier settings from your organization are known, so your own settings apply until it can be read.',
   reason: (r: string) => `Reason: ${r}`,
-  personalKept: 'Your own choices for these settings are kept. They apply again if your organization stops setting them.',
+  personalKept: 'Your own choices for the settings your organization sets are kept. They apply again if it stops setting them.',
   killSwitchNotApplied: "Your organization's list of switched-off sites could not be applied.",
   killSwitchKept: 'Sites already switched off for your organization stay off.',
   killSwitchNone: 'Those sites are not switched off now.',
   // Simple mode's short block.
   simpleSets: 'Your organization sets:',
-  simpleNote: 'These cannot be changed here. See Advanced, Policy, for details.',
+  simpleNote: 'These cannot be changed here.',
+  simpleSee: 'See Advanced, Policy, for details.',
+  simpleNothing: "Your organization's policy does not change any of the settings here.",
   simpleRules: (n: number) => plural(n, 'rule', 'rules'),
   simpleSites: (n: number) => plural(n, 'site', 'sites'),
 });
@@ -97,6 +107,14 @@ function Hosts({ hosts }: { hosts: string[] }) {
 function Whole({ p }: { p: PolicyState }) {
   const whole = wholeProblem(p);
   if (whole === null) return null;
+  // Still being read: the summary line says so; only what is in force meanwhile is added.
+  if (policyBeingRead(p)) {
+    return whole.keptLast ? (
+      <p class="notice" data-testid="policy-whole">
+        {T.beingReadKept}
+      </p>
+    ) : null;
+  }
   return (
     <div class="alert" data-testid="policy-whole">
       <p>{typeof p.readError === 'string' && p.readError !== '' ? T.readError : T.wholeUnusable}</p>
@@ -123,13 +141,23 @@ export function PolicyView({ policy }: Pick<SectionProps, 'policy'>) {
   if (!policyShown(policy)) return null;
   const p = policy;
   const issues = fieldIssues(p);
+  const reading = policyBeingRead(p);
+  const failed = typeof p.readError === 'string' && p.readError !== '';
   return (
     <section aria-labelledby="section-title" data-testid="policy">
       <h2 id="section-title">{T.title}</h2>
-      <p data-testid="policy-summary">{p.managed ? T.managed : T.none}</p>
-      <p class="explain" data-testid="policy-read">
-        {typeof p.readAt === 'number' ? T.lastRead(localTime(p.readAt)) : T.neverRead}
-      </p>
+      <p data-testid="policy-summary">{reading ? T.beingRead : p.managed ? T.managed : policyNoneSet(p) ? T.none : T.notUsable}</p>
+      {typeof p.readAt === 'number' ? (
+        <p class="explain" data-testid="policy-read">
+          {failed ? T.lastReadOk(localTime(p.readAt)) : T.lastRead(localTime(p.readAt))}
+        </p>
+      ) : (
+        !reading && (
+          <p class="explain" data-testid="policy-read">
+            {T.neverRead}
+          </p>
+        )
+      )}
       <Whole p={p} />
       <KillSwitchFailed p={p} />
       {(p.managed || issues.size > 0) && (
@@ -146,7 +174,7 @@ export function PolicyView({ policy }: Pick<SectionProps, 'policy'>) {
                     {hosts !== null && hosts.length > 0 ? <Hosts hosts={hosts} /> : value !== null ? value : POLICY_NOT_SET_TEXT}
                     {issue !== undefined && (
                       <p class="alert" data-testid="policy-issue">
-                        {T.issuesTitle}: {shown(issue.error, ISSUE_CHARS)}; {issue.kept === 'last-valid' ? T.keptLast : T.keptNone}
+                        {T.issue(shown(issue.error, ISSUE_CHARS))} {issue.kept === 'last-valid' ? T.keptLast : T.keptNone}
                       </p>
                     )}
                   </dd>
@@ -154,7 +182,9 @@ export function PolicyView({ policy }: Pick<SectionProps, 'policy'>) {
               );
             })}
           </dl>
-          <p class="explain">{POLICY_NOT_SET_HINT}</p>
+          <p class="explain" data-testid="policy-admin-hint">
+            {T.adminHint(POLICY_NOT_SET_HINT)}
+          </p>
         </>
       )}
       {p.managed && (
@@ -167,15 +197,18 @@ export function PolicyView({ policy }: Pick<SectionProps, 'policy'>) {
 }
 
 /** Simple mode: the fields the organization sets, in one short block (nothing in a browser never managed). */
-export function PolicySimple({ policy }: { policy: PolicyState | null }) {
+export function PolicySimple({ policy, reachable = true }: { policy: PolicyState | null; /** The Policy section can be opened (in Advanced). */ reachable?: boolean }) {
   if (!policyShown(policy)) return null;
   const p = policy.policy;
+  const line = (text: string) => (
+    <p class="explain" data-testid="policy-simple">
+      {text}
+    </p>
+  );
   if (!policy.managed) {
-    return (
-      <p class="explain" data-testid="policy-simple">
-        {T.none}
-      </p>
-    );
+    if (policyBeingRead(policy)) return line(T.beingRead);
+    if (policyNoneSet(policy)) return line(T.none);
+    return line(reachable ? `${T.notUsableSimple} ${T.simpleSee}` : T.notUsableSimple);
   }
   const items: { f: PolicyField; text: string }[] = [];
   for (const f of POLICY_FIELDS) {
@@ -187,6 +220,7 @@ export function PolicySimple({ policy }: { policy: PolicyState | null }) {
     const v = valueText(p, f, true);
     if (v !== null) items.push({ f, text: v });
   }
+  if (items.length === 0) return line(T.simpleNothing);
   return (
     <div class="notice" data-testid="policy-simple">
       <p>{T.simpleSets}</p>
@@ -197,7 +231,7 @@ export function PolicySimple({ policy }: { policy: PolicyState | null }) {
           </li>
         ))}
       </ul>
-      <p>{T.simpleNote}</p>
+      <p>{reachable ? `${T.simpleNote} ${T.simpleSee}` : T.simpleNote}</p>
     </div>
   );
 }

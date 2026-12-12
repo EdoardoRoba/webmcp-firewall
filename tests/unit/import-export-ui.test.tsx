@@ -93,6 +93,7 @@ async function mount(view: SettingsView | null, opts: MountOpts = {}) {
     return (
       <SectionView
         section="import-export"
+        policy={null}
         view={v}
         api={api}
         refresh={() => Promise.resolve()}
@@ -543,7 +544,7 @@ describe('log export', () => {
       throw new Error('no');
     });
     await act(async () => {
-      render(<SectionView section="import-export" view={viewOf()} api={api} refresh={() => Promise.resolve()} write={vi.fn()} readOnly={false} scanTab={null} download={dl} logFilter={{}} />, root);
+      render(<SectionView section="import-export" view={viewOf()} api={api} refresh={() => Promise.resolve()} write={vi.fn()} readOnly={false} scanTab={null} download={dl} logFilter={{}} policy={null} />, root);
     });
     await flush();
     await click(byId('export-log-csv'));

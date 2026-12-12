@@ -288,7 +288,7 @@ export function Sites({ api, view, write, readOnly, policy }: Omit<SectionProps,
                       </select>
                       {notUsed && (
                         <p id={`site-not-used-${i}`} class="notice" data-testid="site-not-used">
-                          {NOT_USED_TEXT}
+                          {NOT_USED_TEXT.site}
                         </p>
                       )}
                     </Locked>

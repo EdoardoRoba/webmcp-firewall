@@ -33,7 +33,7 @@ import type { Outcome } from '../../shared/types';
 import { Boundary, BOUNDARY_TEXT } from '../shared/Boundary';
 import { Locked } from '../shared/Locked';
 import { policyShown, userOverrideOff } from '../shared/policy';
-import { conditionsSummary, defaultPortNote, draftOf, moveRule, RULE_EDIT_TEXT, ruleOf, rulesKey, ruleWarning, siteNeverMatches, testRule, type RuleDraft } from '../shared/rule-edit';
+import { conditionsSummary, defaultPortNote, draftOf, moveRule, RULE_EDIT_TEXT, ruleOf, rulesKey, ruleWarning, siteNeverMatches, testRule, warningForBrowser, type RuleDraft } from '../shared/rule-edit';
 import { shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { NOT_USED_TEXT, READ_ONLY_NOTE, USER_OVERRIDE_OFF } from './shell-text';
@@ -220,7 +220,7 @@ function RuleCells({ t, n }: { t: RowText; n: number }) {
  * a long warning is read as one paragraph and never squeezed into the Action column. Each rule is a
  * `tbody` of its own, so the warning stays with its rule.
  */
-function RuleBody({ t, n, testid, children, notUsed = false }: { t: RowText; n: number; testid: string; children: preact.ComponentChildren; notUsed?: boolean }) {
+function RuleBody({ t, n, testid, children, notUsed = false, managed = true }: { t: RowText; n: number; testid: string; children: preact.ComponentChildren; notUsed?: boolean; /** The browser is or was managed (the warnings may name the organization). */ managed?: boolean }) {
   return (
     <tbody data-testid={testid}>
       <tr>
@@ -232,7 +232,7 @@ function RuleBody({ t, n, testid, children, notUsed = false }: { t: RowText; n: 
           <td colSpan={RULES_TEXT.columns.length}>
             {notUsed && (
               <p class="notice" data-testid="rule-not-used">
-                {NOT_USED_TEXT}
+                {NOT_USED_TEXT.rule}
               </p>
             )}
             {t.never && (
@@ -242,7 +242,7 @@ function RuleBody({ t, n, testid, children, notUsed = false }: { t: RowText; n: 
             )}
             {t.warning !== null && (
               <p class="alert" data-testid="rule-warning">
-                {t.warning}
+                {warningForBrowser(t.warning, managed)}
               </p>
             )}
           </td>
@@ -503,7 +503,7 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
   /** aria attributes of an editor input: invalid and described by the errors when an error is about it. */
   const aria = (f: Field) => (invalid.has(f) ? { 'aria-invalid': 'true' as const, 'aria-describedby': f === 'when' ? 'rule-errors rule-when-help' : 'rule-errors' } : f === 'when' ? { 'aria-describedby': 'rule-when-help' } : {});
 
-  const draftWarning = check?.ok === true ? ruleWarning(check.rule) : null;
+  const draftWarning = check?.ok === true ? warningForBrowser(ruleWarning(check.rule), managedOnce) : null;
   const full = working.length >= MAX_RULES;
   const editingAt = editing?.target == null ? -1 : working.indexOf(editing.target);
 
@@ -570,7 +570,7 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
               <table class="log stack" aria-labelledby="rules-yours" data-testid="rules-list">
                 <Head />
                 {working.map((r, i) => (
-                  <RuleBody key={i} t={rowTextOf(r)} n={i + 1} testid="rule-row" notUsed={overrideOff && isObj(r) && r.action === 'allow'}>
+                  <RuleBody key={i} t={rowTextOf(r)} n={i + 1} testid="rule-row" notUsed={overrideOff && isObj(r) && r.action === 'allow'} managed={managedOnce}>
                     <td class="actions" data-label={RULES_TEXT.columns[6]}>
                       <button type="button" data-testid="rule-edit" aria-label={`${RULES_TEXT.edit} rule ${i + 1}`} disabled={rowsLocked} onClick={() => startEdit(r)}>
                         {RULES_TEXT.edit}

@@ -222,10 +222,11 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
   const dropped = count(v.logDropped);
   const counts = `${count(v.tools)} tools / ${count(v.allowed)} allowed / ${count(v.asked)} asked / ${count(v.blocked)} blocked${cancelled > 0 ? ` / ${cancelled} cancelled` : ''}`;
   const on = v.killSwitch === true;
-  const locked = lockedOf(v);
-  // A parent host the organization switched off is not one the dashboard can change: only its note shows.
-  const via = locked ? null : viaOf(v);
   const unknown = v.killSwitchUnknown === true;
+  // Nothing about who switched it off while the switch could not be checked.
+  const locked = !unknown && lockedOf(v);
+  // A parent host the organization switched off is not one the dashboard can change: only its note shows.
+  const via = locked || unknown ? null : viaOf(v);
   const notApplied = !unknown && notAppliedOf(v, policy);
   const yoursRefused = !unknown && refusedOff(v, policy);
   // The switch is on but this page was loaded before: its tools are still there until a reload.

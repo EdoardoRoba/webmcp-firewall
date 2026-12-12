@@ -126,8 +126,11 @@ function Retention({ view, write, readOnly }: Pick<SectionProps, 'write' | 'read
   const unsaved = useRef(false);
   const locked = view.locks.logRetentionDays === true;
   // The organization starts setting the retention while a typed number is unsaved: it is not kept, and that is said.
+  // The input then shows the organization's value, not the draft (the stored one may not change).
   useEffect(() => {
-    if (!locked || !unsaved.current) return;
+    if (!locked) return;
+    setDraft(String(stored));
+    if (!unsaved.current) return;
     unsaved.current = false;
     setMessage({ text: DRAFT_LOCKED, invalid: false });
   }, [locked]);
@@ -384,7 +387,7 @@ export function SettingsView({ api, view, write, readOnly, policy }: Omit<Sectio
         button={T.remove}
         failedAction={T.removeFailed}
         readOnly={readOnly}
-        {...(grantsNotUsed ? { rowsNote: NOT_USED_TEXT } : {})}
+        {...(grantsNotUsed ? { rowsNote: NOT_USED_TEXT.grant } : {})}
         read={async () => {
           const r = await api.grantsList();
           // Stored data: only string keys can be shown and revoked.

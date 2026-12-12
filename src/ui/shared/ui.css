@@ -270,6 +270,10 @@ main.dashboard nav a[aria-current='page'] {
   margin: 0;
   padding: 0;
 }
+/* The same control unlocked: its wrapper takes no room, so the layout is the control's own. */
+.lockable {
+  display: contents;
+}
 table.sites {
   border-collapse: collapse;
   width: 100%;

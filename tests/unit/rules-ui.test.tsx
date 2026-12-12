@@ -11,12 +11,13 @@ import { ROW_TEXT_STATS, RULES_TEXT, type RulesDraft } from '../../src/ui/dashbo
 import { useState } from 'preact/hooks';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { Boundary, BOUNDARY_TEXT } from '../../src/ui/shared/Boundary';
-import { draftOf, RULE_EDIT_TEXT, rulesKey } from '../../src/ui/shared/rule-edit';
+import { draftOf, RULE_EDIT_TEXT, rulesKey, warningForBrowser } from '../../src/ui/shared/rule-edit';
 import { fakeApi } from '../helpers/fake-api';
-import { OVERRIDE_OFF } from '../helpers/policy-states';
+import { MANAGED, OVERRIDE_OFF } from '../helpers/policy-states';
 import { NOT_USED_TEXT, USER_OVERRIDE_OFF } from '../../src/ui/dashboard/shell-text';
 
-const W = RULE_EDIT_TEXT.warnings;
+/** The warnings as a browser never managed shows them (no clause about an organization's rules). */
+const W = Object.fromEntries(Object.entries(RULE_EDIT_TEXT.warnings).map(([k, v]) => [k, warningForBrowser(v, false)!])) as Record<keyof typeof RULE_EDIT_TEXT.warnings, string>;
 
 const RLO = String.fromCodePoint(0x202e);
 const ruleSet = (rules: Rule[]): RuleSet => ({ format: 'webmcp-firewall.rules', version: 1, rules });
@@ -73,7 +74,7 @@ type Write = (patch: SettingsPatch, opts?: unknown) => Promise<WriteResult>;
 /** The Rules section alone, with `write` answering ok (the patch applied) unless given. */
 async function mount(view: SettingsView, opts: { write?: Write; readOnly?: boolean } = {}) {
   const write = vi.fn<Write>(opts.write ?? ((patch) => Promise.resolve({ ok: true, settings: { ...view.settings, ...patch, rev: view.settings.rev + 1 } as Settings })));
-  const props = { api: fakeApi({}) as FirewallApi, refresh: vi.fn(() => Promise.resolve()), write, readOnly: opts.readOnly === true, scanTab: null };
+  const props = { api: fakeApi({}) as FirewallApi, refresh: vi.fn(() => Promise.resolve()), write, readOnly: opts.readOnly === true, scanTab: null, policy: null };
   await act(async () => {
     render(<SectionView section="rules" view={view} {...props} />, root);
   });
@@ -536,6 +537,7 @@ describe('fix round 2', () => {
           write={vi.fn()}
           readOnly={false}
           scanTab={null}
+          policy={null}
           rulesDraft={{
             value: v,
             set: (n) => {
@@ -861,13 +863,24 @@ describe('rules in the dashboard', () => {
 
 describe('under the organization policy (Task 6)', () => {
   const overrideLocks: Locks = { ...ALL_UNLOCKED, userRules: true, siteActions: true };
+  it('an allow-all warning names the organization only in a browser that is or was managed (fix round 1, M15)', async () => {
+    const allowAll = { site: 'localhost:5190', tool: '*', action: 'allow' as const };
+    await mount({ ...viewOf([allowAll]), policy: MANAGED });
+    expect(all('rule-row')[0]!.querySelector('[data-testid="rule-warning"]')!.textContent).toBe(RULE_EDIT_TEXT.warnings.everyToolOnSite);
+    render(null, root);
+    await mount(viewOf([allowAll]));
+    const shownText = all('rule-row')[0]!.querySelector('[data-testid="rule-warning"]')!.textContent!;
+    expect(shownText).toBe('This rule lets every call to any tool on this site through without asking, even calls the protection level would ask about or block. Only a called trap tool or a call whose input could not be read in full still stops it.');
+    expect(shownText).not.toContain('organization');
+  });
+
   it('USER_OVERRIDE_OFF under disableUserOverride, not otherwise; allow rules marked as not used, still listed', async () => {
     await mount({ ...viewOf([cap, reads], { locks: overrideLocks }), policy: OVERRIDE_OFF });
     expect(byId('user-override-off')!.textContent).toBe(USER_OVERRIDE_OFF);
     expect(all('rule-row')).toHaveLength(2);
     const marks = all('rule-not-used');
     expect(marks).toHaveLength(1);
-    expect(marks[0]!.textContent).toBe(NOT_USED_TEXT);
+    expect(marks[0]!.textContent).toBe(NOT_USED_TEXT.rule);
     expect(marks[0]!.closest('[data-testid="rule-row"]')).toBe(all('rule-row')[1]);
     // The disabled list says why, by its description.
     const fieldset = root.querySelector('.locked > fieldset')!;

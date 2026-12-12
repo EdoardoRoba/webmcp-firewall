@@ -7,7 +7,7 @@
  * section, no notice, no issue (a private person is never told about an organization). Issue texts
  * are the policy model's (bounded there); pages render them as text only, through `shown()`.
  */
-import { KILL_SWITCH_NOT_APPLIED, POLICY_FIELDS, type PolicyField } from '../../engine/policy';
+import { KILL_SWITCH_NOT_APPLIED, POLICY_FIELDS, POLICY_READ_TEXT, type PolicyField } from '../../engine/policy';
 import type { PolicyState } from '../../engine/policy-state';
 import { isPolicyChangedFromWorker } from '../../shared/page-api';
 
@@ -27,10 +27,21 @@ export function policyShown(p: PolicyState | null | undefined): p is PolicyState
 
 const issuesOf = (p: PolicyState): PolicyState['issues'] => (Array.isArray(p.issues) ? p.issues.filter((i) => typeof i === 'object' && i !== null && typeof i.error === 'string') : []);
 
-/** Something in the policy could not be used (an issue, or the last read failed), in a browser that is or was managed. */
+/** The worker's read of the policy has not answered yet (it reads again shortly): not a problem, nothing failed. */
+export function policyBeingRead(p: PolicyState | null | undefined): boolean {
+  return policyShown(p) && p.readError === POLICY_READ_TEXT.notReadYet;
+}
+
+/** Something in the policy could not be used (an issue, or the last read failed), in a browser that is or was managed. A read still out is not one. */
 export function policyHasProblem(p: PolicyState | null | undefined): boolean {
   if (!policyShown(p)) return false;
-  return issuesOf(p).length > 0 || (typeof p.readError === 'string' && p.readError !== '');
+  const issues = issuesOf(p).filter((i) => i.error !== POLICY_READ_TEXT.notReadYet);
+  return issues.length > 0 || (typeof p.readError === 'string' && p.readError !== '' && p.readError !== POLICY_READ_TEXT.notReadYet);
+}
+
+/** No policy is set, and nothing about one failed: the calm case of a browser that was managed. */
+export function policyNoneSet(p: PolicyState | null | undefined): boolean {
+  return policyShown(p) && !p.managed && issuesOf(p).length === 0 && p.readError === null;
 }
 
 /**

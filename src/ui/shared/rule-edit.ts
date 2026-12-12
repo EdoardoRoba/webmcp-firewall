@@ -239,6 +239,18 @@ export function ruleWarning(r: Rule): string | null {
   return hasWildcard(r.tool) ? W.toolPatternEverySite : W.oneToolEverySite;
 }
 
+/** What still stops an allow-all rule, said with and without an organization (`forBrowser`). */
+const STOPS_IT_MANAGED = "Only your organization's rules, a called trap tool, or a call whose input could not be read in full still stop it.";
+const STOPS_IT_PRIVATE = 'Only a called trap tool or a call whose input could not be read in full still stops it.';
+
+/**
+ * A `ruleWarning` text for this browser: one never managed (`managed` false) is not told about an
+ * organization's rules, so that clause is left out.
+ */
+export function warningForBrowser(w: string | null, managed: boolean): string | null {
+  return w === null || managed ? w : w.replace(STOPS_IT_MANAGED, STOPS_IT_PRIVATE);
+}
+
 /** An allow rule with no conditions for every tool. */
 export const allowsEverything = (r: Rule): boolean => {
   const w = ruleWarning(r);
