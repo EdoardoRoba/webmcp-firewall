@@ -171,7 +171,8 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   tools always get third-party checks, nothing is pinned or remembered for it, and site rules
   written for its real host do not apply. The kill switch does apply to the page's host.
 - **Tool output.** Only text output is filtered (spotlight or strip), and text over 2,000,000
-  characters is passed on unchanged. Taint checks read the first 65,536 characters of the last 50
+  characters is passed on unchanged. A text output over 8,388,608 characters is cut to that length
+  before the assistant gets it. Taint checks read the first 65,536 characters of the last 50
   outputs on the tab (outputs of calls the page's own scripts made are not read), non-text output as
   its JSON text.
 - **Very deep input.** Arguments or schemas nested deeper than 256 levels, or with more than 100,000
@@ -201,8 +202,10 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
 - **Prerendered pages.** Chrome for Testing does not prerender pages while it is driven by automation,
   so the handling of prerendered pages is covered by unit tests only.
 - **A page with very many tools.** The tool versions the firewall remembers are read whole on each
-  call. A page that registers very many tools can slow the firewall enough that calls time out and
-  run unchecked; the popup then says "Not checking this page".
+  call, and they are kept in one store for every site with no size limit. A page that registers very
+  many tools can therefore slow the firewall on every site, not only its own, enough that calls time
+  out and run unchecked; the popup then says "Not checking this page". The slow-down lasts until the
+  remembered versions are forgotten in Settings. A limit is planned for the next milestone.
 - **Kill switch.** The kill switch works per host. It also covers the host's subdomains and every port,
   and it takes effect when the page reloads.
 - **Stack trace hook.** The firewall makes `Error.prepareStackTrace` a fixed property of `Error`. A
