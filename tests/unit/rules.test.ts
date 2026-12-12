@@ -140,6 +140,13 @@ test('siteKey', () => {
   expect(siteKey('https://a.test:443')).toBe('a.test');
 });
 
+test('a Unicode host becomes its punycode site key, so a look-alike shows as what it is (milestone 4, Task 5)', () => {
+  const key = siteKey('http://' + String.fromCodePoint(0x430) + 'pple.test');
+  expect(key.startsWith('xn--')).toBe(true);
+  expect(key).toBe('xn--pple-43d.test');
+  expect(key).not.toBe('apple.test');
+});
+
 test('siteKey drops one trailing dot of the host: example.test. is the site example.test', () => {
   expect(siteKey('http://example.test.')).toBe('example.test');
   expect(siteKey('http://example.test.:8080')).toBe('example.test:8080');

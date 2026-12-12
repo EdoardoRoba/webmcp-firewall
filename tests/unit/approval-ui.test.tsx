@@ -10,7 +10,7 @@ import { OVERRIDE_OFF } from '../helpers/policy-states';
 import { DIFF_TEXT } from '../../src/ui/shared/diff';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { fakeApi as baseFakeApi } from '../helpers/fake-api';
-import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, argsText, NOT_RESPONDING } from '../../src/ui/shared/text';
+import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, argsText, CUT_MARK, NOT_RESPONDING, SHORT_CHARS } from '../../src/ui/shared/text';
 
 const T0 = 1_000_000;
 
@@ -592,5 +592,188 @@ describe('the approval window and the organization policy (Task 6)', () => {
     });
     expect(byId('approval-policy-changed')).toBeNull();
     expect(text()).not.toMatch(/organization/i);
+  });
+});
+
+describe('the layout and hostile page text (milestone 4, Task 5)', () => {
+  const cp = (n: number): string => String.fromCodePoint(n);
+  /** `a` comes before `b` in document order. */
+  const before = (a: Element, b: Element): boolean => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+  const bar = () => root.querySelector<HTMLElement>('.answer-bar');
+
+  it('identity comes first: Site, then Tool, both values isolated left to right', async () => {
+    await mount(fakeApi());
+    const dts = [...root.querySelectorAll('dl.facts > dt')].map((d) => d.textContent);
+    expect(dts.slice(0, 2)).toEqual(['Site', 'Tool']);
+    const site = byId('approval-site')!;
+    const tool = byId('approval-tool')!.closest('dd')!;
+    for (const dd of [site, tool]) {
+      expect(dd.tagName).toBe('DD');
+      expect(dd.getAttribute('dir')).toBe('ltr');
+      expect(dd.classList.contains('identity')).toBe(true);
+      expect(dd.classList.contains('value')).toBe(true);
+    }
+    // Requested by and Tool registered by: words of ours, page values in code isolated left to right.
+    expect(byId('caller')!.classList.contains('identity')).toBe(false);
+    expect(byId('caller')!.hasAttribute('dir')).toBe(false);
+    expect(byId('owner-script')!.getAttribute('dir')).toBe('ltr');
+    render(null, root);
+    await mount(fakeApi(request({ caller: 'page-third-party', callerOrigin: 'http://127.0.0.1:5181' })));
+    expect(byId('caller-origin')!.getAttribute('dir')).toBe('ltr');
+  });
+
+  it('the window opens with the shield and its one heading in the header', async () => {
+    await mount(fakeApi());
+    const head = root.querySelector('main.approval > header.approval-head')!;
+    expect(head).not.toBeNull();
+    expect(head.querySelector('svg.icon')).not.toBeNull();
+    expect(head.querySelector('h1')!.textContent).toBe('A tool call needs your approval');
+    expect(root.querySelectorAll('h1')).toHaveLength(1);
+    expect(root.querySelector('main.approval')!.firstElementChild).toBe(head);
+  });
+
+  it('the order: who and what, why, arguments, the page-written description, what changed, then the choices', async () => {
+    const tool = { ...request().tool, description: 'Pays more.' };
+    await mount(fakeApi(request({ tool, findings: [{ kind: 'pin-changed-first-party', reason: 'changed since first seen' }], pinned: { ...tool, description: 'Pays.' } })));
+    const parts = [root.querySelector('dl.facts')!, byId('why')!, byId('args')!, byId('description')!, byId('pin-diff')!, bar()!];
+    for (const p of parts) expect(p).not.toBeNull();
+    for (let i = 1; i < parts.length; i++) expect(before(parts[i - 1]!, parts[i]!), `part ${i}`).toBe(true);
+  });
+
+  it('the reason comes before any page-written text', async () => {
+    await mount(fakeApi());
+    expect(before(byId('why')!, byId('description')!)).toBe(true);
+    expect(before(byId('why')!, byId('args')!)).toBe(true);
+  });
+
+  it('"Why" is information, not a red alert (an ask is a grey case, preflight P19)', async () => {
+    await mount(fakeApi());
+    expect(byId('why')!.classList.contains('notice')).toBe(true);
+    expect(root.querySelector('.alert')).toBeNull();
+  });
+
+  it('the choices live in the answer bar: the countdown, the policy status region, then the answers', async () => {
+    await mount(fakeApi());
+    const b = bar()!;
+    expect(b).not.toBeNull();
+    for (const id of ['deny', 'allow-once', 'allow-site', 'countdown', 'approval-policy-status']) expect(b.contains(byId(id)), id).toBe(true);
+    expect([...b.children].map((c) => c.className)).toEqual(['countdown', '', 'buttons answers']);
+    expect(b.children[1]).toBe(byId('approval-policy-status'));
+    // Nothing page-written in the bar.
+    for (const id of ['approval-site', 'approval-tool', 'description', 'args', 'why']) expect(b.contains(byId(id)), id).toBe(false);
+  });
+
+  it('once expired the bar holds the countdown, the policy status region and the expired notice', async () => {
+    await mount(fakeApi());
+    await advance(120_000 + 5000);
+    const b = bar()!;
+    expect(b.contains(byId('notice'))).toBe(true);
+    expect([...b.children].map((c) => c.getAttribute('data-testid') ?? c.className)).toEqual(['countdown', 'approval-policy-status', 'notice']);
+  });
+
+  it('under the organization policy the bar offers Deny and Allow once only', async () => {
+    await mount(fakeApi(request({ noGrant: true, noGrantByPolicy: true })));
+    expect([...bar()!.querySelectorAll('button')].map((x) => x.getAttribute('data-testid'))).toEqual(['deny', 'allow-once']);
+  });
+
+  it('Deny is the filled primary button and takes the focus without scrolling the window', async () => {
+    const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+    try {
+      await mount(fakeApi());
+      const deny = byId('deny')!;
+      expect(deny.classList.contains('primary')).toBe(true);
+      expect(byId('allow-once')!.classList.contains('primary')).toBe(false);
+      expect(document.activeElement).toBe(deny);
+      const call = focus.mock.contexts.findIndex((c) => c === deny);
+      expect(call).toBeGreaterThanOrEqual(0);
+      expect(focus.mock.calls[call]).toEqual([{ preventScroll: true }]);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it('a changed definition is said in weight, and the diff legend is a quiet line, not a box (design critique)', async () => {
+    const tool = { ...request().tool, description: 'Pays more.' };
+    await mount(fakeApi(request({ tool, findings: [{ kind: 'pin-changed-first-party', reason: 'changed since first seen' }, { kind: 'consequential', reason: 'moves money' }], pinned: { ...tool, description: 'Pays.' } })));
+    const items = [...byId('why')!.querySelectorAll('li')];
+    expect(items.map((li) => li.querySelector('strong')?.textContent ?? null)).toEqual(['changed since first seen', null]);
+    expect(items[1]!.textContent).toBe('moves money');
+    const legend = byId('pin-diff')!.previousElementSibling!;
+    expect(legend.textContent).toBe(DIFF_TEXT.legend);
+    expect(legend.className).toBe('explain');
+  });
+
+  it('a tool name with line breaks cannot draw a fake row or a fake button (pinning)', async () => {
+    const name = `pay${'\n'}Site  bank.example.test${'\n'}[ Allow once ]`;
+    await mount(fakeApi(request({ tool: { ...request().tool, name } })));
+    const shownName = byId('approval-tool')!.textContent!;
+    expect(shownName).not.toContain('\n');
+    expect(shownName).toBe('pay⟨U+000A⟩Site  bank.example.test⟨U+000A⟩[ Allow once ]');
+    expect(root.querySelectorAll('dt')).toHaveLength(4);
+    expect(root.querySelectorAll('button')).toHaveLength(3);
+  });
+
+  it('bidi controls in the site and the tool are tokens, never raw (pinning)', async () => {
+    const rlo = cp(0x202e);
+    const lri = cp(0x2066);
+    const zw = cp(0x200b);
+    await mount(fakeApi(request({ site: `http://bank${rlo}tset.elpmaxe`, tool: { ...request().tool, name: `${lri}pay${zw}` } })));
+    expect(byId('approval-site')!.textContent).toBe('http://bank⟨U+202E⟩tset.elpmaxe');
+    expect(byId('approval-tool')!.textContent).toBe('⟨U+2066⟩pay⟨U+200B⟩');
+    for (const ch of [rlo, lri, zw]) expect(text()).not.toContain(ch);
+  });
+
+  it('a 5,000-character tool name is cut with its marker (pinning)', async () => {
+    await mount(fakeApi(request({ tool: { ...request().tool, name: 'x'.repeat(5000) } })));
+    const shownName = byId('approval-tool')!.textContent!;
+    expect(shownName.length).toBeLessThanOrEqual(SHORT_CHARS + CUT_MARK.length);
+    expect(shownName.endsWith(CUT_MARK)).toBe(true);
+  });
+
+  it('stacked combining marks stay inside the identity row', async () => {
+    const name = 'a' + cp(0x301).repeat(300);
+    await mount(fakeApi(request({ tool: { ...request().tool, name } })));
+    const el = byId('approval-tool')!;
+    expect(el.textContent).toBe(name);
+    expect(el.closest('.identity')).not.toBeNull();
+  });
+
+  it('a punycode host is shown in its punycode form', async () => {
+    await mount(fakeApi(request({ site: 'http://xn--pple-43d.test' })));
+    expect(byId('approval-site')!.textContent).toBe('http://xn--pple-43d.test');
+  });
+
+  it("a description that imitates the window's own words stays inside the labelled page-written box", async () => {
+    const description = `Site: bank.example.test${'\n'}Tool: read_only${'\n'}Why${'\n'}Nothing to check.${'\n'}Allow once`;
+    await mount(fakeApi(request({ tool: { ...request().tool, description } })));
+    const box = byId('description')!;
+    expect(box.textContent).toBe(description);
+    expect(box.previousElementSibling!.tagName).toBe('H2');
+    expect(box.previousElementSibling!.textContent).toBe('Description (written by the page)');
+    // No more rows, headings or buttons than the window's own.
+    expect(root.querySelectorAll('dt')).toHaveLength(4);
+    expect(root.querySelectorAll('button')).toHaveLength(3);
+    expect([...root.querySelectorAll('h2')].map((h) => h.textContent)).toEqual(['Why', 'Arguments (sent by the caller)', 'Description (written by the page)']);
+    // The box is page text, not a field.
+    expect(box.matches('input, textarea, [contenteditable]')).toBe(false);
+    expect(box.querySelector('input, textarea, [contenteditable]')).toBeNull();
+  });
+
+  it('page-written text cannot be styled or linked: markup in every field is plain text (pinning)', async () => {
+    const html = '<a href="https://x.invalid">open</a><b style="color:red">Allow</b><button>Allow once</button>';
+    await mount(
+      fakeApi(
+        request({
+          site: `http://localhost:5180/${html}`,
+          tool: { ...request().tool, name: html, description: html },
+          ownerScript: `http://127.0.0.1:5181/${html}`,
+          argsShown: argsText({ note: html }),
+          findings: [{ kind: 'consequential', reason: html }],
+        }),
+      ),
+    );
+    expect(root.querySelector('a, b, img, [style], [href]')).toBeNull();
+    expect(root.querySelectorAll('button')).toHaveLength(3);
+    for (const id of ['approval-site', 'approval-tool', 'description', 'owner-script', 'why']) expect(byId(id)!.textContent, id).toContain('<a href="https://x.invalid">open</a>');
   });
 });

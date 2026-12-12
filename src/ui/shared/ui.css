@@ -338,6 +338,7 @@ button.danger.strong:hover:not(:disabled) {
   color: var(--on-accent);
   background: var(--accent);
   border-color: var(--accent);
+  border-width: 2px;
 }
 .answers button.deny:hover:not(:disabled) {
   background: var(--accent-hover);
@@ -493,13 +494,15 @@ footer {
   font: var(--text-xs) var(--font-sans);
   color: var(--muted);
 }
-/* Page-written text in a box of its own, so it cannot pass for the page's own sections. */
+/* Page-written text, quoted: a dashed box with a bar on its left, on the code-box tint, so it can
+   pass neither for the firewall's own sections nor for a field to type in (a field's border is solid). */
 .boxed {
   color: var(--fg);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  padding: var(--space-2);
+  background: var(--inset);
+  border: 1px dashed var(--line);
+  border-left: 4px solid var(--line);
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  padding: var(--space-2) var(--space-3);
   white-space: pre-wrap;
 }
 /* An icon (Icon.tsx): sized by its own width and height attributes, coloured by the text around it. */
@@ -1006,4 +1009,77 @@ main.popup dl.stats dd {
 /* An alert's headline starts with the alert icon, a little apart from its words. */
 main.popup .alert strong > .icon {
   margin-right: var(--space-1);
+}
+/* ---- The approval window (Task 5). Everything a page controls is shown in its own place, after
+   the firewall's own words, and cannot reach the choices. ---- */
+main.approval .approval-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-3);
+}
+main.approval .approval-head .icon {
+  color: var(--accent);
+}
+main.approval .approval-head h1 {
+  margin: 0;
+}
+/* Who and what: a card, labels in the left column. */
+main.approval .facts {
+  align-items: baseline;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+main.approval .facts dt {
+  font: 600 var(--text-sm) var(--font-sans);
+  color: var(--muted);
+}
+/* The site and the tool: large, monospace, left to right whatever the page wrote. A long name
+   wraps inside its row; marks stacked on a letter are clipped to the row, so they cannot draw over
+   the row above or the label beside it. */
+.identity {
+  font: 700 var(--text-lg) var(--font-mono);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+  overflow: hidden;
+}
+.identity .warn {
+  margin: var(--space-1) 0 0;
+  font: 600 var(--text-sm) var(--font-sans);
+}
+main.approval pre {
+  max-height: 40vh;
+}
+main.approval .description {
+  max-height: 20vh;
+}
+/* The choices stay at the bottom of the window however long the page text above them is. */
+.answer-bar {
+  position: sticky;
+  bottom: 0;
+  margin-top: var(--space-4);
+  padding: var(--space-3) 0;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+.answer-bar .answers {
+  margin-top: var(--space-2);
+}
+.answer-bar > .notice {
+  margin-bottom: 0;
+}
+.countdown {
+  margin: 0;
+  font: var(--text-sm) var(--font-sans);
+  color: var(--muted);
+  text-align: center;
+}
+.countdown span {
+  font-weight: 700;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
 }

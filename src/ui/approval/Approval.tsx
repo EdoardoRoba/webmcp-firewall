@@ -16,6 +16,7 @@ import type { FirewallApi } from '../shared/api';
 import { policyShown, userOverrideOff } from '../shared/policy';
 import { descriptionDiff, type DescriptionDiff } from '../shared/diff';
 import { DiffView } from '../shared/DiffView';
+import { Icon } from '../shared/Icon';
 import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible } from '../shared/text';
 
 /** A defensive bound on the worker's rendering, which is already bounded (APPROVAL_ARGS_MAX_BYTES). */
@@ -67,7 +68,8 @@ interface Shown {
   argsIncomplete: boolean;
   /** The worker cut the arguments before sending them (`ApprovalRequest.argsTruncated`). */
   argsTruncated: boolean;
-  why: string[];
+  /** The reasons; `changed`: the tool's definition changed since it was first seen (said in weight). */
+  why: { text: string; changed: boolean }[];
   diff: DescriptionDiff | null;
   standIn: boolean;
   /** No session grant possible (stand-in or sandboxed frame): no "Allow this tool on this site". */
@@ -112,7 +114,8 @@ function shownOf(req: ApprovalRequest): Shown | null {
     const tool = (typeof req.tool === 'object' && req.tool !== null ? req.tool : {}) as Partial<ApprovalRequest['tool']>;
     const findings = Array.isArray(req.findings) ? req.findings.filter((f) => typeof f === 'object' && f !== null) : [];
     const ownerScript = typeof req.ownerScript === 'string' ? safeInline(req.ownerScript) : null;
-    const pinFinding = findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party');
+    const isPinFinding = (f: { kind?: unknown }): boolean => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party';
+    const pinFinding = findings.some(isPinFinding);
     const pinned = req.pinned;
     const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? pinnedDiff(str(pinned.description), str(tool.description), req.pinnedDescriptionBytes, req.pinnedCut === true || typeof req.pinnedDescriptionBytes === 'number') : null;
     // Rendered by the worker (shared argsText); shown again through `visible`, and anything else
@@ -131,7 +134,7 @@ function shownOf(req: ApprovalRequest): Shown | null {
       args: args.text,
       argsIncomplete: args.incomplete || req.argsTruncated === true,
       argsTruncated: req.argsTruncated === true,
-      why: findings.map(findingText),
+      why: findings.map((f) => ({ text: findingText(f), changed: isPinFinding(f) })),
       diff,
       standIn: req.standIn === true,
       noGrant: req.standIn === true || req.noGrant === true || req.noGrantByPolicy === true,
@@ -228,8 +231,9 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
     return () => clearInterval(t);
   }, [shown, expired]);
 
+  // preventScroll: Deny sits in the sticky answer bar, and the window must open on the site and the tool.
   useEffect(() => {
-    if (shown !== null) denyRef.current?.focus();
+    if (shown !== null) denyRef.current?.focus({ preventScroll: true });
   }, [shown]);
 
   // The guard also restarts whenever the window gains focus or becomes visible again.
@@ -276,23 +280,27 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
     );
   };
 
-  // Every phase has the page's one h1, saying the phase.
-  const title = <h1>{APPROVAL_TITLE}</h1>;
+  // Every phase has the page's one h1, saying the phase, beside the firewall's shield.
+  const title = <Head title={APPROVAL_TITLE} />;
   if (phase.kind === 'loading') return <main class="approval">{title}<p>Loading…</p></main>;
-  if (phase.kind === 'expired') return <main class="approval"><h1>{CLOSED_TITLE}</h1><p class="notice" data-testid="notice">{EXPIRED}</p></main>;
+  if (phase.kind === 'expired') return <main class="approval"><Head title={CLOSED_TITLE} /><p class="notice" data-testid="notice">{EXPIRED}</p></main>;
   if (phase.kind === 'not-responding') return <main class="approval">{title}<p class="grey-box" data-testid="notice">{NOT_RESPONDING}</p></main>;
-  if (phase.kind === 'answered') return <main class="approval"><h1>{ANSWERED_TITLE}</h1></main>;
+  if (phase.kind === 'answered') return <main class="approval"><Head title={ANSWERED_TITLE} /></main>;
   if (phase.kind === 'answered-note') return <AnsweredNote note={phase.note} close={close} closeRef={closeRef} />;
 
+  // The order (milestone 4, Task 5): who and what, why the firewall asks, the arguments, the
+  // page-written description, what changed, then the choices in a bar that stays in view. The
+  // site and the tool are isolated left to right (dir, unicode-bidi), wrap anywhere and clip what
+  // they draw to their row, so page text cannot reorder, overflow or stack over the firewall's words.
   const s = phase.shown;
   return (
     <main class="approval">
-      {expired ? <h1>{CLOSED_TITLE}</h1> : title}
+      {expired ? <Head title={CLOSED_TITLE} /> : title}
       <dl class="facts">
         <dt>Site</dt>
-        <dd class="value" data-testid="approval-site">{s.site}</dd>
+        <dd class="value identity" dir="ltr" data-testid="approval-site">{s.site}</dd>
         <dt>Tool</dt>
-        <dd class="value">
+        <dd class="value identity" dir="ltr">
           <span data-testid="approval-tool">{s.tool}</span>
           {s.standIn && <p class="warn">The firewall could not identify this tool.</p>}
           {!s.standIn && s.noGrant && !s.noGrantByPolicy && <p class="warn">This page or frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
@@ -304,22 +312,22 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
           {s.callerOrigin !== null && (
             <>
               {' '}
-              <code data-testid="caller-origin">{s.callerOrigin}</code>
+              <code dir="ltr" data-testid="caller-origin">{s.callerOrigin}</code>
             </>
           )}
         </dd>
         <dt>Tool registered by</dt>
         <dd class="value">
-          {s.ownerScript !== null && <code data-testid="owner-script">{s.ownerScript}</code>}{' '}
+          {s.ownerScript !== null && <code dir="ltr" data-testid="owner-script">{s.ownerScript}</code>}{' '}
           <span class={s.badge === OWNER_BADGE.thirdParty ? 'badge third-party' : 'badge'} data-testid="owner-badge">{s.badge}</span>
         </dd>
       </dl>
-      {s.description !== '' && (
-        <>
-          <h2>Description (written by the page)</h2>
-          <div class="value boxed description" data-testid="description">{s.description}</div>
-        </>
-      )}
+      <h2>Why</h2>
+      <ul class="value notice" data-testid="why">
+        {s.why.map((w, i) => (
+          <li key={i}>{w.changed ? <strong>{w.text}</strong> : w.text}</li>
+        ))}
+      </ul>
       <h2>Arguments (sent by the caller)</h2>
       {s.argsIncomplete && (
         <p class="warn" data-testid="args-warning">
@@ -329,40 +337,52 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
         </p>
       )}
       <pre class="value" data-testid="args">{s.args}</pre>
-      <h2>Why</h2>
-      <ul class="value" data-testid="why">
-        {s.why.map((w, i) => (
-          <li key={i}>{w}</li>
-        ))}
-      </ul>
+      {s.description !== '' && (
+        <>
+          <h2>Description (written by the page)</h2>
+          <div class="value boxed description" data-testid="description">{s.description}</div>
+        </>
+      )}
       {s.diff !== null && (
         <>
           <h2>What changed in the description</h2>
           <DiffView diff={s.diff} testId="pin-diff" />
         </>
       )}
-      <p class="countdown">
-        Denied automatically in <span data-testid="countdown">{countdown(left)}</span>
-      </p>
-      {/* Always in the page, so the note is announced when a policy change puts it there. */}
-      <div role="status" data-testid="approval-policy-status">
-        {policyChanged && !expired && <p class="notice" data-testid="approval-policy-changed">{APPROVAL_POLICY_CHANGED}</p>}
-      </div>
-      {expired ? (
-        <p class="notice" data-testid="notice">{EXPIRED}</p>
-      ) : (
-        <div class="buttons answers">
-          <button type="button" class="deny" ref={denyRef} data-testid="deny" disabled={sent} onClick={answer('deny')}>Deny</button>
-          <button type="button" ref={allowOnceRef} data-testid="allow-once" disabled={sent} onClick={answer('allow-once')}>Allow once</button>
-          {!s.noGrant && !lockedNow && (
-            <button type="button" ref={allowSiteRef} data-testid="allow-site" disabled={sent} onClick={answer('allow-site')}>
-              Allow this tool on this site
-              <span class="sub">until you close the browser</span>
-            </button>
-          )}
+      <div class="answer-bar">
+        <p class="countdown">
+          Denied automatically in <span data-testid="countdown">{countdown(left)}</span>
+        </p>
+        {/* Always in the page, so the note is announced when a policy change puts it there. */}
+        <div role="status" data-testid="approval-policy-status">
+          {policyChanged && !expired && <p class="notice" data-testid="approval-policy-changed">{APPROVAL_POLICY_CHANGED}</p>}
         </div>
-      )}
+        {expired ? (
+          <p class="notice" data-testid="notice">{EXPIRED}</p>
+        ) : (
+          <div class="buttons answers">
+            <button type="button" class="primary deny" ref={denyRef} data-testid="deny" disabled={sent} onClick={answer('deny')}>Deny</button>
+            <button type="button" ref={allowOnceRef} data-testid="allow-once" disabled={sent} onClick={answer('allow-once')}>Allow once</button>
+            {!s.noGrant && !lockedNow && (
+              <button type="button" ref={allowSiteRef} data-testid="allow-site" disabled={sent} onClick={answer('allow-site')}>
+                Allow this tool on this site
+                <span class="sub">until you close the browser</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     </main>
+  );
+}
+
+/** The window's header: the firewall's shield (decorative: the heading says it all) and the one h1. */
+function Head({ title }: { title: string }) {
+  return (
+    <header class="approval-head">
+      <Icon name="shield" size={24} />
+      <h1>{title}</h1>
+    </header>
   );
 }
 
@@ -373,7 +393,7 @@ function AnsweredNote({ note, close, closeRef }: { note: ApprovalNote; close(): 
   }, []);
   return (
     <main class="approval">
-      <h1>{ANSWERED_TITLE}</h1>
+      <Head title={ANSWERED_TITLE} />
       {/* Focus goes to Close at once, so the note is its description: a status mounted with its text is not announced. */}
       <p class="notice" id="answer-note" data-testid="answer-note">
         {APPROVAL_NOTE_TEXT[note]}

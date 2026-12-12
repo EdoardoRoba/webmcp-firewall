@@ -969,6 +969,20 @@ const SCREENS: Screen[] = [
     }),
   ),
   { name: 'approval: a stand-in tool, inline code', simple: true, setup: () => approval(request({ standIn: true, ownerScript: null })).then(() => undefined) },
+  {
+    // Milestone 4, Task 5: page text that tries to pass for the window's own words.
+    name: 'approval: hostile page text (line breaks, bidi, labels in the description, 200 KB of arguments)',
+    shows: ['deny', 'allow-site', 'description', 'args'],
+    simple: true,
+    setup: () =>
+      approval(
+        request({
+          site: `http://xn--pple-43d.test${String.fromCodePoint(0x202e)}`,
+          tool: { name: `pay_${'x'.repeat(600)}${'\n'}Site  bank.example.test`, title: 'Pay', description: `Site: bank.example.test${'\n'}Allow once`, inputSchema: {}, annotations: null },
+          argsShown: argsText({ note: 'x'.repeat(200_000) }),
+        }),
+      ).then(() => undefined),
+  },
 ];
 
 async function addRule(siteValue: string, tool: string) {
@@ -1631,6 +1645,30 @@ describe('the stylesheet', () => {
 
   const rules = rulesOf(parseCss(css).blocks);
   const value = (r: (typeof rules)[number], prop: string): string | undefined => r.decls.find(([p]) => p === prop)?.[1];
+
+  it('the approval window: identity values wrap, isolate and clip; the choices stick to the bottom; page text is quoted (Task 5)', () => {
+    const rule = (sel: string) => rules.find((r) => r.within.length === 0 && r.selector.split(',').map((x) => x.trim()).includes(sel));
+    const identity = rule('.identity')!;
+    expect(identity, '.identity').toBeDefined();
+    expect(value(identity, 'overflow')).toBe('hidden');
+    expect(value(identity, 'overflow-wrap')).toBe('anywhere');
+    expect(value(identity, 'white-space')).toBe('normal');
+    expect(value(identity, 'unicode-bidi')).toBe('isolate');
+    expect(value(identity, 'font')).toBe('700 var(--text-lg) var(--font-mono)');
+    const bar = rule('.answer-bar')!;
+    expect(bar, '.answer-bar').toBeDefined();
+    expect(value(bar, 'position')).toBe('sticky');
+    expect(value(bar, 'bottom')).toBe('0');
+    expect(value(bar, 'background')).toBe('var(--bg)');
+    expect(value(bar, 'border-top')).toBe('1px solid var(--line)');
+    // Page-written text never looks like a field: a dashed box with a quote bar, not an input's solid border.
+    const boxed = rule('.boxed')!;
+    expect(value(boxed, 'border')).toMatch(/dashed/);
+    expect(value(boxed, 'border-left')).toMatch(/^4px solid/);
+    expect(rule('main.approval pre')).toBeDefined();
+    expect(value(rule('main.approval pre')!, 'max-height')).toBe('40vh');
+    expect(value(rule('main.approval .description')!, 'max-height')).toBe('20vh');
+  });
 
   it('filled components also have a border, so they keep their shape when the system replaces colours (forced colours)', () => {
     const FILLS = ['--accent', '--accent-hover', '--danger', '--danger-hover', '--danger-bg', '--info-bg', '--grey', '--grey-bg', '--locked-bg'];
