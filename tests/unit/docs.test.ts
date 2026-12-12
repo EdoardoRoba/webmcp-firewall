@@ -14,6 +14,7 @@ import { PRESETS } from '../../src/engine/presets';
 import { RULESET_LIMITS, validateRuleSet } from '../../src/engine/rules';
 import { LOG_RETENTION_MAX_DAYS, LOG_RETENTION_MIN_DAYS } from '../../src/engine/settings';
 import { MAX_PERSON_KILL_SWITCHES } from '../../src/engine/killswitch';
+import { POLICY_CONFIRM_AFTER_MS } from '../../src/engine/policy-sync';
 
 const ROOT = resolve(__dirname, '../..');
 const DOC_PATH = join(ROOT, 'docs/policy.md');
@@ -231,6 +232,7 @@ describe("time values in the docs are the code's", () => {
     ['docs/policy.md', `calls also wait up to about ${POLICY_READ_WAIT_MS / 1000} seconds for the new read`, 'POLICY_READ_WAIT_MS'],
     ['docs/policy.md', `denies the call after ${APPROVAL_TIMEOUT_MS / 60_000} minutes`, 'APPROVAL_TIMEOUT_MS'],
     ['docs/limits.md', `the firewall waits up to about ${POLICY_READ_WAIT_MS / 1000} seconds`, 'POLICY_READ_WAIT_MS'],
+    ['docs/store/CHECKLIST.md', `usually about ${POLICY_CONFIRM_AFTER_MS / 1000} seconds into the browser session`, 'POLICY_CONFIRM_AFTER_MS'],
     ['docs/limits.md', `does not answer within ${FAIL_OPEN_MS / 1000} seconds`, 'FAIL_OPEN_MS'],
     ['docs/limits.md', `then run unchecked after ${FAIL_OPEN_MS / 1000} seconds`, 'FAIL_OPEN_MS'],
     ['docs/limits.md', `at most ${fmt(LOG_MAX_EVENTS)} events, for ${LOG_RETENTION_DAYS_DEFAULT} days by default`, 'LOG_MAX_EVENTS, LOG_RETENTION_DAYS_DEFAULT'],

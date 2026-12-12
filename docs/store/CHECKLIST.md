@@ -9,6 +9,18 @@ page was written: the "Verify on the store" section lists what to compare with t
 pages before you rely on it. The release steps are in [docs/release.md](../release.md); the texts to
 paste are in [listing.md](listing.md) and [privacy-practices.md](privacy-practices.md).
 
+## Order
+
+Work through the sections in this order.
+
+- [ ] 1. Decisions for the owner, including whether to make the repository public and what to do about LeakyVault.
+- [ ] 2. Values to supply, replaced on a `feature/*` branch and merged through `develop` into `main`.
+- [ ] 3. Verify on the store.
+- [ ] 4. Developer account.
+- [ ] 5. Images, then Package, including loading the downloaded zip unpacked in a new Chrome profile with WebMCP on.
+- [ ] 6. Store listing tab, then Privacy practices tab.
+- [ ] 7. Distribution, then, after the store approves the extension, After approval.
+
 ## Decisions for the owner
 
 Each was decided during milestone 4 so that the work could go on. Each line says what was decided
@@ -23,8 +35,9 @@ and how to undo it. The plan's own 18 decisions and 10 questions are in
 - [ ] The approval window's "Why" list shows fixed plain sentences, one per kind of finding, and no text taken from the page. Some detail (which other tool, which address) is no longer shown there; the log keeps it. To undo: show the engine's reason text again in `src/ui/approval/Approval.tsx`.
 - [ ] The approval window opens at 440 x 720 pixels, and its Allow buttons are stacked, not side by side. To undo: change the size in `src/engine/sw.ts` and the layout in `src/ui/shared/ui.css`.
 - [ ] A new sentence for an ask with no finding: "The firewall found nothing unusual. Your protection level, a rule or a site setting asks about calls like this one." To undo: change `WHY_NONE` in `src/ui/approval/Approval.tsx`.
-- [ ] In the approval window, a script's site is always shown in full; only its path is cut, after 80 characters. To undo: change the cut in `src/ui/approval/Approval.tsx`.
-- [ ] In Settings, each row's Forget button is plain; only "Forget all" and its confirmation are red. To undo: add the `danger` class back to those row buttons.
+- [ ] In the approval window, a script's site is shown in full; only its path is cut, after 80 characters. A host longer than 253 characters (more than DNS allows) is cut in the middle, keeping its end, where the site's own domain is. To undo: change the cuts in `src/ui/approval/Approval.tsx`.
+- [ ] In Settings, the Forget button of each allowed tool and of each remembered tool version is plain. "Forget all for this site", "Forget all remembered versions" and its confirmation are red. To undo: change the `danger` class on those buttons.
+- [ ] "Forget all for this site" forgets every remembered tool version of that site at once, with no confirmation step (it is disabled when nothing is remembered for the site). Decide whether it should ask first, as "Forget all remembered versions" does.
 - [ ] The welcome page's title is "Welcome to WebMCP Firewall", its second part is "Good to know", the protection level comes right after the introduction, and it says nothing about WebMCP being off by default. To undo: change `src/ui/welcome/Welcome.tsx`.
 - [ ] The popup's hint "reload to use tools again after a switch is lifted" was left out, because nothing tells the popup when that is true. To undo: it needs a new status field first.
 - [ ] Tests and screenshots start the browser in US English. To undo: remove the locale and `--lang` from `e2e/support/browser.ts`.
@@ -35,7 +48,7 @@ and how to undo it. The plan's own 18 decisions and 10 questions are in
 - [ ] Screenshot caption 5 says "Scan a site" while a scan covers the page you are on (the listing says "Scans the page you are on"). Decide whether the caption should say "page". To change: the same files as caption 1.
 - [ ] The store screenshots' shop names its read-only tool `get_shipping_status`, not `get_order_status`, because "order" makes the firewall ask about it at Balanced. To undo: rename it in the store fixture and retake the screenshots (the scan shot then shows that finding).
 - [ ] Product behaviour to judge: a read-only tool whose name contains a word like `order` is asked about at Balanced ([docs/keywords.md](../keywords.md)), and a payment tool whose name, description and inputs use none of the keywords is not. To change: edit the keyword lists.
-- [ ] The log shows 24-hour times while the Overview and the Scan show AM and PM. Decide whether they should match.
+- [ ] Every page of the extension shows times in the format of the browser's language, so the Log, the Overview and the Scan match (the store screenshots use US English, with AM and PM). An earlier set of screenshots showed 24-hour times in the Log shot only, because of how the screenshot run closed the popup; the run now checks the format.
 - [ ] There is no button that empties the log; [PRIVACY.md](../../PRIVACY.md) says to set the log to 1 day instead. Decide whether to add one (a new feature).
 - [ ] When an organization's policy leaves out `killSwitchSites` but still sets another key, the sites it switched off earlier stay off; only an empty list or removing the whole policy switches them back on. To undo: treat a missing key as an empty list (a policy value Chrome drops for a wrong type would then switch protection off silently).
 - [ ] Stored settings that cannot be read make the firewall fail open, visibly, even when a valid organization policy is in force, because the firewall always fails open. To undo: apply the policy alone in that case.
@@ -44,11 +57,14 @@ and how to undo it. The plan's own 18 decisions and 10 questions are in
 - [ ] A sandboxed inline frame (`about:srcdoc`) is not covered by an organization's rule written for its parent page's site. Decide whether such frames should follow their parent's site.
 - [ ] The reason sent back to the page and the assistant when a call is blocked can reveal some of the person's choices (a rule's note, "your setting for this site", a denial or a timeout). This is on purpose, so the assistant can explain. To undo: send one fixed reason instead.
 - [ ] The organization policy browser tests run only on a developer's machine, not on CI, and the test against a real managed policy has never run anywhere. Decide whether to run them before a release.
-- [ ] The start-up notice "Some checks are off on this page" stays on a tab that made a tool call while the policy was being read, until that tab is reloaded or left, not only until the policy arrives. Decide whether it should clear sooner.
+- [ ] The start-up notice "Some checks are off on this page" clears once the policy read is confirmed (usually about 60 seconds into the browser session, sooner when a policy is in force) or when the page is reloaded. Decide whether that is soon enough.
 - [ ] File a bug report with the Chromium project about the renderer being killed ("bad IPC message, reason 346") when a frame's first empty document gets its tool registry; it happens without this extension too.
 - [ ] In a scan, a change the site made to its own tool is shown in red, although an ordinary site update can cause it. Decide whether it should be amber.
-- [ ] Left for the final review: the approval window never shows that the tab is grey; a stand-in tool that takes the site's own tool name gets the "script from another website" look-alike sentence; the sentences about remembered versions say "first seen" although the version may have been updated since; the trap tool sentence has 28 words; an optional "Imitates" row for look-alikes.
+- [ ] Left for the final review: the approval window never shows that the tab is grey; a stand-in tool that takes the site's own tool name gets the "script from another website" look-alike sentence; the sentences about remembered versions say "first seen" although the version may have been updated since; an optional "Imitates" row for look-alikes.
 - [ ] One "No policy in force" log row per browser session for a profile that once had a policy: keep it, or log it only once.
+- [ ] Log, Scan and exports say a tool "looks consequential (money, payees, credentials, deleting or sending)", and screenshots 4 and 5 show it. Decide whether to use the plain sentence the approval window uses.
+- [ ] When a tab has a trap tool alert or a tool that got around the firewall, its toolbar badge shows "!" even while approvals are waiting there, so the count of waiting approvals is not shown. Decide whether the count should come first.
+- [ ] Store screenshot 2 (caption "Blocks requests that look like an attack, and says why") also shows the row "Blocked because you said no.", the payment the person denied in screenshot 1. Decide whether to keep that row or show the attack alone.
 - [ ] Carried from milestones 2 and 3, still open: a queue for approval windows, denying a call when the engine goes silent after an ask, trap tools and scripts embedded from other sites, the canary echo check, and calls from a top document that is no longer the current one.
 - [ ] Pricing: free, no payments, no in-app purchases (owner question 7).
 - [ ] First store version 0.4.0, visibility Unlisted until WebMCP is on by default in stable Chrome (owner question 8). To undo: choose Public on the Distribution tab.
@@ -62,8 +78,10 @@ and how to undo it. The plan's own 18 decisions and 10 questions are in
 
 Each placeholder in the repository, with where it is. Replace each one, except the store listing
 URL, on a `feature/*` branch and merge it through `develop` into `main` before the Package steps,
-so the package and the texts you paste come from the same commit. Then search `main` for
-`OWNER-TO-SUPPLY:`: only the store listing URL may be left, and it is filled after approval.
+so the package and the texts you paste come from the same commit. Then search the files named below
+on `main` for `OWNER-TO-SUPPLY:`: only the store listing URL in `README.md` may be left, and it is
+filled after approval. A LeakyVault repository that is still private blocks the release unless the
+README's LeakyVault line is reworded so that it needs no address.
 
 - [ ] `OWNER-TO-SUPPLY: security contact` in `SECURITY.md`: a private address for vulnerability reports. Turn on GitHub private vulnerability reporting too, once the repository is public.
 - [ ] `OWNER-TO-SUPPLY: privacy contact` in `PRIVACY.md`: where people send privacy questions.
@@ -72,10 +90,6 @@ so the package and the texts you paste come from the same commit. Then search `m
 - [ ] `OWNER-TO-SUPPLY: support URL` in `listing.md`: for example the repository's issues page.
 - [ ] `OWNER-TO-SUPPLY: store listing URL` in `README.md`: the extension's store page, known after approval.
 - [ ] `OWNER-TO-SUPPLY: LeakyVault repository URL` in `README.md`: the LeakyVault repository, once it is public.
-
-## Developer account
-
-- [ ] Register the Chrome Web Store developer account, or check the one you have: the one-time fee, a verified contact email, the trader or non-trader declaration, and 2-step verification. Check the current requirements on the store's "Register your developer account" page.
 
 ## Verify on the store
 
@@ -87,6 +101,10 @@ None of these could be checked when this page was written. Compare each with the
 - [ ] That Chrome removes the extension's storage, its IndexedDB database and its network rules when the extension is removed (the `chrome.storage` page), as [PRIVACY.md](../../PRIVACY.md) says.
 - [ ] That a single purpose, permission justifications and a "no remote code" answer are still what the dashboard asks for.
 - [ ] How a person turns WebMCP on in stable Chrome 158 (a flag, a setting, or on by default). Once known, say it in the listing's "What it does not do" line about Chrome 158, and in the README.
+
+## Developer account
+
+- [ ] Register the Chrome Web Store developer account, or check the one you have: the one-time fee, a verified contact email, the trader or non-trader declaration, and 2-step verification. Check the current requirements on the store's "Register your developer account" page.
 
 ## Images
 
@@ -101,12 +119,13 @@ None of these could be checked when this page was written. Compare each with the
 - [ ] Merge `develop` into `main` by pull request ([docs/release.md](../release.md), step 1). Never upload a build from any other branch.
 - [ ] Run the "Release package (manual)" workflow on `main` and download the artifact `webmcp-firewall-package` (steps 2 and 3). Upload only the zip, never the `.sha256` file.
 - [ ] On your own machine, check out the same commit of `main`, run `npm ci && npm run package`, and compare the sha256 it prints with the workflow's. They must be equal (the zip stores its files uncompressed, so any machine gives the same bytes). If they differ, stop.
+- [ ] Unzip the downloaded zip into a new folder and load that folder unpacked (`chrome://extensions`, Developer mode, Load unpacked) in a new Chrome profile with WebMCP on (for example Chrome started with `--enable-features=WebMCP`). Check that the welcome page, the popup, the dashboard and an approval window work on a page with WebMCP tools. Remove that profile afterwards.
 - [ ] Never upload a prerelease (a version with `-` in it): it has the same Chrome version as the release that follows.
 - [ ] On the first upload, confirm that the dashboard accepts the stored (uncompressed) zip. If it does not, that is the decision above about compressing it.
 
 ## Store listing tab
 
-- [ ] Name, summary, detailed description, category and language from [listing.md](listing.md). Replace `OWNER-TO-SUPPLY: repository URL` in the description first.
+- [ ] Name, summary, detailed description, category and language from [listing.md](listing.md). The repository URL in the description was filled in under "Values to supply"; if the placeholder is still there, stop and do that first.
 - [ ] Store icon, screenshots and promo tile in the order of the table in [listing.md](listing.md).
 - [ ] Homepage URL and support URL from [listing.md](listing.md).
 

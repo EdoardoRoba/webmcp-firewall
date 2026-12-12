@@ -311,13 +311,16 @@ describe('CHECKLIST.md', () => {
 
   it('has the sections the owner works through', () => {
     const checklist = read(CHECKLIST);
-    for (const h of ['## Decisions for the owner', '## Values to supply', '## Verify on the store', '## Package', '## Store listing tab', '## Privacy practices tab', '## Distribution', '## After approval'])
+    for (const h of ['## Order', '## Decisions for the owner', '## Values to supply', '## Verify on the store', '## Package', '## Store listing tab', '## Privacy practices tab', '## Distribution', '## After approval'])
       expect(checklist, h).toContain(`\n${h}\n`);
     for (const s of ['npm run package', 'npm run store:screens', 'npm run store:images', 'sha256', 'Unlisted', 'DevTools MCP', 'prerelease']) expect(checklist, s).toContain(s);
     const flatChecklist = checklist.replace(/\s+/g, ' ');
     for (const s of [
       "The LeakyVault repository's older commits name a personal email address as their author. Before making it public, decide whether to rewrite its history (for example to a noreply address) or publish it as it is.",
-      'only the store listing URL may be left',
+      // Final wave C5 (vi): was 'only the store listing URL may be left'; now names the file it is in.
+      'only the store listing URL in `README.md` may be left',
+      'A LeakyVault repository that is still private blocks the release unless',
+      'load that folder unpacked',
       'How a person turns WebMCP on in stable Chrome 158',
       'confirm that the dashboard accepts the stored (uncompressed) zip',
       'Decisions are logged on your device, with the details',
