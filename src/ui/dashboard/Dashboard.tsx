@@ -723,35 +723,35 @@ export function SectionView({ section, ...props }: { section: Section } & Sectio
   // Rules render stored rules, which may be malformed: a failure shows a notice, not a blank page.
   if (section === 'rules')
     return view === null ? null : (
-      <Boundary failedText={BOUNDARY_TEXT.rules}>
+      <Boundary failedText={BOUNDARY_TEXT.rules} lead={props.lead}>
         <Rules {...props} view={view} />
       </Boundary>
     );
   // Import and export needs no settings: with `view: null` only the log exports are offered.
   if (section === 'import-export')
     return (
-      <Boundary failedText={BOUNDARY_TEXT.section}>
+      <Boundary failedText={BOUNDARY_TEXT.section} lead={props.lead}>
         <ImportExport {...props} />
       </Boundary>
     );
   // Scan needs settings (NEEDS_SETTINGS); a report is page-shaped data, so a failure shows a notice.
   if (section === 'scan')
     return view === null ? null : (
-      <Boundary failedText={BOUNDARY_TEXT.section}>
+      <Boundary failedText={BOUNDARY_TEXT.section} lead={props.lead}>
         <ScanView {...props} />
       </Boundary>
     );
   // Policy needs no settings; it renders only the policy (nothing in a browser never managed).
   if (section === 'policy')
     return (
-      <Boundary failedText={BOUNDARY_TEXT.section}>
+      <Boundary failedText={BOUNDARY_TEXT.section} lead={props.lead}>
         <PolicyView policy={props.policy ?? null} checksDone={props.policyChecksDone === true} lead={props.lead} />
       </Boundary>
     );
   // Settings needs settings (NEEDS_SETTINGS); its lists are worker data, so a failure shows a notice.
   if (section === 'settings')
     return view === null ? null : (
-      <Boundary failedText={BOUNDARY_TEXT.section}>
+      <Boundary failedText={BOUNDARY_TEXT.section} lead={props.lead}>
         <SettingsSection {...props} view={view} />
       </Boundary>
     );

@@ -529,6 +529,21 @@ describe('settings not ready', () => {
     expect(props.view).toBeNull();
   });
 
+  it('a section that fails to render keeps the organization summary above its notice (Task 6 fix 1, M4)', async () => {
+    const api = fakeApi({ settingsGet: getter(undefined) });
+    // A view that is not settings-shaped: the Settings section throws while rendering it.
+    const broken = { settings: null, locks: null } as unknown as SectionProps['view'];
+    const props: SectionProps = { api, view: broken, refresh: () => Promise.resolve(), write: () => Promise.resolve({ ok: false, error: 'storage' }), readOnly: false, scanTab: null, policy: null, lead: <p data-testid="lead-probe">lead</p> };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await act(async () => {
+      render(<SectionView section="settings" {...props} />, root);
+    });
+    errors.mockRestore();
+    expect(byId('boundary')).not.toBeNull();
+    expect(byId('lead-probe')).not.toBeNull();
+    expect(byId('lead-probe')!.compareDocumentPosition(byId('boundary')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('no write is sent while settings are not ready', async () => {
     const api = fakeApi({ settingsGet: getter(invalid()) });
     await mount(api);

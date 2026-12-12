@@ -190,6 +190,11 @@ pre {
   color: var(--danger);
   font-weight: 600;
 }
+/* A scan finding that describes a tool, not a threat (consequential): its icon and words, calm. */
+.finding-calm {
+  color: var(--fg);
+  font-weight: 400;
+}
 /* Callouts: a tinted box with a border and a heavier bar on the left, and always words.
    .alert: something is wrong or was blocked. .notice: information. .grey-box: an inactive or
    partial state. .locked (below): set by the organization. */
@@ -745,7 +750,8 @@ main.dashboard .panel-head h3 {
 .alert strong > .icon,
 .locked > .notice > .icon,
 .notice > p > .icon:first-child,
-li.warn > .icon:first-child {
+li.warn > .icon:first-child,
+li.finding-calm > .icon:first-child {
   margin-right: var(--space-1);
 }
 /* A checkbox and its words on one line, centred on each other (Trap tools, Tools on, Add to my rules). */
@@ -889,6 +895,11 @@ fieldset.levels > .notice {
 fieldset.levels > label.choice {
   flex: 1 1 12em;
 }
+/* A choice that cannot be changed (locked, read-only, busy) says so at the pointer. */
+fieldset:disabled label.choice,
+fieldset.mode:disabled label {
+  cursor: not-allowed;
+}
 label.choice {
   box-sizing: border-box;
   display: flex;
@@ -919,10 +930,11 @@ label.choice .sub {
   color: var(--muted);
 }
 /* Forms: each label above its field (V1, V5). */
+/* Labels' tops line up (Site, Tool and the taller Arguments box); the button sits at the bottom. */
 form.fields {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-end;
+  align-items: flex-start;
   gap: var(--space-2) var(--space-4);
   margin: var(--space-2) 0;
 }
@@ -935,6 +947,9 @@ form.fields label {
   font: 600 var(--text-sm) var(--font-sans);
 }
 /* A button beside 32 px fields is 32 px too, so their tops and bottoms line up. */
+form.fields > button {
+  align-self: flex-end;
+}
 form.fields button,
 .row button,
 .field button {
@@ -1125,9 +1140,34 @@ dl.policy-facts > div {
 dt {
   font-weight: 600;
 }
-/* Scan: the Findings column gets the most room, so its sentences wrap at words (V3). Rules: a narrow
-   number column and room for the Change buttons in two rows. */
+/* The Sites choice help: each choice's name, then what it does, on the spacing scale (no browser
+   indent); two columns where there is room. */
+dl#site-action-help {
+  margin: var(--space-2) 0 var(--space-4);
+}
+dl#site-action-help > div + div {
+  margin-top: var(--space-2);
+}
+dl#site-action-help dt {
+  color: var(--fg);
+}
+dl#site-action-help dd {
+  margin: 0;
+}
 @media (min-width: 481px) {
+  dl#site-action-help > div {
+    display: grid;
+    grid-template-columns: 9em 1fr;
+    gap: var(--space-4);
+  }
+}
+/* Scan: the Findings column gets the most room, so its sentences wrap at words (V3). Rules: a narrow
+   number column and room for the Change buttons in two rows. The Owner script column has room for a
+   host and breaks after a `/` (its cell puts the break chances there). */
+@media (min-width: 481px) {
+  table.scan th:nth-child(4) {
+    width: 20%;
+  }
   table.scan th:nth-child(6) {
     width: 22%;
   }

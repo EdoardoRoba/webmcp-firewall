@@ -206,7 +206,6 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
                   <td>
                     <button
                       type="button"
-                      class="danger"
                       id={`pin-sites-button-${i}`}
                       data-testid="pin-site-forget"
                       disabled={busy || readOnly}

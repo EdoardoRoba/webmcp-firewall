@@ -355,7 +355,6 @@ function ActionList<I>(props: {
                   <td>
                     <button
                       type="button"
-                      class="danger"
                       data-testid={props.buttonId}
                       disabled={busy || props.readOnly}
                       aria-labelledby={`${props.id}-button-${i} ${nameId}`}

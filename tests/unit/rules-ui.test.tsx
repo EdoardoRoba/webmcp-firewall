@@ -294,8 +294,8 @@ describe('rule editor', () => {
     await mount(viewOf([cap]), { write });
     await click(inRow(0, 'rule-delete'));
     await click(byId('rules-apply'));
-    expect(byId('rule-errors')!.textContent).toContain('user rules: rules[1].site: <b>bad</b>');
-    expect(byId('rule-errors')!.querySelector('b')).toBeNull();
+    expect(byId('rule-list-errors')!.textContent).toContain('user rules: rules[1].site: <b>bad</b>');
+    expect(byId('rule-list-errors')!.querySelector('b')).toBeNull();
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.notSaved);
     expect(byId('rules-status')!.className).toBe('alert');
     expect(byId('rules-status')!.querySelector('strong > svg')).not.toBeNull();
@@ -340,11 +340,19 @@ describe('rule editor', () => {
     expect(rowText(0)).toContain(RULES_TEXT.unreadableRule);
     expect(rowText(3)).toContain('transfer_test');
     // The list cannot be saved as it is: the validator's errors say why.
-    expect(byId('rule-errors')!.textContent).toContain('rules[0]: must be an object');
-    await click(inRow(0, 'rule-delete'));
-    await click(inRow(0, 'rule-delete'));
-    await click(inRow(0, 'rule-delete'));
+    expect(byId('rule-list-errors')!.textContent).toContain('rules[0]: must be an object');
+    // Task 6 fix 1: the editor shows only its own rule's errors; the list's stay under the list, the same node.
+    const listErrors = byId('rule-list-errors');
+    await click(byId('rule-add'));
+    expect(byId('rule-editor')).not.toBeNull();
     expect(byId('rule-errors')).toBeNull();
+    expect(byId('rule-list-errors')).toBe(listErrors);
+    await click(byId('rule-cancel'));
+    expect(byId('rule-list-errors')).toBe(listErrors);
+    await click(inRow(0, 'rule-delete'));
+    await click(inRow(0, 'rule-delete'));
+    await click(inRow(0, 'rule-delete'));
+    expect(byId('rule-list-errors')).toBeNull();
     expect(disabled('rules-apply')).toBe(false);
   });
 

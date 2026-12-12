@@ -502,7 +502,10 @@ export function Rules({ view, write, readOnly, rulesDraft, policy, lead }: Omit<
   };
 
   const draftErrors = editing !== null && editing.touched && check !== null && !check.ok ? check.errors : [];
-  const shownErrors = [...draftErrors, ...saveErrors, ...(listCheck.ok ? [] : listCheck.errors)].slice(0, MAX_ERRORS);
+  // The open rule's own errors, in the editor next to its fields; the whole list's (save errors, the
+  // list check) under the list, where they stay while the editor opens and closes (never re-announced).
+  const draftShown = draftErrors.slice(0, MAX_ERRORS);
+  const listShown = [...saveErrors, ...(listCheck.ok ? [] : listCheck.errors)].slice(0, MAX_ERRORS);
   const invalid = new Set(draftErrors.map(fieldOf));
   /** aria attributes of an editor input: invalid and described by the errors when an error is about it. */
   const aria = (f: Field) => (invalid.has(f) ? { 'aria-invalid': 'true' as const, 'aria-describedby': f === 'when' ? 'rule-errors rule-when-help' : 'rule-errors' } : f === 'when' ? { 'aria-describedby': 'rule-when-help' } : {});
@@ -512,11 +515,10 @@ export function Rules({ view, write, readOnly, rulesDraft, policy, lead }: Omit<
   const editingAt = editing?.target == null ? -1 : working.indexOf(editing.target);
   const statusText = status === 'saved' ? RULES_TEXT.saved : status === 'not-saved' ? RULES_TEXT.notSaved : status === 'confirm' ? RULES_TEXT.confirmReplace : status === 'edit-gone' ? RULES_TEXT.editGone : '';
   const statusFailed = status === 'not-saved' || status === 'edit-gone';
-  // The error summary: inside the editor while it is open (next to the fields it is about), under the list otherwise.
-  const errorList =
-    shownErrors.length > 0 ? (
-      <ul class="alert" role="alert" id="rule-errors" data-testid="rule-errors">
-        {shownErrors.map((e, i) => (
+  const errorList = (id: 'rule-errors' | 'rule-list-errors', errors: readonly string[]) =>
+    errors.length > 0 ? (
+      <ul class="alert" role="alert" id={id} data-testid={id}>
+        {errors.map((e, i) => (
           <li key={i}>{shown(e)}</li>
         ))}
       </ul>
@@ -683,7 +685,7 @@ export function Rules({ view, write, readOnly, rulesDraft, policy, lead }: Omit<
               <label>
                 {RULES_TEXT.note} <input type="text" data-testid="rule-note" maxLength={MAX_CHARS} value={editing.draft.note} onInput={setDraft('note')} {...aria('note')} />
               </label>
-              {errorList}
+              {errorList('rule-errors', draftShown)}
               <div role="status" aria-live="polite" data-testid="rule-draft-live">
                 {draftWarning !== null && (
                   <p class="alert" data-testid="rule-draft-warning">
@@ -702,7 +704,7 @@ export function Rules({ view, write, readOnly, rulesDraft, policy, lead }: Omit<
             </form>
           )}
 
-          {editing === null && errorList}
+          {errorList('rule-list-errors', listShown)}
           {stale && !readOnly && !locked && (
             <p class="alert" role="alert" data-testid="rules-stale">
               <AlertText text={RULES_TEXT.stale} />

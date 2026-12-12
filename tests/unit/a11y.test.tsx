@@ -1905,10 +1905,13 @@ describe('the dashboard design (Task 6)', () => {
     for (const b of all('rule-delete')) expect(b.getAttribute('class')).toBe('danger');
     render(null, root);
     await screen('Simple: Settings, trap tools on');
-    for (const id of ['grant-revoke', 'pin-reset', 'pin-site-forget', 'pins-forget-all']) {
+    // Fix round 1: a removal of one row is a plain secondary button (seven red buttons made the page
+    // look alarming); .danger only on Forget all remembered versions (and its confirmation).
+    for (const id of ['grant-revoke', 'pin-reset', 'pin-site-forget']) {
       expect(all(id).length, id).toBeGreaterThan(0);
-      for (const b of all(id)) expect(b.getAttribute('class'), id).toBe('danger');
+      for (const b of all(id)) expect(b.getAttribute('class'), id).toBeNull();
     }
+    expect(classOf('pins-forget-all')).toBe('danger');
     render(null, root);
     await screen('shell: settings invalid');
     expect(classOf('settings-reset')).toBe('danger');
@@ -1922,14 +1925,24 @@ describe('the dashboard design (Task 6)', () => {
     for (const b of all('site-tools-on')) expect(b.getAttribute('class')).toBeNull();
   });
 
-  it('the scan findings stand out: each a warning with its icon, never plain text', async () => {
+  it('the scan findings stand out: each with its icon, never plain text; a warning or a calm description', async () => {
     await screen('Advanced: Scan, a report with a cut notice and history');
     const findings = all('scan-finding');
     expect(findings.length).toBeGreaterThan(0);
     for (const f of findings) {
-      expect(f.classList.contains('warn')).toBe(true);
+      expect(['warn', 'finding-calm']).toContain(f.className);
       expect(f.firstElementChild?.matches('svg.icon[aria-hidden="true"]')).toBe(true);
     }
+  });
+
+  it('fix round 1: stylesheet: locked choices show not-allowed; Sites help has no browser indent; Test a call labels align at the top; the Owner script column has room', () => {
+    const css = readFileSync('src/ui/shared/ui.css', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(css).toMatch(/fieldset:disabled label\.choice,\s*fieldset\.mode:disabled label\s*\{\s*cursor:\s*not-allowed;/);
+    expect(css).toMatch(/dl#site-action-help dd\s*\{\s*margin:\s*0;/);
+    expect(css).toMatch(/form\.fields\s*\{[^}]*align-items:\s*flex-start;/);
+    expect(css).toMatch(/form\.fields > button\s*\{\s*align-self:\s*flex-end;/);
+    expect(css).toMatch(/table\.scan th:nth-child\(4\)\s*\{\s*width:\s*20%;/);
+    expect(css).toMatch(/\.finding-calm\s*\{\s*color:\s*var\(--fg\);\s*font-weight:\s*400;/);
   });
 
   it('a list with nothing in it says so in an empty-state block', async () => {

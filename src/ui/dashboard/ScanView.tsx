@@ -42,6 +42,16 @@ export const SCAN_CELL_CHARS = 300;
 
 const plural = (n: number, one: string, many: string): string => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
 
+/**
+ * Findings that describe a tool rather than accuse it: a tool that may move money or change
+ * something (`consequential`, on any ordinary shop) and input the firewall could not read in full
+ * (`incomplete-input`). They keep their icon and words in the text's own weight and colour; every
+ * other kind (a lookalike, a hidden form, a page directive, a liar, a changed outside tool, a decoy
+ * call, tainted data or an echoed canary) is a red warning.
+ */
+const CALM_FINDINGS: ReadonlySet<string> = new Set(['consequential', 'incomplete-input']);
+export const calmFinding = (f: Finding): boolean => CALM_FINDINGS.has(f.kind);
+
 export const SCAN_TEXT = Object.freeze({
   title: 'Scan',
   intro: 'A scan lists the tools a page has registered and what the firewall thinks of each. It changes nothing.',
@@ -161,6 +171,11 @@ const str = (x: unknown): string => (typeof x === 'string' ? x : x === undefined
 const arr = (x: unknown): unknown[] => (Array.isArray(x) ? x : []);
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
 const cell = (x: unknown): string => shownInline(str(x), SCAN_CELL_CHARS);
+/** A script URL with a break chance after each `/` (text unchanged): it wraps between its parts, not mid-word. */
+const urlCell = (x: unknown) =>
+  cell(x)
+    .split(/(?<=\/)/)
+    .map((part, i) => (i === 0 ? part : [<wbr key={i} />, part]));
 const own = <V,>(table: Readonly<Record<string, V>>, key: unknown): V | undefined => (typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : undefined);
 
 type ScanError = 'no-answer' | 'no-page' | 'inactive' | 'settings' | 'storage' | 'failed';
@@ -228,7 +243,7 @@ function ToolRow({ t, site }: { t: unknown; site: unknown }) {
         {party}
         {t.frame === 'subframe' && <div class="explain">{T.subframe}</div>}
       </StackCell>
-      <StackCell label={T.columns[3]}>{t.ownerScript === null || t.ownerScript === undefined ? T.unknownScript : cell(t.ownerScript)}</StackCell>
+      <StackCell label={T.columns[3]}>{t.ownerScript === null || t.ownerScript === undefined ? T.unknownScript : urlCell(t.ownerScript)}</StackCell>
       <StackCell label={T.columns[4]}>
         {flags.length === 0 ? (
           T.noFlags
@@ -246,7 +261,7 @@ function ToolRow({ t, site }: { t: unknown; site: unknown }) {
         ) : (
           <ul class="plain">
             {findings.map((f, i) => (
-              <li key={i} class="warn" data-testid="scan-finding">
+              <li key={i} class={calmFinding(f) ? 'finding-calm' : 'warn'} data-testid="scan-finding">
                 <Icon name="alert" />
                 {findingText({ ...f, reason: cut(str(f.reason), SCAN_CELL_CHARS) })}
               </li>

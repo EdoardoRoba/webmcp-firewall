@@ -397,6 +397,26 @@ describe('scan section', () => {
     expect(byId('scan-history-error')).toBeNull();
   });
 
+  it('a consequential tool is described calmly, a real danger is a red warning; both keep icon and words (Task 6 fix 1)', async () => {
+    const r = report([tool({ name: 'pay', findings: [{ kind: 'consequential', reason: 'pay looks consequential' }, { kind: 'third-party-lookalike', reason: 'looks like another tool' }, { kind: 'incomplete-input', reason: '' }] })]);
+    await mount(scanApi([okScan(r)]));
+    await click(byId('scan-run'));
+    const f = [...root.querySelectorAll('[data-testid="scan-finding"]')];
+    expect(f.map((x) => x.className)).toEqual(['finding-calm', 'warn', 'finding-calm']);
+    for (const x of f) expect(x.firstElementChild?.matches('svg.icon')).toBe(true);
+    expect(f[0]!.textContent).toBe('pay looks consequential');
+  });
+
+  it('an owner script URL may break only after a slash; its text is unchanged (Task 6 fix 1)', async () => {
+    await mount(scanApi([okScan(report([tool({ ownerScript: 'https://cdn.example.test/assets/bank.js' })]))]));
+    await click(byId('scan-run'));
+    const cellEl = [...root.querySelectorAll('td')].find((td) => td.textContent?.includes('cdn.example.test'))!;
+    expect(cellEl.textContent).toContain('https://cdn.example.test/assets/bank.js');
+    const wbrs = [...cellEl.querySelectorAll('wbr')];
+    expect(wbrs.length).toBe(4);
+    for (const w of wbrs) expect(w.previousSibling?.textContent?.endsWith('/')).toBe(true);
+  });
+
   it('a failed history read is not an empty history', async () => {
     const api = fakeApi({
       scanNow: vi.fn<FirewallApi['scanNow']>(() => Promise.resolve(okScan(lv04Report()))),

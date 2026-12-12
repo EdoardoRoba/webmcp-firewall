@@ -20,8 +20,11 @@ interface State {
   round: number;
 }
 
-/** `failedText`: the notice (default: the log's). */
-export class Boundary extends Component<{ children?: ComponentChildren; failedText?: string }, State> {
+/**
+ * `failedText`: the notice (default: the log's). `lead`: what the part shows first and must not take
+ * with it when it fails (the organization's summary under a section's heading): kept above the notice.
+ */
+export class Boundary extends Component<{ children?: ComponentChildren; failedText?: string; lead?: ComponentChildren }, State> {
   state: State = { failed: false, round: 0 };
 
   static getDerivedStateFromError(): Partial<State> {
@@ -36,14 +39,17 @@ export class Boundary extends Component<{ children?: ComponentChildren; failedTe
   render() {
     if (this.state.failed) {
       return (
-        <div class="row" role="alert" data-testid="boundary">
-          <p class="alert">
-            <AlertText text={this.props.failedText ?? BOUNDARY_TEXT.failed} />
-          </p>
-          <button type="button" data-testid="boundary-retry" onClick={() => this.setState((s) => ({ failed: false, round: s.round + 1 }))}>
-            {BOUNDARY_TEXT.retry}
-          </button>
-        </div>
+        <>
+          {this.props.lead}
+          <div class="row" role="alert" data-testid="boundary">
+            <p class="alert">
+              <AlertText text={this.props.failedText ?? BOUNDARY_TEXT.failed} />
+            </p>
+            <button type="button" data-testid="boundary-retry" onClick={() => this.setState((s) => ({ failed: false, round: s.round + 1 }))}>
+              {BOUNDARY_TEXT.retry}
+            </button>
+          </div>
+        </>
       );
     }
     return <div key={this.state.round}>{this.props.children}</div>;
