@@ -27,6 +27,7 @@ import { ImportExport } from './ImportExport';
 import { LogView } from './LogView';
 import { Overview } from './Overview';
 import { Rules, RULES_TEXT, type RulesDraft, type RulesDraftSlot } from './Rules';
+import { ScanView } from './ScanView';
 import { READ_ONLY_NOTE } from './shell-text';
 import { Sites } from './Sites';
 
@@ -494,6 +495,13 @@ export function SectionView({ section, ...props }: { section: Section } & Sectio
     return (
       <Boundary failedText={BOUNDARY_TEXT.section}>
         <ImportExport {...props} />
+      </Boundary>
+    );
+  // Scan needs settings (NEEDS_SETTINGS); a report is page-shaped data, so a failure shows a notice.
+  if (section === 'scan')
+    return view === null ? null : (
+      <Boundary failedText={BOUNDARY_TEXT.section}>
+        <ScanView {...props} />
       </Boundary>
     );
   return <Placeholder section={section} readOnly={props.readOnly} />;
