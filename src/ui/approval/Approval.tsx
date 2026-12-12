@@ -17,6 +17,8 @@ import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown,
 
 /** A defensive bound on the worker's rendering, which is already bounded (APPROVAL_ARGS_MAX_BYTES). */
 const ARGS_VIEW_CHARS = 262_144;
+/** The window's heading, in every phase. */
+export const APPROVAL_TITLE = 'A tool call needs your approval';
 /** Clicks this soon after the request is shown are ignored. */
 export const CLICK_GUARD_MS = 500;
 const TICK_MS = 250;
@@ -56,7 +58,7 @@ const str = (x: unknown): string => (typeof x === 'string' ? x : '');
 
 /** Who started the call, in words (final review 3): not the tool's owner, which has its own row. */
 export const CALLER_TEXT: Record<string, string> = {
-  external: 'an outside agent, or page code that hid where it came from',
+  external: 'an outside assistant, or page code that hid where it came from',
   'page-third-party': 'a third-party script on this page',
   'page-first-party': "a script of this site",
 };
@@ -187,21 +189,23 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
     );
   };
 
-  if (phase.kind === 'loading') return <main class="approval"><p>Loading…</p></main>;
-  if (phase.kind === 'expired') return <main class="approval"><p class="notice" data-testid="notice">{EXPIRED}</p></main>;
-  if (phase.kind === 'not-responding') return <main class="approval"><p class="notice" data-testid="notice">{NOT_RESPONDING}</p></main>;
-  if (phase.kind === 'answered') return <main class="approval"><p class="notice">Answer sent.</p></main>;
+  // Every phase has the page's one h1.
+  const title = <h1>{APPROVAL_TITLE}</h1>;
+  if (phase.kind === 'loading') return <main class="approval">{title}<p>Loading…</p></main>;
+  if (phase.kind === 'expired') return <main class="approval">{title}<p class="notice" data-testid="notice">{EXPIRED}</p></main>;
+  if (phase.kind === 'not-responding') return <main class="approval">{title}<p class="notice" data-testid="notice">{NOT_RESPONDING}</p></main>;
+  if (phase.kind === 'answered') return <main class="approval">{title}<p class="notice">Answer sent.</p></main>;
 
   const s = phase.shown;
   return (
     <main class="approval">
-      <h1>A tool call needs your approval</h1>
+      {title}
       <dl class="facts">
         <dt>Site</dt>
-        <dd class="value">{s.site}</dd>
+        <dd class="value" data-testid="approval-site">{s.site}</dd>
         <dt>Tool</dt>
         <dd class="value">
-          {s.tool}
+          <span data-testid="approval-tool">{s.tool}</span>
           {s.standIn && <p class="warn">The firewall could not identify this tool.</p>}
           {!s.standIn && s.noGrant && <p class="warn">This page or frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
         </dd>

@@ -491,11 +491,13 @@ describe('scan section', () => {
     release(okScan(newer));
     await flush();
     expect(rowOf('old_tool')).toBeDefined();
-    expect(byId('scan-newer')!.textContent).toContain('A newer scan is ready.');
+    expect(byId('scan-newer-status')!.textContent).toBe('A newer scan is ready.');
+    expect(byId('scan-newer-status')!.getAttribute('role')).toBe('status');
     expect(all('scan-history-item')).toHaveLength(3);
     await click(byId('scan-show-newer'));
     expect(rowOf('newer_tool')).toBeDefined();
     expect(byId('scan-newer')).toBeNull();
+    expect(byId('scan-newer-status')!.textContent).toBe('');
     expect(document.activeElement).toBe(byId('scan-heading'));
   });
 

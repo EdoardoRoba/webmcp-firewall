@@ -8,9 +8,12 @@ import { CONFLICT_NOTICE, DASHBOARD_ERROR, POLICY_ERROR, READ_ONLY_NOTE, SECTION
 import { OVERVIEW_TEXT } from '../../src/ui/dashboard/Overview';
 import { SETTINGS_TEXT } from '../../src/ui/dashboard/SettingsView';
 import { SITES_TEXT } from '../../src/ui/dashboard/Sites';
-import { DECOY_ALERT } from '../../src/ui/popup/Popup';
+import { APPROVAL_TITLE, CALLER_TEXT } from '../../src/ui/approval/Approval';
+import { DECOY_ALERT, killSwitchViaText, UNWRAPPED_ALERT } from '../../src/ui/popup/Popup';
+import { BOUNDARY_TEXT } from '../../src/ui/shared/Boundary';
+import { DIFF_TEXT } from '../../src/ui/shared/diff';
 import { CAP_TEXT, JARGON, LIST_FAILED, NOT_ASKED_TEXT, PLAIN_DECIDED_BY, PLAIN_FALLBACK, PLAIN_FINDING, plainBlock } from '../../src/ui/shared/plain';
-import { FOOTER_TEXT } from '../../src/ui/shared/text';
+import { APPROVALS_BLOCKED, ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, EXPIRED, FOOTER_TEXT, inactiveText, NOT_RESPONDING, POPUP_NOT_RESPONDING } from '../../src/ui/shared/text';
 
 type Verdict = Extract<LogEvent, { type: 'verdict' }>;
 const finding = (kind: FindingKind, reason = `${kind} <b>page text</b>`): Finding => ({ kind, reason });
@@ -65,8 +68,13 @@ describe('plain text', () => {
 
   it('no Simple-mode string contains jargon', () => {
     const shell = [CONFLICT_NOTICE, WRITE_ERROR, WRITE_INVALID, POLICY_ERROR, DASHBOARD_ERROR, READ_ONLY_NOTE, SETTINGS_INVALID, BACKUP_ERROR, RESET_ERROR, FOOTER_TEXT, ...Object.values(SECTION_LABELS), ...strings(SHELL_TEXT)];
-    const all = [...Object.values(PLAIN_FINDING), ...Object.values(PLAIN_DECIDED_BY), PLAIN_FALLBACK, CAP_TEXT, NOT_ASKED_TEXT, LIST_FAILED, LOCKED_TEXT, ...strings(OVERVIEW_TEXT), ...strings(SITES_TEXT), ...strings(SETTINGS_TEXT), DECOY_ALERT, ...shell];
-    expect(all.length).toBeGreaterThan(70);
+    // The popup and the approval window are seen in Simple mode too.
+    const reasons = ['timeout', 'channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error'];
+    const details = ['stale-frame', 'unknown-registration', 'replay-truncated', 'relay-stopped', 'queue-truncated', 'decoy-restore-late', 'calls-evicted', 'form-raced:pay', 'form-respondwith:pay', 'approvals-capped'];
+    const inactive = [...reasons.map((r) => inactiveText(r)), ...details.flatMap((d) => [inactiveText('engine-error', d), inactiveText('engine-error', d, { failOpen: true })])].flatMap((t) => [t.status, t.explain]);
+    const windows = [DECOY_ALERT, UNWRAPPED_ALERT, killSwitchViaText('example.test'), POPUP_NOT_RESPONDING, NOT_RESPONDING, EXPIRED, APPROVALS_BLOCKED, ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, APPROVAL_TITLE, ...Object.values(CALLER_TEXT), ...strings(BOUNDARY_TEXT), DIFF_TEXT.legend, DIFF_TEXT.cut, DIFF_TEXT.storedPart(1000), DIFF_TEXT.oneStored('first-seen', 1000), DIFF_TEXT.oneStored('current', 1000), DIFF_TEXT.past, DIFF_TEXT.storedSame, DIFF_TEXT.hidden, ...inactive];
+    const all = [...Object.values(PLAIN_FINDING), ...Object.values(PLAIN_DECIDED_BY), PLAIN_FALLBACK, CAP_TEXT, NOT_ASKED_TEXT, LIST_FAILED, LOCKED_TEXT, ...strings(OVERVIEW_TEXT), ...strings(SITES_TEXT), ...strings(SETTINGS_TEXT), ...windows, ...shell];
+    expect(all.length).toBeGreaterThan(120);
     for (const s of all) {
       for (const j of JARGON) expect(s, `${s} matches ${j}`).not.toMatch(j);
     }

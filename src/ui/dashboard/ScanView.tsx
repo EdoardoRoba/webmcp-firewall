@@ -88,7 +88,7 @@ export const SCAN_TEXT = Object.freeze({
     'read-only-claim': 'The page says it only reads data (a claim the firewall does not check)',
     'schema-unavailable': 'Its inputs could not be read',
   } as Readonly<Record<SchemaFlag, string>>,
-  directiveStripped: 'Its description held instructions aimed at AI agents; the firewall removed them',
+  directiveStripped: 'Its description held instructions aimed at AI assistants; the firewall removed them',
   noFlags: 'Nothing of note',
   noFindings: 'None',
   pin: {
@@ -553,9 +553,12 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
             ))}
         </div>
       )}
+      {/* Always in the page, so "A newer scan is ready." is announced when it appears. */}
+      <div role="status" data-testid="scan-newer-status">
+        {newerReady && savedShown !== null && <p class="notice">{T.newer}</p>}
+      </div>
       {newerReady && savedShown !== null && (
-        <div class="row notice" role="status" data-testid="scan-newer">
-          <p>{T.newer}</p>
+        <div class="row" data-testid="scan-newer">
           <button type="button" data-testid="scan-show-newer" onClick={() => open(null)}>
             {T.showNewer}
           </button>

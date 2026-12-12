@@ -101,7 +101,7 @@ describe('Approval', () => {
 
   it('says who requested the call, apart from who registered the tool (final review 3)', async () => {
     await mount(fakeApi(request({ caller: 'external', ownerScript: 'http://localhost:5180/app.js', thirdParty: false })));
-    expect(byId('caller')!.textContent).toBe('an outside agent, or page code that hid where it came from');
+    expect(byId('caller')!.textContent).toBe('an outside assistant, or page code that hid where it came from');
     expect(byId('owner-badge')!.textContent).toBe('first party');
     expect([...root.querySelectorAll('dt')].map((d) => d.textContent)).toEqual(['Site', 'Tool', 'Requested by', 'Tool registered by']);
     render(null, root);

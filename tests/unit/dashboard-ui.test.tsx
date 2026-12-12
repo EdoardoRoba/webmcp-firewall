@@ -326,8 +326,9 @@ describe('invalid stored settings', () => {
   it('only the sentence is an alert; focus goes to Cancel and back to Reset settings', async () => {
     await mount(fakeApi({ settingsGet: getter(invalid()) }));
     expect(byId('settings-invalid')!.getAttribute('role')).toBeNull();
-    expect(root.querySelectorAll('[role="alert"]')).toHaveLength(1);
-    expect(root.querySelector('[role="alert"]')!.textContent).toBe(INVALID);
+    // In the notice (the Log shown below it has its own alerts when its reads fail).
+    expect(byId('settings-invalid')!.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(byId('settings-invalid')!.querySelector('[role="alert"]')!.textContent).toBe(INVALID);
     await click(byId('settings-reset'));
     expect(document.activeElement).toBe(byId('settings-reset-cancel'));
     await click(byId('settings-reset-cancel'));

@@ -62,7 +62,7 @@ export const TRACE_TEXT = Object.freeze({
   thirdParty: 'third party',
   partyUnknown: 'owner not known',
   callers: Object.freeze({
-    external: 'An outside caller (an AI agent, or page code that hid where it came from)',
+    external: 'An outside caller (an AI assistant, or page code that hid where it came from)',
     'page-first-party': "This site's own script",
     'page-third-party': 'A script from another website',
   }) as Readonly<Record<CallerKind, string>>,
@@ -76,7 +76,7 @@ export const TRACE_TEXT = Object.freeze({
     'first-party': 'First party (logged only)',
     'fail-open': 'Fail-open (the firewall could not check)',
     'site-list': 'Site setting',
-    decoy: 'Decoy (a trap tool was used on this page)',
+    decoy: 'Trap tool (one was used on this page)',
   }) as Readonly<Record<DecidedBy, string>>,
   choices: Object.freeze({ deny: 'Deny', 'allow-once': 'Allow once', 'allow-site': 'Allow on this site', timeout: 'no answer', cancelled: 'cancelled by the page' }) as Readonly<Record<string, string>>,
   /** The approval caps' reasons, read as what they are. */

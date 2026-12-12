@@ -83,8 +83,8 @@ const DETAILS: Record<string, string> = {
   'replay-truncated': 'Some tool registrations were lost when the firewall restarted; their calls are checked as unknown tools.',
   'relay-stopped': 'The firewall lost contact with part of this page for a while. Tool calls there in that time ran without its checks, and may still.',
   'queue-truncated': 'The firewall lost some reports from this page while it was out of contact. Tool calls there may not have been fully checked.',
-  'decoy-restore-late': 'The firewall restarted and was slow to restore that a trap tool had been used on this page; tool calls made in that moment may not have been blocked for it.',
-  'calls-evicted': 'Too many tool calls were running on this page at once; the firewall lost track of some of them, so their results and side effects were not checked.',
+  'decoy-restore-late': 'The firewall restarted and was slow to restore that a trap tool had been used on this page. Tool calls made in that moment may not have been blocked for it.',
+  'calls-evicted': 'Too many tool calls were running on this page at once, so the firewall lost track of some of them. Their results and side effects were not checked.',
 };
 
 const APPROVAL_CAP_DETAILS = new Set(['approvals-cancelled', 'approvals-capped', 'approvals-rate']);

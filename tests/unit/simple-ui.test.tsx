@@ -334,10 +334,10 @@ describe('Sites', () => {
     const help = document.getElementById(select.getAttribute('aria-describedby')!)!.textContent;
     for (const h of [SITES_TEXT.allowHelp, SITES_TEXT.askHelp, SITES_TEXT.blockHelp]) expect(help).toContain(h);
     expect(SITES_TEXT.allowHelp).toBe(
-      "An assistant can use this site's tools without asking you, even tools that look like they move money or change accounts. Anything your protection level blocks stays blocked, and you are still asked when the firewall could not read a request in full or does not know the tool.",
+      "An assistant can use this site's tools without asking you, even tools that look like they move money or change accounts. Anything your protection level blocks stays blocked. You are still asked when the firewall could not read a request in full or does not know the tool.",
     );
     expect(SITES_TEXT.askHelp).toBe(
-      'You are asked before an assistant uses a tool here, unless the firewall blocks it, one of your rules allows it, or you already allowed this site during this visit. The site\'s own page is not asked about.',
+      'You are asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you already allowed this site during this visit. The site\'s own page is not asked about.',
     );
     expect(SITES_TEXT.blockHelp).toBe(
       "Blocks every request from an assistant or another website to this site's tools, unless one of your own rules allows it. The site's own page can still use its tools; to switch them off completely, turn off Tools on.",

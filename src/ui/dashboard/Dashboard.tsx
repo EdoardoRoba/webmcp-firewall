@@ -8,7 +8,8 @@
  * here blocks a site. Safety notices (unreadable settings, unreadable policy, no answer) show in
  * both modes, above everything else. While the settings are not ready, the mode switch is hidden
  * and only the sections that need no settings (`NEEDS_SETTINGS`) are offered, so the log stays
- * reachable exactly when the firewall is not checking calls. The stored value of unreadable settings is never rendered:
+ * reachable exactly when the firewall is not checking calls; unless the URL named the section,
+ * the log is shown then, never an empty page. The stored value of unreadable settings is never rendered:
  * it is only written to a backup file as JSON text.
  *
  * The location (`dashboard.html?scan=<tabId>#<section>`) is untrusted: anyone can open it.
@@ -185,9 +186,9 @@ const PolicyError = () => (
   </p>
 );
 
-/** A write or reset refused by a policy lock (the `Locked` wrapper has its own `locked-note`). */
+/** A write or reset refused by a policy lock (the `Locked` wrapper has its own `locked-note`); shown in a persistent status region. */
 const WriteLocked = () => (
-  <p class="notice" role="status" data-testid="write-locked">
+  <p class="notice" data-testid="write-locked">
     {LOCKED_TEXT}
   </p>
 );
@@ -261,7 +262,9 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
           </button>
         </div>
       )}
-      {result === 'locked' && <WriteLocked />}
+      <div role="status" data-testid="reset-status">
+        {result === 'locked' && <WriteLocked />}
+      </div>
       {result === 'policy' && <PolicyError />}
       {result === 'backup-failed' && (
         <p class="notice" role="alert" data-testid="backup-error">
@@ -300,6 +303,8 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   const [busy, setBusy] = useState(false);
   // The deep-linked section shows even outside the mode; the nav only ever picks offered ones.
   const [section, setSection] = useState<Section>(initial.section ?? 'overview');
+  // The section came from the URL (until the nav picks one): without settings, such a section that needs them shows nothing but the notices.
+  const [fromUrl, setFromUrl] = useState(initial.section !== null);
   const viewRef = useRef<SettingsView | null>(null);
   viewRef.current = state.kind === 'ready' ? state.view : null;
   const [rulesDraft, setRulesDraft] = useState<RulesDraft | null>(null);
@@ -375,6 +380,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
 
   const go = (s: Section): void => {
     setSection(s);
+    setFromUrl(false);
     // A reload stays on the shown section; replaceState neither navigates nor adds history.
     try {
       history.replaceState(null, '', `#${s}`);
@@ -387,9 +393,11 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   const view = state.kind === 'ready' ? state.view : null;
   const advanced = view?.settings.advanced === true;
   const offered = view === null ? NO_SETTINGS_SECTIONS : advanced ? ADVANCED_SECTIONS : SIMPLE_SECTIONS;
+  // Without settings, a section that needs them and that the URL did not name gives way to the first one that needs none (the log): never an empty page.
+  const shown: Section = view === null && !fromUrl && NEEDS_SETTINGS[section] ? NO_SETTINGS_SECTIONS[0]! : section;
   // Without settings, a section that needs them is not shown at all; with them, one outside the mode is read-only.
-  const showSection = view !== null || !NEEDS_SETTINGS[section];
-  const readOnly = view !== null && !offered.includes(section);
+  const showSection = view !== null || !NEEDS_SETTINGS[shown];
+  const readOnly = view !== null && !offered.includes(shown);
   const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab, rulesDraft: { value: rulesDraft, set: setRulesDraft }, logFilter, setLogFilter, download };
 
   return (
@@ -407,12 +415,15 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
       )}
       {state.kind === 'invalid' && <SettingsInvalid answer={state.answer} api={api} download={download} reload={retry} />}
       {view !== null && notice === 'policy' && <PolicyError />}
-      {view !== null && notice === 'locked' && <WriteLocked />}
-      {view !== null && notice === 'conflict' && (
-        <p class="notice" role="status" data-testid="conflict-notice">
-          {CONFLICT_NOTICE}
-        </p>
-      )}
+      {/* Always in the page, so a notice put in it is announced. */}
+      <div role="status" data-testid="shell-status">
+        {view !== null && notice === 'locked' && <WriteLocked />}
+        {view !== null && notice === 'conflict' && (
+          <p class="notice" data-testid="conflict-notice">
+            {CONFLICT_NOTICE}
+          </p>
+        )}
+      </div>
       {view !== null && notice === 'write-invalid' && (
         <p class="alert" role="alert" data-testid="write-invalid">
           {WRITE_INVALID}
@@ -442,7 +453,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
                 <a
                   href={`#${s}`}
                   data-testid={`nav-${s}`}
-                  aria-current={s === section ? 'page' : undefined}
+                  aria-current={showSection && s === shown ? 'page' : undefined}
                   onClick={(e) => {
                     e.preventDefault();
                     go(s);
@@ -470,7 +481,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
           {RULES_TEXT.lockDropped}
         </p>
       )}
-      {state.kind !== 'loading' && showSection && <SectionView section={section} {...props} />}
+      {state.kind !== 'loading' && showSection && <SectionView section={shown} {...props} />}
       <Footer />
     </main>
   );

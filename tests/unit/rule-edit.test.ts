@@ -195,7 +195,7 @@ describe('ruleWarning (fix round 1)', () => {
   it('one site, every tool', () => {
     expect(ruleWarning(allow('bank.test', '*'))).toBe(W.everyToolOnSite);
     expect(W.everyToolOnSite).toBe(
-      "This rule lets every call to any tool on this site through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called decoy tool, or a call whose input could not be read in full still stop it.",
+      "This rule lets every call to any tool on this site through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called trap tool, or a call whose input could not be read in full still stop it.",
     );
   });
 

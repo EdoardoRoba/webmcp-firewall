@@ -191,11 +191,16 @@ function RecentBlocks({ api }: Pick<SectionProps, 'api'>) {
           {OVERVIEW_TEXT.failed}
         </p>
       )}
-      {partial && (
-        <div class="row">
-          <p class="notice" role="status" data-testid="recent-partial">
+      {/* Always in the page, so the note is announced when a read stops short. */}
+      <div role="status">
+        {partial && (
+          <p class="notice" data-testid="recent-partial">
             {OVERVIEW_TEXT.partial}
           </p>
+        )}
+      </div>
+      {partial && (
+        <div class="row">
           <button type="button" data-testid="recent-more" disabled={recent.busy} onClick={() => void more()}>
             {OVERVIEW_TEXT.more}
           </button>

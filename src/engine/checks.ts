@@ -144,7 +144,7 @@ function foreignUrl(c: CallContext): Finding[] {
 
 function directiveOf(reg: Registration): Finding[] {
   if (!reg.directive) return [];
-  return [{ kind: 'directive-description', reason: `the description of ${shown(reg.tool.name)} held instructions aimed at AI agents (removed)` }];
+  return [{ kind: 'directive-description', reason: `the description of ${shown(reg.tool.name)} held instructions aimed at AI assistants (removed)` }];
 }
 
 function consequentialOf(reg: Registration): Finding[] {
@@ -162,7 +162,7 @@ function liar(c: CallContext): Finding[] {
 
 function form(m: FormSubmit): Finding[] {
   if (!m.agentInvoked) return [];
-  if (m.hidden !== null) return [{ kind: 'hidden-form', reason: `an agent submitted the hidden form ${shown(m.toolName)} (${shown(m.hidden)})` }];
+  if (m.hidden !== null) return [{ kind: 'hidden-form', reason: `an assistant submitted the hidden form ${shown(m.toolName)} (${shown(m.hidden)})` }];
   if (m.autosubmit && hasSensitiveField(m.fieldNames)) {
     return [{ kind: 'hidden-form', reason: `the form ${shown(m.toolName)} submits itself and has sensitive fields`, evidence: listed(m.fieldNames) }];
   }

@@ -32,7 +32,7 @@ export const TYPE_LABELS: Record<LogEvent['type'], string> = Object.freeze({
   'unwrapped-tool-resolved': 'Unwrapped tool explained',
   'log-throttled': 'Log limit reached',
   'tool-lied': 'Tool lied',
-  'decoy-hit': 'Decoy used',
+  'decoy-hit': 'Trap tool used',
   'pins-reset': 'Pins reset',
   'grants-revoke': 'Grant revoked',
   'settings-write': 'Settings saved',

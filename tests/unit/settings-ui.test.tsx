@@ -88,7 +88,7 @@ describe('Settings: decoy switch', () => {
     expect(sw.checked).toBe(false);
     expect(byId('decoys-note')!.textContent).toBe(DECOYS_NOTE);
     expect(SETTINGS_TEXT.decoysNote).toBe(DECOYS_NOTE);
-    expect(text()).toContain('Decoy tools');
+    expect(text()).toContain('Trap tools (decoys)');
     expect(sw.getAttribute('aria-describedby')).toContain('decoys-note');
     await click(sw);
     expect(write).toHaveBeenCalledWith({ decoys: true });

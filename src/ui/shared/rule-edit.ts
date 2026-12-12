@@ -47,11 +47,11 @@ export const RULE_EDIT_TEXT = Object.freeze({
   siteIdn: (form: string | null): string => (form === null ? 'Write international names in their xn-- form.' : `Write international names in their xn-- form: ${form}`),
   warnings: Object.freeze({
     everyToolOnSite:
-      "This rule lets every call to any tool on this site through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called decoy tool, or a call whose input could not be read in full still stop it.",
+      "This rule lets every call to any tool on this site through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called trap tool, or a call whose input could not be read in full still stop it.",
     everyToolEverySite:
-      "This rule lets every call to any tool on every site through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called decoy tool, or a call whose input could not be read in full still stop it.",
+      "This rule lets every call to any tool on every site through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called trap tool, or a call whose input could not be read in full still stop it.",
     everyToolPattern:
-      "This rule lets every call to any tool on every site matching this pattern through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called decoy tool, or a call whose input could not be read in full still stop it.",
+      "This rule lets every call to any tool on every site matching this pattern through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called trap tool, or a call whose input could not be read in full still stop it.",
     oneToolEverySite: 'This rule allows this tool on every site without asking. Any site can give a tool this name.',
     toolPatternEverySite: 'This rule allows every tool whose name matches this pattern on every site without asking. Any site can give a tool such a name.',
   }),

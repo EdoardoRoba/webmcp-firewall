@@ -1,10 +1,30 @@
 /* Shared styles for the popup, approval and dashboard pages (MV3 CSP: no inline styles or scripts). */
 :root {
-  color-scheme: light dark;
+  /* One light scheme: every colour below is checked for contrast in contrast.ts (UI_COLOURS). */
+  color-scheme: light;
   font: 14px/1.4 system-ui, sans-serif;
+  --fg: #000000;
+  --bg: #ffffff;
+  --muted: #4d4d4d;
+  --danger: #b3261e;
+  --ok: #1e7b34;
+  --grey: #666666;
+  --on-strong: #ffffff;
+  --tint-code: #f0f0f0;
+  --tint-box: #f5f5f5;
+  --tint-badge: #e5e5e5;
+  --tint-locked: #ebebeb;
+  --button-bg: #efefef;
+  --disabled-fg: #767676;
+  --disabled-bg: #f7f7f7;
+  --placeholder: #6b6b6b;
+  --line: #888888;
+  --focus: #0b57d0;
 }
 body {
   margin: 0;
+  color: var(--fg);
+  background: var(--bg);
 }
 main {
   padding: 12px 16px;
@@ -35,7 +55,7 @@ pre {
   overflow: auto;
   margin: 0;
   padding: 6px;
-  background: rgba(127, 127, 127, 0.12);
+  background: var(--tint-code);
   border-radius: 4px;
   font-size: 12px;
 }
@@ -61,12 +81,12 @@ pre {
   display: inline-block;
   padding: 0 6px;
   border-radius: 8px;
-  background: rgba(127, 127, 127, 0.2);
+  background: var(--tint-badge);
   font-size: 12px;
 }
 .warn,
 .alert {
-  color: #b3261e;
+  color: var(--danger);
 }
 .alert {
   border: 1px solid currentColor;
@@ -75,10 +95,10 @@ pre {
   margin: 8px 0;
 }
 .diff .del {
-  color: #b3261e;
+  color: var(--danger);
 }
 .diff .add {
-  color: #1e7b34;
+  color: var(--ok);
 }
 .buttons {
   display: flex;
@@ -90,22 +110,51 @@ button {
   font: inherit;
   padding: 6px 10px;
   text-align: left;
+  color: var(--fg);
+  background: var(--button-bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+button:hover:not(:disabled) {
+  background: var(--tint-badge);
+}
+input,
+select,
+textarea {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+}
+/* Disabled controls are exempt from contrast rules but stay legible (over 4:1, contrast.ts). */
+button:disabled,
+input:disabled,
+select:disabled,
+textarea:disabled {
+  color: var(--disabled-fg);
+  background: var(--disabled-bg);
+}
+::placeholder {
+  color: var(--placeholder);
+  opacity: 1;
 }
 button .sub {
   display: block;
   font-size: 12px;
-  opacity: 0.8;
+  color: var(--muted);
+}
+button:disabled .sub {
+  color: var(--disabled-fg);
 }
 .status.grey {
-  color: #777777;
+  color: var(--grey);
 }
 .bang {
   display: inline-block;
   min-width: 1em;
   text-align: center;
   font-weight: 700;
-  background: #777777;
-  color: #ffffff;
+  background: var(--grey);
+  color: var(--on-strong);
   border-radius: 3px;
 }
 .explain,
@@ -115,24 +164,24 @@ button .sub {
 footer {
   margin-top: 12px;
   font-size: 11px;
-  opacity: 0.8;
+  color: var(--muted);
 }
 .badge.third-party {
-  background: #b3261e;
-  color: #ffffff;
+  background: var(--danger);
+  color: var(--on-strong);
   font-weight: 700;
 }
 /* Page-written text in a box of its own, so it cannot pass for the page's own sections. */
 .boxed {
-  border: 1px solid rgba(127, 127, 127, 0.5);
-  background: rgba(127, 127, 127, 0.08);
+  border: 1px solid var(--line);
+  background: var(--tint-box);
   border-radius: 4px;
   padding: 6px;
   white-space: pre-wrap;
 }
 /* Visible focus on every control. */
 :focus-visible {
-  outline: 2px solid Highlight;
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 .row {
@@ -159,7 +208,7 @@ main.dashboard h2 {
 fieldset.mode {
   display: flex;
   gap: 16px;
-  border: 1px solid rgba(127, 127, 127, 0.5);
+  border: 1px solid var(--line);
   border-radius: 4px;
   margin: 8px 0 12px;
 }
@@ -170,7 +219,7 @@ main.dashboard nav ul {
   list-style: none;
   margin: 0 0 12px;
   padding: 0 0 8px;
-  border-bottom: 1px solid rgba(127, 127, 127, 0.5);
+  border-bottom: 1px solid var(--line);
 }
 main.dashboard nav a {
   color: inherit;
@@ -183,12 +232,16 @@ main.dashboard nav a[aria-current='page'] {
   text-decoration: underline;
   text-underline-offset: 4px;
 }
-/* A control locked by policy: greyed and disabled (Locked.tsx). */
+/* A control locked by policy: disabled, greyed by a tint and the note, never by fading its text (Locked.tsx). */
+.locked {
+  background: var(--tint-locked);
+  border-radius: 4px;
+  padding: 4px 6px;
+}
 .locked fieldset {
   border: 0;
   margin: 0;
   padding: 0;
-  opacity: 0.6;
 }
 table.sites {
   border-collapse: collapse;
@@ -199,7 +252,7 @@ table.sites td {
   text-align: left;
   vertical-align: top;
   padding: 6px 8px;
-  border-bottom: 1px solid rgba(127, 127, 127, 0.5);
+  border-bottom: 1px solid var(--line);
 }
 table.sites th[scope='row'] {
   font-weight: 400;
@@ -218,7 +271,7 @@ table.scan caption {
   text-align: left;
   vertical-align: top;
   padding: 4px 6px;
-  border-bottom: 1px solid rgba(127, 127, 127, 0.5);
+  border-bottom: 1px solid var(--line);
   overflow-wrap: anywhere;
 }
 table.log th[scope='row'] {
@@ -237,7 +290,7 @@ form.log-filters label {
   gap: 2px;
 }
 section.trace {
-  border: 1px solid rgba(127, 127, 127, 0.5);
+  border: 1px solid var(--line);
   border-radius: 4px;
   padding: 8px 12px;
   margin: 8px 0;
