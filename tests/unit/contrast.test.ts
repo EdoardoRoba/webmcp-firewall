@@ -43,13 +43,22 @@ function belowOne(v: string): boolean {
 export function colourGuard(css: string): string[] {
   const src = stripComments(css);
   const out: string[] = [];
+  if ((src.match(/:root\s*\{/g) ?? []).length > 1) out.push(':root: more than one :root block');
   for (const [prop, value] of declarations(rootOf(src))) {
-    if (!prop.startsWith('--')) continue;
+    if (!prop.startsWith('--')) {
+      // Not a variable: a colour in it must still come from a variable (color-scheme is a keyword).
+      for (const token of value.split(/\s+(?![^(]*\))/)) {
+        if (prop !== 'color-scheme' && (token.match(COLOUR_TOKEN) ?? []).length > 0 && !ALLOWED_OUTSIDE.test(token)) out.push(`:root ${prop}: ${token}`);
+      }
+      continue;
+    }
     if ((value.match(COLOUR_TOKEN) ?? []).length > 0 && !/^#[0-9a-f]{6}$/i.test(value)) out.push(`:root ${prop}: ${value} is not #rrggbb`);
   }
+  let roots = 0;
   for (const m of src.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
     const selector = m[1]!.trim();
-    if (selector === ':root') continue;
+    // The first :root is checked above; any other is reported there and its colours checked here.
+    if (selector === ':root' && roots++ === 0) continue;
     for (const [prop, value] of declarations(m[2]!)) {
       if (/color-mix\(/i.test(value)) out.push(`${selector} ${prop}: color-mix`);
       if (prop === 'filter' || prop === 'backdrop-filter') out.push(`${selector} ${prop}: ${value}`);
@@ -133,6 +142,11 @@ describe('UI colours', () => {
       [':root { --x: rgb(1, 2, 3); }', ':root --x: rgb(1, 2, 3) is not #rrggbb'],
       [':root { --x: silver; }', ':root --x: silver is not #rrggbb'],
       ['a { --x: #000000; }', 'a --x: a variable defined outside :root'],
+      // A second :root block would be read by the browser but not by the pairs above.
+      [':root { --fg: #000000; } :root { --fg: #777777; }', ':root: more than one :root block'],
+      // A colour property set directly in :root, not through a variable.
+      [':root { --fg: #000000; color: gray; }', ':root color: gray'],
+      [':root { --fg: #000000; background: #fff; }', ':root background: #fff'],
     ];
     for (const [css, expected] of bypasses) {
       const found = colourGuard(css);

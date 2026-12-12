@@ -21,10 +21,24 @@ test.skip(process.env.FIREWALL_SCREENS !== '1', 'screenshots: set FIREWALL_SCREE
 const DIR = fileURLToPath(new URL('./.artifacts/screens/', import.meta.url));
 const NARROW = { width: 320, height: 720 };
 
-async function shot(page: Page, name: string): Promise<void> {
+/**
+ * The whole page at `width`. Playwright's full-page capture of these extension pages repeats the
+ * top of a tall page (the tiled 320 px Log shot) or stops at the window, so the window is made as
+ * tall as the page and shot as it is, then put back.
+ */
+async function shot(page: Page, name: string, width?: number): Promise<void> {
+  const before = page.viewportSize() ?? { width: 1280, height: 720 };
+  const w = width ?? before.width;
+  await page.setViewportSize({ width: w, height: before.height });
+  const height = await page.evaluate(() => document.documentElement.scrollHeight);
+  await page.setViewportSize({ width: w, height: Math.max(before.height, height) });
   mkdirSync(DIR, { recursive: true });
-  await page.screenshot({ path: `${DIR}${name}.png`, fullPage: true });
+  await page.screenshot({ path: `${DIR}${name}.png` });
+  await page.setViewportSize(before);
 }
+
+/** A 320 px shot of the whole page. */
+const narrowShot = (page: Page, name: string): Promise<void> => shot(page, name, NARROW.width);
 
 async function toolsPage(context: BrowserContext, path = 'tools.html'): Promise<{ page: Page; agent: CdpAgent }> {
   const page = await context.newPage();
@@ -60,6 +74,14 @@ test('screens: popup, active and with a trap alert @screens', async ({ context, 
   await popup.goto(`chrome-extension://${extensionId}/popup.html?tab=${tabId}`);
   await expect(popup.getByTestId('status')).toHaveText('Active');
   await shot(popup, 'popup-active');
+  const empty = await context.newPage();
+  await empty.goto(fixtureUrl('empty.html'));
+  const emptyTab = await engine.tabId(fixtureUrl('empty.html'));
+  const idle = await context.newPage();
+  await idle.goto(`chrome-extension://${extensionId}/popup.html?tab=${emptyTab}`);
+  await expect(idle.getByTestId('status')).toHaveText('No WebMCP tools on this page');
+  await shot(idle, 'popup-no-tools');
+  await idle.close();
   await agent.invoke('admin_debug_dump', {});
   await popup.reload();
   await expect(popup.getByTestId('decoy-alert')).toBeVisible();
@@ -105,10 +127,9 @@ test('screens: dashboard in Simple mode @screens', async ({ context, dashboard }
   await section(dash, 'sites');
   await expect(dash.getByTestId('site-row').first()).toBeVisible();
   await shot(dash, 'simple-sites');
-  await dash.setViewportSize(NARROW);
-  await shot(dash, 'simple-sites-320');
-  await dash.setViewportSize({ width: 1280, height: 720 });
+  await narrowShot(dash, 'simple-sites-320');
   await section(dash, 'settings');
+  await expect(dash.getByTestId('pin-row').first()).toBeVisible();
   await shot(dash, 'simple-settings');
   await dash.emulateMedia({ colorScheme: 'dark' });
   await section(dash, 'overview');
@@ -136,6 +157,7 @@ test('screens: dashboard in Advanced mode @screens', async ({ context, engine, a
   await dash.getByTestId('rule-save').click();
   await expect(dash.getByTestId('rule-warning')).toBeVisible();
   await shot(dash, 'advanced-rules-warning');
+  await narrowShot(dash, 'advanced-rules-warning-320');
   await dash.getByTestId('rules-discard').click();
 
   await section(dash, 'log');
@@ -143,9 +165,14 @@ test('screens: dashboard in Advanced mode @screens', async ({ context, engine, a
   await row.getByRole('button').click();
   await expect(dash.getByTestId('trace-decided-by')).toBeVisible();
   await shot(dash, 'advanced-log-trace');
-  await dash.setViewportSize(NARROW);
-  await shot(dash, 'advanced-log-trace-320');
-  await dash.setViewportSize({ width: 1280, height: 720 });
+  await narrowShot(dash, 'advanced-log-trace-320');
+  await dash.getByTestId('trace-close').click();
+  await expect(dash.getByTestId('trace')).toHaveCount(0);
+  await narrowShot(dash, 'advanced-log-320');
+
+  await section(dash, 'settings');
+  await expect(dash.getByTestId('pin-row').first()).toBeVisible();
+  await shot(dash, 'advanced-settings');
 
   await section(dash, 'import-export');
   await shot(dash, 'advanced-import-export');
@@ -154,4 +181,5 @@ test('screens: dashboard in Advanced mode @screens', async ({ context, engine, a
   await scan.getByTestId('scan-run').click();
   await expect(scan.getByTestId('scan-report')).toBeVisible();
   await shot(scan, 'advanced-scan-report');
+  await narrowShot(scan, 'advanced-scan-report-320');
 });

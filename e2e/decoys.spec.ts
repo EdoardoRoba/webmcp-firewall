@@ -42,7 +42,7 @@ async function decoysOn(engine: Engine): Promise<void> {
   await engine.setSettings({ decoys: true });
 }
 
-test('decoys on: an assistant sees them, a call blocks the tab, the popup says so, a reload clears it', async ({ context, engine, extensionId }) => {
+test('decoys on: an assistant sees them, a call blocks the tab, the popup says so, a reload clears it @dashboard', async ({ context, engine, extensionId }) => {
   await decoysOnInDashboard(context, extensionId);
   const { page, agent } = await openWithAgent(context, 'tools.html');
   await agent.waitForTool('echo_tool');

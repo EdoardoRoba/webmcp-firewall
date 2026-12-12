@@ -1,4 +1,4 @@
-import type { BrowserContext, Page } from '@playwright/test';
+import type { BrowserContext, Page, Worker } from '@playwright/test';
 import { DENIED_REASON } from '../src/engine/engine';
 import { BLOCK_PREFIX } from '../src/shared/constants';
 import { IMPORT_EXPORT_TEXT } from '../src/ui/dashboard/ImportExport';
@@ -278,7 +278,12 @@ test('log exports as CSV and JSON, with the Log filter stated @dashboard', async
   expect(rows.every((l) => l.includes('"block"'))).toBe(true);
 });
 
-test('site row turns tools off for the host @dashboard', async ({ context, dashboard }) => {
+/** The number of kill-switch rules the worker has in place: the reload waits on this, not on the checkbox. */
+async function killRules(engine: { worker(): Promise<Worker> }): Promise<number> {
+  return (await engine.worker()).evaluate(async () => (await chrome.declarativeNetRequest.getDynamicRules()).length);
+}
+
+test('site row turns tools off for the host @dashboard', async ({ context, engine, dashboard }) => {
   const { page, agent } = await toolsPage(context);
   await agent.waitForTool('echo_tool');
   const dash = await dashboard.open('#sites');
@@ -287,6 +292,8 @@ test('site row turns tools off for the host @dashboard', async ({ context, dashb
   await expect(toolsOn).toBeChecked();
   await toolsOn.click();
   await expect(toolsOn).not.toBeChecked();
+  // The race (final review): the reload must come after the worker has put the rule in place.
+  await expect.poll(() => killRules(engine)).toBe(1);
 
   const navigations = agent.navigations();
   await page.reload();
@@ -300,6 +307,7 @@ test('site row turns tools off for the host @dashboard', async ({ context, dashb
 
   await toolsOn.click();
   await expect(toolsOn).toBeChecked();
+  await expect.poll(() => killRules(engine)).toBe(0);
   await page.reload();
   await agent.waitForTool('echo_tool');
 });
@@ -329,7 +337,7 @@ test('scan from the popup needs a click @dashboard', async ({ context, engine, e
   expect(await sites()).toEqual({ ok: true, items: [SITE] });
 });
 
-test('a hostile tool description renders as text in the log and the scan report @dashboard', async ({ context, engine, dashboard }) => {
+test('a hostile tool description renders as text in the log and the scan report @dashboard', async ({ context, engine, dashboard, extensionId }) => {
   const RLO = String.fromCodePoint(0x202e);
   const MARKUP = '<img src=x onerror="window.__fwPwned=1">';
   const { agent } = await toolsPage(context, 'hostile.html');
@@ -337,8 +345,14 @@ test('a hostile tool description renders as text in the log and the scan report 
   await agent.invoke('hostile_tool', { x: `p-${RLO}ecila` });
   const tabId = await engine.tabId(fixtureUrl('hostile.html'));
 
-  const dash = await dashboard.open();
-  const errors = errorsOf(dash);
+  // Error listeners go on before the page loads, so an error while it renders is caught too.
+  const openWatched = async (path: string): Promise<{ page: Page; errors: string[] }> => {
+    const page = await context.newPage();
+    const errors = errorsOf(page);
+    await page.goto(`chrome-extension://${extensionId}/dashboard.html${path}`);
+    return { page, errors };
+  };
+  const { page: dash, errors } = await openWatched('');
   await advanced(dash);
   await openLogRow(dash, 'hostile_tool');
   const description = dash.getByTestId('trace-description');
@@ -353,9 +367,16 @@ test('a hostile tool description renders as text in the log and the scan report 
   expect(csv).toContain('hostile_tool');
   expect(csv).toContain('⟨U+202E⟩');
   expect(csv).not.toContain(RLO);
+  // The JSON export keeps rows exactly as stored, inside an envelope that says they are untrusted:
+  // it parses, and the hostile text is data in it.
+  const json = JSON.parse(await dashboard.download(dash, 'export-log-json')) as { untrusted?: unknown; complete?: unknown; events?: unknown[] };
+  expect(json.untrusted).toBe(true);
+  expect(json.complete).toBe(true);
+  const hostileRows = (json.events ?? []).filter((e) => JSON.stringify(e).includes('hostile_tool'));
+  expect(hostileRows.length).toBeGreaterThan(0);
+  expect(JSON.stringify(hostileRows)).toContain(`p-${RLO}ecila`);
 
-  const scan = await dashboard.open(`?scan=${tabId}#scan`);
-  const scanErrors = errorsOf(scan);
+  const { page: scan, errors: scanErrors } = await openWatched(`?scan=${tabId}#scan`);
   await scan.getByTestId('scan-run').click();
   const row = scan.locator('[data-testid="scan-tool"][data-tool="hostile_tool"]');
   await expect(row).toContainText(MARKUP);
