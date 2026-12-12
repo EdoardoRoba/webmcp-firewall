@@ -8,7 +8,7 @@ import { decodeCharacterReferences, remoteAssetProblems } from '../../scripts/re
 import { NAMED_COLOURS } from '../helpers/css-colours';
 import { createHash } from 'node:crypto';
 import { manifest } from '../../src/manifest';
-import { APP_ICON, appIconSvg } from '../../src/ui/shared/app-icon';
+import { APP_ICON, appIconSvg, GREY_STROKE, STORE_SCALE } from '../../src/ui/shared/app-icon';
 
 /** Files under `dir` (any depth) whose name matches `re`. */
 function filesUnder(dir: string, re: RegExp): string[] {
@@ -173,6 +173,14 @@ describe('the app icon', () => {
     expect(grey).not.toMatch(/url\(|href/i);
   });
 
+  it('M4/M5: the approved bar, the grey stroke, and the 128 px store drawing at 96 %', () => {
+    expect(APP_ICON.bar).toEqual({ x: 40, y: 56, width: 48, height: 16, rx: 8 });
+    expect(GREY_STROKE).toBe(16);
+    expect(STORE_SCALE).toBe(0.96);
+    expect(appIconSvg('active', { store: true })).toContain(`<g transform="translate(64 64) scale(${STORE_SCALE}) translate(-64 -66)">`);
+    expect(appIconSvg('active')).not.toContain('<g');
+  });
+
   it('icon PNGs have their sizes', () => {
     for (const [name, size] of Object.entries(ICONS)) {
       const png = readFileSync(`assets/icons/${name}.png`);
@@ -189,26 +197,31 @@ describe('the app icon', () => {
     const hex = (c: string): number[] => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16));
     for (const [name, size] of Object.entries(ICONS)) {
       const p = decodePng(readFileSync(`assets/icons/${name}.png`));
+      // The 128 px store icon is drawn at STORE_SCALE about the shield's centre, moved to the square's middle.
+      const map = (v: number, c: number): number => (name === 'icon-128' ? 64 + (v - c) * STORE_SCALE : v);
       const at = (x: number, y: number): number[] => {
-        const i = (Math.round((y * size) / 128) * size + Math.round((x * size) / 128)) * 4;
+        const i = (Math.round((map(y, 66) * size) / 128) * size + Math.round((map(x, 64) * size) / 128)) * 4;
         return [...p.rgba.subarray(i, i + 4)];
       };
       const grey = name.startsWith('grey');
-      // The shield's body (above the bar), the bar's centre, its left edge, and a corner.
+      // The shield's body (above the bar), the bar's centre, its left side, and a corner.
       expect(at(64, 40), `${name} body`).toEqual(grey ? [0, 0, 0, 0] : [...hex(APP_ICON.fill), 255]);
-      expect(at(64, 65), `${name} bar`).toEqual([...hex(grey ? APP_ICON.greyFill : APP_ICON.barFill), 255]);
-      // The left side, solid (a 16 px grey stroke is 1.5 px wide: its edge pixel is nearly so).
-      const side = at(22, 50);
+      expect(at(64, 64), `${name} bar`).toEqual([...hex(grey ? APP_ICON.greyFill : APP_ICON.barFill), 255]);
+      // The left side, solid (a 16 px grey stroke is 2 px wide, anti-aliased: its pixel is nearly so).
+      const side = at(24, 50);
       const want = hex(grey ? APP_ICON.greyFill : APP_ICON.fill);
-      expect(side.slice(0, 3).every((c, i) => Math.abs(c - want[i]!) <= 2) && side[3]! >= 224, `${name} side ${side.join(',')}`).toBe(true);
+      expect(side.slice(0, 3).every((c, i) => Math.abs(c - want[i]!) <= 2) && side[3]! >= 200, `${name} side ${side.join(',')}`).toBe(true);
       expect(at(0, 0)[3], `${name} corner`).toBe(0);
-      // Transparent padding: nothing drawn in the outer 12/128 of the square (the store's 128 px
-      // icon asks for transparent space around a shape of about 96 px).
+      // Transparent padding: the 128 px store icon keeps 16/128 clear on every side (about 96 px of
+      // artwork); the toolbar sizes keep 12/128 (their drawing is not scaled down).
+      const pad = ((name === 'icon-128' ? 16 : 12) * size) / 128;
       for (let y = 0; y < size; y++)
         for (let x = 0; x < size; x++) {
-          const inside = x >= (12 * size) / 128 && x < size - (12 * size) / 128 && y >= (12 * size) / 128 && y < size - (12 * size) / 128;
+          const inside = x >= pad && x < size - pad && y >= pad && y < size - pad;
           if (!inside) expect(p.rgba[(y * size + x) * 4 + 3], `${name} (${x}, ${y})`).toBe(0);
         }
+      // The bar lands on whole pixels at every size (y 56 to 72 on the 128 grid): its rows are opaque.
+      if (name !== 'icon-128') for (const yy of [56, 71]) expect(p.rgba[(Math.floor((yy * size) / 128) * size + size / 2) * 4 + 3], `${name} bar row ${yy}`).toBe(255);
     }
   });
 

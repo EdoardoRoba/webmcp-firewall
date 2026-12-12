@@ -1,7 +1,7 @@
 /**
  * `npm run icons`: draws the app icon from `APP_ICON` (src/ui/shared/app-icon.ts) and writes
  *   assets/icon/icon.svg                     the one source drawing (the active icon)
- *   assets/icons/icon-{16,32,48,128}.png     the active icon (manifest `icons`, toolbar)
+ *   assets/icons/icon-{16,32,48,128}.png     the active icon (manifest `icons`, toolbar; the 128 at STORE_SCALE)
  *   assets/icons/grey-{16,32}.png            the grey icon: a hollow shield (toolbar, inactive tabs)
  *   assets/icons/icons.json                  { sourceSha256, chrome }: the SVG's hash and the renderer
  * The outputs are committed; the build only copies the PNGs (scripts/extension-files.ts).
@@ -36,7 +36,8 @@ export async function drawIcons(): Promise<Map<string, Buffer>> {
   const out = new Map<string, Buffer>([[ICON_SVG, Buffer.from(svg, 'utf8')]]);
   const r = await openRenderer();
   try {
-    for (const [name, variant, size] of ICON_FILES) out.set(`${ICONS_DIR}/${name}`, await r.render(appIconSvg(variant), size, size));
+    // The 128 px icon is the store's: drawn smaller, with transparent space around it (appIconSvg `store`).
+    for (const [name, variant, size] of ICON_FILES) out.set(`${ICONS_DIR}/${name}`, await r.render(appIconSvg(variant, { store: size === 128 }), size, size));
   } finally {
     await r.close();
   }

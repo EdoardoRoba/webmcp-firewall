@@ -4,12 +4,14 @@
  * restart, and nothing it does logs an error in the worker console. The icon cannot be read back
  * from Chrome, so the test build records how each `setIcon` ended (`__fwTest.icons`).
  *
- * Also: the committed icon PNGs are what `npm run icons` draws on this machine (same Chrome for
- * Testing build). Another platform may draw a few edge pixels differently (scripts/render-svg.ts).
+ * Also: the committed icon PNGs show what `npm run icons` draws, pixel for pixel within 2 levels
+ * per channel (another platform may differ in a few edge pixels; scripts/render-svg.ts).
  */
 import type { ConsoleMessage, Worker } from '@playwright/test';
 import { FAIL_OPEN_MS } from '../src/shared/constants';
-import { differences, drawIcons } from '../scripts/icons';
+import { readFileSync } from 'node:fs';
+import { drawIcons } from '../scripts/icons';
+import { decodePng } from '../scripts/png';
 import { CdpAgent, outputText } from './support/agent';
 import { expect, fixtureUrl, test, type Engine } from './support/fixtures';
 
@@ -73,6 +75,28 @@ test('toolbar: a tab gets its icon by path and legible badge colours from its st
   expect(errors).toEqual([]);
 });
 
-test('icons: the committed PNGs are what npm run icons draws on this machine', async () => {
-  expect(differences(await drawIcons())).toEqual([]);
+/** Pixels that differ by more than `tolerance` levels in any channel, and size mismatches. */
+function pixelDifferences(a: Buffer, b: Buffer, tolerance: number): string[] {
+  const pa = decodePng(a);
+  const pb = decodePng(b);
+  if (pa.width !== pb.width || pa.height !== pb.height) return [`size ${pa.width} x ${pa.height} vs ${pb.width} x ${pb.height}`];
+  const out: string[] = [];
+  for (let i = 0; i < pa.rgba.length; i++) {
+    if (Math.abs(pa.rgba[i]! - pb.rgba[i]!) > tolerance) {
+      const px = i >> 2;
+      out.push(`(${px % pa.width}, ${Math.floor(px / pa.width)}) channel ${i & 3}: ${pa.rgba[i]} vs ${pb.rgba[i]}`);
+    }
+  }
+  return out;
+}
+
+// Pixels, not bytes: another platform's Chrome or zlib may differ in the last bits (exact bytes are
+// `npm run icons -- --check`). The SVG and icons.json are text and compared exactly.
+test('icons: the committed PNGs show what npm run icons draws (2 levels per channel at most)', async () => {
+  const drawn = await drawIcons();
+  for (const [path, bytes] of drawn) {
+    const committed = readFileSync(path);
+    if (path.endsWith('.png')) expect(pixelDifferences(committed, bytes, 2), path).toEqual([]);
+    else expect(committed.toString('utf8'), path).toBe(bytes.toString('utf8'));
+  }
 });
