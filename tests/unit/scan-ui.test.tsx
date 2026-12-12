@@ -276,6 +276,8 @@ describe('scan section', () => {
     const flags = rowOf('unpinned_tool')!.textContent!;
     for (const f of ['read-only-claim', 'consequential-fields', 'uri-field', 'url-shaped', 'schema-unavailable'] as const) expect(flags).toContain(SCAN_TEXT.flags[f]);
     expect(SCAN_TEXT.flags['read-only-claim']).toMatch(/says/);
+    // Final wave B3: the firewall does check the claim (the side-effect watch, src/hook/side-effects.ts).
+    expect(SCAN_TEXT.flags['read-only-claim']).toBe('The page says it only reads data (the firewall watches whether it writes or sends data while it runs)');
     expect(flags).toContain(SCAN_TEXT.directiveStripped);
     expect(all('scan-decoy')).toHaveLength(1);
     expect(rowOf('trap_tool')!.querySelector('[data-testid="scan-decoy"]')!.textContent).toBe('Trap tool');

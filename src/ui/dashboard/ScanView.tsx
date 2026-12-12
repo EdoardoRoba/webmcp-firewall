@@ -99,7 +99,7 @@ export const SCAN_TEXT = Object.freeze({
     'consequential-fields': 'Has inputs named like payments, payees or passwords',
     'uri-field': 'Takes a web address as input',
     'url-shaped': 'Looks like it sends or fetches data (by its name, description or inputs)',
-    'read-only-claim': 'The page says it only reads data (a claim the firewall does not check)',
+    'read-only-claim': 'The page says it only reads data (the firewall watches whether it writes or sends data while it runs)',
     'schema-unavailable': 'Its inputs could not be read',
   } as Readonly<Record<SchemaFlag, string>>,
   directiveStripped: 'Its description held instructions aimed at AI assistants; the firewall removed them',
