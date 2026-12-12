@@ -95,7 +95,7 @@ describe('store images', () => {
       ['screenshot-1-approval.png', 'Asks you before an AI assistant uses tools that look like payments', false],
       ['screenshot-2-overview.png', 'Blocks requests that look like an attack, and says why', false],
       ['screenshot-3-popup.png', 'See at a glance what the firewall did on this page', false],
-      ['screenshot-4-log.png', 'Every decision is logged on your device, with the details', false],
+      ['screenshot-4-log.png', 'Decisions are logged on your device, with the details', false],
       ['screenshot-5-scan-dark.png', 'Scan a site to see each tool and who added it', true],
     ]);
     expect(PROMO_TAGLINE).toEqual(['Allow, ask or block the', 'page tools AI assistants use']);
