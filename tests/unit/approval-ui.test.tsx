@@ -905,4 +905,46 @@ describe('fix round 2 (milestone 4, Task 5): a script address shows its origin i
     await mount(fakeApi(request({ caller: 'page-third-party', callerOrigin: origin })));
     expect(byId('caller-origin')!.textContent).toBe(origin);
   });
+
+  // Final wave A3: a host over 253 characters (longer than DNS allows, but the URL parser takes it)
+  // is cut in the middle, keeping the scheme, the first 40 and the last 213 characters of the host
+  // (the end holds the registrable domain) and the port.
+  const host258 = `${'a'.repeat(200)}.${'b'.repeat(40)}.attacker.invalid`;
+  const bounded = (h: string): string => `${h.slice(0, 40)}${CUT_MARK}${h.slice(-213)}`;
+
+  it('A3: a script address with a 258-character host is cut in the middle; the end, the scheme and the rest rule stay', async () => {
+    expect(host258).toHaveLength(258);
+    const got = await owner(`https://${host258}/x.js`);
+    expect(got.origin).toBe(`https://${bounded(host258)}`);
+    expect(got.origin!.endsWith('.attacker.invalid')).toBe(true);
+    expect(got.rest).toBe('/x.js');
+    const withPort = await owner(`http://${host258}:8443/${'p'.repeat(100)}`);
+    expect(withPort.origin).toBe(`http://${bounded(host258)}:8443`);
+    expect(withPort.rest).toBe(`/${'p'.repeat(79)}${CUT_MARK}`);
+  });
+
+  it('A3: a host of exactly 253 characters is still shown in full', async () => {
+    const host253 = `${'a'.repeat(236)}.attacker.invalid`;
+    expect(host253).toHaveLength(253);
+    expect((await owner(`https://${host253}/x.js`)).origin).toBe(`https://${host253}`);
+  });
+
+  it('A3: a caller origin with a 258-character host is cut in the middle the same way', async () => {
+    render(null, root);
+    await mount(fakeApi(request({ caller: 'page-third-party', callerOrigin: `https://${host258}` })));
+    expect(byId('caller-origin')!.textContent).toBe(`https://${bounded(host258)}`);
+    render(null, root);
+    await mount(fakeApi(request({ caller: 'page-third-party', callerOrigin: `https://${host258}:8443` })));
+    expect(byId('caller-origin')!.textContent).toBe(`https://${bounded(host258)}:8443`);
+  });
+
+  it('A3: an unparseable caller origin over the bound is cut in the middle too, keeping its end', async () => {
+    render(null, root);
+    const raw = `https://${host258} x`;
+    await mount(fakeApi(request({ caller: 'page-third-party', callerOrigin: raw })));
+    const got = byId('caller-origin')!.textContent!;
+    expect(got.startsWith('https://')).toBe(true);
+    expect(got.endsWith('.attacker.invalid x')).toBe(true);
+    expect(got).toContain(CUT_MARK);
+  });
 });

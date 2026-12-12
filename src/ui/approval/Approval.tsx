@@ -11,13 +11,14 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ApprovalRequest, Choice } from '../../engine/approvals';
 import type { ApprovalNote } from '../../engine/engine';
+import { headUnits } from '../../shared/args-text';
 import type { PageResponses } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
 import { policyShown, userOverrideOff } from '../shared/policy';
 import { descriptionDiff, type DescriptionDiff } from '../shared/diff';
 import { DiffView } from '../shared/DiffView';
 import { Icon } from '../shared/Icon';
-import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible, visibleInline } from '../shared/text';
+import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown, cut, CUT_MARK, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible, visibleInline } from '../shared/text';
 import { PLAIN_FINDING } from '../shared/plain';
 import type { Finding, FindingKind } from '../../shared/types';
 
@@ -100,14 +101,51 @@ interface Shown {
 const str = (x: unknown): string => (typeof x === 'string' ? x : '');
 
 /** A page-written script address cut for the window: the path, query and fragment are cut to this length. */
-export const ADDRESS_REST_CHARS = 80;
+const ADDRESS_REST_CHARS = 80;
+/** A host longer than DNS allows (253) is cut in the middle: its first 40 and last 213 characters stay. */
+const HOST_CHARS = 253;
+const HOST_HEAD_CHARS = 40;
 interface Address {
   origin: string;
   rest: string | null;
 }
 
+/** The middle of `s` cut out with the cut mark when it is over HOST_CHARS: the end (the registrable domain) stays. */
+function middleCut(s: string): string {
+  if (s.length <= HOST_CHARS) return s;
+  // Hosts the URL parser returns are ASCII; a raw value may not be, so no surrogate pair is split.
+  const head = headUnits(s, HOST_HEAD_CHARS);
+  let start = s.length - (HOST_CHARS - HOST_HEAD_CHARS);
+  const c = s.charCodeAt(start);
+  if (c >= 0xdc00 && c <= 0xdfff) start += 1;
+  return `${head}${CUT_MARK}${s.slice(start)}`;
+}
+
+/** An http(s) origin with a very long host bounded (scheme and port kept); any other origin as it is. */
+function boundedOrigin(u: URL): string {
+  return u.hostname.length > HOST_CHARS ? `${u.protocol}//${middleCut(u.hostname)}${u.port === '' ? '' : `:${u.port}`}` : u.origin;
+}
+
 /**
- * An http(s) address as its origin (scheme, host in punycode, port), always in full, and the rest
+ * A caller origin as the worker sent it (page-written): in full, hidden characters as tokens, unless
+ * its host is over HOST_CHARS, which is cut in the middle (the parsed form when it parses, else the
+ * raw value after its scheme).
+ */
+function callerOriginText(raw: string): string {
+  try {
+    const u = new URL(raw);
+    if ((u.protocol === 'http:' || u.protocol === 'https:') && u.hostname.length > HOST_CHARS) return visibleInline(boundedOrigin(u));
+  } catch {
+    // not an address: bounded as raw text below
+  }
+  const at = raw.indexOf('://');
+  const scheme = at === -1 ? '' : raw.slice(0, at + 3);
+  return visibleInline(`${scheme}${middleCut(raw.slice(scheme.length))}`);
+}
+
+/**
+ * An http(s) address as its origin (scheme, host in punycode, port), in full up to a host of
+ * HOST_CHARS (a longer host is cut in the middle, keeping its end), and the rest
  * cut by length, so the real domain can never be cut off or hidden in a box that scrolls. Anything
  * else (blob:, data:, opaque, unparseable) is the whole value, cut at the usual limit.
  */
@@ -118,7 +156,7 @@ function address(raw: string): Address {
       // The rest as the page gave it when the value starts with its origin (so hidden characters
       // show as tokens), else as the URL parser reads it (an IDN host given in Unicode).
       const raw0 = raw.slice(0, u.origin.length).toLowerCase() === u.origin.toLowerCase() ? raw.slice(u.origin.length) : `${u.pathname}${u.search}${u.hash}`;
-      return { origin: visibleInline(u.origin), rest: safeInline(raw0, ADDRESS_REST_CHARS) };
+      return { origin: visibleInline(boundedOrigin(u)), rest: safeInline(raw0, ADDRESS_REST_CHARS) };
     }
   } catch {
     // not an address: shown whole below
@@ -175,7 +213,7 @@ function shownOf(req: ApprovalRequest): Shown | null {
       ownerScript,
       badge: ownerScript === null ? 'inline or bundled code' : req.thirdParty === true ? OWNER_BADGE.thirdParty : OWNER_BADGE.firstParty,
       caller: callerText(req.caller),
-      callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? visibleInline(req.callerOrigin) : null,
+      callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? callerOriginText(req.callerOrigin) : null,
       args: args.text,
       argsIncomplete: args.incomplete || req.argsTruncated === true,
       argsTruncated: req.argsTruncated === true,
