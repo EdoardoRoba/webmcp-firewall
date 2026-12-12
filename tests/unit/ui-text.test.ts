@@ -1,3 +1,4 @@
+import { PIN_LIMITS } from '../../src/engine/pins';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { lineDiff } from '../../src/ui/shared/diff';
 import { ARG_HEAD_CHARS, ARG_MAX_NODES, ARG_STRING_CHARS, ARG_TAIL_CHARS, ARGS_MAX_CHARS, argsText, cut, findingText, inactiveText, NOT_CHECKING, PARTIAL_HEADLINE, PARTIAL_STATUS, visible, visibleInline } from '../../src/ui/shared/text';
@@ -24,7 +25,7 @@ describe('inactiveText', () => {
 
   it.each([
     ['pins-full', /200 tool versions \(1 MB\) per site, and this site has reached that/],
-    ['pins-full-third-party', /Tools added by other websites' scripts on this site may use at most a quarter.*The site's own tools are still remembered/],
+    ['pins-full-third-party', /^Scripts from other websites may fill at most a quarter of this site's remembered tool versions, so the site's own tools keep room\. The same is true of this site and its subdomains together\. One of those shares is full: some tools those scripts added are not remembered.*The site's own tools are still remembered\. Other checks still run\.$/],
     ['pins-full-domain', /1,000 tool versions \(4 MB\), on at most 100 sites, for a site and its subdomains together/],
     ['pins-full-store', /full for every site \(10,000 versions, 32 MB or 2,000 sites in all\).*Forget versions in Settings/],
   ])('%s: some checks are off, not "not checking", naming the cap that was hit', (detail, sentence) => {
@@ -35,6 +36,15 @@ describe('inactiveText', () => {
     expect(t.explain).toMatch(sentence);
     expect(t.explain).toContain('a later change to them is not noticed');
     expect(t.explain).toContain('Other checks still run.');
+  });
+
+  it('pins-full-third-party: "a quarter" is the code\'s share, for a site and for a site with its subdomains (final wave B2)', () => {
+    expect(PIN_LIMITS.perSiteThirdParty * 4).toBe(PIN_LIMITS.perSite);
+    expect(PIN_LIMITS.perSiteThirdPartyBytes * 4).toBe(PIN_LIMITS.perSiteBytes);
+    expect(PIN_LIMITS.perDomainThirdParty * 4).toBe(PIN_LIMITS.perDomainPins);
+    expect(PIN_LIMITS.perDomainThirdPartyBytes * 4).toBe(PIN_LIMITS.perDomainBytes);
+    // Each sentence of the popup's grey reason is short (the 25-word rule of Simple mode).
+    for (const s of inactiveText('engine-error', 'pins-full-third-party').explain.split(/(?<=\.)\s+/)) expect(s.split(/\s+/).length, s).toBeLessThanOrEqual(25);
   });
 
   it('liar store full: the same partial headline', () => {
