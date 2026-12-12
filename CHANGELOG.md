@@ -38,12 +38,26 @@ Milestone 4: store readiness and visual design.
 
 - The decision-input builders moved to their own module, with no change in behaviour.
 - The "policy not read yet" grey state clears once the policy read is confirmed.
+- Wording: a trap tool block in Recent blocks reads "Blocked because a trap tool was used on that
+  page."; the trace says "Decision", not "Verdict"; the popup says how many log entries were not
+  recorded; the grey reason for the share of remembered tool versions kept for other websites'
+  scripts is shorter; the scan no longer says the firewall does not check a tool's claim that it
+  only reads data (it watches whether such a tool writes or sends data).
+- "Forget all for this site" in Settings is a red button again, and is disabled for a site with
+  nothing remembered.
 
 ### Fixed
 
 - The popup, dashboard and approval window text and layout, found in design review: alerts above
   the status, a call that may run unchecked shown as a grey box, failed saves shown as alerts, and
   no horizontal scroll at 320 px.
+- The dashboard's "not responding" message is a grey box, like the popup's, and says tool calls may
+  run without the firewall's checks until it answers.
+- In the popup, "Set by your organization" under the kill switch, and a switch change refused by
+  the organization, are notes with the lock icon, not red alerts.
+- The approval window cuts a host longer than 253 characters in the middle, keeping its end, and
+  stacks its facts at 200% zoom.
+- A section whose organization summary fails to show keeps its notice and Try again.
 
 ## 0.3.0 (development milestone 3, never published)
 
