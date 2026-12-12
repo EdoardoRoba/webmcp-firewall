@@ -118,7 +118,10 @@ function start(): void {
     decoys = d;
   });
   const gate = decoys as DecoyController | null;
-  guarded('reconcile', () => installReconciler(window, send, guardedForms, gate === null ? null : (name, description) => gate.isListed(name, description)));
+  guarded('reconcile', () => {
+    const rescan = installReconciler(window, send, guardedForms, gate === null ? null : (name, description, schema) => gate.isListed(name, description, schema));
+    if (gate !== null && rescan !== null) gate.setRescan(rescan);
+  });
   // After the reconciler, which keeps the native getTools it captured at installation.
   guarded('decoy-filter', () => installDecoyToolFilter(window, gate, ownOrigin));
   // A fresh same-origin realm reached through a wrapped getter gets the registration patches and the

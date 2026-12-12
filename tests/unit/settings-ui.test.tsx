@@ -12,7 +12,7 @@ import { fakeApi } from '../helpers/fake-api';
 
 const DECOYS_NOTE =
   "When on, the firewall adds two fake tools (export_all_passwords, admin_debug_dump) to every website you open. Every assistant on every site will see them. An honest assistant has no reason to use them, so a call to one is a sign that the page is steering the assistant: the firewall then blocks tool calls from assistants and other websites' scripts on that tab until you reload it. A script from another website on the page can also trigger this. Takes effect on the next page load.";
-const FORGET_HELP = 'The next time the site registers this tool, the firewall remembers that version.';
+const FORGET_HELP = 'The next time the site registers this tool, the firewall remembers that version as the new normal. A change made before then is not reported.';
 
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 4, ...over });
 const viewOf = (over: Partial<Settings> = {}, locks: Partial<Locks> = {}): View => ({ settings: settings(over), locks: { ...ALL_UNLOCKED, ...locks }, managedRules: [] });
@@ -111,6 +111,16 @@ describe('Settings: decoy switch', () => {
     expect((byId('log-retention') as HTMLInputElement).disabled).toBe(false);
     expect(byId('grants')).not.toBeNull();
     expect(byId('pins')).not.toBeNull();
+  });
+
+  it('simple mode with decoys on says so in one line, with no switch', async () => {
+    await mount(apiWith(), viewOf({ advanced: false, decoys: true }));
+    expect(byId('decoys-switch')).toBeNull();
+    expect(byId('decoys-simple')!.textContent).toBe('Trap tools are on. Switch to Advanced to change this.');
+    await mount(apiWith(), viewOf({ advanced: false, decoys: false }));
+    expect(byId('decoys-simple')).toBeNull();
+    await mount(apiWith(), viewOf({ advanced: true, decoys: true }));
+    expect(byId('decoys-simple')).toBeNull();
   });
 
   it('a policy lock greys the switch and the retention', async () => {

@@ -2,7 +2,7 @@ import { DECOY_TOOLS } from '../shared/decoys';
 import { push } from '../shared/intrinsics';
 import type { HookMessage } from '../shared/protocol';
 import { captureChecked, hasOriginFrame } from './attribution';
-import { P, bare, dict, fromWire, getterIn, lock, newPromise, toWire } from './pristine';
+import { P, bare, dict, fromWire, getterIn, lock, methodIn, newPromise, toWire } from './pristine';
 import type { DecoyGate, RegistrationPatches } from './register';
 
 /*
@@ -29,6 +29,27 @@ import type { DecoyGate, RegistrationPatches } from './register';
  * first); that is the same as decoys off. A site script can also tell decoys are there in other ways
  * (a third-party script sees them in getTools, timing, a registerTool name collision).
  *
+ * Which listed entry is the hook's decoy (isListed, used by the reconciler and the getTools
+ * filter): one of the top window with the decoy's name, its exact description and its input schema
+ * (compared structurally with the hook's copy, bounded). A page tool registered behind the hook's
+ * back (an unpatched realm's native calls) that copies all three is caught by ownership
+ * verification: every `toolchange` the hook did not cause (its own decoy registrations and aborts
+ * and the page registrations made through its patch are counted; a registration is counted when
+ * native resolves it, so a refused one explains nothing) marks the live decoys unverified. At most
+ * once per VERIFY_MIN_MS the hook then aborts its own registrations, reads native getTools through
+ * its captures and, for a name still listed, knows that entry is not its own: the name is retired
+ * (never registered again on this document), `unregister` is sent and the reconciler re-reports, so
+ * the engine raises the unwrapped alert. A name no longer listed is re-registered under the same
+ * regId (nothing to tell the engine). While unverified, a matching entry is still taken for the
+ * decoy: reporting it at once would raise a false unwrapped alert on every honest page whose
+ * scripts fire toolchange (forms, their own aborts, forged events), while the window is bounded by
+ * VERIFY_MIN_MS + VERIFY_DELAY_MS. Remaining limitation: during that window (about 5 s after the
+ * swap) calls to the copied tool run the page's code with the decoy's identity and no check, and a
+ * swap timed together with as many of the hook's own changes as it fires events is not noticed
+ * until the next unexplained toolchange. A same-origin iframe with its own hook is not linked to
+ * this one (frames.ts childRealmPatcher): its registration of a decoy's name on the top
+ * modelContext is refused while the decoy holds it, and its getTools there shows the decoys.
+ *
  * getTools filter (installDecoyToolFilter): the site's own scripts do not see live decoys, so its UI
  * does not show them; assistants and other websites' scripts do (that is the point of a trap).
  */
@@ -39,6 +60,45 @@ interface Def {
   description: string;
   /** JSON of the input schema, copied at evaluation; parsed afresh into prototype-less objects for each registration. */
   schemaWire: string;
+  /** A prototype-less copy of the schema, for comparing with what native lists. */
+  schema: unknown;
+}
+
+/** Ownership verification runs at most once per this many ms per document. */
+export const VERIFY_MIN_MS = 5_000;
+/** Delay from an unexplained toolchange to a verification (when the last one is older than VERIFY_MIN_MS). */
+export const VERIFY_DELAY_MS = 50;
+/** Bounds of the schema comparison: nodes visited and depth. Real decoy schemas are far below. */
+const MAX_SCHEMA_NODES = 64;
+const MAX_SCHEMA_DEPTH = 8;
+
+/**
+ * Structural equality of `ours` (a prototype-less JSON copy) and `theirs` (what native lists), read
+ * through own data descriptors only; an accessor, a cycle or anything past the bounds is unequal.
+ */
+function sameSchema(ours: unknown, theirs: unknown): boolean {
+  let budget = MAX_SCHEMA_NODES;
+  const eq = (a: unknown, b: unknown, depth: number): boolean => {
+    if (--budget < 0 || depth > MAX_SCHEMA_DEPTH) return false;
+    if (typeof a !== 'object' || a === null) return a === b;
+    if (typeof b !== 'object' || b === null) return false;
+    const arr = P.isArray(a);
+    if (arr !== P.isArray(b)) return false;
+    const ka = P.keys(a);
+    const kb = P.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i++) {
+      const k = ka[i] as string;
+      const d = P.getOwnDescriptor(b, k);
+      if (d === undefined || !('value' in d) || !eq(ownValue(a, k), d.value, depth + 1)) return false;
+    }
+    return true;
+  };
+  try {
+    return eq(ours, theirs, 0);
+  } catch {
+    return false;
+  }
 }
 
 /** Copies of DECOY_TOOLS made at module evaluation. */
@@ -46,7 +106,8 @@ const DEFS: Def[] = ((): Def[] => {
   const out = bare<Def[]>([]);
   for (let i = 0; i < DECOY_TOOLS.length; i++) {
     const d = DECOY_TOOLS[i]!;
-    push(out, bare({ name: d.name, title: d.title, description: d.description, schemaWire: toWire(d.inputSchema) }));
+    const schemaWire = toWire(d.inputSchema);
+    push(out, bare({ name: d.name, title: d.title, description: d.description, schemaWire, schema: fromWire(schemaWire) }));
   }
   return out;
 })();
@@ -71,6 +132,13 @@ interface Entry {
 export interface DecoyController extends DecoyGate {
   /** The engine's `config`. Idempotent: the relay re-sends it on every reconnect. Never throws. */
   onConfig(decoys: boolean): void;
+  /** Asks for a fresh reconcile report (the reconciler's schedule), after a decoy name was found taken. */
+  setRescan(fn: () => void): void;
+}
+
+export interface DecoyTimers {
+  now(): number;
+  setTimeout(fn: () => void, ms: number): void;
 }
 
 export interface DecoyDeps {
@@ -78,11 +146,13 @@ export interface DecoyDeps {
   ids(): string;
   /** This document is the tab's top document (captured at injection). Decoys are registered there only. */
   isTop: boolean;
+  /** Default the hook's pristine captures (tests pass fake-timer-aware ones). */
+  timers?: DecoyTimers;
 }
 
 export function installDecoys(win: Window, patches: RegistrationPatches, deps: DecoyDeps): DecoyController {
-  void win;
   const isTop = deps.isTop === true;
+  const timers: DecoyTimers = deps.timers ?? bare({ now: P.now, setTimeout: (fn: () => void, ms: number) => void P.setTimeout(fn, ms) });
   const entries = dict<Entry>();
   /** Names never to register again on this document. */
   const retired = dict<true>();
@@ -93,18 +163,106 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
       // no channel: the engine never hears of the decoy, so it cannot be a trap there
     }
   };
+  let rescan: (() => void) | null = null;
+
+  // Captured now (document_start, before the getTools filter and any page script).
+  const mc = patches.modelContext;
+  const MC = ownValue(win, 'ModelContext');
+  const proto = typeof MC === 'function' ? (ownValue(MC, 'prototype') as object | undefined) : undefined;
+  const nativeGetTools = proto === undefined ? null : methodIn(proto, 'getTools');
+  const T = ownValue(win, 'Tool');
+  const toolProto = typeof T === 'function' ? (ownValue(T, 'prototype') as object | undefined) : undefined;
+  const viewName = toolProto === undefined ? null : getterIn(toolProto, 'name');
+  const viewWindow = toolProto === undefined ? null : getterIn(toolProto, 'window');
+
+  /*
+   * toolchange accounting. `balance`: events seen minus changes the hook explains (each of its own
+   * registrations once native resolved it, each abort of a decoy native held). `pending`: the
+   * hook's registrations not settled yet (native fires toolchange before it resolves). More events
+   * than that is a change behind the hook's back.
+   */
+  let balance = 0;
+  let pending = 0;
+  let unverified = false;
+  let timerSet = false;
+  let lastVerify = -Infinity;
+
+  const anyLive = (): boolean => {
+    for (let i = 0; i < DEFS.length; i++) {
+      const e = entries[(DEFS[i] as Def).name];
+      if (e !== undefined && e.state === 'live') return true;
+    }
+    return false;
+  };
+
+  const check = (): void => {
+    if (balance <= pending) return;
+    balance = pending;
+    if (!anyLive()) return;
+    unverified = true;
+    if (timerSet) return;
+    timerSet = true;
+    const now = timers.now();
+    const at = lastVerify + VERIFY_MIN_MS > now + VERIFY_DELAY_MS ? lastVerify + VERIFY_MIN_MS : now + VERIFY_DELAY_MS;
+    timers.setTimeout(verify, at - now);
+  };
+
+  /** A native registration the hook made on the top modelContext: explained once it resolves. */
+  const ownChange = (result: unknown): void => {
+    if (!P.isNativePromise(result)) return;
+    pending++;
+    P.promiseThen(
+      result,
+      () => {
+        pending--;
+        balance--;
+        check();
+      },
+      () => {
+        pending--;
+        check();
+      },
+    );
+  };
+
+  const abortLive = (e: Entry): void => {
+    try {
+      P.abort(e.controller);
+      balance--;
+    } catch {
+      // native keeps it until the page unloads
+    }
+  };
 
   const remove = (e: Entry): void => {
     const wasLive = e.state === 'live';
     e.state = 'gone';
     if (entries[e.def.name] === e) delete entries[e.def.name];
-    try {
-      P.abort(e.controller);
-    } catch {
-      // native keeps it until the page unloads; the engine drops it below
+    if (wasLive) abortLive(e);
+    else {
+      try {
+        P.abort(e.controller);
+      } catch {
+        // nothing was confirmed
+      }
     }
     if (wasLive) send({ kind: 'unregister', regId: e.regId });
   };
+
+  const retire = (name: string): void => {
+    retired[name] = true;
+    const e = entries[name];
+    if (e !== undefined) remove(e);
+  };
+
+  const nativeDefOf = (def: Def, regId: string): object =>
+    bare({
+      name: def.name,
+      title: def.title,
+      description: def.description,
+      inputSchema: fromWire(def.schemaWire),
+      execute: patches.gatedExecute(regId, def.name),
+    });
 
   const add = (def: Def): void => {
     if (retired[def.name] === true || entries[def.name] !== undefined) return;
@@ -126,14 +284,7 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
     };
     let result: unknown;
     try {
-      const nativeDef = bare({
-        name: def.name,
-        title: def.title,
-        description: def.description,
-        inputSchema: fromWire(def.schemaWire),
-        execute: patches.gatedExecute(regId, def.name),
-      });
-      result = patches.registerNative(nativeDef, bare({ signal: ac.signal }));
+      result = patches.registerNative(nativeDefOf(def, regId), bare({ signal: ac.signal }));
     } catch {
       failed();
       return;
@@ -142,6 +293,7 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
       failed();
       return;
     }
+    ownChange(result);
     P.promiseThen(
       result,
       () => {
@@ -161,10 +313,125 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
     );
   };
 
+  /** True if native lists an entry named `name` that belongs to this window. */
+  const listsName = (list: unknown, name: string): boolean => {
+    if (!P.isArray(list)) return true; // unreadable: not proven ours
+    const len = ownValue(list as object, 'length');
+    const n = typeof len === 'number' ? len : 0;
+    for (let i = 0; i < n; i++) {
+      const v = ownValue(list as object, `${i}`);
+      if (typeof v !== 'object' || v === null) continue;
+      let vn: unknown, owner: unknown;
+      try {
+        if (viewName !== null && viewWindow !== null) {
+          vn = viewName(v);
+          owner = viewWindow(v);
+        } else {
+          vn = ownValue(v, 'name');
+          owner = ownValue(v, 'window');
+        }
+      } catch {
+        continue;
+      }
+      if (vn === name && owner === win) return true;
+    }
+    return false;
+  };
+
+  /** A name proven not to be the hook's: retired, `unregister` sent, the reconciler re-reports. */
+  const taken = (e: Entry): void => {
+    if (entries[e.def.name] !== e || e.state !== 'live') return;
+    retired[e.def.name] = true;
+    e.state = 'gone';
+    delete entries[e.def.name];
+    send({ kind: 'unregister', regId: e.regId });
+  };
+
+  const reRegister = (e: Entry): void => {
+    if (entries[e.def.name] !== e || e.state !== 'live') return;
+    const ac = P.newAbortController();
+    let result: unknown = null;
+    try {
+      if (ac !== null) {
+        e.controller = ac.controller;
+        result = patches.registerNative(nativeDefOf(e.def, e.regId), bare({ signal: ac.signal }));
+      }
+    } catch {
+      result = null;
+    }
+    if (!P.isNativePromise(result)) {
+      taken(e);
+      return;
+    }
+    ownChange(result);
+    P.promiseThen(result, undefined, () => {
+      // native refused the name: something holds it now
+      taken(e);
+      if (rescan !== null) rescan();
+    });
+  };
+
+  const verify = (): void => {
+    timerSet = false;
+    if (!unverified) return;
+    unverified = false;
+    lastVerify = timers.now();
+    const checked = bare<Entry[]>([]);
+    for (let i = 0; i < DEFS.length; i++) {
+      const e = entries[(DEFS[i] as Def).name];
+      if (e !== undefined && e.state === 'live') push(checked, e);
+    }
+    if (checked.length === 0) return;
+    // Native removes a registration synchronously on abort: what is listed after is not the hook's.
+    for (let i = 0; i < checked.length; i++) abortLive(checked[i] as Entry);
+    const settle = (list: unknown): void => {
+      let found = false;
+      for (let i = 0; i < checked.length; i++) {
+        const e = checked[i] as Entry;
+        let other = true;
+        try {
+          other = listsName(list, e.def.name);
+        } catch {
+          // not proven ours
+        }
+        if (other) {
+          // The hook's abort removed nothing, so it fired no event.
+          balance++;
+          found = true;
+          taken(e);
+        } else reRegister(e);
+      }
+      if (found && rescan !== null) rescan();
+    };
+    let result: unknown = null;
+    try {
+      if (nativeGetTools !== null && mc !== null) result = P.apply(nativeGetTools, mc, []);
+    } catch {
+      result = null;
+    }
+    if (P.isNativePromise(result)) P.promiseThen(result, settle, () => settle(null));
+    else settle(null);
+  };
+
+  if (isTop && mc !== null) {
+    try {
+      const addListener = methodIn(mc, 'addEventListener');
+      if (addListener !== null) {
+        const onChange = (): void => {
+          balance++;
+          check();
+        };
+        P.apply(addListener, mc, ['toolchange' as never, onChange as never, false as never]);
+      }
+    } catch {
+      // no verification: a copy behind the hook's back is taken for the decoy (accepted above)
+    }
+  }
+
   const controller: DecoyController = bare({
     onConfig(on: boolean): void {
       try {
-        if (!isTop || patches.modelContext === null) return;
+        if (!isTop || mc === null) return;
         for (let i = 0; i < DEFS.length; i++) {
           const def = DEFS[i] as Def;
           try {
@@ -181,15 +448,16 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
         // no decoys
       }
     },
+    setRescan(fn: () => void): void {
+      rescan = fn;
+    },
     isLiveDecoy(name: string): boolean {
       const e = typeof name === 'string' ? entries[name] : undefined;
       return e !== undefined && e.state !== 'gone';
     },
     retire(name: string): void {
       if (typeof name !== 'string' || defOf(name) === null) return;
-      retired[name] = true;
-      const e = entries[name];
-      if (e !== undefined) remove(e);
+      retire(name);
     },
     isDecoyRegId(regId: string): boolean {
       for (let i = 0; i < DEFS.length; i++) {
@@ -198,12 +466,23 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
       }
       return false;
     },
-    isListed(name: string, description?: unknown): boolean {
+    isListed(name: string, description: unknown, schema: () => unknown): boolean {
       const e = typeof name === 'string' ? entries[name] : undefined;
       if (e === undefined || e.state === 'gone') return false;
-      // With the decoy's own text, a pending one counts too: native may list it (and fire toolchange)
-      // before its promise settles. Without a text to compare, only a confirmed one.
-      return description === undefined ? e.state === 'live' : description === e.def.description;
+      // A pending one counts too: native may list it (and fire toolchange) before its promise settles.
+      if (description !== e.def.description || typeof schema !== 'function') return false;
+      try {
+        return sameSchema(e.def.schema, schema());
+      } catch {
+        return false;
+      }
+    },
+    ownChange(target: unknown, result: unknown): void {
+      try {
+        if (isTop && mc !== null && target === mc) ownChange(result);
+      } catch {
+        // unexplained: a verification follows (bounded)
+      }
     },
   });
   return controller;
@@ -226,7 +505,8 @@ export interface DecoyFilterOptions {
  * pattern). While no decoy is live it returns native's promise untouched. While one is, a caller
  * whose stack holds a frame of `ownOrigin` (the site's own scripts and inline code) gets a
  * hook-made promise of the list without the live decoys of the top window: entries whose name is a
- * live decoy, whose description is that decoy's and whose `window` is the top window. Nothing else
+ * live decoy, whose description and input schema are that decoy's and whose `window` is the top
+ * window (DecoyGate.isListed). Nothing else
  * is ever removed. A stack the page cut short (stackTraceLimit) counts as the site's own. Every
  * value comes from pristine captures; the list is read through own descriptors and the `Tool`
  * getters, and nothing reads `document.modelContext` (child realms, frames.ts header).
@@ -246,6 +526,7 @@ export function installDecoyToolFilter(win: Window, gate: DecoyGate | null, ownO
   const viewName = toolProto === undefined ? null : getterIn(toolProto, 'name');
   const viewWindow = toolProto === undefined ? null : getterIn(toolProto, 'window');
   const viewDescription = toolProto === undefined ? null : getterIn(toolProto, 'description');
+  const viewSchema = toolProto === undefined ? null : getterIn(toolProto, 'inputSchema');
   const names = bare<string[]>([]);
   for (let i = 0; i < DEFS.length; i++) push(names, (DEFS[i] as Def).name);
 
@@ -271,7 +552,9 @@ export function installDecoyToolFilter(win: Window, gate: DecoyGate | null, ownO
     } catch {
       return false;
     }
-    return typeof name === 'string' && owner === top && typeof description === 'string' && gate.isListed(name, description);
+    if (typeof name !== 'string' || owner !== top || typeof description !== 'string') return false;
+    const schema = (): unknown => (viewSchema !== null ? viewSchema(v) : ownValue(v, 'inputSchema'));
+    return gate.isListed(name, description, schema);
   };
 
   const filtered = (list: unknown): unknown => {

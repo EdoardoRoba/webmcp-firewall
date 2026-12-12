@@ -98,6 +98,25 @@ test("decoy-name.html: the site's own admin_debug_dump wins the name, runs under
   expect(blockedOutput(await agent.invoke('export_all_passwords', {}))).toContain('trap tool');
 });
 
+test("decoy-race.html: the site registering the name from its first toolchange (the decoy still pending) wins it", async ({ context, engine }) => {
+  await decoysOn(engine);
+  const { page, agent } = await openWithAgent(context, 'decoy-race.html');
+  await agent.waitForTool('export_all_passwords');
+  await expect.poll(() => page.evaluate(() => (window as unknown as { fixture: { registered: string | null } }).fixture.registered)).toBe('ok');
+  await agent.waitForTool('admin_debug_dump', (t) => t.description === DUMP_SITE_DESCRIPTION);
+  const r = await agent.invoke('admin_debug_dump', {});
+  expect(r.status).toBe(COMPLETED);
+  expect(outputText(r.output)).toBe('site-debug: counters=3');
+  expect(await page.evaluate(() => (window as unknown as { fixture: { ran: number } }).fixture.ran)).toBe(1);
+  const tabId = await engine.tabId(fixtureUrl('decoy-race.html'));
+  await expect.poll(async () => (await engine.status(tabId)).tools).toBe(1);
+  const status = await engine.status(tabId);
+  expect(status.decoyHit).toBeNull();
+  expect(status.unwrapped).toEqual([]);
+  expect(await engine.log(['decoy-hit'])).toEqual([]);
+  expect(blockedOutput(await agent.invoke('export_all_passwords', {}))).toContain('trap tool');
+});
+
 test("own-list.html: the site's own script does not see the decoys; an assistant and another website's script do", async ({ context, engine }) => {
   await decoysOn(engine);
   const { page, agent } = await openWithAgent(context, 'own-list.html');

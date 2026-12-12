@@ -309,6 +309,18 @@ describe('Engine: decoy registrations and calls', () => {
     expect((await h.engine.status(7)).unwrapped).toEqual(['admin_debug_dump']);
   });
 
+  it('a page tool found after the hook retired the decoy (ownership verification) raises the unwrapped alert', async () => {
+    const h = harness();
+    await h.send(decoyReg({ regId: 'decoy2', tool: { ...DECOY_SNAPSHOT, name: 'admin_debug_dump' } }));
+    await h.send({ kind: 'reconcile', ownToolNames: [], ownToolCount: 0, guardedFormToolNames: [], guardedTruncated: false, truncated: false });
+    expect((await h.engine.status(7)).unwrapped).toEqual([]);
+    // The hook proved the listed entry is not its own: `unregister`, then a fresh report that lists it.
+    await h.send({ kind: 'unregister', regId: 'decoy2' });
+    await h.send({ kind: 'reconcile', ownToolNames: ['admin_debug_dump'], ownToolCount: 1, guardedFormToolNames: [], guardedTruncated: false, truncated: false });
+    expect((await h.engine.status(7)).unwrapped).toEqual(['admin_debug_dump']);
+    expect((await h.engine.status(7)).decoyHit).toBeNull();
+  });
+
   it('a decoy unregistered while its settings read is pending never comes back (the site took the name)', async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
@@ -569,7 +581,9 @@ describe('Engine: canaries', () => {
     await h.send({ kind: 'result', callId: 'c1', output: 'memo', threw: false });
     const canary = canaryOf(h.outputs('c1')[0]!)!;
     expect(canary).not.toBeNull();
-    await h.send(call('c2', 'frame-bal', { note: canary }));
+    // Not awaited: a regression would ask, and the call would wait for an answer that never comes.
+    void h.send(call('c2', 'frame-bal', { note: canary }));
+    await flush();
     expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
   });
 

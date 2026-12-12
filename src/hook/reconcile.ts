@@ -73,31 +73,33 @@ function ownValue(o: object, key: string): unknown {
  * `isOwnDecoy(name, description)` (src/hook/decoys.ts `isListed`): true for a tool that is this
  * hook's own live decoy. Those are left out of the report altogether (not listed, not counted): the
  * engine does not count decoys as the site's tools (an otherwise empty tab stays idle) and credits
- * no registration for them. Only a name the hook holds as a confirmed decoy, with the decoy's exact
- * description, is left out; a page tool that took over a decoy's name behind the hook's back with
- * another description is reported as usual.
+ * no registration for them. Only an entry with a held decoy's name, exact description and input
+ * schema is left out; a page tool that took over a decoy's name behind the hook's back with other
+ * values is reported as usual, and one that copied all three is found by the decoys' ownership
+ * verification (decoys.ts), which then calls the returned `schedule` for a fresh report.
+ * Returns that schedule function, or null when nothing was installed.
  */
 export function installReconciler(
   win: Window,
   send: (m: HookMessage) => boolean,
   guardedForms: GuardedFormNames | null = null,
-  isOwnDecoy: ((name: string, description: unknown) => boolean) | null = null,
-): void {
+  isOwnDecoy: ((name: string, description: unknown, schema: () => unknown) => boolean) | null = null,
+): (() => void) | null {
   const MC = ownValue(win, 'ModelContext');
-  if (typeof MC !== 'function') return;
+  if (typeof MC !== 'function') return null;
   const getTools = methodIn(ownValue(MC as object, 'prototype') as object, 'getTools');
-  if (getTools === null) return;
+  if (getTools === null) return null;
   let mc: unknown;
   try {
     mc = (win.document as unknown as { modelContext?: unknown }).modelContext;
   } catch {
-    return;
+    return null;
   }
-  if (typeof mc !== 'object' || mc === null) return;
+  if (typeof mc !== 'object' || mc === null) return null;
   // EventTarget.prototype.addEventListener, resolved now (document_start) through each target's chain.
   const addListener = methodIn(mc, 'addEventListener');
   const addWindowListener = methodIn(win, 'addEventListener');
-  if (addListener === null || addWindowListener === null) return;
+  if (addListener === null || addWindowListener === null) return null;
 
   // Chrome 158's views are `Tool` platform objects (name, window, origin, ... getters; no `source`).
   const T = ownValue(win, 'Tool');
@@ -105,9 +107,10 @@ export function installReconciler(
   const viewName = toolProto === null ? null : getterIn(toolProto, 'name');
   const viewWindow = toolProto === null ? null : getterIn(toolProto, 'window');
   const viewDescription = toolProto === null ? null : getterIn(toolProto, 'description');
+  const viewSchema = toolProto === null ? null : getterIn(toolProto, 'inputSchema');
 
-  /** Name and description of a view this window owns, or null. Plain objects (no Tool interface): own data properties. */
-  const ownTool = (view: unknown): { name: string; description: unknown } | null => {
+  /** Name, description and (lazily) schema of a view this window owns, or null. Plain objects (no Tool interface): own data properties. */
+  const ownTool = (view: unknown): { name: string; description: unknown; schema: () => unknown } | null => {
     if (typeof view !== 'object' || view === null) return null;
     let name: unknown;
     let owner: unknown;
@@ -126,7 +129,8 @@ export function installReconciler(
       description = ownValue(view, 'description');
       if (ownValue(view, 'window') !== win && ownValue(view, 'source') !== win) return null;
     }
-    return typeof name === 'string' ? bare({ name, description }) : null;
+    const schema = (): unknown => (viewSchema !== null && viewName !== null ? viewSchema(view) : ownValue(view, 'inputSchema'));
+    return typeof name === 'string' ? bare({ name, description, schema }) : null;
   };
 
   const report = (list: unknown): void => {
@@ -146,7 +150,7 @@ export function installReconciler(
       if (isOwnDecoy !== null) {
         let own = false;
         try {
-          own = isOwnDecoy(name, tool.description) === true;
+          own = isOwnDecoy(name, tool.description, tool.schema) === true;
         } catch {
           // reported as a tool
         }
@@ -217,4 +221,5 @@ export function installReconciler(
   P.apply(addListener, mc, ['toolchange' as never, schedule as never, false as never]);
   // Capture on window: added at document_start, it runs before any page listener could stop it.
   P.apply(addWindowListener, win, ['DOMContentLoaded' as never, schedule as never, true as never]);
+  return schedule;
 }

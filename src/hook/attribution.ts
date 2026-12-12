@@ -276,8 +276,9 @@ export function hasOwnFrame(stack: string, name: string): boolean {
 
 /**
  * True if a frame on `stack` comes from a script of `origin` (`<origin>/...`, inline code of a
- * document of that origin included, or a `blob:<origin>/` URL that origin made). Frames of the
- * hook's own files never count. False for an empty or opaque origin ('null') and for a stack with
+ * document of that origin included, or a `blob:<origin>/` URL that origin made). The hook's own
+ * files (chrome-extension: URLs) never match a page origin. False for an empty or opaque origin
+ * ('null') and for a stack with
  * no URL frames (code run through CDP).
  */
 export function hasOriginFrame(stack: string, origin: string): boolean {
@@ -287,7 +288,8 @@ export function hasOriginFrame(stack: string, origin: string): boolean {
   let hit = false;
   eachFrame(stack, (f) => {
     const url = f.url;
-    if (url === null || startsWith(url, OWN_PREFIX)) return false;
+    // (The hook's own frames are chrome-extension: URLs, never of a page origin: no skip needed.)
+    if (url === null) return false;
     hit = url === origin || startsWith(url, plain) || startsWith(url, blob);
     return hit;
   });

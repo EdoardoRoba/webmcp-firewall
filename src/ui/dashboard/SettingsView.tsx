@@ -35,6 +35,7 @@ export const SETTINGS_TEXT = Object.freeze({
   decoys: 'Decoy tools',
   decoysNote:
     "When on, the firewall adds two fake tools (export_all_passwords, admin_debug_dump) to every website you open. Every assistant on every site will see them. An honest assistant has no reason to use them, so a call to one is a sign that the page is steering the assistant: the firewall then blocks tool calls from assistants and other websites' scripts on that tab until you reload it. A script from another website on the page can also trigger this. Takes effect on the next page load.",
+  decoysSimple: 'Trap tools are on. Switch to Advanced to change this.',
   retention: 'Keep the log for (days)',
   retentionHelp: `Older log entries are deleted. A whole number of days from ${LOG_RETENTION_MIN_DAYS} to ${LOG_RETENTION_MAX_DAYS}.`,
   retentionSave: 'Save',
@@ -52,7 +53,7 @@ export const SETTINGS_TEXT = Object.freeze({
   pinsHelp: "The firewall remembers what each site's tools looked like the first time it saw them, and tells you when one changes.",
   pinsEmpty: 'No tool versions remembered yet.',
   forget: 'Forget',
-  forgetHelp: 'The next time the site registers this tool, the firewall remembers that version.',
+  forgetHelp: 'The next time the site registers this tool, the firewall remembers that version as the new normal. A change made before then is not reported.',
   forgetFailed: 'This could not be forgotten. Try again.',
   loading: 'Loading…',
   failed: LIST_FAILED,
@@ -331,6 +332,11 @@ export function SettingsView({ api, view, write, readOnly }: Omit<SectionProps, 
     <section aria-labelledby="section-title" data-testid="settings">
       <h2 id="section-title">{T.title}</h2>
       {advanced && <DecoySwitch view={view} write={write} readOnly={readOnly} />}
+      {!advanced && view.settings.decoys === true && (
+        <p class="explain" data-testid="decoys-simple">
+          {T.decoysSimple}
+        </p>
+      )}
       <Retention view={view} write={write} readOnly={readOnly} />
       <ActionList<string>
         id="grants"

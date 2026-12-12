@@ -222,11 +222,14 @@ export interface DecoyGate {
   retire(name: string): void;
   isDecoyRegId(regId: string): boolean;
   /**
-   * `name` is this hook's decoy as native lists it: with `description`, a held decoy (pending or
-   * confirmed) whose text is exactly that; without, a confirmed one. getTools' filter and the
-   * reconciler leave out only these.
+   * `name` is this hook's decoy as native lists it (for the top window): a held decoy (pending or
+   * confirmed) whose description is exactly `description` and whose input schema (`schema()`, read
+   * only when name and text match) equals the hook's copy structurally. getTools' filter and the
+   * reconciler leave out only these. See decoys.ts for the ownership verification behind it.
    */
-  isListed(name: string, description?: unknown): boolean;
+  isListed(name: string, description: unknown, schema: () => unknown): boolean;
+  /** The hook made a native registration (`result`, native's promise) on `target`: on the top modelContext, its toolchange is explained once it resolves. */
+  ownChange(target: unknown, result: unknown): void;
 }
 
 /** What the decoys need from the registration patches of this hook's own realm. */
@@ -243,6 +246,8 @@ export interface RegistrationPatches {
   gatedExecute(regId: string, name: string): (args: unknown, client: unknown) => Promise<unknown>;
   /** A registration or unregistration of `name` on `target` is about to run: a decoy holding the name on that modelContext is retired first. */
   yieldTo(target: unknown, name: string): void;
+  /** Native registration `result` was made through a patch on `target` (decoys.ts toolchange accounting). */
+  noteChange(target: unknown, result: unknown): void;
 }
 
 /**
@@ -276,6 +281,17 @@ export function installRegistrationPatches(
       if (gate !== null && dmc !== null && target === dmc && gate.isLiveDecoy(name)) gate.retire(name);
     } catch {
       // the page's registration goes on; a decoy left in place makes it fail as a duplicate, as with a page tool
+    }
+  };
+  const noteChange = (target: unknown, result: unknown): void => {
+    try {
+      if (realm === 'child') {
+        if (parent !== null) parent.noteChange(target, result);
+        return;
+      }
+      if (gate !== null) gate.ownChange(target, result);
+    } catch {
+      // unexplained: the decoys verify (bounded)
     }
   };
 
@@ -670,7 +686,9 @@ export function installRegistrationPatches(
       // Fail open on the metadata only: the page's values as read, still behind the gate.
       inactive('hook-error', 'register');
       const plain = { name, title, description, inputSchema: rawSchema, annotations: rawAnnotations, execute: executeShown };
-      return P.apply(target, thisArg, n > 1 ? [plain, opts] : [plain]);
+      const r = P.apply(target, thisArg, n > 1 ? [plain, opts] : [plain]);
+      noteChange(thisArg, r);
+      return r;
     }
 
     regs[reg.regId] = reg;
@@ -679,6 +697,7 @@ export function installRegistrationPatches(
     // native one (same value or reason); `register` is sent from its handlers, before any page
     // continuation, so it reaches the engine before a call the page makes after awaiting it.
     const result = P.apply(target, thisArg, n > 1 ? [nativeDef, opts] : [nativeDef]);
+    noteChange(thisArg, result);
     const ok = message;
     const fail = (err: unknown): void => {
       const failed: Extract<HookMessage, { kind: 'register' }> = {
@@ -838,5 +857,6 @@ export function installRegistrationPatches(
     },
     gatedExecute,
     yieldTo,
+    noteChange,
   });
 }

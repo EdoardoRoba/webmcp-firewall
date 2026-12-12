@@ -105,7 +105,8 @@ describe('child realm patched through the parent', () => {
       isLiveDecoy: (n: string) => n === 'admin_debug_dump',
       retire: () => undefined,
       isDecoyRegId: () => false,
-      isListed: (n: string, d?: unknown) => n === 'admin_debug_dump' && (d === undefined || d === 'decoy text'),
+      isListed: (n: string, d: unknown) => n === 'admin_debug_dump' && d === 'decoy text',
+      ownChange: () => undefined,
     };
     // An origin every stack of this test runner has: its files are `/...` paths, so the empty-host
     // origin of a `file:` frame never matches. The decoy shows: the filter hides only from the site.

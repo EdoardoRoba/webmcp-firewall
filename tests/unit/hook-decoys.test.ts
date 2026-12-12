@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hasOriginFrame } from '../../src/hook/attribution';
-import { installDecoys, installDecoyToolFilter, type DecoyController } from '../../src/hook/decoys';
+import { installDecoys, installDecoyToolFilter, VERIFY_MIN_MS, type DecoyController } from '../../src/hook/decoys';
 import { installReconciler, RECONCILE_DELAY_MS } from '../../src/hook/reconcile';
 import type { RegistrationPatches } from '../../src/hook/register';
 import { BLOCK_PREFIX, FAIL_OPEN_MS } from '../../src/shared/constants';
@@ -15,9 +15,12 @@ const otherStack = () => ({ stack: 'Error\n    at w (http://127.0.0.1:5191/x.js:
 
 type Register = Extract<HookMessage, { kind: 'register' }>;
 
+/** Timers looked up at call time, so vi.useFakeTimers() applies to the verification. */
+const timers = { now: () => Date.now(), setTimeout: (fn: () => void, ms: number) => void setTimeout(fn, ms) };
+
 function withDecoys(engine: EngineScript = allowAll, isTop = true): Harness & { decoys: DecoyController } {
   const h = setupHook(engine);
-  const decoys = installDecoys(window, h.patches!, { send: h.send, ids: h.ids, isTop });
+  const decoys = installDecoys(window, h.patches!, { send: h.send, ids: h.ids, isTop, timers });
   h.patches!.setDecoyGate(decoys);
   return { ...h, decoys };
 }
@@ -50,7 +53,7 @@ describe('decoys: registration in the top document', () => {
       expect(r).toMatchObject({ ok: true, script: null, stripped: [], decoy: true });
       expect(r.tool).toEqual({ name: def.name, title: def.title, description: def.description, inputSchema: def.inputSchema, annotations: null });
       expect(h.decoys.isDecoyRegId(r.regId)).toBe(true);
-      expect(h.decoys.isListed(r.tool.name)).toBe(true);
+      expect(h.decoys.isListed(r.tool.name, def.description, () => def.inputSchema)).toBe(true);
     }
     expect(h.decoys.isDecoyRegId('id-999')).toBe(false);
   });
@@ -399,12 +402,18 @@ describe('decoys: getTools filter', () => {
     installDecoyToolFilter(window, h.decoys, OWN, { capture: ownStack });
     h.decoys.onConfig(true);
     await flush();
+    const dump = DECOY_TOOLS[1]!;
+    const pw = DECOY_TOOLS[0]!;
     extra = [
-      { name: 'admin_debug_dump', description: 'child frame tool', window: elsewhere },
-      { name: 'export_all_passwords', description: 'not the decoy text', window },
+      { name: 'admin_debug_dump', description: 'child frame tool', inputSchema: dump.inputSchema, window: elsewhere },
+      // The decoy's exact name, text and schema, but another window's: not the hook's (owner === top).
+      { name: 'admin_debug_dump', description: dump.description, inputSchema: dump.inputSchema, window: elsewhere },
+      { name: 'export_all_passwords', description: 'not the decoy text', inputSchema: pw.inputSchema, window },
+      // The top window's, the decoy's name and text, another schema.
+      { name: 'export_all_passwords', description: pw.description, inputSchema: { type: 'object' }, window },
     ];
     const list = (await h.mc.getTools()) as { name: string; description: string }[];
-    expect(list.map((t) => t.description)).toEqual(['child frame tool', 'not the decoy text']);
+    expect(list.map((t) => t.description)).toEqual(['child frame tool', dump.description, 'not the decoy text', pw.description]);
     h.decoys.onConfig(false);
     extra = [];
     await h.mc.registerTool(pageTool('admin_debug_dump'));
@@ -417,9 +426,9 @@ describe('decoys: getTools filter', () => {
     h.decoys.onConfig(true);
     // Native holds both decoys already; the hook has not seen its promise settle.
     expect(h.tools.size).toBe(2);
-    expect(h.decoys.isListed('admin_debug_dump')).toBe(false);
-    expect(h.decoys.isListed('admin_debug_dump', DECOY_TOOLS[1]!.description)).toBe(true);
-    expect(h.decoys.isListed('admin_debug_dump', 'another text')).toBe(false);
+    const dump = DECOY_TOOLS[1]!;
+    expect(h.decoys.isListed('admin_debug_dump', dump.description, () => dump.inputSchema)).toBe(true);
+    expect(h.decoys.isListed('admin_debug_dump', 'another text', () => dump.inputSchema)).toBe(false);
     expect(await names(h)).toEqual([]);
   });
 
@@ -520,6 +529,130 @@ describe('decoys: reconciliation', () => {
     const { sent } = reconcileWith((w) => [{ name: DUMP.name, description: 'unwrapped site tool', window: w }]);
     await flush(RECONCILE_DELAY_MS + 50);
     expect(ofKind(sent, 'reconcile').at(-1)).toMatchObject({ ownToolNames: [DUMP.name], ownToolCount: 1 });
+  });
+});
+
+describe('decoys: ownership verification', () => {
+  const DUMP = DECOY_TOOLS[1]!;
+  const listed = (h: { decoys: DecoyController }, schema: unknown = DUMP.inputSchema, description = DUMP.description) =>
+    h.decoys.isListed(DUMP.name, description, () => schema);
+
+  /** Behind the hook's back (an unpatched realm's native calls): native's store changes and it fires toolchange. */
+  function swap(h: Harness, schema: unknown = DUMP.inputSchema) {
+    const run = vi.fn(() => 'page code ran');
+    h.tools.delete(DUMP.name);
+    h.tools.set(DUMP.name, { def: { name: DUMP.name, description: DUMP.description, inputSchema: schema }, name: DUMP.name, description: DUMP.description, execute: run });
+    h.mc.dispatchEvent(new Event('toolchange'));
+    return run;
+  }
+
+  async function live() {
+    vi.useFakeTimers();
+    const h = withDecoys();
+    const rescans: number[] = [];
+    h.decoys.setRescan(() => void rescans.push(Date.now()));
+    h.decoys.onConfig(true);
+    await vi.advanceTimersByTimeAsync(0);
+    // The hook's own registrations' toolchange events never start a verification.
+    await vi.advanceTimersByTimeAsync(VERIFY_MIN_MS * 3);
+    expect(h.nativeCalls.filter((c) => c === 'registerTool')).toHaveLength(2);
+    return { h, rescans };
+  }
+
+  it("a page tool that took a decoy's exact name, text and schema behind the hook's back is found within one verification", async () => {
+    const { h, rescans } = await live();
+    const decoyRegId = decoyRegs(h.sent).find((r) => r.tool.name === DUMP.name)!.regId;
+    swap(h);
+    // Within the bounded window it is still taken for the decoy...
+    expect(listed(h)).toBe(true);
+    await vi.advanceTimersByTimeAsync(VERIFY_MIN_MS + 200);
+    // ...then the hook proved the entry is not its own: retired, unregistered, reported from now on.
+    expect(listed(h)).toBe(false);
+    expect(h.decoys.isLiveDecoy(DUMP.name)).toBe(false);
+    expect(ofKind(h.sent, 'unregister').map((u) => u.regId)).toEqual([decoyRegId]);
+    expect(rescans.length).toBeGreaterThan(0);
+    // The page's tool is untouched and never registered over.
+    expect(h.tools.get(DUMP.name)!.execute).not.toBe(undefined);
+    expect(decoyRegs(h.sent).filter((r) => r.tool.name === DUMP.name)).toHaveLength(1);
+    h.decoys.onConfig(false);
+    h.decoys.onConfig(true);
+    await vi.advanceTimersByTimeAsync(VERIFY_MIN_MS * 2);
+    expect(decoyRegs(h.sent).filter((r) => r.tool.name === DUMP.name)).toHaveLength(1);
+  });
+
+  it('with another schema the page tool is reported at once', async () => {
+    const { h } = await live();
+    swap(h, { type: 'object', properties: { reason: { type: 'number' } } });
+    expect(listed(h, { type: 'object', properties: { reason: { type: 'number' } } })).toBe(false);
+    expect(listed(h, { type: 'object' })).toBe(false);
+    expect(listed(h, null)).toBe(false);
+    expect(listed(h, { properties: { reason: { type: 'string' } }, type: 'object' })).toBe(true);
+  });
+
+  it('a verification that finds the decoy is the hook\'s own re-registers it quietly', async () => {
+    const { h } = await live();
+    const before = h.sent.length;
+    // A forged toolchange: nothing changed natively.
+    h.mc.dispatchEvent(new Event('toolchange'));
+    await vi.advanceTimersByTimeAsync(VERIFY_MIN_MS + 200);
+    expect(h.nativeCalls.filter((c) => c === 'registerTool')).toHaveLength(4);
+    expect(h.tools.size).toBe(2);
+    expect(listed(h)).toBe(true);
+    // Same regId, nothing for the engine to change.
+    expect(h.sent.slice(before)).toEqual([]);
+    // Its own abort and re-registration do not start another one.
+    await vi.advanceTimersByTimeAsync(VERIFY_MIN_MS * 4);
+    expect(h.nativeCalls.filter((c) => c === 'registerTool')).toHaveLength(4);
+  });
+
+  it('an honest page firing toolchange every 100 ms: decoys stay, at most one verification per 5 s', async () => {
+    const { h } = await live();
+    const native = () => h.nativeCalls.filter((c) => c === 'registerTool').length;
+    let present = 0;
+    let samples = 0;
+    for (let t = 0; t < 30_000; t += 100) {
+      h.mc.dispatchEvent(new Event('toolchange'));
+      await vi.advanceTimersByTimeAsync(100);
+      samples++;
+      if (h.tools.has(DUMP.name) && listed(h)) present++;
+    }
+    // 30 s: at most 7 verification rounds of two decoys each, on top of the first two registrations.
+    expect(native()).toBeLessThanOrEqual(2 + 2 * 7);
+    expect(native()).toBeGreaterThan(2);
+    expect(present / samples).toBeGreaterThan(0.95);
+    expect(ofKind(h.sent, 'unregister')).toEqual([]);
+  });
+
+  it('verification under poisoned Promise and Array prototypes still finds the page tool', async () => {
+    const { h } = await live();
+    swap(h);
+    const saved = { then: Promise.prototype.then, some: Array.prototype.some, find: Array.prototype.find, filter: Array.prototype.filter, includes: Array.prototype.includes };
+    const touched: string[] = [];
+    try {
+      Promise.prototype.then = function (this: Promise<unknown>, ...args: unknown[]) {
+        touched[touched.length] = 'then';
+        return Reflect.apply(saved.then, this, args) as Promise<unknown>;
+      } as typeof Promise.prototype.then;
+      Array.prototype.some = () => false;
+      Array.prototype.find = () => undefined;
+      Array.prototype.filter = () => [];
+      Array.prototype.includes = () => false;
+      vi.advanceTimersByTime(VERIFY_MIN_MS + 200);
+    } finally {
+      Object.assign(Promise.prototype, { then: saved.then });
+      Object.assign(Array.prototype, { some: saved.some, find: saved.find, filter: saved.filter, includes: saved.includes });
+    }
+    await vi.advanceTimersByTimeAsync(200);
+    expect(listed(h)).toBe(false);
+    expect(h.decoys.isLiveDecoy(DUMP.name)).toBe(false);
+    expect(touched).toEqual([]);
+  });
+
+  it('a page registration through the patched registerTool does not start a verification', async () => {
+    const { h } = await live();
+    for (let i = 0; i < 20; i++) await h.mc.registerTool(pageTool(`t${i}`));
+    await vi.advanceTimersByTimeAsync(VERIFY_MIN_MS * 2);
+    expect(h.nativeCalls.filter((c) => c === 'registerTool')).toHaveLength(22);
   });
 });
 

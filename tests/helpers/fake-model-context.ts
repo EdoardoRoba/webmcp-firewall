@@ -28,6 +28,8 @@ export interface StoredTool {
 export interface ToolView {
   name: string;
   description: string;
+  /** As Chrome's `Tool.inputSchema`: the registered schema object. */
+  inputSchema?: unknown;
   window: unknown;
 }
 
@@ -80,8 +82,11 @@ export function installFakeModelContext(win: Window & typeof globalThis = window
         return rejected(new TypeError('name, description and execute are required'));
       }
       if (tools.has(name)) return rejected(new DOMException(`Duplicate tool name: ${name}`, 'InvalidStateError'));
-      tools.set(name, { def: d, name, description, execute: execute as (...a: unknown[]) => unknown });
+      const stored: StoredTool = { def: d, name, description, execute: execute as (...a: unknown[]) => unknown };
+      tools.set(name, stored);
+      // As in Chrome: an abort removes that registration only (not a later one of the same name).
       opts?.signal?.addEventListener('abort', () => {
+        if (tools.get(name) !== stored) return;
         tools.delete(name);
         changed(this);
       });
@@ -105,7 +110,7 @@ export function installFakeModelContext(win: Window & typeof globalThis = window
     }
 
     async getTools(): Promise<ToolView[]> {
-      return [...tools.values()].map((t) => ({ name: t.name, description: t.description, window: win }));
+      return [...tools.values()].map((t) => ({ name: t.name, description: t.description, inputSchema: t.def.inputSchema, window: win }));
     }
   }
 
