@@ -16,6 +16,7 @@ import { ApprovalManager } from './approvals';
 import { badgeSetter, type Badge, type IconOutcome } from './badge';
 import { Engine, RECONNECT, senderFrom } from './engine';
 import { dnrKillSwitch } from './killswitch';
+import { onInstalledHandler } from './install';
 import { idbLogStore, idbScanStore, type LogEvent } from './log';
 import { pageMessageListener } from './page-api';
 import type { ScanReport } from './scan';
@@ -34,9 +35,38 @@ const ignore = (): void => undefined;
  * `managed`: the e2e policy seam's override of the managed read (null: the real read).
  * `icons`: per tab, the last toolbar icon this worker instance set and how the set ended.
  */
-const testHooks: { stallMs: number; managed: { fail: boolean; value: unknown } | null; icons: Record<number, { grey: boolean } & IconOutcome> } | null = __TEST_HOOKS__
-  ? { stallMs: 0, managed: null, icons: {} }
+const testHooks: { stallMs: number; managed: { fail: boolean; value: unknown } | null; icons: Record<number, { grey: boolean } & IconOutcome>; installs: string[] } | null = __TEST_HOOKS__
+  ? { stallMs: 0, managed: null, icons: {}, installs: [] }
   : null;
+
+// ---- the welcome page, on a person's own first install -------------------------------------------
+
+/**
+ * Opens welcome.html in a new tab when Chrome reports reason `install` and the extension was not
+ * force-installed by an administrator (install.ts). `management.getSelf` needs no permission; a
+ * failure to read it, or to open the tab, is ignored and never reaches the engine. The tab is
+ * opened without focusing any window (`tabs.create` only makes it the active tab of its window).
+ *
+ * Test build: the e2e fixtures load the unpacked build (install type `development`, reason
+ * `install` in every fresh profile), so opening the tab would add a page to every spec. There the
+ * listener only records the reason (`__fwTest.installs`), and `__fwTest.onInstalled(reason)` runs
+ * this same handler with these same chrome.* calls when a test asks for it.
+ */
+const welcomeOnInstalled = onInstalledHandler({
+  openTab: (url) => chrome.tabs.create({ url: chrome.runtime.getURL(url) }).then(() => undefined),
+  installType: async () => {
+    try {
+      return (await chrome.management.getSelf()).installType;
+    } catch {
+      return null;
+    }
+  },
+});
+// Registered synchronously at the top level (MV3: the worker woken for the event must find it).
+chrome.runtime.onInstalled.addListener((d) => {
+  if (__TEST_HOOKS__ && testHooks) testHooks.installs.push(d.reason);
+  else void welcomeOnInstalled(d);
+});
 
 // ---- settings, cached until they change ---------------------------------------------------------
 
@@ -205,6 +235,8 @@ if (__TEST_HOOKS__ && testHooks) {
     realManaged: () => chrome.storage.managed.get(null),
     /** Appends a row to the log as the worker would (e2e seeds old rows to see what a prune removes). */
     appendLog: (e: LogEvent) => log.append(e),
+    /** Runs the production `onInstalled` handler (welcome page) for `reason`, with the real chrome.* calls. */
+    onInstalled: (reason: string) => welcomeOnInstalled({ reason }),
   });
 }
 
