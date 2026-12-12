@@ -73,7 +73,7 @@ describe('npm run package', () => {
   });
 
   const refused: [string, (dist: string) => void, string][] = [
-    ['a test build', (d) => writeFileSync(join(d, 'sw.js'), 'globalThis.__fwTest = { installs: [] };'), 'test hooks: sw.js contains __fwTest'],
+    ['a test build', (d) => writeFileSync(join(d, 'sw.js'), 'globalThis.__fwTest = { __fwInstalls: [] };'), 'test hooks: sw.js contains __fwTest'],
     ['a stray file', (d) => writeFileSync(join(d, '.DS_Store'), 'x'), 'not an allowed file: .DS_Store'],
     ['a source map', (d) => writeFileSync(join(d, 'assets', 'popup-AbC_12.js.map'), '{}'), 'source map'],
     ['a symlink', (d) => symlinkSync('/etc/hosts', join(d, 'assets', 'link-A.js')), 'not a regular file: assets/link-A.js'],

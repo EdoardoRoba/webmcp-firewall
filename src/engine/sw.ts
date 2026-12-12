@@ -35,8 +35,8 @@ const ignore = (): void => undefined;
  * `managed`: the e2e policy seam's override of the managed read (null: the real read).
  * `icons`: per tab, the last toolbar icon this worker instance set and how the set ended.
  */
-const testHooks: { stallMs: number; managed: { fail: boolean; value: unknown } | null; icons: Record<number, { grey: boolean } & IconOutcome>; installs: string[] } | null = __TEST_HOOKS__
-  ? { stallMs: 0, managed: null, icons: {}, installs: [] }
+const testHooks: { stallMs: number; managed: { fail: boolean; value: unknown } | null; icons: Record<number, { grey: boolean } & IconOutcome>; __fwInstalls: string[] } | null = __TEST_HOOKS__
+  ? { stallMs: 0, managed: null, icons: {}, __fwInstalls: [] }
   : null;
 
 // ---- the welcome page, on a person's own first install -------------------------------------------
@@ -49,7 +49,7 @@ const testHooks: { stallMs: number; managed: { fail: boolean; value: unknown } |
  *
  * Test build: the e2e fixtures load the unpacked build (install type `development`, reason
  * `install` in every fresh profile), so opening the tab would add a page to every spec. There the
- * listener only records the reason (`__fwTest.installs`), and `__fwTest.onInstalled(reason)` runs
+ * listener only records the reason (`__fwTest.__fwInstalls`), and `__fwTest.onInstalled(reason)` runs
  * this same handler with these same chrome.* calls when a test asks for it.
  */
 const welcomeOnInstalled = onInstalledHandler({
@@ -64,7 +64,7 @@ const welcomeOnInstalled = onInstalledHandler({
 });
 // Registered synchronously at the top level (MV3: the worker woken for the event must find it).
 chrome.runtime.onInstalled.addListener((d) => {
-  if (__TEST_HOOKS__ && testHooks) testHooks.installs.push(d.reason);
+  if (__TEST_HOOKS__ && testHooks) testHooks.__fwInstalls.push(d.reason);
   else void welcomeOnInstalled(d);
 });
 

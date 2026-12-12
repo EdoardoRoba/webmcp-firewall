@@ -3,7 +3,7 @@
  *
  * Every e2e profile is a fresh install of the unpacked test build (reason `install`, install type
  * `development`), so the test build's `onInstalled` listener only records the reason
- * (`__fwTest.installs`) and opens nothing: a welcome tab in every profile would disturb every other
+ * (`__fwTest.__fwInstalls`) and opens nothing: a welcome tab in every profile would disturb every other
  * spec. `__fwTest.onInstalled(reason)` runs the production handler with the production chrome.*
  * calls. An administrator's forced install (`installType: 'admin'`) cannot be made here; the unit
  * table (tests/unit/install.test.ts) covers it.
@@ -11,13 +11,13 @@
 import { expect, fixtureUrl, test } from './support/fixtures';
 
 type Hooks = {
-  __fwTest: { installs: string[]; onInstalled(reason: string): Promise<void> };
+  __fwTest: { __fwInstalls: string[]; onInstalled(reason: string): Promise<void> };
 };
 
 test('the test build hears the install once, opens no tab, and a restarted worker does not hear it again', async ({ context, engine, extensionId }) => {
   const welcomeUrl = `chrome-extension://${extensionId}/welcome.html`;
   const worker = await engine.worker();
-  await expect.poll(() => worker.evaluate(() => (globalThis as unknown as Hooks).__fwTest.installs)).toEqual(['install']);
+  await expect.poll(() => worker.evaluate(() => (globalThis as unknown as Hooks).__fwTest.__fwInstalls)).toEqual(['install']);
   // management.getSelf needs no permission: it answers in this build, with the unpacked install type.
   expect(await worker.evaluate(async () => (await chrome.management.getSelf()).installType)).toBe('development');
   expect(context.pages().map((p) => p.url())).not.toContain(welcomeUrl);
@@ -27,7 +27,7 @@ test('the test build hears the install once, opens no tab, and a restarted worke
   await page.goto(fixtureUrl(''));
   await engine.killWorker(page);
   // A new worker instance: onInstalled is not fired again, and nothing in memory carries over.
-  expect(await (await engine.worker()).evaluate(() => (globalThis as unknown as Hooks).__fwTest.installs)).toEqual([]);
+  expect(await (await engine.worker()).evaluate(() => (globalThis as unknown as Hooks).__fwTest.__fwInstalls)).toEqual([]);
   expect(context.pages().map((p) => p.url())).not.toContain(welcomeUrl);
 });
 
