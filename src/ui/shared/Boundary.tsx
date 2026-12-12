@@ -8,6 +8,7 @@ import { Component, type ComponentChildren } from 'preact';
 
 export const BOUNDARY_TEXT = Object.freeze({
   failed: 'This part of the log could not be shown. Try again.',
+  rules: 'This part of the rules could not be shown. Try again.',
   retry: 'Try again',
 });
 
@@ -17,7 +18,8 @@ interface State {
   round: number;
 }
 
-export class Boundary extends Component<{ children?: ComponentChildren }, State> {
+/** `failedText`: the notice (default: the log's). */
+export class Boundary extends Component<{ children?: ComponentChildren; failedText?: string }, State> {
   state: State = { failed: false, round: 0 };
 
   static getDerivedStateFromError(): Partial<State> {
@@ -33,7 +35,7 @@ export class Boundary extends Component<{ children?: ComponentChildren }, State>
     if (this.state.failed) {
       return (
         <div class="row" role="alert" data-testid="boundary">
-          <p class="alert">{BOUNDARY_TEXT.failed}</p>
+          <p class="alert">{this.props.failedText ?? BOUNDARY_TEXT.failed}</p>
           <button type="button" data-testid="boundary-retry" onClick={() => this.setState((s) => ({ failed: false, round: s.round + 1 }))}>
             {BOUNDARY_TEXT.retry}
           </button>

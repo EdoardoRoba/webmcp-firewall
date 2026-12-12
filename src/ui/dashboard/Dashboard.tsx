@@ -20,13 +20,15 @@ import { LOCKED_TEXT } from '../../shared/locks';
 import type { SettingsGetAnswer, SettingsView } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
 import type { download as saveFile } from '../shared/download';
+import { Boundary, BOUNDARY_TEXT } from '../shared/Boundary';
 import { FOOTER_TEXT } from '../shared/text';
 import { LogView } from './LogView';
 import { Overview } from './Overview';
+import { Rules } from './Rules';
 import { READ_ONLY_NOTE } from './shell-text';
+import { Sites } from './Sites';
 
 export { READ_ONLY_NOTE };
-import { Sites } from './Sites';
 
 export type Section = 'overview' | 'sites' | 'log' | 'rules' | 'scan' | 'import-export' | 'settings';
 export const SIMPLE_SECTIONS: readonly Section[] = Object.freeze(['overview', 'sites', 'settings'] as const);
@@ -424,5 +426,12 @@ export function SectionView({ section, ...props }: { section: Section } & Sectio
   if (section === 'sites') return view === null ? null : <Sites {...props} view={view} />;
   // The log needs no settings: it reads nothing from `view`.
   if (section === 'log') return <LogView {...props} />;
+  // Rules render stored rules, which may be malformed: a failure shows a notice, not a blank page.
+  if (section === 'rules')
+    return view === null ? null : (
+      <Boundary failedText={BOUNDARY_TEXT.rules}>
+        <Rules {...props} view={view} />
+      </Boundary>
+    );
   return <Placeholder section={section} readOnly={props.readOnly} />;
 }

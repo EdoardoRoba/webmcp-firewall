@@ -1,0 +1,468 @@
+import { render } from 'preact';
+import { act } from 'preact/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Rule, RuleSet } from '../../src/engine/rules';
+import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type WriteResult } from '../../src/engine/settings';
+import { ALL_UNLOCKED, LOCKED_TEXT, type Locks } from '../../src/shared/locks';
+import type { SettingsGetAnswer, SettingsView } from '../../src/shared/page-api';
+import { CONFLICT_NOTICE, Dashboard, READ_ONLY_NOTE, SectionView } from '../../src/ui/dashboard/Dashboard';
+import { ROW_TEXT_STATS, RULES_TEXT } from '../../src/ui/dashboard/Rules';
+import type { FirewallApi } from '../../src/ui/shared/api';
+import { Boundary, BOUNDARY_TEXT } from '../../src/ui/shared/Boundary';
+import { fakeApi } from '../helpers/fake-api';
+
+const RLO = String.fromCodePoint(0x202e);
+const ruleSet = (rules: Rule[]): RuleSet => ({ format: 'webmcp-firewall.rules', version: 1, rules });
+const settings = (rules: Rule[] = [], over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), advanced: true, rev: 7, userRules: ruleSet(rules), ...over });
+const viewOf = (rules: Rule[] = [], over: { locks?: Locks; managedRules?: Rule[]; rev?: number } = {}): SettingsView => ({
+  settings: settings(rules, over.rev === undefined ? {} : { rev: over.rev }),
+  locks: over.locks ?? ALL_UNLOCKED,
+  managedRules: over.managedRules ?? [],
+});
+
+const cap: Rule = { site: 'localhost:5190', tool: 'transfer_test', when: { amount: { gt: 500 } }, action: 'block', note: 'Amount cap 500' };
+const reads: Rule = { site: 'localhost:5190', tool: 'get_*', action: 'allow' };
+
+let root: HTMLElement;
+const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+const all = (id: string) => [...root.querySelectorAll<HTMLElement>(`[data-testid="${id}"]`)];
+const text = () => root.textContent ?? '';
+const rowText = (i: number) => all('rule-row')[i]!.textContent ?? '';
+const inRow = (i: number, id: string) => all('rule-row')[i]!.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!;
+
+async function flush() {
+  for (let round = 0; round < 3; round++) {
+    await act(async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+  }
+}
+
+async function click(el: HTMLElement | null) {
+  expect(el).not.toBeNull();
+  await act(async () => {
+    el!.click();
+  });
+  await flush();
+}
+
+async function type(id: string, value: string) {
+  const el = byId(id) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+  expect(el).not.toBeNull();
+  await act(async () => {
+    el.value = value;
+    el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
+  });
+  await flush();
+}
+
+const disabled = (id: string) => {
+  const el = byId(id) as HTMLButtonElement | HTMLInputElement;
+  return el.disabled || el.closest('fieldset:disabled') !== null;
+};
+
+type Write = (patch: SettingsPatch, opts?: unknown) => Promise<WriteResult>;
+/** The Rules section alone, with `write` answering ok (the patch applied) unless given. */
+async function mount(view: SettingsView, opts: { write?: Write; readOnly?: boolean } = {}) {
+  const write = vi.fn<Write>(opts.write ?? ((patch) => Promise.resolve({ ok: true, settings: { ...view.settings, ...patch, rev: view.settings.rev + 1 } as Settings })));
+  const props = { api: fakeApi({}) as FirewallApi, refresh: vi.fn(() => Promise.resolve()), write, readOnly: opts.readOnly === true, scanTab: null };
+  await act(async () => {
+    render(<SectionView section="rules" view={view} {...props} />, root);
+  });
+  await flush();
+  const rerender = async (next: SettingsView) => {
+    await act(async () => {
+      render(<SectionView section="rules" view={next} {...props} />, root);
+    });
+    await flush();
+  };
+  return { write, rerender };
+}
+
+async function fillRule(d: { site?: string; tool?: string; when?: string; action?: string; note?: string }) {
+  if (d.site !== undefined) await type('rule-site', d.site);
+  if (d.tool !== undefined) await type('rule-tool', d.tool);
+  if (d.when !== undefined) await type('rule-when', d.when);
+  if (d.action !== undefined) await type('rule-action', d.action);
+  if (d.note !== undefined) await type('rule-note', d.note);
+}
+
+
+beforeEach(() => {
+  root = document.createElement('div');
+  document.body.append(root);
+});
+
+afterEach(() => {
+  render(null, root);
+  root.remove();
+});
+
+describe('rule editor', () => {
+  it('shows the help line and the facts the engine follows', async () => {
+    await mount(viewOf());
+    expect(byId('rules')).not.toBeNull();
+    expect(text()).toContain('First matching rule wins. Rules come before the protection level.');
+    for (const fact of RULES_TEXT.facts) expect(text()).toContain(fact);
+    expect(RULES_TEXT.facts).toContain("Your organization's rules, if any, are checked first.");
+    expect(RULES_TEXT.facts).toContain('An Allow rule lets a call through even when the protection level would block it.');
+    expect(byId('rules-empty')!.textContent).toBe(RULES_TEXT.empty);
+    expect(byId('managed-rules')).toBeNull();
+  });
+
+  it('add, edit, reorder and delete then Save rules writes the list in order', async () => {
+    const { write } = await mount(viewOf([cap]));
+    expect(all('rule-row')).toHaveLength(1);
+    expect(disabled('rules-apply')).toBe(true);
+
+    await click(byId('rule-add'));
+    await fillRule({ site: 'localhost:5190', tool: 'get_*', action: 'allow', note: 'reads' });
+    expect(disabled('rules-apply')).toBe(true);
+    await click(byId('rule-save'));
+    expect(all('rule-row')).toHaveLength(2);
+    expect(rowText(1)).toContain('get_*');
+
+    await click(byId('rule-add'));
+    await fillRule({ site: '*.test', tool: 'delete_*', action: 'block' });
+    await click(byId('rule-save'));
+
+    // Edit the first rule's note.
+    await click(inRow(0, 'rule-edit'));
+    expect((byId('rule-when') as HTMLTextAreaElement).value).toBe(JSON.stringify(cap.when, null, 2));
+    await fillRule({ note: 'cap' });
+    await click(byId('rule-save'));
+    expect(rowText(0)).toContain('cap');
+
+    // Move the last rule to the top, then delete the reads rule (now third).
+    await click(inRow(2, 'rule-up'));
+    await click(inRow(1, 'rule-up'));
+    expect(rowText(0)).toContain('delete_*');
+    expect(inRow(0, 'rule-up').disabled).toBe(true);
+    expect(inRow(2, 'rule-down').disabled).toBe(true);
+    await click(inRow(2, 'rule-delete'));
+    expect(all('rule-row')).toHaveLength(2);
+
+    expect(disabled('rules-apply')).toBe(false);
+    await click(byId('rules-apply'));
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]![0]).toEqual({ userRules: ruleSet([{ site: '*.test', tool: 'delete_*', action: 'block' }, { ...cap, note: 'cap' }]) });
+    expect(write.mock.calls[0]![1]).toEqual({ handled: ['invalid', 'conflict'] });
+    const status = byId('rules-status')!;
+    expect(status.getAttribute('role')).toBe('status');
+    expect(status.textContent).toBe('Rules saved.');
+  });
+
+  it('invalid draft shows errors and Save rule is disabled', async () => {
+    await mount(viewOf());
+    await click(byId('rule-add'));
+    await fillRule({ site: 'localhost:5190', tool: 'transfer_test', when: '{"amount":{"gt":"500"}}' });
+    const errors = byId('rule-errors')!;
+    expect(errors.getAttribute('role')).toBe('alert');
+    expect(errors.textContent).toContain('when.amount.gt: must be a number');
+    expect(disabled('rule-save')).toBe(true);
+    expect(disabled('rules-apply')).toBe(true);
+    await fillRule({ when: '{' });
+    expect(byId('rule-errors')!.textContent).toContain('Conditions: not valid JSON');
+    await fillRule({ when: '{"amount":{"gt":500}}' });
+    expect(byId('rule-errors')).toBeNull();
+    expect(disabled('rule-save')).toBe(false);
+    // Clicking a disabled Save rule does nothing; Cancel closes the editor without a change.
+    await click(byId('rule-cancel'));
+    expect(byId('rule-site')).toBeNull();
+    expect(all('rule-row')).toHaveLength(0);
+  });
+
+  it('inputs are limited to the rules limits', async () => {
+    await mount(viewOf());
+    await click(byId('rule-add'));
+    for (const id of ['rule-site', 'rule-tool', 'rule-note']) expect((byId(id) as HTMLInputElement).maxLength).toBe(1000);
+    expect((byId('rule-when') as HTMLTextAreaElement).maxLength).toBe(200_000);
+    expect((byId('test-args') as HTMLTextAreaElement).maxLength).toBe(100_000);
+  });
+
+  it('locked userRules disables the editor and shows the note', async () => {
+    const { write } = await mount(viewOf([cap], { locks: { ...ALL_UNLOCKED, userRules: true } }));
+    expect(byId('locked-note')!.textContent).toBe(LOCKED_TEXT);
+    for (const id of ['rule-add', 'rules-apply']) expect(disabled(id)).toBe(true);
+    for (const id of ['rule-edit', 'rule-delete', 'rule-up', 'rule-down']) expect(inRow(0, id).closest('fieldset:disabled')).not.toBeNull();
+    await click(byId('rule-add'));
+    await click(inRow(0, 'rule-delete'));
+    expect(byId('rule-site')).toBeNull();
+    expect(all('rule-row')).toHaveLength(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('read-only (Simple mode) shows the rules but nothing can change or write', async () => {
+    const { write } = await mount(viewOf([cap]), { readOnly: true });
+    expect(byId('read-only')!.textContent).toBe(READ_ONLY_NOTE);
+    expect(all('rule-row')).toHaveLength(1);
+    expect(disabled('rule-add')).toBe(true);
+    await click(byId('rule-add'));
+    await click(inRow(0, 'rule-delete'));
+    expect(all('rule-row')).toHaveLength(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('managed rules listed read-only', async () => {
+    const managed: Rule[] = [{ site: '*', tool: 'wire_*', action: 'block', note: `Org ${RLO}<b>x</b>` }];
+    await mount(viewOf([cap], { managedRules: managed }));
+    const list = byId('managed-rules')!;
+    expect(list.textContent).toContain('Rules set by your organization');
+    expect(list.textContent).toContain('wire_*');
+    expect(list.textContent).toContain('Org ⟨U+202E⟩<b>x</b>');
+    expect(list.querySelector('b')).toBeNull();
+    expect(list.querySelector('button, input, select, textarea')).toBeNull();
+    expect(all('rule-row')).toHaveLength(1);
+  });
+
+  it('rule texts render as text', async () => {
+    const odd: Rule = { site: `a${RLO}.test`, tool: '<img src=x>', when: { '<i>k</i>': { eq: '<script>y</script>' } }, action: 'ask', note: '<script>x</script>' };
+    await mount(viewOf([odd]));
+    const row = all('rule-row')[0]!;
+    expect(row.textContent).toContain('<script>x</script>');
+    expect(row.textContent).toContain('<img src=x>');
+    expect(row.textContent).toContain('a⟨U+202E⟩.test');
+    expect(row.textContent).toContain('<i>k</i> is "<script>y</script>"');
+    expect(row.querySelector('script, img, i')).toBeNull();
+    expect(row.textContent).not.toContain(RLO);
+  });
+
+  it('an allow rule for every tool without conditions is warned about in the list and the editor', async () => {
+    await mount(viewOf([{ site: 'localhost:5190', tool: '*', action: 'allow' }, reads]));
+    expect(all('rule-row')[0]!.querySelector('[data-testid="rule-warning"]')!.textContent).toBe('This rule allows every tool on this site without checks.');
+    expect(all('rule-row')[1]!.querySelector('[data-testid="rule-warning"]')).toBeNull();
+    await click(inRow(1, 'rule-edit'));
+    expect(byId('rule-draft-warning')).toBeNull();
+    await fillRule({ tool: '*' });
+    expect(byId('rule-draft-warning')!.textContent).toBe('This rule allows every tool on this site without checks.');
+    await fillRule({ when: '{"amount":{"lt":10}}' });
+    expect(byId('rule-draft-warning')).toBeNull();
+  });
+
+  it('an allow-everything rule for every site says so', async () => {
+    await mount(viewOf([{ site: '*', tool: '*', action: 'allow' }]));
+    expect(all('rule-row')[0]!.querySelector('[data-testid="rule-warning"]')!.textContent).toBe(RULES_TEXT.allowsEverywhere);
+  });
+
+  it('Save rules is disabled while unchanged, and while a rule is open in the editor', async () => {
+    await mount(viewOf([cap, reads]));
+    expect(disabled('rules-apply')).toBe(true);
+    await click(inRow(0, 'rule-down'));
+    expect(disabled('rules-apply')).toBe(false);
+    await click(inRow(0, 'rule-down'));
+    // Back to the stored order: unchanged.
+    expect(disabled('rules-apply')).toBe(true);
+    await click(inRow(0, 'rule-delete'));
+    await click(byId('rule-add'));
+    expect(disabled('rules-apply')).toBe(true);
+    expect(byId('rules-editing')!.textContent).toBe(RULES_TEXT.finishEditing);
+  });
+
+  it("a refused save keeps the drafts, says nothing was saved and shows the worker's errors", async () => {
+    const write: Write = () => Promise.resolve({ ok: false, error: 'invalid', errors: ['user rules: rules[1].site: <b>bad</b>'] });
+    await mount(viewOf([cap]), { write });
+    await click(inRow(0, 'rule-delete'));
+    await click(byId('rules-apply'));
+    expect(byId('rule-errors')!.textContent).toContain('user rules: rules[1].site: <b>bad</b>');
+    expect(byId('rule-errors')!.querySelector('b')).toBeNull();
+    expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.notSaved);
+    expect(all('rule-row')).toHaveLength(0);
+    expect(disabled('rules-apply')).toBe(false);
+  });
+
+  it('a storage failure keeps the drafts and says nothing was saved', async () => {
+    const write: Write = () => Promise.resolve({ ok: false, error: 'storage' });
+    await mount(viewOf([cap]), { write });
+    await click(inRow(0, 'rule-delete'));
+    await click(byId('rules-apply'));
+    expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.notSaved);
+    expect(all('rule-row')).toHaveLength(0);
+  });
+
+  it('Discard changes puts back the stored rules', async () => {
+    await mount(viewOf([cap]));
+    expect(disabled('rules-discard')).toBe(true);
+    await click(inRow(0, 'rule-delete'));
+    await click(byId('rules-discard'));
+    expect(all('rule-row')).toHaveLength(1);
+    expect(disabled('rules-apply')).toBe(true);
+  });
+
+  it('stored rules that change while nothing is edited are shown as they are now', async () => {
+    const { rerender } = await mount(viewOf([cap]));
+    await rerender(viewOf([reads], { rev: 8 }));
+    expect(all('rule-row')).toHaveLength(1);
+    expect(rowText(0)).toContain('get_*');
+    expect(byId('rules-stale')).toBeNull();
+  });
+
+  it('a malformed stored rule does not crash the list', async () => {
+    const bad = [null, 5, { site: {}, tool: ['x'], action: 'nope', when: 'junk' }, cap] as unknown as Rule[];
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await mount(viewOf(bad));
+    errors.mockRestore();
+    expect(byId('boundary')).toBeNull();
+    expect(all('rule-row')).toHaveLength(4);
+    expect(rowText(0)).toContain(RULES_TEXT.unreadableRule);
+    expect(rowText(3)).toContain('transfer_test');
+    // The list cannot be saved as it is: the validator's errors say why.
+    expect(byId('rule-errors')!.textContent).toContain('rules[0]: must be an object');
+    await click(inRow(0, 'rule-delete'));
+    await click(inRow(0, 'rule-delete'));
+    await click(inRow(0, 'rule-delete'));
+    expect(byId('rule-errors')).toBeNull();
+    expect(disabled('rules-apply')).toBe(false);
+  });
+
+  it('1,000 rules render with one row text each, and an edit makes one more', async () => {
+    const many: Rule[] = Array.from({ length: 1000 }, (_, i) => ({ site: `s${i}.test`, tool: `t${i}`, when: { amount: { gt: i } }, action: 'block', note: `n${i}` }));
+    const before = ROW_TEXT_STATS.computed;
+    await mount(viewOf(many));
+    expect(all('rule-row')).toHaveLength(1000);
+    expect(ROW_TEXT_STATS.computed - before).toBe(1000);
+    // Bounded DOM per row.
+    expect(byId('rules-list')!.querySelectorAll('*').length).toBeLessThanOrEqual(1000 * 20 + 20);
+    const mid = ROW_TEXT_STATS.computed;
+    await click(inRow(500, 'rule-edit'));
+    await fillRule({ note: 'changed' });
+    await click(byId('rule-save'));
+    await click(inRow(0, 'rule-down'));
+    expect(ROW_TEXT_STATS.computed - mid).toBe(1);
+    expect(rowText(500)).toContain('changed');
+    // At the limit, Add rule is disabled and says why.
+    expect(disabled('rule-add')).toBe(true);
+    expect(byId('rules-full')!.textContent).toBe(RULES_TEXT.full);
+  });
+});
+
+describe('rule tester', () => {
+  it('tests the rules as shown, including unsaved changes, by the first match', async () => {
+    await mount(viewOf([reads]));
+    expect(text()).toContain('This tests the rules as shown here, including unsaved changes.');
+    for (const note of RULES_TEXT.testNotes) expect(text()).toContain(note);
+    await click(byId('rule-add'));
+    await fillRule({ site: 'localhost:5190', tool: 'transfer_test', when: '{"amount":{"gt":500}}', action: 'block' });
+    await click(byId('rule-save'));
+    await type('test-site', 'localhost:5190');
+    await type('test-tool', 'transfer_test');
+    await type('test-args', '{"amount":900}');
+    await click(byId('test-run'));
+    const result = byId('test-result')!;
+    expect(result.getAttribute('role')).toBe('status');
+    expect(result.textContent).toBe('Rule 2 matches: Block');
+    await type('test-args', '{"amount":100}');
+    await click(byId('test-run'));
+    expect(byId('test-result')!.textContent).toBe('No rule matches; the protection level decides.');
+    await type('test-tool', 'get_balance');
+    await click(byId('test-run'));
+    expect(byId('test-result')!.textContent).toBe('Rule 1 matches: Allow');
+  });
+
+  it('bad arguments or site: the error, not a result', async () => {
+    await mount(viewOf([reads]));
+    await type('test-site', 'https://localhost:5190');
+    await type('test-tool', 'get_balance');
+    await click(byId('test-run'));
+    expect(byId('test-result')!.textContent).toBe(RULES_TEXT.testError(RULES_TEXT.testSiteError));
+    await type('test-site', 'localhost:5190');
+    await type('test-args', '{');
+    await click(byId('test-run'));
+    expect(byId('test-result')!.textContent).toContain('Arguments: not valid JSON');
+  });
+
+  it("your organization's rules are tested first, in the engine's order, and named", async () => {
+    const managed: Rule[] = [{ site: '*', tool: 'get_secret', action: 'block' }];
+    await mount(viewOf([reads], { managedRules: managed }));
+    expect(text()).toContain(RULES_TEXT.testManagedIncluded);
+    await type('test-site', 'localhost:5190');
+    await type('test-tool', 'get_secret');
+    await click(byId('test-run'));
+    expect(byId('test-result')!.textContent).toBe("Your organization's rule 1 matches: Block");
+    await type('test-tool', 'get_balance');
+    await click(byId('test-run'));
+    expect(byId('test-result')!.textContent).toBe('Rule 1 matches: Allow');
+  });
+
+  it('works while the rules are locked or read-only (it changes nothing)', async () => {
+    await mount(viewOf([reads], { locks: { ...ALL_UNLOCKED, userRules: true } }), { readOnly: true });
+    expect(disabled('test-run')).toBe(false);
+    await type('test-site', 'localhost:5190');
+    await type('test-tool', 'get_balance');
+    await click(byId('test-run'));
+    expect(byId('test-result')!.textContent).toBe('Rule 1 matches: Allow');
+  });
+});
+
+describe('rules in the dashboard', () => {
+  const ok = (rules: Rule[], rev: number): SettingsGetAnswer => ({ ok: true, settings: settings(rules, { rev }), locks: ALL_UNLOCKED, managedRules: [] });
+
+  async function mountDashboard(api: FirewallApi) {
+    await act(async () => {
+      render(<Dashboard api={api} initial={{ section: 'rules', scanTab: null }} download={vi.fn()} />, root);
+    });
+    await flush();
+  }
+
+  it('after a conflict the drafts stay, say the stored rules changed, and a second click replaces them', async () => {
+    const answers = [ok([cap], 7), ok([cap, reads], 9)];
+    let reads_ = 0;
+    const settingsGet = vi.fn<FirewallApi['settingsGet']>(() => Promise.resolve(answers[Math.min(reads_++, answers.length - 1)]));
+    const settingsWrite = vi
+      .fn<FirewallApi['settingsWrite']>()
+      .mockResolvedValueOnce({ ok: false, error: 'conflict' })
+      .mockImplementation((rev, patch) => Promise.resolve({ ok: true, settings: { ...settings(), ...patch, rev: rev + 1 } as Settings }));
+    await mountDashboard(fakeApi({ settingsGet, settingsWrite }));
+    expect(all('rule-row')).toHaveLength(1);
+    await click(inRow(0, 'rule-delete'));
+    await click(byId('rules-apply'));
+    expect(settingsWrite).toHaveBeenCalledTimes(1);
+    // The shell read the settings again; the drafts (no rules) are still on screen.
+    expect(settingsGet).toHaveBeenCalledTimes(2);
+    expect(all('rule-row')).toHaveLength(0);
+    expect(byId('rules-stale')!.textContent).toBe('The rules changed elsewhere. Your unsaved changes are still here; saving will replace the stored rules.');
+    expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.notSaved);
+    expect(byId('conflict-notice')).toBeNull();
+    expect(text()).not.toContain(CONFLICT_NOTICE);
+    await click(byId('rules-apply'));
+    expect(settingsWrite).toHaveBeenCalledTimes(2);
+    expect(settingsWrite).toHaveBeenLastCalledWith(9, { userRules: ruleSet([]) });
+    expect(byId('rules-status')!.textContent).toBe('Rules saved.');
+    expect(byId('rules-stale')).toBeNull();
+  });
+
+  it('a conflict over other settings only says nothing was saved and lets the next click save', async () => {
+    const answers = [ok([cap], 7), ok([cap], 9)];
+    let n = 0;
+    const settingsGet = vi.fn<FirewallApi['settingsGet']>(() => Promise.resolve(answers[Math.min(n++, answers.length - 1)]));
+    const settingsWrite = vi
+      .fn<FirewallApi['settingsWrite']>()
+      .mockResolvedValueOnce({ ok: false, error: 'conflict' })
+      .mockImplementation((rev, patch) => Promise.resolve({ ok: true, settings: { ...settings(), ...patch, rev: rev + 1 } as Settings }));
+    await mountDashboard(fakeApi({ settingsGet, settingsWrite }));
+    await click(inRow(0, 'rule-delete'));
+    await click(byId('rules-apply'));
+    expect(byId('rules-stale')).toBeNull();
+    expect(byId('rules-conflict')!.textContent).toBe(RULES_TEXT.conflictOther);
+    expect(all('rule-row')).toHaveLength(0);
+    await click(byId('rules-apply'));
+    expect(settingsWrite).toHaveBeenLastCalledWith(9, { userRules: ruleSet([]) });
+  });
+
+  it('a part that throws is caught by a boundary that names the rules', async () => {
+    expect(BOUNDARY_TEXT.rules).toBe('This part of the rules could not be shown. Try again.');
+    const Thrower = (): null => {
+      throw new Error('boom');
+    };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await act(async () => {
+      render(
+        <Boundary failedText={BOUNDARY_TEXT.rules}>
+          <Thrower />
+        </Boundary>,
+        root,
+      );
+    });
+    errors.mockRestore();
+    expect(byId('boundary')!.textContent).toContain(BOUNDARY_TEXT.rules);
+  });
+});
