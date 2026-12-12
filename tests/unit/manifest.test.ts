@@ -27,3 +27,9 @@ test('no page can frame or message the extension: no web_accessible_resources, n
   expect(m.web_accessible_resources).toBeUndefined();
   expect(m.externally_connectable).toBeUndefined();
 });
+
+test('the managed storage schema is declared, and permissions stay exactly the same', () => {
+  expect(m.storage).toEqual({ managed_schema: 'managed_schema.json' });
+  expect(m.permissions).toEqual(['storage', 'unlimitedStorage', 'declarativeNetRequest']);
+  expect(m.host_permissions).toEqual(['<all_urls>']);
+});

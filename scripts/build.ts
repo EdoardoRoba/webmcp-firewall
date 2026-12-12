@@ -1,8 +1,8 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { build } from 'vite';
-import { manifest } from '../src/manifest';
 import { contentScriptConfig, pagesConfig, type BuildOptions } from '../vite.config';
+import { writeExtensionFiles } from './extension-files';
 import { filesWithTestHooks, TEST_HOOKS_MARKER } from './test-hooks-check';
 
 const test = process.argv.includes('--test');
@@ -27,5 +27,5 @@ if (!test) {
 }
 
 const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };
-writeFileSync(join(options.outDir, 'manifest.json'), `${JSON.stringify(manifest(pkg.version), null, 2)}\n`);
+writeExtensionFiles(options.outDir, pkg.version);
 console.warn(`Built ${options.outDir}/ (test hooks ${test ? 'on' : 'off'})`);

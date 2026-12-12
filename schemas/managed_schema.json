@@ -1,0 +1,43 @@
+{
+  "type": "object",
+  "properties": {
+    "preset": {
+      "title": "Protection level",
+      "description": "The protection level for every site: relaxed, balanced or strict. The person cannot change it while it is set.",
+      "type": "string"
+    },
+    "rules": {
+      "title": "Rules",
+      "description": "Rules the organization sets, as the text of a rules v1 file (JSON with \"format\": \"webmcp-firewall.rules\", at most 1,048,576 characters and 1,000 rules).",
+      "type": "string"
+    },
+    "greyCaseAction": {
+      "title": "Calls that need approval",
+      "description": "ask: a call that needs approval opens an approval window. deny: it is blocked without a window.",
+      "type": "string"
+    },
+    "decoys": {
+      "title": "Trap tools",
+      "description": "true or false: whether trap tools (decoys) are on. The person cannot change it while it is set.",
+      "type": "boolean"
+    },
+    "logRetentionDays": {
+      "title": "Keep the log for (days)",
+      "description": "How many days the log keeps its entries: a whole number from 1 to 365. The person cannot change it while it is set.",
+      "type": "integer"
+    },
+    "killSwitchSites": {
+      "title": "Kill switch on for",
+      "description": "Host names (such as example.test) whose WebMCP tools are switched off, with their subdomains. At most 1,000 hosts, each at most 253 characters; no addresses, ports, wildcards or IPv6.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "disableUserOverride": {
+      "title": "Your own rules and site choices",
+      "description": "true: the person cannot change their own rules and site choices.",
+      "type": "boolean"
+    }
+  }
+}

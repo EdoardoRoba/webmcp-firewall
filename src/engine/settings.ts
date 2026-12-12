@@ -80,20 +80,55 @@ function checkSiteActions(v: unknown): string | null {
   return null;
 }
 
-/** One check per settings field (`rev` excepted): the loader, the patch validator and the writer share them. */
-const FIELD_CHECKS: Record<keyof SettingsPatch, FieldCheck> = {
-  preset: (v) => (typeof v === 'string' && Object.hasOwn(PRESETS, v) ? null : 'preset: must be relaxed, balanced or strict'),
+/** The settings fields `checkSettingsField` checks; `siteActions` errors name their entry, so they keep their own prefix. */
+export type CheckedSettingsField = 'preset' | 'userRules' | 'decoys' | 'logRetentionDays' | 'advanced';
+
+/** Each check's error without the field name: the managed policy (policy.ts) reports its field separately. */
+const PLAIN_CHECKS: Record<CheckedSettingsField, FieldCheck> = {
+  preset: (v) => (typeof v === 'string' && Object.hasOwn(PRESETS, v) ? null : 'must be relaxed, balanced or strict'),
   userRules: (v) => {
     const r = validateRuleSet(v);
-    return r.ok ? null : `user rules: ${r.errors.slice(0, 5).join('; ')}`;
+    return r.ok ? null : r.errors.slice(0, 5).join('; ');
   },
-  siteActions: checkSiteActions,
-  decoys: (v) => (typeof v === 'boolean' ? null : 'decoys: must be true or false'),
+  decoys: (v) => (typeof v === 'boolean' ? null : 'must be true or false'),
   logRetentionDays: (v) =>
     Number.isInteger(v) && (v as number) >= LOG_RETENTION_MIN_DAYS && (v as number) <= LOG_RETENTION_MAX_DAYS
       ? null
-      : `logRetentionDays: must be a whole number from ${LOG_RETENTION_MIN_DAYS} to ${LOG_RETENTION_MAX_DAYS}`,
-  advanced: (v) => (typeof v === 'boolean' ? null : 'advanced: must be true or false'),
+      : `must be a whole number from ${LOG_RETENTION_MIN_DAYS} to ${LOG_RETENTION_MAX_DAYS}`,
+  advanced: (v) => (typeof v === 'boolean' ? null : 'must be true or false'),
+};
+const FIELD_PREFIX: Record<CheckedSettingsField, string> = {
+  preset: 'preset',
+  userRules: 'user rules',
+  decoys: 'decoys',
+  logRetentionDays: 'logRetentionDays',
+  advanced: 'advanced',
+};
+
+/**
+ * The settings check for one field: null when `value` passes, else the error without the field's
+ * name (`must be true or false`). The one copy of these checks: stored settings, patches and the
+ * managed policy all use it.
+ */
+export function checkSettingsField(field: CheckedSettingsField, value: unknown): string | null {
+  return PLAIN_CHECKS[field](value);
+}
+
+const prefixed =
+  (k: CheckedSettingsField): FieldCheck =>
+  (v) => {
+    const e = PLAIN_CHECKS[k](v);
+    return e === null ? null : `${FIELD_PREFIX[k]}: ${e}`;
+  };
+
+/** One check per settings field (`rev` excepted): the loader, the patch validator and the writer share them. */
+const FIELD_CHECKS: Record<keyof SettingsPatch, FieldCheck> = {
+  preset: prefixed('preset'),
+  userRules: prefixed('userRules'),
+  siteActions: checkSiteActions,
+  decoys: prefixed('decoys'),
+  logRetentionDays: prefixed('logRetentionDays'),
+  advanced: prefixed('advanced'),
 };
 const PATCH_KEYS = Object.keys(FIELD_CHECKS) as (keyof SettingsPatch)[];
 const isRev = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;

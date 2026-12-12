@@ -22,12 +22,13 @@
  * not refused: the summary counts them, as the Rules list flags them.
  */
 import { validateRuleSet, type Rule, type RuleSet } from '../../engine/rules';
+import { JSON_MAX_DEPTH, scanJsonText } from '../../shared/json-scan';
 import { ruleWarning, siteNeverMatches } from './rule-edit';
 import { shownInline } from './text';
 
 export const IMPORT_MAX_BYTES = 1_048_576;
 /** Nesting of arrays and objects refused before parsing. */
-export const IMPORT_MAX_DEPTH = 80;
+export const IMPORT_MAX_DEPTH = JSON_MAX_DEPTH;
 /** Errors returned at most (then a count of the rest). */
 const ERRORS_MAX = 100;
 /** Each error is cut to this many characters before it is made visible. */
@@ -59,58 +60,6 @@ export type ImportResult = { ok: true; rules: RuleSet; summary: ImportSummary } 
 const BOM = 0xfeff;
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
 const fail = (...errors: string[]): ImportResult => ({ ok: false, errors });
-
-/** A string token's value (its text between the quotes, escapes decoded). */
-function keyOf(token: string): string {
-  if (!token.includes('\\')) return token.slice(1, -1);
-  try {
-    const v: unknown = JSON.parse(token);
-    return typeof v === 'string' ? v : token.slice(1, -1);
-  } catch {
-    return token.slice(1, -1);
-  }
-}
-
-interface Frame {
-  keys: Set<string> | null;
-  expectKey: boolean;
-}
-
-/**
- * One pass over JSON text: whether it nests deeper than IMPORT_MAX_DEPTH, and the first key written
- * twice in one object. Total on text that is not JSON (JSON.parse then refuses it).
- */
-export function scanJsonText(text: string): { tooDeep: boolean; duplicate: string | null } {
-  const stack: Frame[] = [];
-  let duplicate: string | null = null;
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (c === 0x22 /* " */) {
-      const start = i;
-      for (i++; i < text.length; i++) {
-        const d = text.charCodeAt(i);
-        if (d === 0x5c /* \ */) i++;
-        else if (d === 0x22) break;
-      }
-      const top = stack[stack.length - 1];
-      if (top?.keys != null && top.expectKey) {
-        top.expectKey = false;
-        const key = keyOf(text.slice(start, i + 1));
-        if (top.keys.has(key)) duplicate ??= key;
-        else top.keys.add(key);
-      }
-    } else if (c === 0x7b /* { */ || c === 0x5b /* [ */) {
-      if (stack.length >= IMPORT_MAX_DEPTH) return { tooDeep: true, duplicate };
-      stack.push({ keys: c === 0x7b ? new Set() : null, expectKey: c === 0x7b });
-    } else if (c === 0x7d /* } */ || c === 0x5d /* ] */) {
-      stack.pop();
-    } else if (c === 0x2c /* , */) {
-      const top = stack[stack.length - 1];
-      if (top?.keys != null) top.expectKey = true;
-    }
-  }
-  return { tooDeep: false, duplicate };
-}
 
 /** Counts for the preview. Total on malformed rules. */
 export function importSummary(rules: readonly Rule[]): ImportSummary {

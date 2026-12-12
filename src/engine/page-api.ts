@@ -13,7 +13,7 @@ import type { Locks } from '../shared/locks';
 import type { InactiveReason } from '../shared/types';
 import type { ApprovalManager } from './approvals';
 import { cleanText, NOT_FAIL_OPEN_DETAILS, sameHost, type Engine } from './engine';
-import { coveringHost, plainHost, type KillSwitch } from './killswitch';
+import { coveringHost, isHost, plainHost, type KillSwitch } from './killswitch';
 import { isPlainSiteKey, LOG_PAGE_MAX, MAX_SCAN_SITES, type LogCursor, type LogEvent, type LogStore, type ScanStore } from './log';
 import type { PinSiteSummary, PinStore } from './pins';
 import { buildScanReport, type ScanReport } from './scan';
@@ -134,17 +134,6 @@ const FAILED: { [K in PageKind]: () => PageResponses[K] } = {
 };
 
 type Handlers = { [K in PageKind]: (req: Extract<PageRequest, { kind: K }>, deps: PageApiDeps) => Promise<PageResponses[K]> };
-
-/** A host as the kill switch takes it: what `new URL` gives as a hostname, at most 253 characters, no port. */
-function isHost(h: string): boolean {
-  if (h.length === 0 || h.length > 253) return false;
-  try {
-    const u = new URL(`http://${h}/`);
-    return u.hostname === h && u.port === '' && u.username === '' && u.password === '';
-  } catch {
-    return false;
-  }
-}
 
 type PersonBody = Extract<LogEvent, { type: 'kill-switch' | 'pins-reset' | 'grants-revoke' | 'settings-write' | 'settings-reset' }> extends infer E
   ? E extends LogEvent

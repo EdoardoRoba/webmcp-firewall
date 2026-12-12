@@ -34,6 +34,17 @@ export function plainHost(h: string): string {
   return l.length > 1 && l.endsWith('.') ? l.slice(0, -1) : l;
 }
 
+/** A host as the kill switch takes it: what `new URL` gives as a hostname, at most 253 characters, no port. */
+export function isHost(h: string): boolean {
+  if (h.length === 0 || h.length > 253) return false;
+  try {
+    const u = new URL(`http://${h}/`);
+    return u.hostname === h && u.port === '' && u.username === '' && u.password === '';
+  } catch {
+    return false;
+  }
+}
+
 const IPV4 = /^[\d.]+$/;
 
 /**
