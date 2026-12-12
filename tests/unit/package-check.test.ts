@@ -6,6 +6,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { manifest } from '../../src/manifest';
+import { HOST_PERMISSIONS, PERMISSIONS } from '../../src/manifest';
 import { ALLOWED_PATTERNS, checkPackage, MAX_ENTRY_BYTES, MAX_PACKAGE_BYTES, PINNED_HOST_PERMISSIONS, PINNED_MANIFEST_KEYS, PINNED_PERMISSIONS, REQUIRED_FILES } from '../../scripts/package-check';
 import { TEST_HOOKS_MARKERS } from '../../scripts/test-hooks-check';
 import type { ZipEntry } from '../../scripts/zip';
@@ -14,7 +15,7 @@ const V = '1.2.3';
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 
 function text(path: string): string {
-  if (path.endsWith('.html')) return `<!doctype html><html lang="en"><head><meta charset="utf-8"><script type="module" src="/assets/${path.replace('.html', '')}-AbC_12.js"></script><link rel="stylesheet" href="/assets/ui-x.css"></head><body></body></html>\n`;
+  if (path.endsWith('.html')) return `<!doctype html><html lang="en"><head><meta charset="utf-8"><script type="module" src="/assets/popup-AbC_12.js"></script><link rel="modulepreload" href="assets/decide.worker-B1x-9.js"><link rel="stylesheet" href="/assets/Icon-vg5EmCL7.css?v=1"><link rel="icon" href="icons/icon-16.png#x"></head><body></body></html>\n`;
   if (path.endsWith('.js')) return `(function(){console.warn("fake ${path}")})();\n`;
   if (path.endsWith('.css')) return ':root{--fg:#111111}\n';
   return `fake ${path}\n`;
@@ -78,6 +79,9 @@ describe('store package check', () => {
     expect(MAX_PACKAGE_BYTES).toBe(10_485_760);
     expect(PINNED_PERMISSIONS).toEqual(['storage', 'unlimitedStorage', 'declarativeNetRequest']);
     expect(PINNED_HOST_PERMISSIONS).toEqual(['<all_urls>']);
+    // One list for the build and the check (the manifest test keeps its own literal pin).
+    expect(PINNED_PERMISSIONS).toBe(PERMISSIONS);
+    expect(PINNED_HOST_PERMISSIONS).toBe(HOST_PERMISSIONS);
     expect([...PINNED_MANIFEST_KEYS].sort()).toEqual(Object.keys(manifest(V)).sort());
   });
 
@@ -125,6 +129,12 @@ describe('store package check', () => {
       () => [...clean(), ...[0, 1, 2].map((i) => ({ path: `assets/part${i}-A.js`, data: Buffer.alloc(Math.ceil(11_000_000 / 3), 0x61) }))],
       'too large: the package is',
     ],
+    ['two paths equal ignoring case', () => withFile('assets/Popup-AbC_12.js', 'x'), 'twice ignoring case: assets/popup-AbC_12.js and assets/Popup-AbC_12.js'],
+    ['a page script that is not in the package', () => withFile('popup.html', '<script type="module" src="/assets/gone-A.js"></script>'), 'page: popup.html names a file that is not in the package: /assets/gone-A.js'],
+    ['a page stylesheet that is not in the package', () => withFile('dashboard.html', "<link rel=stylesheet href='assets/gone.css'>"), 'page: dashboard.html names a file that is not in the package: assets/gone.css'],
+    ['a page icon that is not in the package', () => withFile('welcome.html', '<link rel="icon" href=icons/icon-64.png>'), 'page: welcome.html names a file that is not in the package: icons/icon-64.png'],
+    ['a page reference above the root', () => withFile('welcome.html', '<script src="../sw.js"></script>'), 'page: welcome.html names a file that is not in the package: ../sw.js'],
+    ['a page reference spelled with character references', () => withFile('welcome.html', '<script src="/assets/g&#111;ne.js"></script>'), 'page: welcome.html names a file that is not in the package: /assets/gone.js'],
     ['a home folder path', () => appendTo('sw.js', `"${['', 'Users', 'p-alice', 'project', 'x.ts'].join('/')}"`), 'a local path: sw.js'],
   ];
 

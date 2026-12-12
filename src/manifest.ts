@@ -35,6 +35,11 @@ export function manifestVersion(pkgVersion: string): { version: string; version_
   return m[4] === undefined ? { version } : { version, version_name: pkgVersion };
 }
 
+/** The manifest's permissions, exactly as the design names them (the store package check pins them too). */
+export const PERMISSIONS: readonly chrome.runtime.ManifestPermission[] = Object.freeze(['storage', 'unlimitedStorage', 'declarativeNetRequest']);
+/** The manifest's host permissions, exactly. */
+export const HOST_PERMISSIONS: readonly string[] = Object.freeze(['<all_urls>']);
+
 /** Builds the extension manifest. Permissions are exactly those in the design; nothing else. */
 export function manifest(pkgVersion: string): chrome.runtime.ManifestV3 {
   return {
@@ -43,8 +48,8 @@ export function manifest(pkgVersion: string): chrome.runtime.ManifestV3 {
     description: 'Gates WebMCP tool calls: allow, ask a person, or block. No data leaves the browser.',
     ...manifestVersion(pkgVersion),
     minimum_chrome_version: '158',
-    permissions: ['storage', 'unlimitedStorage', 'declarativeNetRequest'],
-    host_permissions: ['<all_urls>'],
+    permissions: [...PERMISSIONS],
+    host_permissions: [...HOST_PERMISSIONS],
     background: { service_worker: 'sw.js', type: 'module' },
     // The app icon (scripts/icons.ts draws it; the build copies assets/icons/*.png to icons/).
     icons: { 16: 'icons/icon-16.png', 32: 'icons/icon-32.png', 48: 'icons/icon-48.png', 128: 'icons/icon-128.png' },

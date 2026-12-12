@@ -4,10 +4,12 @@
  * back from the zip it wrote, so the package is declared good only from its actual contents.
  */
 import { isDeepStrictEqual } from 'node:util';
-import { manifest, manifestVersion } from '../src/manifest';
-import { remoteTextProblems } from './remote-assets-check';
+import { HOST_PERMISSIONS, manifest, manifestVersion, PERMISSIONS } from '../src/manifest';
+import { decodeCharacterReferences, remoteTextProblems } from './remote-assets-check';
 import { TEST_HOOKS_MARKERS } from './test-hooks-check';
-import { unsafePath, type ZipEntry } from './zip';
+import { MAX_ENTRY_BYTES, unsafePath, type ZipEntry } from './zip';
+
+export { MAX_ENTRY_BYTES };
 
 /** Every file the production build writes and the extension needs. */
 export const REQUIRED_FILES: readonly string[] = Object.freeze([
@@ -43,12 +45,13 @@ export const ALLOWED_PATTERNS: readonly RegExp[] = Object.freeze([...REQUIRED_FI
 
 /** At most this many bytes in all, uncompressed. */
 export const MAX_PACKAGE_BYTES = 10_485_760;
-/** At most this many bytes in one file (the largest bundle is about 150 kB today). */
-export const MAX_ENTRY_BYTES = 4_194_304;
 
-/** The manifest's permissions, exactly (Global Constraints). */
-export const PINNED_PERMISSIONS: readonly string[] = Object.freeze(['storage', 'unlimitedStorage', 'declarativeNetRequest']);
-export const PINNED_HOST_PERMISSIONS: readonly string[] = Object.freeze(['<all_urls>']);
+/**
+ * The manifest's permissions, exactly (Global Constraints), from src/manifest.ts: one list for the
+ * build and the check. tests/unit/manifest.test.ts keeps its own literal copy as the independent pin.
+ */
+export const PINNED_PERMISSIONS: readonly string[] = PERMISSIONS;
+export const PINNED_HOST_PERMISSIONS: readonly string[] = HOST_PERMISSIONS;
 /** The manifest's top-level keys, exactly, for a release version (no `version_name`). */
 export const PINNED_MANIFEST_KEYS: readonly string[] = Object.freeze([
   'manifest_version',
@@ -92,6 +95,31 @@ function namedFiles(m: Record<string, unknown>): string[] {
   add(obj(m.storage).managed_schema);
   for (const cs of Array.isArray(m.content_scripts) ? m.content_scripts : []) for (const f of [...(obj(cs).js as unknown[] ?? []), ...(obj(cs).css as unknown[] ?? [])]) add(f);
   return out;
+}
+
+/** Every `src=` and `href=` value of a page (quoted or not), with character references decoded. */
+export function pageReferences(html: string): string[] {
+  const text = decodeCharacterReferences(html);
+  return [...text.matchAll(/\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi)].map((m) => (m[1] ?? m[2] ?? m[3] ?? '').trim());
+}
+
+/**
+ * The package path `ref` names from the page `page`: root-absolute (`/assets/x.js`) or relative to
+ * the page's folder, without a query or fragment. Null for anything else (a scheme such as
+ * `https:` or `data:`, a protocol-relative `//host`, an empty value, a `..` past the root).
+ */
+export function resolveReference(page: string, ref: string): string | null {
+  const bare = ref.replace(/[?#].*$/, '');
+  if (bare === '' || bare.startsWith('//') || /^[a-z][a-z\d+.-]*:/i.test(bare)) return null;
+  const parts = bare.startsWith('/') ? [] : page.split('/').slice(0, -1);
+  for (const seg of bare.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length === 0) return null;
+      parts.pop();
+    } else parts.push(seg);
+  }
+  return parts.join('/');
 }
 
 function manifestProblems(data: Buffer, pkgVersion: string, paths: ReadonlySet<string>): string[] {
@@ -139,16 +167,24 @@ function manifestProblems(data: Buffer, pkgVersion: string, paths: ReadonlySet<s
  * stylesheet (scripts/remote-assets-check.ts); a manifest whose version is not the package's, with
  * `version_name` (a prerelease), with other keys, permissions, host permissions, a CSP,
  * `web_accessible_resources`, or any key unlike the source manifest, or naming a missing file; a
- * file over MAX_ENTRY_BYTES or a package over MAX_PACKAGE_BYTES.
+ * file over MAX_ENTRY_BYTES or a package over MAX_PACKAGE_BYTES; two paths equal ignoring case; a
+ * page whose `src=` or `href=` names a file that is not in the package.
  */
 export function checkPackage(entries: readonly ZipEntry[], pkgVersion: string): string[] {
   const out: string[] = [];
   const paths = new Set<string>();
+  const folded = new Map<string, string>();
   let total = 0;
   for (const e of entries) {
     const why = unsafePath(e.path);
     if (why !== null) out.push(`unsafe path: ${why}: ${e.path}`);
     if (paths.has(e.path)) out.push(`twice: ${e.path}`);
+    else {
+      // Two names one case-insensitive file system (macOS, Windows) would write as one file.
+      const other = folded.get(e.path.toLowerCase());
+      if (other !== undefined) out.push(`twice ignoring case: ${other} and ${e.path}`);
+      folded.set(e.path.toLowerCase(), e.path);
+    }
     paths.add(e.path);
     if (e.mode !== undefined && (e.mode & S_IFMT) !== S_IFREG) out.push(`not a regular file: ${e.path} (mode ${e.mode.toString(8)})`);
     if (why === null && !ALLOWED_PATTERNS.some((re) => re.test(e.path))) out.push(`not an allowed file: ${e.path}`);
@@ -162,6 +198,10 @@ export function checkPackage(entries: readonly ZipEntry[], pkgVersion: string): 
   }
   if (total > MAX_PACKAGE_BYTES) out.push(`too large: the package is ${total} bytes uncompressed (at most ${MAX_PACKAGE_BYTES})`);
   for (const r of REQUIRED_FILES) if (!paths.has(r)) out.push(`missing: ${r}`);
+  for (const e of entries) if (e.path.endsWith('.html')) for (const ref of pageReferences(e.data.toString('utf8'))) {
+    const target = resolveReference(e.path, ref);
+    if (target === null || !paths.has(target)) out.push(`page: ${e.path} names a file that is not in the package: ${ref}`);
+  }
   const m = entries.find((e) => e.path === 'manifest.json');
   if (m !== undefined) out.push(...manifestProblems(m.data, pkgVersion, paths));
   return out;
