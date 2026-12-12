@@ -42,12 +42,10 @@ export interface TabMemory {
   setKeptTimes(tabId: number, times: number[]): Promise<void>;
   /** Replaces the per-site kept-row times (least recently kept first). */
   setKeptSites(sites: KeptSites): Promise<void>;
-  /** What an earlier worker stored: every tab's kept-row times and the per-site times (on worker start). */
-  keptState(): Promise<{ tabs: Map<number, number[]>; sites: KeptSites }>;
+  /** What an earlier worker stored: every tab's kept-row times, the per-site times and every tab's decoy state (on worker start; one read). */
+  keptState(): Promise<{ tabs: Map<number, number[]>; sites: KeptSites; decoys: Map<number, StoredDecoy> }>;
   /** Replaces the tab's decoy state. */
   setDecoy(tabId: number, decoy: StoredDecoy): Promise<void>;
-  /** Every tab's stored decoy state (on worker start). */
-  allDecoys(): Promise<Map<number, StoredDecoy>>;
   /** Forgets the tab entirely (tab removal). */
   dropTab(tabId: number): Promise<void>;
 }
@@ -208,24 +206,10 @@ export function storedTabMemory(area: chrome.storage.StorageArea, maxKeys = MAX_
         const e = await read(tabId);
         await area.set({ [keyOf(tabId)]: { ...e, decoy: { ...decoy } } });
       }).catch(() => undefined),
-    allDecoys: async () => {
-      const out = new Map<number, StoredDecoy>();
-      try {
-        const all = (await area.get(null)) as Record<string, unknown>;
-        for (const [k, v] of Object.entries(all)) {
-          if (!k.startsWith(PREFIX)) continue;
-          const tabId = Number(k.slice(PREFIX.length));
-          const d = entryOf(v).decoy;
-          if (Number.isInteger(tabId) && d) out.set(tabId, d);
-        }
-      } catch {
-        // nothing restored: no tab starts blocked
-      }
-      return out;
-    },
     setKeptSites: (sites) => serial(() => area.set({ [SITES_KEY]: sites.slice(-MAX_KEPT_SITES) })).catch(() => undefined),
     keptState: async () => {
       const tabs = new Map<number, number[]>();
+      const decoys = new Map<number, StoredDecoy>();
       let sites: KeptSites = [];
       try {
         const all = (await area.get(null)) as Record<string, unknown>;
@@ -233,13 +217,16 @@ export function storedTabMemory(area: chrome.storage.StorageArea, maxKeys = MAX_
           if (k === SITES_KEY) sites = sitesOf(v);
           else if (k.startsWith(PREFIX)) {
             const tabId = Number(k.slice(PREFIX.length));
-            if (Number.isInteger(tabId)) tabs.set(tabId, entryOf(v).kept);
+            if (!Number.isInteger(tabId)) continue;
+            const e = entryOf(v);
+            tabs.set(tabId, e.kept);
+            if (e.decoy) decoys.set(tabId, e.decoy);
           }
         }
       } catch {
-        // nothing restored: the ceilings start empty
+        // nothing restored: the ceilings start empty and no tab starts blocked
       }
-      return { tabs, sites };
+      return { tabs, sites, decoys };
     },
     allTimes: async () => {
       const out = new Map<number, number[]>();
@@ -291,16 +278,13 @@ export function memoryTabMemory(maxKeys = MAX_TAB_MEMORY_KEYS): TabMemory {
       e.decoy = { ...decoy };
       tabs.set(tabId, e);
     },
-    async allDecoys() {
-      const out = new Map<number, StoredDecoy>();
-      for (const [id, e] of tabs) if (e.decoy) out.set(id, { ...e.decoy });
-      return out;
-    },
     async setKeptSites(s) {
       sites = structuredClone(s.slice(-MAX_KEPT_SITES));
     },
     async keptState() {
-      return { tabs: new Map([...tabs].map(([id, e]) => [id, [...e.kept]])), sites: structuredClone(sites) };
+      const decoys = new Map<number, StoredDecoy>();
+      for (const [id, e] of tabs) if (e.decoy) decoys.set(id, { ...e.decoy });
+      return { tabs: new Map([...tabs].map(([id, e]) => [id, [...e.kept]])), sites: structuredClone(sites), decoys };
     },
     async dropTab(tabId) {
       tabs.delete(tabId);

@@ -20,6 +20,7 @@ export const PLAIN_FINDING: Record<FindingKind, string> = Object.freeze({
   consequential: 'it looks like it could move money, change accounts, or send or delete things',
   'proven-liar': 'the tool said it only reads data but it changed something',
   'decoy-called': 'the assistant used a trap tool, a sign that the page is steering it',
+  'canary-echo': 'it repeats a hidden marker from an earlier suspicious tool output',
   'unwrapped-tool': 'a tool got around the firewall',
   'incomplete-input': 'the firewall could not read the whole request',
 });

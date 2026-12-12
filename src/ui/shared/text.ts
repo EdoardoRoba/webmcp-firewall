@@ -83,6 +83,7 @@ const DETAILS: Record<string, string> = {
   'replay-truncated': 'Some tool registrations were lost when the firewall restarted; their calls are checked as unknown tools.',
   'relay-stopped': 'The firewall lost contact with part of this page for a while. Tool calls there in that time ran without its checks, and may still.',
   'queue-truncated': 'The firewall lost some reports from this page while it was out of contact. Tool calls there may not have been fully checked.',
+  'decoy-restore-late': 'The firewall restarted and was slow to restore that a trap tool had been used on this page; tool calls in that moment were not blocked for it.',
   'calls-evicted': 'Too many tool calls were running on this page at once; the firewall lost track of some of them, so their results and side effects were not checked.',
 };
 
@@ -126,6 +127,7 @@ export function inactiveText(reason: unknown, detail?: unknown, opts: { failOpen
 /** The "Why" line for one finding. */
 export function findingText(f: Finding): string {
   const reason = shown(typeof f.reason === 'string' ? f.reason : '');
+  if (f.kind === 'canary-echo') return 'It repeats a marker the firewall put in an earlier suspicious tool output. An assistant may be passing that output along.';
   if (f.kind === 'incomplete-input') {
     const sentence = "The firewall could not read all of this call's input.";
     return reason === '' ? sentence : `${sentence} (${reason})`;

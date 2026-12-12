@@ -47,6 +47,7 @@ export const FINDING_ORDER: readonly FindingKind[] = [
   'hidden-form',
   'proven-liar',
   'decoy-called',
+  'canary-echo',
   'unwrapped-tool',
   'incomplete-input',
   'directive-description',
@@ -54,10 +55,13 @@ export const FINDING_ORDER: readonly FindingKind[] = [
 ];
 
 /** Outcomes for the kinds the presets do not rate (spec §6: same in every preset). */
-type UnratedKind = 'decoy-called' | 'unwrapped-tool' | 'incomplete-input';
+type UnratedKind = 'decoy-called' | 'canary-echo' | 'unwrapped-tool' | 'incomplete-input';
 const UNRATED: Record<UnratedKind, Outcome> = {
   // Every call on the tab is blocked once a decoy is called (milestone 2).
   'decoy-called': 'block',
+  // An agent may be passing a suspicious output along, honestly or not: the person decides (grey
+  // case). Rules, the site setting and grants answer it like any ask; it never blocks the tab.
+  'canary-echo': 'ask',
   // An unwrapped tool's calls cannot be gated; the finding is an alert, not a verdict.
   'unwrapped-tool': 'allow',
   // What could not be read was not checked: never allowed silently, never blocked for that alone.

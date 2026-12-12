@@ -71,6 +71,15 @@ describe('findingText', () => {
   });
 });
 
+describe('Task 15 fix round 1 texts', () => {
+  it('has a sentence for canary-echo', () => {
+    expect(findingText({ kind: 'canary-echo', reason: 'x' })).toBe('It repeats a marker the firewall put in an earlier suspicious tool output. An assistant may be passing that output along.');
+  });
+  it('explains a decoy hit restored late', () => {
+    expect(inactiveText('engine-error', 'decoy-restore-late', { failOpen: true }).explain).toContain('trap tool');
+  });
+});
+
 describe('calls-evicted detail', () => {
   it('explains a tab that lost track of calls', () => {
     expect(inactiveText('engine-error', 'calls-evicted', { failOpen: true }).explain).toContain('lost track of some of them');

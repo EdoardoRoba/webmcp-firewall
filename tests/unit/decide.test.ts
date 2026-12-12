@@ -58,6 +58,7 @@ describe('FINDING_ORDER', () => {
       'hidden-form',
       'proven-liar',
       'decoy-called',
+      'canary-echo',
       'unwrapped-tool',
       'incomplete-input',
       'directive-description',
@@ -339,5 +340,21 @@ describe('decide: shared-reference arguments', () => {
     const res = decide(input({ findings: [TAINT], userRules: [rule({ when: { payeeId: { eq: 'p-x' } }, action: 'allow' })], args: args.value }));
     expect(args.exceeded()).toBe(false);
     expect(res).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
+  });
+});
+
+describe('decide: canary-echo (Task 15 fix round 1)', () => {
+  const ECHO: Finding = { kind: 'canary-echo', reason: 'the call repeats a marker the firewall put in an earlier suspicious tool output' };
+  it('asks in every preset, decided by the preset, for that call only', () => {
+    for (const name of ['relaxed', 'balanced', 'strict'] as const) {
+      expect(decide(input({ preset: PRESETS[name], reg: reg(TOOLS.get_balance), findings: [ECHO] }))).toMatchObject({ outcome: 'ask', decidedBy: 'preset', reason: ECHO.reason });
+    }
+  });
+  it('rules, site settings and grants apply to it as to any ask', () => {
+    const base = { reg: reg(TOOLS.get_balance), findings: [ECHO] };
+    expect(decide(input({ ...base, userRules: [rule({ tool: 'get_balance', action: 'allow' })] }))).toMatchObject({ outcome: 'allow', decidedBy: 'user-rule' });
+    expect(decide(input({ ...base, siteAction: 'allow' }))).toMatchObject({ outcome: 'allow', decidedBy: 'site-list' });
+    expect(decide(input({ ...base, grants: new Set([`${SITE}|get_balance`]) }))).toMatchObject({ outcome: 'allow', decidedBy: 'session-grant' });
+    expect(decide(input({ ...base, siteAction: 'block' }))).toMatchObject({ outcome: 'block', decidedBy: 'site-list' });
   });
 });

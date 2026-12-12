@@ -36,7 +36,7 @@ function strings(table: Record<string, unknown>): string[] {
 describe('plain text', () => {
   it('every FindingKind has text', () => {
     const kinds: FindingKind[] = [...FINDING_ORDER];
-    expect(new Set(kinds).size).toBe(12);
+    expect(new Set(kinds).size).toBe(13);
     for (const k of kinds) {
       expect(Object.hasOwn(PLAIN_FINDING, k)).toBe(true);
       expect(PLAIN_FINDING[k].length).toBeGreaterThan(0);
@@ -45,6 +45,7 @@ describe('plain text', () => {
     expect(PLAIN_FINDING.taint).toBe('it copied instructions from the page');
     expect(PLAIN_FINDING['directive-description']).toBe("the tool's description tried to give the assistant orders");
     expect(PLAIN_FINDING['incomplete-input']).toBe('the firewall could not read the whole request');
+    expect(PLAIN_FINDING['canary-echo']).toBe('it repeats a hidden marker from an earlier suspicious tool output');
     expect(PLAIN_FINDING.consequential).toBe('it looks like it could move money, change accounts, or send or delete things');
     expect(PLAIN_FINDING['hidden-form']).toBe('it tried to submit a hidden form or a form with private fields');
   });

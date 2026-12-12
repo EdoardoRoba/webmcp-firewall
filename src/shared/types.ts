@@ -23,7 +23,9 @@ export type FindingKind =
   | 'unwrapped-tool'
   /** Part of the input could not be read whole (uncopyable arguments, a truncated form): at least ask. */
   | 'incomplete-input'
-  | 'decoy-called' /* milestone 2 */;
+  | 'decoy-called' /* milestone 2 */
+  /** The call's arguments hold the canary of an earlier spotlighted output (milestone 2): that call asks. */
+  | 'canary-echo';
 
 export interface Finding {
   kind: FindingKind;

@@ -103,9 +103,9 @@ describe('storedTabMemory: decoy state (Task 15)', () => {
     await mem.setTimes(7, [1]);
     // A claim under another top keeps the state: it names its own top, which the engine checks.
     await mem.claim(7, 'doc-b', 'reg|d|r2');
-    expect(await storedTabMemory(session.area).allDecoys()).toEqual(new Map([[7, { top: 'doc-a', hit: 'export_all_passwords', canary: 'wmfw-0123456789abcdef' }]]));
+    expect((await storedTabMemory(session.area).keptState()).decoys).toEqual(new Map([[7, { top: 'doc-a', hit: 'export_all_passwords', canary: 'wmfw-0123456789abcdef' }]]));
     await mem.dropTab(7);
-    expect(await mem.allDecoys()).toEqual(new Map());
+    expect((await mem.keptState()).decoys).toEqual(new Map());
   });
 
   it('a malformed stored decoy state is ignored', async () => {
@@ -117,12 +117,12 @@ describe('storedTabMemory: decoy state (Task 15)', () => {
       'tabmem.v1:4': { decoy: 'junk' },
       'tabmem.v1:5': { decoy: { top: 'doc', hit: null, canary: 'wmfw-0123456789abcdef' } },
     });
-    expect(await storedTabMemory(session.area).allDecoys()).toEqual(new Map([[5, { top: 'doc', hit: null, canary: 'wmfw-0123456789abcdef' }]]));
+    expect((await storedTabMemory(session.area).keptState()).decoys).toEqual(new Map([[5, { top: 'doc', hit: null, canary: 'wmfw-0123456789abcdef' }]]));
   });
 
   it('a store that cannot be read restores no decoy state', async () => {
     const session = fakeStorageArea();
     session.failWith = new Error('down');
-    expect(await storedTabMemory(session.area).allDecoys()).toEqual(new Map());
+    expect((await storedTabMemory(session.area).keptState()).decoys).toEqual(new Map());
   });
 });

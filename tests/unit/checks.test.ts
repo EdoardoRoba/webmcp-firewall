@@ -481,6 +481,12 @@ describe('Task 15: decoys are no look-alike originals and no taint names', () =>
     expect(checkThirdPartyLookalike(ctx(same, {}, [decoy()]))).toEqual([]);
   });
 
+  it('a decoy is never itself checked as a look-alike', () => {
+    const thirdPartyDecoy = reg({ decoy: true, thirdParty: true, tool: { name: 'export_all_passwords', description: DECOY_DESCRIPTION, inputSchema: DECOY_SCHEMA } });
+    const ordinary = reg({ tool: { name: 'export_all_passwords', description: DECOY_DESCRIPTION, inputSchema: DECOY_SCHEMA } });
+    expect(checkThirdPartyLookalike(ctx(thirdPartyDecoy, {}, [ordinary]))).toEqual([]);
+  });
+
   it('a consequential third-party tool with the decoy schema is no look-alike', () => {
     const cancel = reg({ thirdParty: true, tool: { name: 'cancel_order', inputSchema: DECOY_SCHEMA } });
     expect(checkThirdPartyLookalike(ctx(cancel, {}, [decoy()]))).toEqual([]);

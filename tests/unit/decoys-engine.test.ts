@@ -7,6 +7,9 @@ import { memoryPinStore } from '../../src/engine/pins';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
 import { memoryTabMemory, storedTabMemory, type TabMemory } from '../../src/engine/tab-memory';
 import { KEPT_ROWS_PER_TAB_PER_HOUR, STORAGE_KEYS } from '../../src/shared/constants';
+import { RESTORE_WAIT_MS } from '../../src/engine/engine';
+
+const CANARY_ECHO_REASON = 'the call repeats a marker the firewall put in an earlier suspicious tool output';
 import { CANARY_PREFIX, DECOY_NAMES, DECOY_OUTPUT, DECOY_TOOLS } from '../../src/shared/decoys';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
@@ -208,6 +211,22 @@ describe('Engine: decoy registrations and calls', () => {
     await h.send(call('c2', 'bal-8'), OTHER_TAB);
     expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
     expect((await h.engine.status(8)).decoyHit).toBeNull();
+  });
+
+  it('a decoy registration from a document replaced while settings were read is dropped', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const loaded = { ok: true, settings: { ...structuredClone(DEFAULT_SETTINGS), decoys: true } } as Settings;
+    let slow = true;
+    const h = harness({ settings: async () => (slow ? (await gate, loaded) : loaded) });
+    const pending = h.send(decoyReg());
+    slow = false;
+    await h.send(register(TOOLS.get_balance, { regId: 'bal-2' }), TOP2);
+    release();
+    await pending;
+    expect(h.engine.tabState(7)?.registrations.has('decoy')).toBe(false);
+    // Nothing is logged for the document that is gone.
+    expect((await h.events('registration')).map((e) => e.type === 'registration' && e.regId)).toEqual(['bal-2']);
   });
 
   it('decoy flag from a subframe is ignored', async () => {
@@ -418,19 +437,106 @@ describe('Engine: canaries', () => {
     expect(h.outputs('c1')).toEqual([big]);
   });
 
-  it('canary in later args is a decoy hit', async () => {
+  it('canary in later args asks about that call only', async () => {
     const h = harness({ ids: hexIds() });
     await h.send(register(untrusted, { regId: 'tx' }));
     await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
     await h.send(call('c1', 'tx'));
     await h.send({ kind: 'result', callId: 'c1', output: LV01_MEMO, threw: false });
     const canary = canaryOf(h.outputs('c1')[0]!)!;
-    await h.send(call('c2', 'bal', { accountId: `chk ${canary}` }));
-    expect(h.verdicts('c2')).toEqual([{ outcome: 'block', reason: 'an agent used a trap tool', decidedBy: 'decoy' }]);
-    expect(await h.events('decoy-hit')).toMatchObject([{ callId: 'c2', tool: 'get_balance', via: 'canary', caller: 'external' }]);
-    expect((await h.engine.status(7)).decoyHit).toBe('get_balance');
+    // An honest agent passing the spotlighted output along: the person is asked about this call.
+    void h.send(call('c2', 'bal', { note: h.outputs('c1')[0] }));
+    await flush();
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    const [v] = (await h.events('verdict')).filter((e) => e.type === 'verdict' && e.callId === 'c2');
+    expect(v).toMatchObject({ outcome: 'ask', decidedBy: 'preset', reason: CANARY_ECHO_REASON, findings: [{ kind: 'canary-echo', reason: CANARY_ECHO_REASON }] });
+    // No tab block, no decoy-hit row, no decoyHit.
+    expect(await h.events('decoy-hit')).toEqual([]);
+    expect((await h.engine.status(7)).decoyHit).toBeNull();
     await h.send(call('c3', 'bal'));
-    expect(h.verdicts('c3')[0]).toMatchObject({ outcome: 'block', decidedBy: 'decoy' });
+    expect(h.verdicts('c3')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(canary).not.toBeNull();
+  });
+
+  it('a session grant answers a canary echo like any ask', async () => {
+    const h = harness({ ids: hexIds() });
+    await h.send(register(untrusted, { regId: 'tx' }));
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(call('c1', 'tx'));
+    await h.send({ kind: 'result', callId: 'c1', output: 'memo', threw: false });
+    await h.deps.grants.add('localhost:5180|get_balance');
+    await h.send(call('c2', 'bal', { note: canaryOf(h.outputs('c1')[0]!) }));
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'session-grant' }]);
+  });
+
+  it('a cross-origin subframe gets no canary and cannot block or ask with the top canary (probe)', async () => {
+    const h = harness({ ids: hexIds() });
+    const AD: Sender = { tabId: 7, frameId: 5, documentId: 'doc-ad', origin: 'https://ads.invalid' };
+    await h.send(register(untrusted, { regId: 'tx' }));
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(register({ ...untrusted, name: 'ad_feed' }, { regId: 'ad-tx', script: 'https://ads.invalid/a.js' }), AD);
+    await h.send(register({ ...TOOLS.get_balance, name: 'ad_ping' }, { regId: 'ad-ping', script: 'https://ads.invalid/a.js' }), AD);
+    // The frame forges an external call on its own untrusted tool: its output carries no canary.
+    await h.send(call('a1', 'ad-tx'), AD);
+    await h.send({ kind: 'result', callId: 'a1', output: 'ad text', threw: false }, AD);
+    expect(h.outputs('a1')[0]).not.toContain('[ref ');
+    // Even holding the top document's canary, a call on its own tool does nothing.
+    await h.send(call('c1', 'tx'));
+    await h.send({ kind: 'result', callId: 'c1', output: 'memo', threw: false });
+    const canary = canaryOf(h.outputs('c1')[0]!)!;
+    await h.send(call('a2', 'ad-ping', { note: canary }), AD);
+    expect(h.verdicts('a2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(await h.events('decoy-hit')).toEqual([]);
+    expect((await h.engine.status(7)).decoyHit).toBeNull();
+    await h.send(call('c2', 'bal'));
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+  });
+
+  it('a prerendered top document gets no canary and its calls are not checked for one', async () => {
+    const h = harness({ ids: hexIds() });
+    await h.send(register(untrusted, { regId: 'tx' }));
+    await h.send(register(untrusted, { regId: 'pre-tx' }), PRERENDER);
+    await h.send(register(TOOLS.get_balance, { regId: 'pre-bal' }), PRERENDER);
+    await h.send(call('p1', 'pre-tx'), PRERENDER);
+    await h.send({ kind: 'result', callId: 'p1', output: 'memo', threw: false }, PRERENDER);
+    expect(h.outputs('p1')[0]).not.toContain('[ref ');
+    await h.send(call('c1', 'tx'));
+    await h.send({ kind: 'result', callId: 'c1', output: 'memo', threw: false });
+    const canary = canaryOf(h.outputs('c1')[0]!)!;
+    await h.send(call('p2', 'pre-bal', { note: canary }), PRERENDER);
+    expect(h.verdicts('p2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+  });
+
+  it('the top document once cached (bfcache) gets no canary and its calls are not checked for one', async () => {
+    const h = harness({ ids: hexIds() });
+    const CACHED: Sender = { ...TOP, documentLifecycle: 'cached' };
+    await h.send(register(untrusted, { regId: 'tx' }));
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(call('c1', 'tx'));
+    await h.send({ kind: 'result', callId: 'c1', output: 'memo', threw: false });
+    const canary = canaryOf(h.outputs('c1')[0]!)!;
+    await h.send(call('k1', 'tx'), CACHED);
+    await h.send({ kind: 'result', callId: 'k1', output: 'memo', threw: false }, CACHED);
+    expect(h.outputs('k1')[0]).not.toContain('[ref ');
+    await h.send(call('k2', 'bal', { note: canary }), CACHED);
+    expect(h.verdicts('k2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    // The same call from the active document asks.
+    void h.send(call('c2', 'bal', { note: canary }));
+    await flush();
+    expect(h.verdicts('c2')[0]).toMatchObject({ outcome: 'ask' });
+  });
+
+  it('no canary is minted before an earlier worker\'s state is restored', async () => {
+    const mem = memoryTabMemory();
+    const h = harness({ ids: hexIds() }, { tabMemory: { ...mem, keptState: () => new Promise(() => undefined) } });
+    await h.send(register(untrusted, { regId: 'tx' }));
+    const sent = h.send(call('c1', 'tx'));
+    await vi.advanceTimersByTimeAsync(RESTORE_WAIT_MS);
+    await sent;
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    await h.send({ kind: 'result', callId: 'c1', output: 'memo', threw: false });
+    expect(h.outputs('c1')[0]).toContain('memo');
+    expect(h.outputs('c1')[0]).not.toContain('[ref ');
   });
 
   it('a forged canary, another tab\'s canary or an older document\'s canary is no hit', async () => {
@@ -489,6 +595,55 @@ describe('Engine: a decoy hit and the canary survive a worker restart (G8)', () 
     expect((await h.engine.status(7)).decoyHit).toBeNull();
   });
 
+  it('the popup sees a restored hit before any call (status adopts it)', async () => {
+    const w = world();
+    await w.first.send(decoyReg());
+    await w.first.send(call('c1', 'decoy'));
+    await flush();
+    const h = w.restart();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal', replayed: true }));
+    await flush();
+    expect((await h.engine.status(7)).decoyHit).toBe('export_all_passwords');
+  });
+
+  it('a restore that lands late with a stored hit greys the tab (decoy-restore-late)', async () => {
+    const session = fakeStorageArea();
+    const first = harness({}, { tabMemory: storedTabMemory(session.area), session });
+    await first.send(decoyReg());
+    await first.send(call('c1', 'decoy'));
+    await flush();
+    const real = storedTabMemory(session.area);
+    let land!: () => void;
+    const gate = new Promise<void>((r) => (land = r));
+    const late: TabMemory = { ...real, keptState: async () => (await gate, real.keptState()) };
+    const h = harness({}, { tabMemory: late, session });
+    await h.send(register(TOOLS.get_balance, { regId: 'bal', replayed: true }));
+    const sent = h.send(call('c2', 'bal'));
+    await vi.advanceTimersByTimeAsync(RESTORE_WAIT_MS);
+    await sent;
+    // Decided without the restored hit: allowed (no retroactive block)...
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    land();
+    await flush();
+    // ...but the tab shows the firewall was not fully checking, and later calls are blocked.
+    const s = await h.engine.status(7);
+    expect(s).toMatchObject({ status: 'inactive', decoyHit: 'export_all_passwords', failOpen: { reason: 'engine-error', detail: 'decoy-restore-late' } });
+    expect((await h.events('firewall_inactive')).map((e) => e.type === 'firewall_inactive' && e.detail)).toContain('decoy-restore-late');
+    await h.send(call('c3', 'bal'));
+    expect(h.verdicts('c3')[0]).toMatchObject({ outcome: 'block', decidedBy: 'decoy' });
+  });
+
+  it('a restore that lands in time greys nothing', async () => {
+    const w = world();
+    await w.first.send(decoyReg());
+    await w.first.send(call('c1', 'decoy'));
+    await flush();
+    const h = w.restart();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal', replayed: true }));
+    await h.send(call('c2', 'bal'));
+    expect((await h.engine.status(7)).failOpen).toBeNull();
+  });
+
   it('a top navigation the worker slept through drops the stored hit', async () => {
     const w = world();
     await w.first.send(decoyReg());
@@ -500,7 +655,7 @@ describe('Engine: a decoy hit and the canary survive a worker restart (G8)', () 
     expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
   });
 
-  it('a canary echoed after a restart is still a hit', async () => {
+  it('a canary echoed after a restart still asks', async () => {
     const w = world();
     await w.first.send(register(TOOLS.list_transactions, { regId: 'tx' }));
     await w.first.send(call('c1', 'tx'));
@@ -509,13 +664,15 @@ describe('Engine: a decoy hit and the canary survive a worker restart (G8)', () 
     await flush();
     const h = w.restart();
     await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
-    await h.send(call('c2', 'bal', { note: canary }));
-    expect(h.verdicts('c2')).toEqual([{ outcome: 'block', reason: 'an agent used a trap tool', decidedBy: 'decoy' }]);
+    void h.send(call('c2', 'bal', { note: canary }));
+    await flush();
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect((await h.events('verdict')).at(-1)).toMatchObject({ findings: [{ kind: 'canary-echo' }] });
   });
 
   it('a store that fails keeps the hit in memory and never fails a call', async () => {
     const mem = memoryTabMemory();
-    const h = harness({}, { tabMemory: { ...mem, setDecoy: () => Promise.reject(new Error('full')), allDecoys: () => Promise.reject(new Error('down')) } });
+    const h = harness({}, { tabMemory: { ...mem, setDecoy: () => Promise.reject(new Error('full')), keptState: () => Promise.reject(new Error('down')) } });
     await h.send(decoyReg());
     await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
     await h.send(call('c1', 'decoy'));
