@@ -31,10 +31,21 @@ and how to undo it. The plan's own 18 decisions and 10 questions are in
 - [ ] `.github/workflows/deploy.yml` stays the empty placeholder, and the manual release workflow `release.yml` sits beside it. To undo: delete one of them.
 - [ ] The store zip stores its files uncompressed (about 603 KB instead of 213 KB), so that the same commit gives the same sha256 on any machine. To undo: compress again in `scripts/zip.ts`, and accept that the sha256 may then differ between machines.
 - [ ] Screenshot caption 1 is "Asks you before an AI assistant uses tools that look like payments" and the promo tile says "Allow, ask or block the page tools AI assistants use", because the earlier wording promised more than a keyword check gives. To undo: change `e2e/support/store-shots.ts`, `docs/store/images/images.json` and `PROMO_TAGLINE` in `scripts/store-images.ts`, then run `npm run store:images` and `npm run store:screens`.
-- [ ] Screenshot caption 4 is "Every decision is logged on your device, with the details", because the log is pruned and "complete" was not true. To undo: the same files as the line above.
+- [ ] Screenshot caption 4 is "Decisions are logged on your device, with the details". Earlier wordings ("A complete local log", "Every decision is logged") were not true: past a tab's log budgets, decisions are kept as short records and then only counted, and old entries are deleted. To undo: the same files as the line above.
+- [ ] Screenshot caption 5 says "Scan a site" while a scan covers the page you are on (the listing says "Scans the page you are on"). Decide whether the caption should say "page". To change: the same files as caption 1.
 - [ ] The store screenshots' shop names its read-only tool `get_shipping_status`, not `get_order_status`, because "order" makes the firewall ask about it at Balanced. To undo: rename it in the store fixture and retake the screenshots (the scan shot then shows that finding).
 - [ ] Product behaviour to judge: a read-only tool whose name contains a word like `order` is asked about at Balanced ([docs/keywords.md](../keywords.md)), and a payment tool whose name, description and inputs use none of the keywords is not. To change: edit the keyword lists.
 - [ ] The log shows 24-hour times while the Overview and the Scan show AM and PM. Decide whether they should match.
+- [ ] There is no button that empties the log; [PRIVACY.md](../../PRIVACY.md) says to set the log to 1 day instead. Decide whether to add one (a new feature).
+- [ ] When an organization's policy leaves out `killSwitchSites` but still sets another key, the sites it switched off earlier stay off; only an empty list or removing the whole policy switches them back on. To undo: treat a missing key as an empty list (a policy value Chrome drops for a wrong type would then switch protection off silently).
+- [ ] Stored settings that cannot be read make the firewall fail open, visibly, even when a valid organization policy is in force, because the firewall always fails open. To undo: apply the policy alone in that case.
+- [ ] A page can tell that a browser profile once had an organization policy: the first call after the background worker starts can wait up to about 2.5 seconds, and some block reasons name the organization. Decide whether that matters; no fix is planned.
+- [ ] One bad entry in the policy's `killSwitchSites`, with no earlier valid value to keep, drops the whole list (the Policy section shows the problem). To undo: keep the valid entries and drop only the bad one.
+- [ ] A sandboxed inline frame (`about:srcdoc`) is not covered by an organization's rule written for its parent page's site. Decide whether such frames should follow their parent's site.
+- [ ] The reason sent back to the page and the assistant when a call is blocked can reveal some of the person's choices (a rule's note, "your setting for this site", a denial or a timeout). This is on purpose, so the assistant can explain. To undo: send one fixed reason instead.
+- [ ] The organization policy browser tests run only on a developer's machine, not on CI, and the test against a real managed policy has never run anywhere. Decide whether to run them before a release.
+- [ ] The start-up notice "Some checks are off on this page" stays on a tab that made a tool call while the policy was being read, until that tab is reloaded or left, not only until the policy arrives. Decide whether it should clear sooner.
+- [ ] File a bug report with the Chromium project about the renderer being killed ("bad IPC message, reason 346") when a frame's first empty document gets its tool registry; it happens without this extension too.
 - [ ] In a scan, a change the site made to its own tool is shown in red, although an ordinary site update can cause it. Decide whether it should be amber.
 - [ ] Left for the final review: the approval window never shows that the tab is grey; a stand-in tool that takes the site's own tool name gets the "script from another website" look-alike sentence; the sentences about remembered versions say "first seen" although the version may have been updated since; the trap tool sentence has 28 words; an optional "Imitates" row for look-alikes.
 - [ ] One "No policy in force" log row per browser session for a profile that once had a policy: keep it, or log it only once.
@@ -44,12 +55,15 @@ and how to undo it. The plan's own 18 decisions and 10 questions are in
 - [ ] Store category: choose the closest privacy or security category the dashboard offers (owner question 10).
 - [ ] Privacy practices: the answers say no user data is collected, because nothing leaves the computer. If the store's definitions count data handled only on the computer, tick the categories named in [privacy-practices.md](privacy-practices.md) instead.
 - [ ] Pin the release workflow's actions to full commit SHAs, or keep the major version tags (see "Owner note" in [docs/release.md](../release.md)).
-- [ ] Make the repository public, or keep it private. This is your decision alone. The privacy policy URL needs a public `PRIVACY.md`, so the store submission waits for it. Before either repository goes public, look through its whole git history, not only its latest files, including the old history of the LeakyVault repository, and decide whether it can be published as it is.
+- [ ] Make the repository public, or keep it private. This is your decision alone. The privacy policy URL needs a public `PRIVACY.md`, so the store submission waits for it. Before either repository goes public, look through its whole git history, not only its latest files.
+- [ ] The LeakyVault repository's older commits name a personal email address as their author. Before making it public, decide whether to rewrite its history (for example to a noreply address) or publish it as it is.
 
 ## Values to supply
 
-Each placeholder in the repository, with where it is. Replace it in every file that has it, then
-search the repository for `OWNER-TO-SUPPLY:` to check none is left.
+Each placeholder in the repository, with where it is. Replace each one, except the store listing
+URL, on a `feature/*` branch and merge it through `develop` into `main` before the Package steps,
+so the package and the texts you paste come from the same commit. Then search `main` for
+`OWNER-TO-SUPPLY:`: only the store listing URL may be left, and it is filled after approval.
 
 - [ ] `OWNER-TO-SUPPLY: security contact` in `SECURITY.md`: a private address for vulnerability reports. Turn on GitHub private vulnerability reporting too, once the repository is public.
 - [ ] `OWNER-TO-SUPPLY: privacy contact` in `PRIVACY.md`: where people send privacy questions.
@@ -72,6 +86,7 @@ None of these could be checked when this page was written. Compare each with the
 - [ ] The Privacy practices questions, the names of the data categories and the wording of the three certifications ("Fill out the privacy fields", "User Data FAQ", "Limited Use"). Change [privacy-practices.md](privacy-practices.md) where they differ.
 - [ ] That Chrome removes the extension's storage, its IndexedDB database and its network rules when the extension is removed (the `chrome.storage` page), as [PRIVACY.md](../../PRIVACY.md) says.
 - [ ] That a single purpose, permission justifications and a "no remote code" answer are still what the dashboard asks for.
+- [ ] How a person turns WebMCP on in stable Chrome 158 (a flag, a setting, or on by default). Once known, say it in the listing's "What it does not do" line about Chrome 158, and in the README.
 
 ## Images
 
@@ -82,11 +97,12 @@ None of these could be checked when this page was written. Compare each with the
 
 ## Package
 
+- [ ] Check that the placeholder replacements (every value above but the store listing URL) are on `main`.
 - [ ] Merge `develop` into `main` by pull request ([docs/release.md](../release.md), step 1). Never upload a build from any other branch.
 - [ ] Run the "Release package (manual)" workflow on `main` and download the artifact `webmcp-firewall-package` (steps 2 and 3). Upload only the zip, never the `.sha256` file.
 - [ ] On your own machine, check out the same commit of `main`, run `npm ci && npm run package`, and compare the sha256 it prints with the workflow's. They must be equal (the zip stores its files uncompressed, so any machine gives the same bytes). If they differ, stop.
 - [ ] Never upload a prerelease (a version with `-` in it): it has the same Chrome version as the release that follows.
-- [ ] On the first upload, confirm that the store accepts an uncompressed zip. If it does not, that is the decision above about compressing it.
+- [ ] On the first upload, confirm that the dashboard accepts the stored (uncompressed) zip. If it does not, that is the decision above about compressing it.
 
 ## Store listing tab
 
