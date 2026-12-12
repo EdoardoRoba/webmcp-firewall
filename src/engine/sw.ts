@@ -96,7 +96,7 @@ const setBadge = (tabId: number | null, b: Badge): void => toolbar.set(tabId, b)
 
 /** Opens the approval window; resolves undefined if it cannot (the approval then times out: deny). */
 async function openApprovalWindow(approvalId: string): Promise<number | undefined> {
-  const w = await chrome.windows.create({ url: `approval.html?id=${encodeURIComponent(approvalId)}`, type: 'popup', width: 440, height: 600, focused: true });
+  const w = await chrome.windows.create({ url: `approval.html?id=${encodeURIComponent(approvalId)}`, type: 'popup', width: 440, height: 720, focused: true });
   return w?.id;
 }
 

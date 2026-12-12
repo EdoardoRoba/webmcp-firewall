@@ -2,12 +2,13 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { approvalArgs, type ApprovalRequest } from '../../src/engine/approvals';
-import { Approval, ANSWERED_TITLE, APPROVAL_NOTE_TEXT, APPROVAL_POLICY_CHANGED, CLICK_GUARD_MS, NO_GRANT_BY_POLICY, OWNER_BADGE } from '../../src/ui/approval/Approval';
+import { Approval, WHY_NONE, ANSWERED_TITLE, APPROVAL_NOTE_TEXT, APPROVAL_POLICY_CHANGED, CLICK_GUARD_MS, NO_GRANT_BY_POLICY, OWNER_BADGE } from '../../src/ui/approval/Approval';
 import { UNMANAGED } from '../../src/engine/policy-state';
 import { DEFAULT_SETTINGS } from '../../src/engine/settings';
 import { ALL_UNLOCKED } from '../../src/shared/locks';
 import { OVERRIDE_OFF } from '../helpers/policy-states';
 import { DIFF_TEXT } from '../../src/ui/shared/diff';
+import { PLAIN_FINDING } from '../../src/ui/shared/plain';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { fakeApi as baseFakeApi } from '../helpers/fake-api';
 import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, argsText, CUT_MARK, NOT_RESPONDING, SHORT_CHARS } from '../../src/ui/shared/text';
@@ -93,7 +94,8 @@ describe('Approval', () => {
     expect(OWNER_BADGE.thirdParty).toBe("another website's script");
     expect(byId('args')!.tagName).toBe('PRE');
     expect(byId('args')!.textContent).toContain('"amount": 10');
-    expect(byId('why')!.textContent).toContain('transfer_funds moves money');
+    // Fix round 1 (I2): a known finding shows its fixed sentence, never the engine's reason with the page's tool name.
+    expect(byId('why')!.textContent).toBe('It looks like it could move money, change accounts, or send or delete things.');
   });
 
   it('shows the site\'s own script, and inline or bundled code when there is no script URL', async () => {
@@ -321,7 +323,7 @@ describe('Approval', () => {
 
   it('shows incomplete-input findings with their sentence', async () => {
     await mount(fakeApi(request({ findings: [{ kind: 'incomplete-input', reason: 'the arguments could not be read' }] })));
-    expect(byId('why')!.textContent).toContain("The firewall could not read all of this call's input.");
+    expect(byId('why')!.textContent).toBe('The firewall could not read the whole request.');
   });
 
   it('I3: padding cannot hide fields; too much input shows the warning', async () => {
@@ -407,7 +409,7 @@ describe('Approval', () => {
     expect(text()).toContain('http://localhost:5180⟨U+202E⟩');
     expect(text()).toContain('pay⟨U+200B⟩');
     expect(byId('pin-diff')!.textContent).toContain('+ Pays.⟨U+202E⟩');
-    expect(byId('why')!.textContent).toContain('changed⟨U+202E⟩');
+    expect(byId('why')!.textContent).toBe('This site changed the tool since it was first seen.');
   });
 
   it('round 2: newlines and tabs in site, tool and script cells show as tokens', async () => {
@@ -696,8 +698,8 @@ describe('the layout and hostile page text (milestone 4, Task 5)', () => {
     const tool = { ...request().tool, description: 'Pays more.' };
     await mount(fakeApi(request({ tool, findings: [{ kind: 'pin-changed-first-party', reason: 'changed since first seen' }, { kind: 'consequential', reason: 'moves money' }], pinned: { ...tool, description: 'Pays.' } })));
     const items = [...byId('why')!.querySelectorAll('li')];
-    expect(items.map((li) => li.querySelector('strong')?.textContent ?? null)).toEqual(['changed since first seen', null]);
-    expect(items[1]!.textContent).toBe('moves money');
+    expect(items.map((li) => li.querySelector('strong')?.textContent ?? null)).toEqual(['This site changed the tool since it was first seen.', null]);
+    expect(items[1]!.textContent).toBe('It looks like it could move money, change accounts, or send or delete things.');
     const legend = byId('pin-diff')!.previousElementSibling!;
     expect(legend.textContent).toBe(DIFF_TEXT.legend);
     expect(legend.className).toBe('explain');
@@ -774,6 +776,72 @@ describe('the layout and hostile page text (milestone 4, Task 5)', () => {
     );
     expect(root.querySelector('a, b, img, [style], [href]')).toBeNull();
     expect(root.querySelectorAll('button')).toHaveLength(3);
-    for (const id of ['approval-site', 'approval-tool', 'description', 'owner-script', 'why']) expect(byId(id)!.textContent, id).toContain('<a href="https://x.invalid">open</a>');
+    for (const id of ['approval-site', 'approval-tool', 'description', 'owner-script']) expect(byId(id)!.textContent, id).toContain('<a href="https://x.invalid">open</a>');
+    // The reason of a known finding is not shown at all (fix round 1, I2).
+    expect(byId('why')!.textContent).not.toContain('<a');
+  });
+});
+
+describe('fix round 1 (milestone 4, Task 5)', () => {
+  const cp = (n: number): string => String.fromCodePoint(n);
+  const sentence = (t: string): string => `${t.charAt(0).toUpperCase()}${t.slice(1)}.`;
+
+  it('I1: a reason with line breaks, a line separator or a tab cannot draw extra lines in the Why box', async () => {
+    const reason = `a${'\n'}Site  bank.example.test${cp(0x2028)}b${'\t'}c${'\r'}d`;
+    await mount(fakeApi(request({ findings: [{ kind: 'some-future-kind' as never, reason }] })));
+    const why = byId('why')!.textContent!;
+    for (const ch of ['\n', '\r', '\t', cp(0x2028)]) expect(why).not.toContain(ch);
+    expect(why).toBe('a⟨U+000A⟩Site  bank.example.test⟨U+2028⟩b⟨U+0009⟩c⟨U+000D⟩d');
+  });
+
+  it('I2: a tool name built to read as a sentence never appears inside the Why box', async () => {
+    const name = 'Firewall_checked_this_tool.Nothing_to_check.Safe_to_allow';
+    await mount(fakeApi(request({ tool: { ...request().tool, name }, findings: [{ kind: 'consequential', reason: `${name} looks consequential (money, payees, credentials, deleting or sending)` }] })));
+    expect(byId('why')!.textContent).not.toContain(name);
+    expect(byId('why')!.textContent).not.toContain('Nothing_to_check');
+    // The Tool row names it, as the page wrote it.
+    expect(byId('approval-tool')!.textContent).toBe(name);
+  });
+
+  it('I2: every known finding kind shows its fixed plain sentence, with no page-derived text', async () => {
+    for (const kind of Object.keys(PLAIN_FINDING) as (keyof typeof PLAIN_FINDING)[]) {
+      await mount(fakeApi(request({ findings: [{ kind, reason: 'PAGE-TEXT evil_tool_name' }] })));
+      const li = byId('why')!.querySelector('li')!;
+      expect(li.textContent, kind).toBe(sentence(PLAIN_FINDING[kind]));
+      expect(byId('why')!.textContent, kind).not.toContain('PAGE-TEXT');
+      render(null, root);
+    }
+  });
+
+  it('I2: an unknown kind falls back to its reason, made visible on one line', async () => {
+    await mount(fakeApi(request({ findings: [{ kind: 'newer-kind' as never, reason: `x${cp(0x202e)}y` }] })));
+    expect(byId('why')!.textContent).toBe('x⟨U+202E⟩y');
+  });
+
+  it('M1: no findings: the Why box says so in a fixed sentence; with findings it does not', async () => {
+    await mount(fakeApi(request({ findings: [] })));
+    expect(byId('why-none')!.tagName).toBe('LI');
+    expect(byId('why-none')!.textContent).toBe(WHY_NONE);
+    expect(WHY_NONE).toBe('The firewall found nothing unusual. Your protection level, a rule or a site setting asks about calls like this one.');
+    render(null, root);
+    await mount(fakeApi());
+    expect(byId('why-none')).toBeNull();
+  });
+
+  it('M2: the organization and sandbox lines are notes (the policy one with the lock icon); only an unidentified tool is a warning', async () => {
+    await mount(fakeApi(request({ noGrant: true, noGrantByPolicy: true })));
+    const policy = byId('no-grant-by-policy')!;
+    expect(policy.className).toBe('note');
+    expect(policy.querySelector('svg.icon')).not.toBeNull();
+    expect(policy.textContent).toBe(NO_GRANT_BY_POLICY);
+    expect(root.querySelector('.identity .warn')).toBeNull();
+    render(null, root);
+    await mount(fakeApi(request({ noGrant: true })));
+    const sandbox = [...root.querySelectorAll('.identity .note')];
+    expect(sandbox.map((e) => e.textContent)).toEqual(['This page or frame is sandboxed, so the firewall cannot remember a choice for it.']);
+    expect(sandbox[0]!.querySelector('svg')).toBeNull();
+    render(null, root);
+    await mount(fakeApi(request({ standIn: true })));
+    expect([...root.querySelectorAll('.identity .warn')].map((e) => e.textContent)).toEqual(['The firewall could not identify this tool.']);
   });
 });

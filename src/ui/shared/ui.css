@@ -501,13 +501,14 @@ footer {
   font: var(--text-xs) var(--font-sans);
   color: var(--muted);
 }
-/* Page-written text, quoted: a dashed box with a bar on its left, on the code-box tint, so it can
-   pass neither for the firewall's own sections nor for a field to type in (a field's border is solid). */
+/* Page-written text, quoted: a dashed box with a dashed bar on its left, on the code-box tint, so it
+   can pass neither for the firewall's own sections (solid bars) nor for a field to type in (a field's
+   border is solid), also in forced colours, where only the border's shape is left. */
 .boxed {
   color: var(--fg);
   background: var(--inset);
   border: 1px dashed var(--line);
-  border-left: 4px solid var(--line);
+  border-left: 4px dashed var(--line);
   border-radius: 0 var(--radius-md) var(--radius-md) 0;
   padding: var(--space-2) var(--space-3);
   white-space: pre-wrap;
@@ -1288,13 +1289,37 @@ main.approval .facts dt {
   margin: var(--space-1) 0 0;
   font: 600 var(--text-sm) var(--font-sans);
 }
+/* A fact about this call that is not a warning (the organization's policy, a sandboxed frame). */
+.identity .note {
+  margin: var(--space-1) 0 0;
+  font: 600 var(--text-sm) var(--font-sans);
+  color: var(--fg);
+}
+.identity .note .icon {
+  margin-right: var(--space-1);
+}
+/* A page-written script URL or caller origin scrolls inside its own two-line box, so a long one
+   cannot push the reasons under the answer bar. A scroller is reachable from the keyboard. */
+main.approval .facts code {
+  display: inline-block;
+  max-height: 2lh;
+  overflow: auto;
+  vertical-align: top;
+}
 main.approval pre {
   max-height: 40vh;
 }
 main.approval .description {
   max-height: 20vh;
 }
-/* The choices stay at the bottom of the window however long the page text above them is. */
+/* The choices stay at the bottom of the window however long the page text above them is. A control
+   or scroller brought into view by the keyboard stops above the bar (about its height, 3 buttons and
+   the countdown), never under it. */
+@media (min-height: 481px) {
+  html:has(main.approval) {
+    scroll-padding-bottom: calc(var(--space-6) * 7);
+  }
+}
 .answer-bar {
   position: sticky;
   bottom: 0;
@@ -1302,6 +1327,12 @@ main.approval .description {
   padding: var(--space-3) 0;
   background: var(--bg);
   border-top: 1px solid var(--line);
+}
+/* A window too short for the bar and anything above it: the bar scrolls with the page. */
+@media (max-height: 480px) {
+  .answer-bar {
+    position: static;
+  }
 }
 .answer-bar .answers {
   margin-top: var(--space-2);

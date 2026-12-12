@@ -1652,6 +1652,26 @@ describe('the stylesheet', () => {
   const rules = rulesOf(parseCss(css).blocks);
   const value = (r: (typeof rules)[number], prop: string): string | undefined => r.decls.find(([p]) => p === prop)?.[1];
 
+  it('the approval window, fix round 1: code values scroll in two lines, a height guard for the bar, scroll padding above it, notes, the h1 size, the window size', () => {
+    const at = (sel: string, media: RegExp | null) => rules.find((r) => (media === null ? r.within.length === 0 : r.within.some((w) => media.test(w))) && r.selector.split(',').map((x) => x.trim()).includes(sel));
+    const code = at('main.approval .facts code', null)!;
+    expect(code, 'facts code').toBeDefined();
+    expect(Object.fromEntries(code.decls)).toEqual({ display: 'inline-block', 'max-height': '2lh', overflow: 'auto', 'vertical-align': 'top' });
+    // I4: a short window: the bar is not sticky; a tall one keeps focused controls clear of the bar.
+    expect(value(at('.answer-bar', /max-height:\s*480px/)!, 'position')).toBe('static');
+    expect(value(at('html:has(main.approval)', /min-height:\s*481px/)!, 'scroll-padding-bottom')).toBe('calc(var(--space-6) * 7)');
+    // The guard comes after the sticky rule, so it wins.
+    expect(css.indexOf('@media (max-height: 480px)')).toBeGreaterThan(css.search(/\n\.answer-bar \{/));
+    // M2: a note, not a warning.
+    const note = at('.identity .note', null)!;
+    expect(value(note, 'color')).toBe('var(--fg)');
+    expect(value(note, 'font')).toBe('600 var(--text-sm) var(--font-sans)');
+    // M4: the window's h1 is --text-xl.
+    expect(value(at('main.approval h1', null)!, 'font')).toBe('700 var(--text-xl) var(--font-sans)');
+    // I3: the window opens 440 x 720.
+    expect(readFileSync('src/engine/sw.ts', 'utf8')).toMatch(/type: 'popup', width: 440, height: 720,/);
+  });
+
   it('the approval window: identity values wrap, isolate and clip; the choices stick to the bottom; page text is quoted (Task 5)', () => {
     const rule = (sel: string) => rules.find((r) => r.within.length === 0 && r.selector.split(',').map((x) => x.trim()).includes(sel));
     const identity = rule('.identity')!;
@@ -1670,7 +1690,8 @@ describe('the stylesheet', () => {
     // Page-written text never looks like a field: a dashed box with a quote bar, not an input's solid border.
     const boxed = rule('.boxed')!;
     expect(value(boxed, 'border')).toMatch(/dashed/);
-    expect(value(boxed, 'border-left')).toMatch(/^4px solid/);
+    // Dashed bar too (fix round 1, M3): in forced colours only the shape tells page text from the firewall's solid-barred callouts.
+    expect(value(boxed, 'border-left')).toBe('4px dashed var(--line)');
     expect(rule('main.approval pre')).toBeDefined();
     expect(value(rule('main.approval pre')!, 'max-height')).toBe('40vh');
     expect(value(rule('main.approval .description')!, 'max-height')).toBe('20vh');

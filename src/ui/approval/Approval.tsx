@@ -17,7 +17,9 @@ import { policyShown, userOverrideOff } from '../shared/policy';
 import { descriptionDiff, type DescriptionDiff } from '../shared/diff';
 import { DiffView } from '../shared/DiffView';
 import { Icon } from '../shared/Icon';
-import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible } from '../shared/text';
+import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible, visibleInline } from '../shared/text';
+import { PLAIN_FINDING } from '../shared/plain';
+import type { Finding, FindingKind } from '../../shared/types';
 
 /** A defensive bound on the worker's rendering, which is already bounded (APPROVAL_ARGS_MAX_BYTES). */
 const ARGS_VIEW_CHARS = 262_144;
@@ -41,6 +43,21 @@ export const APPROVAL_NOTE_TEXT: Readonly<Record<ApprovalNote, string>> = Object
   'not-remembered': "Allowed once. Your organization's policy does not let the firewall remember a choice for this site, so you will be asked again next time.",
 });
 export const CLOSE_WINDOW = 'Close';
+/** The Why list when the call has no finding: it is asked by the level (Strict), a rule or a site setting. */
+export const WHY_NONE = 'The firewall found nothing unusual. Your protection level, a rule or a site setting asks about calls like this one.';
+
+/**
+ * One Why line. A known finding shows its fixed plain sentence (PLAIN_FINDING), with no page-derived
+ * text: the engine's reasons splice in the page-chosen tool name, which could read as the firewall's
+ * own words; the Tool row above names the tool. An unknown kind falls back to its reason, on one line.
+ */
+function whyText(f: Finding): string {
+  if (typeof f.kind === 'string' && Object.hasOwn(PLAIN_FINDING, f.kind)) {
+    const t = PLAIN_FINDING[f.kind as FindingKind];
+    return `${t.charAt(0).toUpperCase()}${t.slice(1)}.`;
+  }
+  return visibleInline(findingText(f));
+}
 const TICK_MS = 250;
 
 export interface ApprovalProps {
@@ -134,7 +151,7 @@ function shownOf(req: ApprovalRequest): Shown | null {
       args: args.text,
       argsIncomplete: args.incomplete || req.argsTruncated === true,
       argsTruncated: req.argsTruncated === true,
-      why: findings.map((f) => ({ text: findingText(f), changed: isPinFinding(f) })),
+      why: findings.map((f) => ({ text: whyText(f), changed: isPinFinding(f) })),
       diff,
       standIn: req.standIn === true,
       noGrant: req.standIn === true || req.noGrant === true || req.noGrantByPolicy === true,
@@ -303,8 +320,13 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
         <dd class="value identity" dir="ltr">
           <span data-testid="approval-tool">{s.tool}</span>
           {s.standIn && <p class="warn">The firewall could not identify this tool.</p>}
-          {!s.standIn && s.noGrant && !s.noGrantByPolicy && <p class="warn">This page or frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
-          {!s.standIn && (s.noGrantByPolicy || (lockedNow && !s.noGrant)) && <p class="warn" data-testid="no-grant-by-policy">{NO_GRANT_BY_POLICY}</p>}
+          {!s.standIn && s.noGrant && !s.noGrantByPolicy && <p class="note">This page or frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
+          {!s.standIn && (s.noGrantByPolicy || (lockedNow && !s.noGrant)) && (
+            <p class="note" data-testid="no-grant-by-policy">
+              <Icon name="lock" />
+              {NO_GRANT_BY_POLICY}
+            </p>
+          )}
         </dd>
         <dt>Requested by</dt>
         <dd class="value" data-testid="caller">
@@ -327,6 +349,7 @@ export function Approval({ id, api, now, close = () => window.close(), subscribe
         {s.why.map((w, i) => (
           <li key={i}>{w.changed ? <strong>{w.text}</strong> : w.text}</li>
         ))}
+        {s.why.length === 0 && <li data-testid="why-none">{WHY_NONE}</li>}
       </ul>
       <h2>Arguments (sent by the caller)</h2>
       {s.argsIncomplete && (
