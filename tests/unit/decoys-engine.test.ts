@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApprovalManager } from '../../src/engine/approvals';
+import { ACTIVE_COLOR, BADGE_TEXT_COLOR, type Badge } from '../../src/engine/badge';
 import { Engine, type EngineDeps, type Sender } from '../../src/engine/engine';
 import { dnrKillSwitch } from '../../src/engine/killswitch';
 import { memoryLogStore, type LogEvent } from '../../src/engine/log';
@@ -148,6 +149,18 @@ describe('Engine: decoy registrations and calls', () => {
     expect((await h.engine.status(7)).decoyHit).toBe('export_all_passwords');
     // Nothing is left in flight: the blocked calls settled.
     expect(h.engine.inFlightCalls()).toBe(0);
+  });
+
+  it('M2: a trap hit puts ! on the toolbar badge (active colour, blue icon); a top navigation clears it', async () => {
+    const badges: [number | null, Badge][] = [];
+    const h = harness({ setBadge: (t, b) => void badges.push([t, b]) });
+    await h.send(decoyReg());
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    expect(badges.at(-1)).toEqual([7, { text: '', color: ACTIVE_COLOR, textColor: BADGE_TEXT_COLOR, grey: false }]);
+    await h.send(call('c1', 'decoy'));
+    expect(badges.at(-1)).toEqual([7, { text: '!', color: ACTIVE_COLOR, textColor: BADGE_TEXT_COLOR, grey: false }]);
+    await h.send(register(TOOLS.get_balance, { regId: 'bal2' }), TOP2);
+    expect(badges.at(-1)?.[1].text).toBe('');
   });
 
   it('top navigation clears the hit', async () => {

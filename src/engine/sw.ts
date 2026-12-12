@@ -13,7 +13,7 @@ import { PORT_NAME, STORAGE_KEYS } from '../shared/constants';
 import { POLICY_CHANGED } from '../shared/page-api';
 import { isHookMessage, type EngineMessage } from '../shared/protocol';
 import { ApprovalManager } from './approvals';
-import { applyBadge, type Badge, type IconOutcome } from './badge';
+import { badgeSetter, type Badge, type IconOutcome } from './badge';
 import { Engine, RECONNECT, senderFrom } from './engine';
 import { dnrKillSwitch } from './killswitch';
 import { idbLogStore, idbScanStore, type LogEvent } from './log';
@@ -88,14 +88,9 @@ const settingsWritten = stored.written;
 
 // ---- badge and icon -----------------------------------------------------------------------------
 
-/**
- * The engine derives each tab's badge from that tab's state every time it changes (also after a
- * worker restart, from the state the relays replay); this only hands it to Chrome. The icon is set
- * by path (the PNGs in icons/); a failed set leaves the badge text, which says the state in words.
- */
-function setBadge(tabId: number | null, b: Badge): void {
-  applyBadge(chrome.action, tabId, b, __TEST_HOOKS__ && testHooks && tabId !== null ? (o) => void (testHooks.icons[tabId] = { grey: b.grey, ...o }) : undefined);
-}
+/** The toolbar per tab (badge.ts `badgeSetter`: icon changes serialised per tab, the latest wins). */
+const toolbar = badgeSetter(chrome.action, __TEST_HOOKS__ && testHooks ? (tabId, grey, o) => void (tabId !== null && (testHooks.icons[tabId] = { grey, ...o })) : undefined);
+const setBadge = (tabId: number | null, b: Badge): void => toolbar.set(tabId, b);
 
 // ---- approvals ----------------------------------------------------------------------------------
 
@@ -302,6 +297,7 @@ chrome.runtime.onMessage.addListener(
 );
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  toolbar.forget(tabId);
   try {
     engine.onTabRemoved(tabId);
   } catch {

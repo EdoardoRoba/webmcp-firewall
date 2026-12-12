@@ -1333,7 +1333,8 @@ export class Engine {
   /** ApprovalDeps.onPendingCount: the tab's badge follows its pending count. */
   onPendingCount(tabId: number, n: number): void {
     if (!this.tabs.has(tabId)) return;
-    this.setBadge(tabId, badgeFor(this.statusOf(this.tabs.get(tabId), n), n));
+    const rec = this.tabs.get(tabId);
+    this.setBadge(tabId, badgeFor(this.statusOf(rec, n), n, this.alerted(rec)));
   }
 
   onTabRemoved(tabId: number): void {
@@ -1746,8 +1747,10 @@ export class Engine {
       if (d === undefined || rec.topDocumentId === null || this.tabs.get(tabId) !== rec) return;
       this.restoredDecoys.delete(tabId);
       if (d.top !== rec.topDocumentId) return;
+      const had = rec.decoyHit;
       rec.decoyHit ??= d.hit;
       rec.canary ??= d.canary;
+      if (had === null && rec.decoyHit !== null) this.badge(tabId);
     } catch {
       // nothing restored: the tab is decided as if no decoy was used
     }
@@ -1788,6 +1791,7 @@ export class Engine {
       if (hit && rec.decoyHit === null) {
         rec.decoyHit = cleanText(reg.tool.name, NAME_CHARS);
         this.saveDecoy(from.tabId, rec);
+        this.badge(from.tabId);
         // Page-caused: kept once per site and hour (claimKept), else an unmarked row, then counted.
         this.log(
           from.tabId,
@@ -2776,10 +2780,16 @@ export class Engine {
     return 'idle';
   }
 
+  /** The tab shows one of the popup's red alerts: a trap tool was used, or a tool bypassed the firewall. */
+  private alerted(rec: TabRecord | undefined): boolean {
+    return rec !== undefined && (rec.decoyHit !== null || rec.unwrapped.length > 0);
+  }
+
   private badge(tabId: number): void {
     if (!this.tabs.has(tabId)) return;
     const n = this.pendingFor(tabId);
-    this.setBadge(tabId, badgeFor(this.statusOf(this.tabs.get(tabId), n), n));
+    const rec = this.tabs.get(tabId);
+    this.setBadge(tabId, badgeFor(this.statusOf(rec, n), n, this.alerted(rec)));
   }
 
   private setBadge(tabId: number, b: ReturnType<typeof badgeFor>): void {

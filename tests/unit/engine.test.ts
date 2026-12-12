@@ -1474,6 +1474,15 @@ describe('Engine: reconciliation', () => {
     expect((await h.engine.status(7)).unwrapped).toEqual(['sneaky']);
   });
 
+  it('M2: a bypassed tool puts ! on the badge in the active colour, over a pending count; resolved, it goes', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    await h.send(reconcile(['get_balance', 'sneaky']));
+    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#d33a2f', textColor: '#ffffff', grey: false }]);
+    await h.send(reconcile(['get_balance']));
+    expect(h.badges.at(-1)).toEqual([7, { text: '', color: '#d33a2f', textColor: '#ffffff', grey: false }]);
+  });
+
   it('frame-realm registration on the parent raises no unwrapped alert', async () => {
     const h = harness();
     await h.send(register(TOOLS.get_balance), FRAME);
