@@ -12,7 +12,7 @@ import { fakeApi } from '../helpers/fake-api';
 import { BEING_READ, BROKEN, EMPTY_UNCONFIRMED, MANAGED, NEVER_MANAGED_WITH_ISSUE, ONCE_MANAGED, READ_FAILED } from '../helpers/policy-states';
 import { POLICY_TEXT } from '../../src/ui/dashboard/PolicyView';
 
-const WORKER_ERROR = 'The firewall is not responding. Your sites keep working; try again in a moment.';
+const WORKER_ERROR = 'The firewall is not responding. Tool calls may run without its checks until it answers. Your sites keep working; try again in a moment.';
 const CONFLICT = 'Settings changed elsewhere; showing the latest. Try again.';
 const INVALID = 'The firewall could not read your settings, so it is not checking tool calls right now.';
 const POLICY = 'Some settings could not be read, so changes are paused. Your sites keep working; try again in a moment.';
@@ -218,6 +218,9 @@ describe('Dashboard', () => {
     await mount(fakeApi({ settingsGet, settingsWrite: vi.fn<FirewallApi['settingsWrite']>(() => Promise.resolve(undefined)) }));
     await click(byId('mode-advanced'));
     expect(byId('dashboard-error')!.textContent).toContain(WORKER_ERROR);
+    // Final wave B7: the state the popup shows grey (no answer from the worker) is the grey box here too.
+    expect(byId('dashboard-error')!.className).toBe('grey-box');
+    expect(byId('dashboard-error')!.getAttribute('role')).toBe('alert');
     await click(root.querySelector<HTMLElement>('[data-testid="dashboard-error"] button'));
     expect(settingsGet).toHaveBeenCalledTimes(2);
     expect(byId('dashboard-error')).toBeNull();

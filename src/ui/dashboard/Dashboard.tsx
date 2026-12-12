@@ -71,7 +71,7 @@ export const NEEDS_SETTINGS: Record<Section, boolean> = Object.freeze({
 /** Without settings the mode is not known: only the sections every mode has that need none (not Policy, which is Advanced). */
 const NO_SETTINGS_SECTIONS: readonly Section[] = ADVANCED_SECTIONS.filter((s) => !NEEDS_SETTINGS[s] && s !== 'policy');
 
-export const DASHBOARD_ERROR = 'The firewall is not responding. Your sites keep working; try again in a moment.';
+export const DASHBOARD_ERROR = 'The firewall is not responding. Tool calls may run without its checks until it answers. Your sites keep working; try again in a moment.';
 export const CONFLICT_NOTICE = 'Settings changed elsewhere; showing the latest. Try again.';
 // Kept in shell-text.ts so the welcome page shows it without loading the dashboard.
 export { SETTINGS_INVALID } from './shell-text';
@@ -234,12 +234,11 @@ function stateOf(a: SettingsGetAnswer | undefined): State {
   return { kind: 'not-responding' };
 }
 
+/** The worker did not answer: the state the popup shows grey (tool calls fail open), so the grey box here too. */
 function NotResponding({ retry }: { retry(): void }) {
   return (
-    <div class="alert" role="alert" data-testid="dashboard-error">
-      <p>
-        <AlertText text={DASHBOARD_ERROR} />
-      </p>
+    <div class="grey-box" role="alert" data-testid="dashboard-error">
+      <p>{DASHBOARD_ERROR}</p>
       <button type="button" onClick={retry}>
         {SHELL_TEXT.tryAgain}
       </button>
