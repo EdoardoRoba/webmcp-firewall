@@ -1,10 +1,10 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { POLICY_FIELD_LABELS, POLICY_FIELDS } from '../../src/engine/policy';
+import { POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_READ_TEXT } from '../../src/engine/policy';
 import { UNMANAGED } from '../../src/engine/policy-state';
 import { MAX_HOSTS_SHOWN, POLICY_TEXT, PolicySimple, PolicyView } from '../../src/ui/dashboard/PolicyView';
-import { fieldIssues, killSwitchNotApplied, policyBeingRead, policyHasProblem, policyNoneSet, policyShown, wholeProblem } from '../../src/ui/shared/policy';
+import { fieldIssues, killSwitchNotApplied, policyBeingRead, policyHasProblem, policyNoneSet, policyNotSaved, policyShown, wholeProblem } from '../../src/ui/shared/policy';
 import { JARGON } from '../../src/ui/shared/plain';
 import { BEING_READ, BEING_READ_KEPT, BROKEN, EMPTY_KILL_LIST, KILL_NOT_APPLIED, MANAGED, NEVER_MANAGED_WITH_ISSUE, ONCE_MANAGED, ONLY_FIELD_BROKEN, policyState, READ_FAILED, READ_FAILED_NONE } from '../helpers/policy-states';
 
@@ -234,5 +234,80 @@ describe('every sentence true in the state it shows in (fix round 1)', () => {
     await mount(<PolicySimple policy={EMPTY_KILL_LIST} />);
     expect(byId('policy-simple')!.textContent).toBe(POLICY_TEXT.simpleNothing);
     expect(root.querySelector('ul')).toBeNull();
+  });
+});
+
+describe('final fix wave: every sentence true', () => {
+  const notSavedIssue = { field: 'policy' as const, error: POLICY_READ_TEXT.notSaved, kept: 'unset' as const };
+
+  it('B-I1: a copy that could not be saved is no problem: no alarm, a notice in the Policy section only while a policy is in force', async () => {
+    const inForce = policyState({ preset: 'strict' }, { issues: [notSavedIssue] });
+    expect(policyHasProblem(inForce)).toBe(false);
+    expect(wholeProblem(inForce)).toBeNull();
+    expect(policyNotSaved(inForce)).toBe(true);
+    await mount(<PolicyView policy={inForce} />);
+    expect(byId('policy-whole')).toBeNull();
+    expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.managed);
+    expect(byId('policy-not-saved')!.textContent).toBe(POLICY_TEXT.notSaved);
+    expect(byId('policy-not-saved')!.className).toBe('notice');
+    render(null, root);
+    // No policy in force: nothing is said about it, and the calm line stays.
+    const none = policyState({}, { issues: [notSavedIssue] });
+    expect(policyHasProblem(none)).toBe(false);
+    expect(policyNoneSet(none)).toBe(true);
+    await mount(<PolicyView policy={none} />);
+    expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.none);
+    expect(byId('policy-not-saved')).toBeNull();
+    render(null, root);
+    // Still being read and not saved: no problem anywhere.
+    const reading = policyState({}, { readAt: null, readError: POLICY_READ_TEXT.notReadYet, issues: [{ field: 'policy', error: POLICY_READ_TEXT.notReadYet, kept: 'unset' }, notSavedIssue], confirmed: false });
+    expect(policyHasProblem(reading)).toBe(false);
+    await mount(<PolicyView policy={reading} />);
+    expect(byId('policy-whole')).toBeNull();
+    expect(byId('policy-not-saved')).toBeNull();
+  });
+
+  it('B-I2: the last valid policy could not be read and one field is broken: no claim that earlier settings are used', async () => {
+    const p = policyState(
+      { preset: 'strict' },
+      {
+        issues: [
+          { field: 'logRetentionDays', error: 'must be a whole number of days from 1 to 365', kept: 'unset' },
+          { field: 'policy', error: `${POLICY_READ_TEXT.lastValidUnreadable}: timed out`, kept: 'unset' },
+        ],
+      },
+    );
+    expect(wholeProblem(p)).toMatchObject({ keptLast: false, someApplied: true });
+    await mount(<PolicyView policy={p} />);
+    expect(byId('policy-whole')!.textContent).toContain(POLICY_TEXT.wholeSomeApplied);
+    expect(POLICY_TEXT.wholeSomeApplied).toBe('The settings that could be used are applied. For the others, no earlier value is known, so your own settings apply.');
+    expect(text()).not.toContain(POLICY_TEXT.wholeKeptLast);
+  });
+
+  it('D1: sites kept from an earlier policy are listed and say how to switch them back on', async () => {
+    const p = { ...policyState({ preset: 'strict', killSwitchSites: ['kept.test'] }), killSwitchFromEarlier: true as const };
+    await mount(<PolicyView policy={p} />);
+    expect(field('killSwitchSites')).toContain('kept.test');
+    expect(byId('policy-kill-switch-earlier')!.textContent).toBe('These sites are still switched off from an earlier policy. To switch them back on, set killSwitchSites to an empty list.');
+    render(null, root);
+    await mount(<PolicyView policy={MANAGED} />);
+    expect(byId('policy-kill-switch-earlier')).toBeNull();
+  });
+
+  it('B-M9: an empty kill-switch list shows "No sites"; a failed first read says "not been read successfully yet"', async () => {
+    await mount(<PolicyView policy={EMPTY_KILL_LIST} />);
+    expect(field('killSwitchSites')).toBe(POLICY_TEXT.noSites);
+    expect(POLICY_TEXT.noSites).toBe('No sites');
+    render(null, root);
+    await mount(<PolicyView policy={READ_FAILED_NONE} />);
+    expect(byId('policy-read')!.textContent).toBe('The policy has not been read successfully yet.');
+  });
+
+  it('B-M10: Simple mode does not say "These cannot be changed here" when nothing listed is locked', async () => {
+    await mount(<PolicySimple policy={policyState({ disableUserOverride: false })} />);
+    expect(text()).not.toContain(POLICY_TEXT.simpleNote);
+    render(null, root);
+    await mount(<PolicySimple policy={MANAGED} />);
+    expect(text()).toContain(POLICY_TEXT.simpleNote);
   });
 });

@@ -11,8 +11,7 @@
  * `/etc/opt/chrome_for_testing/policies/managed`, `/etc/chromium/policies/managed`). Only the
  * profiles folder is writable. The test writes only into its own temp folder (checked before every
  * write) and never passes a path under `/etc` to a file-system call; it removes the folder at the end.
- * `--no-sandbox` (Chrome's own sandbox does not start inside bubblewrap) is used only here, with
- * localhost fixture pages only.
+ * Chrome is started with `--no-sandbox` here, and opens localhost fixture pages only.
  *
  * Where it ran (OS and version only):
  * - macOS (Darwin 27.2), Task 10: SKIPPED, not Linux. Real delivery has not been run on any machine
@@ -62,11 +61,11 @@ test('a policy file Chrome reads itself reaches the worker, and a change to it t
   const dir = mkdtempSync(join(tmpdir(), 'fw-policy-'));
   let context: Awaited<ReturnType<typeof launchWithExtension>>['context'] | null = null;
   try {
-    chmodSync(dir, 0o700);
     assertInTmp(dir);
+    chmodSync(dir, 0o700);
     const policyDir = join(dir, 'managed');
-    mkdirSync(policyDir, { mode: 0o700 });
     assertInTmp(policyDir);
+    mkdirSync(policyDir, { mode: 0o700 });
 
     const chrome = browserPath() ?? chromium.executablePath();
     const binds = POLICY_DIRS_OPT.flatMap((d) => ['--ro-bind', policyDir, d]);

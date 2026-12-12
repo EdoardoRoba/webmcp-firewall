@@ -1,10 +1,9 @@
 import type { BrowserContext, Page } from '@playwright/test';
 import { CdpAgent } from './support/agent';
 import { expect, fixtureUrl, test, type Engine } from './support/fixtures';
+import { expectNoToolsSeen } from './support/no-tools';
 
 const KILL_SWITCH_ON = 'Kill switch on for this site';
-/** How long the agent must see no tools after the reload (tools are reported as the page registers them). */
-const NO_TOOLS_MS = 1500;
 
 /** The page's own registerTool outcome: 'ok' or the rejection's name. */
 const tryRegister = (page: Page): Promise<string> =>
@@ -47,11 +46,7 @@ test('kill switch hides imperative and declarative tools from CDP', async ({ con
   await expect(popup.getByTestId('status')).toHaveText(KILL_SWITCH_ON);
   // Witness: the agent's CDP session saw the reload, so an empty tool list below is not a dead session.
   await expect.poll(() => agent.navigations()).toBeGreaterThan(navigationsBefore);
-  const deadline = Date.now() + NO_TOOLS_MS;
-  while (Date.now() < deadline) {
-    expect(agent.tools()).toEqual([]);
-    await new Promise((r) => setTimeout(r, 50));
-  }
+  await expectNoToolsSeen(agent);
   expect(await tryRegister(page)).toBe('NotAllowedError');
   expect(agent.tools()).toEqual([]);
   expect(await engine.badge(fixtureUrl('form.html'))).toBe('off');

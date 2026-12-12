@@ -377,9 +377,9 @@ describe('rowSummary', () => {
       'Changed: Protection level, Rules, Site settings, Trap tools, Keep the log for (days), Dashboard mode',
     );
     expect(rowSummary({ ...at, type: 'settings-reset', fields: ['preset'] })).toMatchObject({ type: 'Settings reset', outcome: 'Changed: Protection level' });
-    expect(rowSummary({ ...at, type: 'pins-reset', site: 'a.test', tool: null, removed: 4 })).toMatchObject({ type: 'Remembered versions forgotten', tool: '', outcome: '4 removed' });
-    expect(rowSummary({ ...at, type: 'pins-reset', site: null, tool: null, removed: 9 })).toMatchObject({ type: 'Remembered versions forgotten', tool: '', outcome: 'Every site: 9 forgotten' });
-    expect(rowSummary({ ...at, type: 'grants-revoke', key: 'a.test|refund' })).toMatchObject({ type: 'Session allowance removed', tool: 'a.test|refund' });
+    expect(rowSummary({ ...at, type: 'pins-reset', site: 'a.test', tool: null, removed: 4 })).toMatchObject({ type: 'Remembered tool versions forgotten', tool: '', outcome: '4 removed' });
+    expect(rowSummary({ ...at, type: 'pins-reset', site: null, tool: null, removed: 9 })).toMatchObject({ type: 'Remembered tool versions forgotten', tool: '', outcome: 'Every site: 9 forgotten' });
+    expect(rowSummary({ ...at, type: 'grants-revoke', key: 'a.test|refund' })).toMatchObject({ type: 'Removed from Allowed for this browser session', tool: 'a.test|refund' });
     expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: 9000, dropped: 12, discarded: false })).toMatchObject({ type: 'Remembered tool versions moved', site: '', outcome: '9000 kept, 12 not kept' });
     expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: 0, dropped: 0, discarded: true }).outcome).toBe('The old list could not be read and was removed');
     expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'policy', managed: true, fields: ['preset', 'killSwitchSites'], issues: [] })).toMatchObject({ type: 'Organization policy read', site: '', tool: '', outcome: 'Sets: Protection level, Kill switch on for' });
@@ -426,7 +426,7 @@ describe('trace', () => {
     const api = await open(rows, { ok: true, items: rows }, 4);
     expect(api.logTrace).toHaveBeenCalledWith('T7', 3);
     expect(byId('trace-tool')!.textContent).toBe('get_balance');
-    expect(byId('trace-owner')!.textContent).toBe('https://cdn.x.invalid/widget.js (third party)');
+    expect(byId('trace-owner')!.textContent).toBe("https://cdn.x.invalid/widget.js (another website's script)");
     expect(byId('trace-caller')!.textContent).toBe(TRACE_TEXT.callers.external);
     expect(byId('trace-args')!.textContent).toContain('"account": "LV12-3456-7890"');
     const diff = byId('trace-diff')!;
@@ -487,7 +487,7 @@ describe('trace', () => {
       ev(2, { ...base, type: 'verdict', callId: 'c', outcome: 'block', findings: [{ kind: 'consequential', reason: 'moves money' }], decidedBy: 'preset', reason: APPROVALS_RATE_REASON, tool: 'x' }),
     ];
     await open(rows, { ok: true, items: rows });
-    expect(byId('trace-owner')!.textContent).toBe('Inline or bundled code (first party)');
+    expect(byId('trace-owner')!.textContent).toBe("Inline or bundled code (the site's own script)");
     expect(byId('trace-caller')!.textContent).toBe(TRACE_TEXT.callers['page-first-party']);
     expect(byId('trace-verdict')!.textContent).toBe(`Blocked: ${TRACE_TEXT.capReasons[APPROVALS_RATE_REASON]}`);
     expect(byId('trace-args')!.textContent).toBe('{"a":"… (cut, 30000 bytes)');
@@ -794,6 +794,15 @@ describe('fail-open history', () => {
     expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.intro(null));
     expect(FAIL_OPEN_TEXT.intro(null)).toContain('in the last 30 days, or as far back as the log keeps entries if that is less');
     expect(FAIL_OPEN_TEXT.intro(90)).toContain('in the last 30 days.');
+  });
+
+  it('B-T8-2: an entry with no reasons says "Not recorded", never a bare "Why:"', async () => {
+    const failOpenHistory = vi.fn<FirewallApi['failOpenHistory']>(() => Promise.resolve({ ok: true, items: [site({ reasons: [] })] }));
+    await mount({ failOpenHistory });
+    const cells = all('fail-open-site')[0]!.querySelectorAll('td');
+    const why = cells[cells.length - 1]!;
+    expect(why.textContent).toBe(`${FAIL_OPEN_TEXT.columns[3]}: ${FAIL_OPEN_TEXT.noReasons}`);
+    expect(why.hasAttribute('data-empty')).toBe(false);
   });
 
   it('an empty history and a failed one are told apart', async () => {

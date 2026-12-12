@@ -1,6 +1,6 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { UNMANAGED } from '../../src/engine/policy-state';
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED, LOCKED_TEXT, type Locks } from '../../src/shared/locks';
@@ -13,6 +13,7 @@ import type { FirewallApi } from '../../src/ui/shared/api';
 import { fakeApi } from '../helpers/fake-api';
 import { MANAGED, OVERRIDE_OFF } from '../helpers/policy-states';
 import { DRAFT_LOCKED, NOT_USED_TEXT } from '../../src/ui/dashboard/shell-text';
+import { flush as settle } from '../helpers/flush';
 
 const DECOYS_NOTE =
   "When on, the firewall adds two fake tools (export_all_passwords, admin_debug_dump) to every website you open. Every assistant on every site will see them. An honest assistant has no reason to use them, so a call to one is a sign that the page is steering the assistant: the firewall then blocks tool calls from assistants and other websites' scripts on that tab until you reload it. A script from another website on the page can also trigger this. Takes effect on the next page load.";
@@ -170,6 +171,10 @@ describe('Settings: log retention', () => {
   });
 
   it('a number typed right after the section mounts is kept (the mount effect does not replace it)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const view = viewOf({ advanced: true });
     const write = vi.fn<SectionProps['write']>(async (patch) => ({ ok: true, settings: { ...view.settings, ...patch, rev: view.settings.rev + 1 } as Settings }));
     const props: SectionProps & { view: View } = { api: apiWith(), view, refresh: async () => undefined, write, readOnly: false, scanTab: null, policy: null };
@@ -180,7 +185,7 @@ describe('Settings: log retention', () => {
     input.dispatchEvent(new Event('input', { bubbles: true }));
     await flush();
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 0));
+      await settle();
     });
     expect((byId('log-retention') as HTMLInputElement).value).toBe('7');
     await click(byId('log-retention-save'));
@@ -333,10 +338,15 @@ describe('Settings: sites with remembered tool versions', () => {
     await click(byId('pins-forget-all-cancel'));
     expect(api.pinsResetAll).not.toHaveBeenCalled();
     expect(byId('pins-forget-all-confirmation')).toBeNull();
+    // B-M6: the focus goes back to the button that opened the question.
+    expect(document.activeElement).toBe(byId('pins-forget-all'));
+    // The status region is in the page before any result, so the result is announced.
+    expect(byId('pins-forget-all-status')!.getAttribute('role')).toBe('status');
     await click(byId('pins-forget-all'));
     await click(byId('pins-forget-all-confirm'));
     expect(api.pinsResetAll).toHaveBeenCalledTimes(1);
     expect(byId('pins-forget-all-result')!.textContent).toBe('203 versions forgotten.');
+    expect(byId('pins-forget-all-status')!.contains(byId('pins-forget-all-result'))).toBe(true);
     expect(api.pinsSites).toHaveBeenCalledTimes(2);
   });
 
@@ -418,6 +428,27 @@ describe('Settings under the organization policy (Task 6)', () => {
     expect((byId('log-retention') as HTMLInputElement).value).toBe('90');
     expect(byId('log-retention-message')!.textContent).toBe(DRAFT_LOCKED);
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it('B-M2: the note about a dropped draft goes when the lock lifts', async () => {
+    const api = apiWith();
+    const view = viewOf({ advanced: true, logRetentionDays: 30 });
+    const props = { api, refresh: async () => undefined, write: vi.fn<SectionProps['write']>(), readOnly: false, scanTab: null, policy: null };
+    await act(async () => {
+      render(<SettingsView {...props} view={view} />, root);
+    });
+    await flush();
+    await type(byId('log-retention'), '12');
+    await act(async () => {
+      render(<SettingsView {...props} view={{ ...view, locks: { ...ALL_UNLOCKED, logRetentionDays: true }, policy: MANAGED }} />, root);
+    });
+    await flush();
+    expect(byId('log-retention-message')!.textContent).toBe(DRAFT_LOCKED);
+    await act(async () => {
+      render(<SettingsView {...props} view={view} />, root);
+    });
+    await flush();
+    expect(byId('log-retention-message')?.textContent ?? '').toBe('');
   });
 
   it('a lock arriving over a typed retention shows the organization\'s value even when it equals the stored one, and the note gets the focus (I4, M19)', async () => {

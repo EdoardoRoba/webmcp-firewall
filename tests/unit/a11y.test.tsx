@@ -17,6 +17,7 @@ import { act } from 'preact/test-utils';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UNMANAGED, type PolicyState } from '../../src/engine/policy-state';
 import { BEING_READ, BEING_READ_KEPT, BROKEN, EMPTY_KILL_LIST, KILL_NOT_APPLIED, MANAGED, ONCE_MANAGED, ONLY_FIELD_BROKEN, OVERRIDE_OFF, policyState, READ_FAILED } from '../helpers/policy-states';
+import { POLICY_READ_TEXT } from '../../src/engine/policy';
 import type { ApprovalRequest } from '../../src/engine/approvals';
 import type { LogEvent, LogPage, LogPageQuery } from '../../src/engine/log';
 import type { ScanReport, ScanTool } from '../../src/engine/scan';
@@ -778,7 +779,7 @@ const SCREENS: Screen[] = [
   { name: 'Advanced: Policy, the whole policy unreadable', shows: ['policy-whole'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, READ_FAILED)), 'policy').then(() => undefined) },
   { name: 'Advanced: Policy, the kill-switch list not applied', shows: ['policy-kill-switch-failed'], simple: false, setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, KILL_NOT_APPLIED)), 'policy').then(() => undefined) },
   { name: 'Advanced: a section with the policy notice', shows: ['policy-notice'], simple: false, regions: { 'policy-notice': 'alert' }, setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, BROKEN)), 'log').then(() => undefined) },
-  { name: 'Simple: Overview, managed (the short policy block, the level locked)', shows: ['policy-simple', 'locked-note'], simple: true, setup: () => dashboard(dashboardApi(ok({}, PRESET_LOCK, MANAGED))).then(() => undefined) },
+  { name: 'Simple: Overview, managed (the short policy block, the level locked)', shows: ['policy-simple', 'locked-note', 'grey-deny-level'], simple: true, setup: () => dashboard(dashboardApi(ok({}, PRESET_LOCK, MANAGED))).then(() => undefined) },
   { name: 'Simple: Overview, the policy notice', shows: ['policy-notice', 'policy-simple'], simple: true, regions: { 'policy-notice': 'alert' }, setup: () => dashboard(dashboardApi(ok({}, PRESET_LOCK, BROKEN))).then(() => undefined) },
   { name: 'Simple: Overview, once managed', shows: ['policy-simple'], simple: true, setup: () => dashboard(dashboardApi(ok({}, ALL_UNLOCKED, ONCE_MANAGED))).then(() => undefined) },
   // Fix round 1: states where an earlier sentence was false.
@@ -830,6 +831,20 @@ const SCREENS: Screen[] = [
       await dashboard(api, 'sites');
     },
   },
+  { name: 'Simple: Sites under greyCaseAction deny (asks are blocked)', shows: ['grey-deny-sites'], simple: true, setup: () => dashboard(dashboardApi(ok({}, PRESET_LOCK, MANAGED)), 'sites').then(() => undefined) },
+  { name: 'Simple: Settings under greyCaseAction deny (session allows not used)', shows: ['grants-not-used'], simple: true, setup: () => dashboard(dashboardApi(ok({}, PRESET_LOCK, MANAGED)), 'settings').then(() => undefined) },
+  {
+    name: 'Advanced: Policy in force, its copy for this browser session not saved',
+    shows: ['policy-not-saved', 'policy-fields'],
+    simple: false,
+    setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, policyState({ preset: 'strict' }, { issues: [{ field: 'policy', error: POLICY_READ_TEXT.notSaved, kept: 'unset' }] }))), 'policy').then(() => undefined),
+  },
+  {
+    name: 'Advanced: Policy, sites still off from an earlier policy',
+    shows: ['policy-kill-switch-earlier'],
+    simple: false,
+    setup: () => dashboard(dashboardApi(advanced({}, PRESET_LOCK, { ...policyState({ preset: 'strict', killSwitchSites: ['kept.test'] }), killSwitchFromEarlier: true as const })), 'policy').then(() => undefined),
+  },
   { name: 'Simple: Settings under disableUserOverride (session allows not used)', shows: ['grants-not-used'], simple: true, setup: () => dashboard(dashboardApi(ok({}, OVERRIDE_LOCKS, OVERRIDE_OFF)), 'settings').then(() => undefined) },
   {
     name: 'Advanced: Rules under disableUserOverride (an allow rule not used)',
@@ -875,7 +890,7 @@ const SCREENS: Screen[] = [
   { name: 'popup: failed open with the kill switch on', shows: ['kill-switch-status'], simple: true, setup: () => popup({ failOpen: { reason: 'timeout' }, killSwitch: true }) },
   { name: 'popup: approvals capped', simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail: 'approvals-capped' }) },
   ...['timeout', 'channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error', 'something-new'].map((reason): Screen => ({ name: `popup: inactive (${reason})`, simple: true, setup: () => popup({ status: 'inactive', reason }) })),
-  ...['pins-full', 'liar store full', 'policy-not-read'].map((detail): Screen => ({ name: `popup: some checks off (${detail})`, simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail, failOpen: null }) })),
+  ...['pins-full', 'liar store full', 'policy-not-read', 'log-trim-failed'].map((detail): Screen => ({ name: `popup: some checks off (${detail})`, simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail, failOpen: null }) })),
   ...['stale-frame', 'stale-top', 'unknown-registration', 'replay-truncated', 'relay-stopped', 'queue-truncated', 'decoy-restore-late', 'calls-evicted', 'form-raced:pay', 'form-respondwith:pay', 'other detail'].map(
     (detail): Screen => ({ name: `popup: inactive detail (${detail})`, simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail }) }),
   ),
@@ -1103,6 +1118,8 @@ function stackProblems(): string[] {
         else if (textOf(label) !== `${textOf(head)}:`) out.push(`label "${textOf(label)}" under the column "${textOf(head)}"`);
         if (head !== undefined && readText(td).startsWith(`${textOf(head)}:`)) out.push(`the column name is read in the cell too: "${readText(td).slice(0, 40)}"`);
         if (td.hasAttribute('data-empty') && readText(td) !== '') out.push(`a cell with a value is marked data-empty (hidden on narrow windows): "${readText(td).slice(0, 40)}"`);
+        // A labelled cell that reads as nothing must be marked empty, or it shows a bare "Name:".
+        if (!td.hasAttribute('data-empty') && readText(td) === '') out.push(`a labelled cell with no value is not marked data-empty: "${textOf(label)}"`);
       }
     }
   }
@@ -1470,7 +1487,8 @@ describe('one vocabulary', () => {
       /Decoy tools/i,
       /\u2014/,
     ];
-    const identifier = (text: string): boolean => /^['"`][\w$.{}-]*['"`]$/.test(text);
+    // A single capitalised word ('Pins', 'Grants') reads as a label, so it is text, not a name.
+    const identifier = (text: string): boolean => /^['"`][\w$.{}-]*['"`]$/.test(text) && !/^['"`][A-Z][a-z]*['"`]$/.test(text);
     const idAttribute = (before: string): boolean => /(?:\bid|data-testid|aria-labelledby|aria-describedby|\bfor)=\{?$/.test(before);
     /**
      * Matches of the string scanner that are code, not text (each checked by hand):
@@ -1482,6 +1500,7 @@ describe('one vocabulary', () => {
     // Self-tests: shown text is caught, a test id is not.
     expect(identifier("'pin-sites-row'")).toBe(true);
     expect(identifier("'Not pinned: no first-seen version'")).toBe(false);
+    for (const word of ["'Pins'", "'Grants'", "'Presets'"]) expect(identifier(word)).toBe(false);
     expect(idAttribute('aria-labelledby={')).toBe(true);
     const hits = strings.filter((x) => BANNED.some((b) => b.test(x.text)) && !identifier(x.text) && !idAttribute(x.before) && !allowed(x));
     expect(hits.map((x) => `${x.file}: ${x.text}`)).toEqual([]);
@@ -1652,7 +1671,11 @@ describe('stacked tables label cells with elements (Task 8)', () => {
     const wide = css.replace(/@media[^{]*\{[\s\S]*?\n\}/g, '');
     expect(wide).toMatch(/(^|\n)\.cell-label\s*\{\s*display:\s*none;\s*\}/);
     expect(narrow).toMatch(/table\.stack \.cell-label\s*\{\s*display:\s*inline;\s*font-weight:\s*600;\s*\}/);
-    expect(narrow).toMatch(/table\.stack td\[data-empty\]\s*\{\s*display:\s*none;\s*\}/);
+    // B-M5: an empty cell is collapsed out of sight, not display:none (that drops it from the
+    // accessibility tree and the row's cells no longer line up with their headers).
+    const empty = /table\.stack td\[data-empty\]\s*\{([^}]*)\}/.exec(narrow)?.[1] ?? '';
+    expect(empty).not.toMatch(/display:\s*none/);
+    for (const d of [/height:\s*0;/, /overflow:\s*hidden;/, /padding:\s*0;/, /border:\s*0;/, /clip-path:\s*inset\(50%\);/]) expect(empty).toMatch(d);
   });
 });
 

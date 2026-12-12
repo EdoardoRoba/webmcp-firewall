@@ -13,7 +13,7 @@ import type { FirewallApi } from '../../src/ui/shared/api';
 import { LIST_FAILED } from '../../src/ui/shared/plain';
 import { fakeApi } from '../helpers/fake-api';
 import { KILL_NOT_APPLIED, MANAGED, OVERRIDE_OFF } from '../helpers/policy-states';
-import { NOT_USED_TEXT, USER_OVERRIDE_OFF } from '../../src/ui/dashboard/shell-text';
+import { GREY_DENY_NOTICE, NOT_USED_TEXT, USER_OVERRIDE_OFF } from '../../src/ui/dashboard/shell-text';
 import type { PolicyState } from '../../src/engine/policy-state';
 
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 7, ...over });
@@ -356,7 +356,7 @@ describe('Sites', () => {
       "An assistant can use this site's tools without asking you, even tools that look like they move money or change accounts. Anything your protection level blocks stays blocked. You are still asked when the firewall could not read a request in full or does not know the tool.",
     );
     expect(SITES_TEXT.askHelp).toBe(
-      'You are usually asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you already allowed this site during this visit. The site\'s own page is not asked about.',
+      'You are usually asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you allowed it for this browser session. The site\'s own page is not asked about.',
     );
     expect(SITES_TEXT.blockHelp).toBe(
       "Blocks every request to this site's tools from an assistant or from another website's script, unless one of your own rules allows it. The site's own scripts can still use its tools; to switch them off completely, turn off Tools on.",
@@ -664,6 +664,31 @@ describe('read-only', () => {
 
 describe('Sites under the organization policy (Task 6)', () => {
   const withPolicy = (answer: SettingsGetAnswer, policy: PolicyState, locks: Partial<Locks> = {}): SettingsGetAnswer => ({ ...answer, policy, locks: { ...ALL_UNLOCKED, ...locks } }) as SettingsGetAnswer;
+
+  it('B-I4: under greyCaseAction deny, the level and the Sites help say calls that need approval are blocked', async () => {
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))) }, 'sites', withPolicy(ok(), MANAGED));
+    expect(byId('grey-deny-sites')!.textContent).toBe(GREY_DENY_NOTICE);
+    expect(GREY_DENY_NOTICE).toBe('Your organization blocks calls that need your approval, so you are not asked: those calls are blocked.');
+    render(null, root);
+    await mount({}, 'overview', withPolicy(ok(), MANAGED));
+    const level = byId('preset')!;
+    expect(level.querySelector('[data-testid="grey-deny-level"]')!.textContent).toBe(GREY_DENY_NOTICE);
+    render(null, root);
+    await mount({}, 'overview', withPolicy(ok(), OVERRIDE_OFF));
+    expect(byId('grey-deny-level')).toBeNull();
+    render(null, root);
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))) }, 'sites', ok());
+    expect(byId('grey-deny-sites')).toBeNull();
+  });
+
+  it("B-M10: the Block help adds that the organization's rules come first only when it has rules", async () => {
+    const managedRules = [{ site: '*', tool: 'x', action: 'block' as const }];
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))) }, 'sites', { ...withPolicy(ok(), MANAGED), managedRules } as SettingsGetAnswer);
+    expect(byId('sites')!.querySelector('#site-action-help')!.textContent).toContain(`${SITES_TEXT.blockHelp} ${SITES_TEXT.blockHelpManaged}`);
+    render(null, root);
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))) }, 'sites', ok());
+    expect(text()).not.toContain(SITES_TEXT.blockHelpManaged);
+  });
 
   it('USER_OVERRIDE_OFF under disableUserOverride, not otherwise; a site allow is listed and marked as not used', async () => {
     await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test'), site('b.test')))) }, 'sites', withPolicy(ok({ siteActions: [{ site: 'a.test', action: 'allow' }, { site: 'b.test', action: 'block' }] }), OVERRIDE_OFF, { userRules: true, siteActions: true }));

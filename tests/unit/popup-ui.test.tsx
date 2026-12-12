@@ -153,6 +153,8 @@ describe('Popup', () => {
     expect(button.textContent).toBe('Turn kill switch off');
     expect(button.disabled).toBe(true);
     expect(byId('kill-switch-via')!.textContent).toBe('Off because example⟨U+202E⟩.test is off. Change it in the dashboard, under Sites.');
+    // B-M7: the disabled switch says why.
+    expect(button.getAttribute('aria-describedby')).toBe(byId('kill-switch-via')!.id);
     await act(async () => button.click());
     await flush();
     expect(api.killSwitch).not.toHaveBeenCalled();
@@ -306,6 +308,7 @@ describe('Popup: the kill switch the organization sets (M3 task 5)', () => {
     expect(button.textContent).toBe('Turn kill switch off');
     expect(button.disabled).toBe(true);
     expect(byId('kill-switch-locked')!.textContent).toBe(LOCKED_TEXT);
+    expect(button.getAttribute('aria-describedby')).toBe(byId('kill-switch-locked')!.id);
     expect(byId('kill-switch-also-yours')).toBeNull();
     await act(async () => button.click());
     await flush();

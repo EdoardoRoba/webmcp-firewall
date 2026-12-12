@@ -71,7 +71,7 @@ test('unmanaged: the real managed area answers empty @policy', async ({ engine }
   expect(typeof state.readAt).toBe('number');
 });
 
-test('policy protection level is applied and locked; the worker refuses a direct write @policy', async ({ dashboard, engine }) => {
+test('policy protection level is applied and locked; the worker refuses a direct write @policy @smoke', async ({ dashboard, engine }) => {
   await engine.setManaged({ preset: 'strict' });
   const dash = await dashboard.open('#overview');
   await expect(dash.getByTestId('preset-strict')).toBeChecked();
@@ -236,6 +236,8 @@ test('the start window: a policy that arrives after an empty first read decides,
 
   // The organization's policy arrives: the first decision uses Strict; its retention (365) keeps the row.
   await engine.setManaged({ preset: 'strict', logRetentionDays: 365 });
+  // Read again once the policy is in force: the confirmed policy's retention did not prune it.
+  expect(await hasOld()).toBe(true);
   expect((await asks(agent, approvals, 'echo_tool', { x: 'a' })).startsWith(BLOCK_PREFIX)).toBe(true);
   expect(await hasOld()).toBe(true);
 

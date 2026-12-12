@@ -5,7 +5,7 @@ import { expect, fixtureUrl, test } from './support/fixtures';
 // The policy seam end to end (Task 3b): `__fwTest.setManaged` replaces only the worker's raw read of
 // chrome.storage.managed and runs the same handler a real onChanged event runs. No real policy
 // folder or preference of this machine is touched.
-test('a managed policy applies live and its removal too, with no reload of the extension', async ({ context, engine, approvals }) => {
+test('a managed policy applies live and its removal too, with no reload of the extension @policy', async ({ context, engine, approvals }) => {
   const page = await context.newPage();
   const agent = await CdpAgent.attach(page);
   await page.goto(fixtureUrl('tools.html'));
@@ -39,7 +39,7 @@ test('a managed policy applies live and its removal too, with no reload of the e
 
 // Task 4: greyCaseAction 'deny' turns asks into blocks with the organization's reason, and no
 // approval window opens; removing the field live asks again.
-test("greyCaseAction 'deny' blocks a call that would ask, without a window, and removing it asks again", async ({ context, engine, approvals }) => {
+test("greyCaseAction 'deny' blocks a call that would ask, without a window, and removing it asks again @policy", async ({ context, engine, approvals }) => {
   const page = await context.newPage();
   const agent = await CdpAgent.attach(page);
   await page.goto(fixtureUrl('tools.html'));

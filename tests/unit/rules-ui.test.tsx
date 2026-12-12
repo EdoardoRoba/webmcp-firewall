@@ -870,7 +870,7 @@ describe('under the organization policy (Task 6)', () => {
     render(null, root);
     await mount(viewOf([allowAll]));
     const shownText = all('rule-row')[0]!.querySelector('[data-testid="rule-warning"]')!.textContent!;
-    expect(shownText).toBe('This rule lets every call to any tool on this site through without asking, even calls the protection level would ask about or block. Only a called trap tool or a call whose input could not be read in full still stops it.');
+    expect(shownText).toBe('This rule lets every call to any tool on this site through without asking, even calls the protection level would ask about or block. Only a trap tool being called on the tab blocks it, and a call whose input could not be read in full still asks you first.');
     expect(shownText).not.toContain('organization');
   });
 

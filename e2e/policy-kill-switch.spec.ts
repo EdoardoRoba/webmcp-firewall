@@ -4,6 +4,7 @@ import { KILL_SWITCH_NOT_APPLIED_ISSUE } from '../src/engine/policy';
 import { LOCKED_TEXT } from '../src/shared/locks';
 import { CdpAgent } from './support/agent';
 import { expect, fixtureUrl, test, type Engine } from './support/fixtures';
+import { expectNoToolsSeen } from './support/no-tools';
 
 // Task 5: the organization's kill-switch sites, end to end through the policy seam
 // (`__fwTest.setManaged` replaces only the worker's raw managed read; no real policy folder or
@@ -11,8 +12,6 @@ import { expect, fixtureUrl, test, type Engine } from './support/fixtures';
 // `chrome.declarativeNetRequest.getDynamicRules()`.
 
 const SITE = 'localhost:5190';
-/** How long the agent must see no tools after the reload. */
-const NO_TOOLS_MS = 1500;
 
 type Rule = chrome.declarativeNetRequest.Rule;
 const dynamicRules = async (worker: Worker): Promise<Rule[]> => worker.evaluate(() => chrome.declarativeNetRequest.getDynamicRules());
@@ -36,15 +35,11 @@ async function expectNoTools(page: Page, agent: CdpAgent): Promise<void> {
   const navigations = agent.navigations();
   await page.reload();
   await expect.poll(() => agent.navigations()).toBeGreaterThan(navigations);
-  const deadline = Date.now() + NO_TOOLS_MS;
-  while (Date.now() < deadline) {
-    expect(agent.tools()).toEqual([]);
-    await new Promise((r) => setTimeout(r, 50));
-  }
+  await expectNoToolsSeen(agent);
   expect(await tryRegister(page)).toBe('NotAllowedError');
 }
 
-test("the organization's kill-switch sites: no tools, the popup and dashboard locked, the worker refuses; removed live, the tools come back", async ({ context, engine, extensionId, dashboard }) => {
+test("the organization's kill-switch sites: no tools, the popup and dashboard locked, the worker refuses; removed live, the tools come back @policy", async ({ context, engine, extensionId, dashboard }) => {
   const page = await context.newPage();
   const agent = await CdpAgent.attach(page);
   await page.goto(fixtureUrl('tools.html'));
@@ -90,7 +85,7 @@ test("the organization's kill-switch sites: no tools, the popup and dashboard lo
   await engine.setManaged(undefined);
 });
 
-test('a broken list (one bad entry) after a valid one keeps the hosts off', async ({ context, engine }) => {
+test('a broken list (one bad entry) after a valid one keeps the hosts off @policy', async ({ context, engine }) => {
   const page = await context.newPage();
   const agent = await CdpAgent.attach(page);
   await page.goto(fixtureUrl('tools.html'));
@@ -114,7 +109,7 @@ test('a broken list (one bad entry) after a valid one keeps the hosts off', asyn
  * the earlier rule stays and the `policy` row carries KILL_SWITCH_NOT_APPLIED_ISSUE. Never silently
  * dropped. What happened is recorded as `chrome-dnr` annotations of the test (reporters show them).
  */
-test("Chrome holds exactly one organization rule with the policy's hosts; edge host forms and 1,000 hosts", async ({ context, engine, extensionId }) => {
+test("Chrome holds exactly one organization rule with the policy's hosts; edge host forms and 1,000 hosts @policy", async ({ context, engine, extensionId }) => {
   const note = (description: string): void => void test.info().annotations.push({ type: 'chrome-dnr', description });
   const forms = ['-a.test', 'a-.test', 'xn--bcher-kva.test', 'xn--a.test', '_dmarc.test', '192.0.2.1'];
   const accepted: string[] = [];

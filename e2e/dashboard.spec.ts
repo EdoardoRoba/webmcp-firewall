@@ -10,6 +10,7 @@ import { csvHeader } from '../src/ui/shared/export';
 import { RULE_EDIT_TEXT, warningForBrowser } from '../src/ui/shared/rule-edit';
 import { blockedOutput, CdpAgent, COMPLETED, outputText } from './support/agent';
 import { expect, fixtureUrl, test, type Approvals, type DashboardFixture } from './support/fixtures';
+import { expectNoToolsSeen } from './support/no-tools';
 
 /*
  * The dashboard in a real extension (Task 18): every test drives the built pages as a person
@@ -18,8 +19,6 @@ import { expect, fixtureUrl, test, type Approvals, type DashboardFixture } from 
 
 const SITE = 'localhost:5190';
 const CAP_NOTE = 'Amount cap 500';
-/** How long the agent must see no tools after a reload with the site's tools off. */
-const NO_TOOLS_MS = 1500;
 const BOM = String.fromCodePoint(0xfeff);
 
 async function toolsPage(context: BrowserContext, path = 'tools.html'): Promise<{ page: Page; agent: CdpAgent }> {
@@ -299,11 +298,7 @@ test('site row turns tools off for the host @dashboard', async ({ context, engin
   await page.reload();
   // Witness: the agent's session saw the reload, so an empty list below is not a dead session.
   await expect.poll(() => agent.navigations()).toBeGreaterThan(navigations);
-  const deadline = Date.now() + NO_TOOLS_MS;
-  while (Date.now() < deadline) {
-    expect(agent.tools()).toEqual([]);
-    await new Promise((r) => setTimeout(r, 50));
-  }
+  await expectNoToolsSeen(agent);
 
   await toolsOn.click();
   await expect(toolsOn).toBeChecked();
@@ -475,7 +470,9 @@ test('the dashboard is usable by keyboard @dashboard', async ({ context, dashboa
  * header, so the header names it; its label span is ignored (aria-hidden) in both layouts, so the
  * name is read once; and the label is seen only in the cards.
  */
-test('Log cells: the column name is seen only on narrow windows and read once, from the header @dashboard', async ({ context, dashboard }) => {
+test('Log cells: the column name is seen only on narrow windows and read once, from the header @dashboard', async ({ context, engine, dashboard }) => {
+  // A rule for the Rules table; the write itself logs a row with no tool (an empty Tool cell).
+  await engine.setSettings({ advanced: true, userRules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: SITE, tool: 'echo_tool', action: 'allow' }] } });
   const { agent } = await toolsPage(context);
   await agent.waitForTool('echo_tool');
   await agent.invoke('echo_tool', { x: 'a' });
@@ -507,6 +504,33 @@ test('Log cells: the column name is seen only on narrow windows and read once, f
     expect(await ax(cell), `cell at ${width}px`).toEqual({ role: 'cell', ignored: false });
     expect(await ax('table.stack thead th:nth-child(4)'), `header at ${width}px`).toEqual({ role: 'columnheader', ignored: false });
     expect((await ax(`${cell} .cell-label`)).ignored, `label at ${width}px`).toBe(true);
+    // B-M5: the row is a row, and every one of its cells is in the tree, so each lines up with its header.
+    expect(await ax(`table.stack tbody tr:nth-child(${n})`), `row at ${width}px`).toEqual({ role: 'row', ignored: false });
   }
+  /** The cells Chrome's accessibility tree gives the row, in order (ignored nodes left out). */
+  const rowCells = async (selector: string): Promise<string[]> => {
+    await cdp.send('Accessibility.enable');
+    const { root } = (await cdp.send('DOM.getDocument', { depth: 0 })) as { root: { nodeId: number } };
+    const { nodeId } = (await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector })) as { nodeId: number };
+    const { nodes } = (await cdp.send('Accessibility.getPartialAXTree', { nodeId, fetchRelatives: false })) as { nodes: { nodeId: string }[] };
+    const kids = (await cdp.send('Accessibility.getChildAXNodes', { id: nodes[0]!.nodeId })) as { nodes: { role?: { value?: string }; ignored: boolean }[] };
+    return kids.nodes.filter((k) => !k.ignored).map((k) => k.role?.value ?? '');
+  };
+  // A row with an empty Tool cell (the settings write): at 400 px that cell is collapsed out of
+  // sight but stays in the tree, so the Outcome cell after it is still the fifth, under "Outcome".
+  await dash.setViewportSize({ width: 400, height: 900 });
+  const e = await dash.evaluate(() => [...document.querySelectorAll('table.stack tbody tr')].findIndex((tr) => tr.querySelector('td:nth-child(4)')?.hasAttribute('data-empty') === true) + 1);
+  expect(e, 'a Log row with an empty Tool cell').toBeGreaterThan(0);
+  const emptyRow = `table.stack tbody tr:nth-child(${e})`;
+  await expect(dash.locator(`${emptyRow} td:nth-child(4)`)).toBeHidden();
+  const heads = await dash.evaluate(() => [...document.querySelectorAll('table.stack thead th')].length);
+  expect(await rowCells(emptyRow)).toEqual(Array.from({ length: heads }, () => 'cell'));
+  // One Rules cell: a cell under a column header, its label seen in the cards and not read.
+  await go(dash, 'rules', 'Rules');
+  const ruleCell = '[data-testid="rules-list"] tbody tr:first-child td:nth-child(2)';
+  await expect(dash.locator(`${ruleCell} .cell-label`)).toBeVisible();
+  expect(await ax(ruleCell), 'Rules cell at 400px').toEqual({ role: 'cell', ignored: false });
+  expect(await ax('[data-testid="rules-list"] tbody tr:first-child'), 'Rules row at 400px').toEqual({ role: 'row', ignored: false });
+  expect((await ax(`${ruleCell} .cell-label`)).ignored).toBe(true);
   await cdp.detach();
 });

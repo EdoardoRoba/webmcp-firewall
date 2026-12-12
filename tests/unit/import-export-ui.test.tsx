@@ -8,7 +8,7 @@ import { RULESET_LIMITS, type Rule, type RuleSet } from '../../src/engine/rules'
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED, LOCKED_TEXT, type Locks } from '../../src/shared/locks';
 import type { SettingsGetAnswer, SettingsView } from '../../src/shared/page-api';
-import { Dashboard, READ_ONLY_NOTE, SectionView } from '../../src/ui/dashboard/Dashboard';
+import { Dashboard, DRAFT_LOCKED, READ_ONLY_NOTE, SectionView } from '../../src/ui/dashboard/Dashboard';
 import { IMPORT_EXPORT_TEXT } from '../../src/ui/dashboard/ImportExport';
 import type { RulesDraft } from '../../src/ui/dashboard/Rules';
 import type { FirewallApi } from '../../src/ui/shared/api';
@@ -359,6 +359,17 @@ describe('import and export section', () => {
     expect(byId('locked-note')!.textContent).toBe(LOCKED_TEXT);
     // Export stays: it changes nothing.
     expect(disabled('export-rules')).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('B-M8: a lock arriving while an import waits for confirmation drops the preview and says so', async () => {
+    const v = viewOf([mine]);
+    const { write, rerender } = await mount(v);
+    await choose(fileOf([a]).file);
+    expect(byId('import-review')).not.toBeNull();
+    await rerender(viewOf([mine], { ...ALL_UNLOCKED, userRules: true }));
+    expect(byId('import-review')).toBeNull();
+    expect(byId('import-status')!.textContent).toBe(DRAFT_LOCKED);
     expect(write).not.toHaveBeenCalled();
   });
 

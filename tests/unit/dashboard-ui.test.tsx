@@ -9,7 +9,7 @@ import { ADVANCED_SECTIONS, BEING_READ_CHECKS, BEING_READ_RECHECK_MS, Dashboard,
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { download } from '../../src/ui/shared/download';
 import { fakeApi } from '../helpers/fake-api';
-import { BEING_READ, BROKEN, MANAGED, NEVER_MANAGED_WITH_ISSUE, READ_FAILED } from '../helpers/policy-states';
+import { BEING_READ, BROKEN, MANAGED, NEVER_MANAGED_WITH_ISSUE, ONCE_MANAGED, READ_FAILED } from '../helpers/policy-states';
 import { POLICY_TEXT } from '../../src/ui/dashboard/PolicyView';
 
 const WORKER_ERROR = 'The firewall is not responding. Your sites keep working; try again in a moment.';
@@ -165,6 +165,17 @@ describe('Dashboard', () => {
     expect((byId('mode-advanced') as HTMLInputElement).checked).toBe(true);
     await click(byId('mode-simple'));
     expect(settingsWrite).toHaveBeenLastCalledWith(9, { advanced: false });
+  });
+
+  it('B-M1: a conflict after the stored revision went down (a reset elsewhere) shows the latest settings, not the stale view', async () => {
+    const settingsGet = getter(ok({ rev: 9 }), ok({ advanced: true, rev: 0 }));
+    const settingsWrite = vi.fn<FirewallApi['settingsWrite']>(() => Promise.resolve({ ok: false, error: 'conflict' } satisfies WriteResult));
+    await mount(fakeApi({ settingsGet, settingsWrite }));
+    await click(byId('mode-advanced'));
+    expect(settingsWrite).toHaveBeenCalledWith(9, { advanced: true });
+    expect((byId('mode-advanced') as HTMLInputElement).checked).toBe(true);
+    await click(byId('mode-simple'));
+    expect(settingsWrite).toHaveBeenLastCalledWith(0, { advanced: false });
   });
 
   it('a refused write leaves the radios on the stored mode', async () => {
@@ -690,6 +701,52 @@ describe('the organization policy in the shell (Task 6)', () => {
     await mount(fakeApi({ settingsGet: getter({ ...ok(), policy: NEVER_MANAGED_WITH_ISSUE } as SettingsGetAnswer) }));
     expect(byId('policy-notice')).toBeNull();
     expect(text()).not.toMatch(/organization/i);
+  });
+
+  it('A-I2 note: a policy confirmed gone live takes the Policy section with it: the person is moved to the overview, focus is not taken', async () => {
+    const b = bus();
+    const settingsGet = getter(managed({ advanced: true }, ONCE_MANAGED), ok({ advanced: true }));
+    await mountWith(fakeApi({ settingsGet }), b, 'policy');
+    expect(heading()).toBe('Policy');
+    expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.none);
+    const nav = byId('nav-log')!;
+    nav.focus();
+    await b.fire();
+    expect(byId('nav-policy')).toBeNull();
+    expect(heading()).toBe('Overview');
+    expect(location.hash).toBe('#overview');
+    expect(document.activeElement).toBe(nav);
+    expect(text()).not.toMatch(/organization/i);
+  });
+
+  it('B-T10 (R4): the shell notice alerts again after a problem clears and comes back', async () => {
+    const b = bus();
+    const settingsGet = getter(managed({}, BROKEN), managed({}, MANAGED), managed({}, BROKEN));
+    await mountWith(fakeApi({ settingsGet }), b);
+    expect(byId('policy-notice')!.getAttribute('role')).toBe('alert');
+    await b.fire();
+    expect(byId('policy-notice')).toBeNull();
+    await b.fire();
+    expect(byId('policy-notice')!.getAttribute('role')).toBe('alert');
+  });
+
+  it('B-M9: after the re-reads stop with the policy still being read, the page says a reload checks again', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const settingsGet = vi.fn(() => Promise.resolve(managed({ advanced: true }, BEING_READ)));
+      await mount(fakeApi({ settingsGet }), { section: 'policy', scanTab: null });
+      expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.beingRead);
+      for (let i = 0; i < BEING_READ_CHECKS + 1; i++) {
+        await act(async () => {
+          vi.advanceTimersByTime(BEING_READ_RECHECK_MS);
+        });
+        await flush();
+      }
+      expect(byId('policy-summary')!.textContent).toBe(`${POLICY_TEXT.beingRead} ${POLICY_TEXT.reloadToCheck}`);
+      expect(POLICY_TEXT.reloadToCheck).toBe('Reload this page to check again.');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('the notice shows over unreadable settings too, without pointing to a section that cannot be opened (M8)', async () => {

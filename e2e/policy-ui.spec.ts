@@ -23,7 +23,7 @@ async function shot(page: Page, name: string, width: number): Promise<void> {
   await page.setViewportSize(before);
 }
 
-test('a policy set live with the dashboard open: the Policy section appears and the level locks without a reload; removed, it unlocks with the personal value back', async ({ dashboard, engine }) => {
+test('a policy set live with the dashboard open: the Policy section appears and the level locks without a reload; removed, it unlocks with the personal value back @policy', async ({ dashboard, engine }) => {
   const dash = await dashboard.open();
   await dash.getByTestId('preset-relaxed').click();
   await expect(dash.getByTestId('preset-relaxed')).toBeChecked();
@@ -60,7 +60,7 @@ test('a policy set live with the dashboard open: the Policy section appears and 
   await engine.setManaged(undefined);
 });
 
-test('a broken policy field: the notice in the popup and in the dashboard, the issue under its field', async ({ context, dashboard, engine, extensionId }) => {
+test('a broken policy field: the notice in the popup and in the dashboard, the issue under its field @policy', async ({ context, dashboard, engine, extensionId }) => {
   const page = await context.newPage();
   await page.goto(fixtureUrl('tools.html'));
   const tabId = await engine.tabId(fixtureUrl('tools.html'));
@@ -68,7 +68,7 @@ test('a broken policy field: the notice in the popup and in the dashboard, the i
   const popup = await context.newPage();
   await popup.setViewportSize({ width: 400, height: 600 });
   await popup.goto(`chrome-extension://${extensionId}/popup.html?tab=${tabId}`);
-  await expect(popup.getByTestId('policy-notice')).toHaveText("Part of your organization's policy could not be used. See the dashboard.");
+  await expect(popup.getByTestId('policy-notice')).toHaveText("Some or all of your organization's policy could not be used. See the dashboard.");
   await shot(popup, 'policy-popup-notice-400', 400);
   await shot(popup, 'policy-popup-notice-1280', 1280);
 
@@ -84,39 +84,44 @@ test('a broken policy field: the notice in the popup and in the dashboard, the i
   await engine.setManaged(undefined);
 });
 
-test('a browser never managed: no "organization" anywhere in the dashboard and the popup', async ({ context, dashboard, engine, extensionId }) => {
-  const page = await context.newPage();
-  await page.goto(fixtureUrl('tools.html'));
-  const tabId = await engine.tabId(fixtureUrl('tools.html'));
-  const popup = await context.newPage();
-  await popup.goto(`chrome-extension://${extensionId}/popup.html?tab=${tabId}`);
-  await expect(popup.getByTestId('counts')).toBeVisible();
-  expect(await popup.locator('body').innerText()).not.toMatch(/organi[sz]ation/i);
+for (const failed of [false, true]) {
+  test(`a browser never managed${failed ? ', its policy read failing' : ''}: no "organization" anywhere in the dashboard and the popup @policy`, async ({ context, dashboard, engine, extensionId }) => {
+    // A failed read in a browser never managed shows nothing either (only a managed one is told).
+    if (failed) expect(await engine.setManaged(undefined, { fail: true })).toMatchObject({ managed: false, everManaged: false });
+    const page = await context.newPage();
+    await page.goto(fixtureUrl('tools.html'));
+    const tabId = await engine.tabId(fixtureUrl('tools.html'));
+    const popup = await context.newPage();
+    await popup.goto(`chrome-extension://${extensionId}/popup.html?tab=${tabId}`);
+    await expect(popup.getByTestId('counts')).toBeVisible();
+    expect(await popup.locator('body').innerText()).not.toMatch(/organi[sz]ation/i);
 
-  const dash = await dashboard.open();
-  const words = async (): Promise<string> => dash.evaluate(() => document.body.textContent ?? '');
-  await expect(dash.getByTestId('preset')).toBeVisible();
-  for (const s of ['overview', 'sites', 'settings']) {
-    await dash.getByTestId(`nav-${s}`).click();
-    await expect(dash.getByTestId(`nav-${s}`)).toHaveAttribute('aria-current', 'page');
-    expect(await words()).not.toMatch(/organi[sz]ation/i);
-  }
-  await dash.getByTestId('mode-advanced').click();
-  await expect(dash.getByTestId('mode-advanced')).toBeChecked();
-  await expect(dash.getByTestId('nav-policy')).toHaveCount(0);
-  for (const s of ['overview', 'sites', 'log', 'rules', 'scan', 'import-export', 'settings']) {
-    await dash.getByTestId(`nav-${s}`).click();
-    await expect(dash.getByTestId(`nav-${s}`)).toHaveAttribute('aria-current', 'page');
-    // textContent includes the option texts of every select (the Log filter's types).
-    expect(await words(), s).not.toMatch(/organi[sz]ation/i);
-  }
-  // A deep link to the Policy section shows the overview instead.
-  const deep = await dashboard.open('#policy');
-  await expect(deep.getByTestId('preset')).toBeVisible();
-  expect(await deep.evaluate(() => document.body.textContent ?? '')).not.toMatch(/organi[sz]ation/i);
-});
+    const dash = await dashboard.open();
+    const words = async (): Promise<string> => dash.evaluate(() => document.body.textContent ?? '');
+    await expect(dash.getByTestId('preset')).toBeVisible();
+    for (const s of ['overview', 'sites', 'settings']) {
+      await dash.getByTestId(`nav-${s}`).click();
+      await expect(dash.getByTestId(`nav-${s}`)).toHaveAttribute('aria-current', 'page');
+      expect(await words()).not.toMatch(/organi[sz]ation/i);
+    }
+    await dash.getByTestId('mode-advanced').click();
+    await expect(dash.getByTestId('mode-advanced')).toBeChecked();
+    await expect(dash.getByTestId('nav-policy')).toHaveCount(0);
+    for (const s of ['overview', 'sites', 'log', 'rules', 'scan', 'import-export', 'settings']) {
+      await dash.getByTestId(`nav-${s}`).click();
+      await expect(dash.getByTestId(`nav-${s}`)).toHaveAttribute('aria-current', 'page');
+      // textContent includes the option texts of every select (the Log filter's types).
+      expect(await words(), s).not.toMatch(/organi[sz]ation/i);
+    }
+    // A deep link to the Policy section shows the overview instead.
+    const deep = await dashboard.open('#policy');
+    await expect(deep.getByTestId('preset')).toBeVisible();
+    expect(await deep.evaluate(() => document.body.textContent ?? '')).not.toMatch(/organi[sz]ation/i);
+    if (failed) await engine.setManaged(undefined);
+  });
+}
 
-test('an Allow that a policy changed meanwhile blocks: the approval window stays open and says so', async ({ context, engine, approvals }) => {
+test('an Allow that a policy changed meanwhile blocks: the approval window stays open and says so @policy', async ({ context, engine, approvals }) => {
   const page = await context.newPage();
   const agent = await CdpAgent.attach(page);
   await page.goto(fixtureUrl('tools.html'));

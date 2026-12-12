@@ -2,7 +2,7 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { approvalArgs, type ApprovalRequest } from '../../src/engine/approvals';
-import { Approval, ANSWERED_TITLE, APPROVAL_NOTE_TEXT, APPROVAL_POLICY_CHANGED, CLICK_GUARD_MS, NO_GRANT_BY_POLICY } from '../../src/ui/approval/Approval';
+import { Approval, ANSWERED_TITLE, APPROVAL_NOTE_TEXT, APPROVAL_POLICY_CHANGED, CLICK_GUARD_MS, NO_GRANT_BY_POLICY, OWNER_BADGE } from '../../src/ui/approval/Approval';
 import { UNMANAGED } from '../../src/engine/policy-state';
 import { DEFAULT_SETTINGS } from '../../src/engine/settings';
 import { ALL_UNLOCKED } from '../../src/shared/locks';
@@ -89,15 +89,16 @@ describe('Approval', () => {
     expect(text()).toContain('transfer_funds');
     expect(byId('owner-script')!.textContent).toBe('http://127.0.0.1:5181/partner.js');
     expect(root.querySelector('a')).toBeNull();
-    expect(byId('owner-badge')!.textContent).toBe('third party');
+    expect(byId('owner-badge')!.textContent).toBe(OWNER_BADGE.thirdParty);
+    expect(OWNER_BADGE.thirdParty).toBe("another website's script");
     expect(byId('args')!.tagName).toBe('PRE');
     expect(byId('args')!.textContent).toContain('"amount": 10');
     expect(byId('why')!.textContent).toContain('transfer_funds moves money');
   });
 
-  it('shows first party, and inline or bundled code when there is no script URL', async () => {
+  it('shows the site\'s own script, and inline or bundled code when there is no script URL', async () => {
     await mount(fakeApi(request({ ownerScript: 'http://localhost:5180/app.js', thirdParty: false })));
-    expect(byId('owner-badge')!.textContent).toBe('first party');
+    expect(byId('owner-badge')!.textContent).toBe(OWNER_BADGE.firstParty);
     render(null, root);
     await mount(fakeApi(request({ ownerScript: null, thirdParty: false })));
     expect(byId('owner-badge')!.textContent).toBe('inline or bundled code');
@@ -106,7 +107,7 @@ describe('Approval', () => {
   it('says who requested the call, apart from who registered the tool (final review 3)', async () => {
     await mount(fakeApi(request({ caller: 'external', ownerScript: 'http://localhost:5180/app.js', thirdParty: false })));
     expect(byId('caller')!.textContent).toBe('an outside caller (an AI assistant, or page code that hid where it came from)');
-    expect(byId('owner-badge')!.textContent).toBe('first party');
+    expect(byId('owner-badge')!.textContent).toBe(OWNER_BADGE.firstParty);
     expect([...root.querySelectorAll('dt')].map((d) => d.textContent)).toEqual(['Site', 'Tool', 'Requested by', 'Tool registered by']);
     render(null, root);
     const rlo = String.fromCharCode(0x202e);
@@ -553,6 +554,26 @@ describe('the approval window and the organization policy (Task 6)', () => {
     expect(byId('allow-site')).toBeNull();
     expect(byId('no-grant-by-policy')!.textContent).toBe(NO_GRANT_BY_POLICY);
     expect(document.activeElement).toBe(focused);
+  });
+
+  it('B-M6: "Allow this tool on this site" taken away while it has the focus gives the focus to Allow once', async () => {
+    let fire = (): void => undefined;
+    const api = apiAnswering(true);
+    api.settingsGet.mockImplementation(() => Promise.resolve({ ok: true, settings: { ...structuredClone(DEFAULT_SETTINGS), rev: 1 }, locks: ALL_UNLOCKED, managedRules: [], policy: OVERRIDE_OFF }));
+    await act(async () => {
+      render(<Approval id="ap-1" api={api} now={() => Date.now()} close={vi.fn()} subscribePolicy={(f) => ((fire = f), () => undefined)} />, root);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    byId('allow-site')!.focus();
+    await act(async () => fire());
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(byId('allow-site')).toBeNull();
+    expect(document.activeElement).toBe(byId('allow-once'));
   });
 
   it('a policy change in a browser never managed says nothing', async () => {
