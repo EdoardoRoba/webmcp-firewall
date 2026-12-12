@@ -332,6 +332,15 @@ describe('Settings: sites with remembered tool versions', () => {
     expect(api.pinsList).toHaveBeenCalledTimes(2);
   });
 
+  it('Forget all for this site is disabled for a site with nothing remembered (final wave A2)', async () => {
+    const api = sitesApi({
+      pinsSites: vi.fn<FirewallApi['pinsSites']>(() => Promise.resolve({ ok: true, items: [{ site: 'shop.test', count: 0, bytes: 0, lastPinnedAt: 1 }, { site: 'news.test', count: 2, bytes: 10, lastPinnedAt: 2 }] })),
+    });
+    await mount(api);
+    const buttons = all('pin-site-row').map((r) => r.querySelector<HTMLButtonElement>('[data-testid="pin-site-forget"]')!);
+    expect(buttons.map((b) => b.disabled)).toEqual([true, false]);
+  });
+
   it('forget all asks first; Cancel does nothing; confirming forgets everything and says how many', async () => {
     const api = sitesApi();
     await mount(api);

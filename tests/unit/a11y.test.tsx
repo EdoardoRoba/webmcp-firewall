@@ -1934,10 +1934,14 @@ describe('the dashboard design (Task 6)', () => {
     await screen('Simple: Settings, trap tools on');
     // Fix round 1: a removal of one row is a plain secondary button (seven red buttons made the page
     // look alarming); .danger only on Forget all remembered versions (and its confirmation).
-    for (const id of ['grant-revoke', 'pin-reset', 'pin-site-forget']) {
+    for (const id of ['grant-revoke', 'pin-reset']) {
       expect(all(id).length, id).toBeGreaterThan(0);
       for (const b of all(id)) expect(b.getAttribute('class'), id).toBeNull();
     }
+    // Final wave A2: Forget all for this site removes every remembered version of a whole site at
+    // once (no confirmation), so it is .danger again, as P23 asks of a removal.
+    expect(all('pin-site-forget').length).toBeGreaterThan(0);
+    for (const b of all('pin-site-forget')) expect(b.getAttribute('class')).toBe('danger');
     expect(classOf('pins-forget-all')).toBe('danger');
     render(null, root);
     await screen('shell: settings invalid');

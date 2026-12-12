@@ -206,9 +206,10 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
                   <td>
                     <button
                       type="button"
+                      class="danger"
                       id={`pin-sites-button-${i}`}
                       data-testid="pin-site-forget"
-                      disabled={busy || readOnly}
+                      disabled={busy || readOnly || s.count === 0}
                       aria-labelledby={`pin-sites-button-${i} ${nameId}`}
                       aria-describedby="pin-sites-forget-help"
                       onClick={() => void forgetSite(s.site)}
