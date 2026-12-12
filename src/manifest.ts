@@ -26,7 +26,9 @@ export function manifest(version: string): chrome.runtime.ManifestV3 {
     permissions: ['storage', 'unlimitedStorage', 'declarativeNetRequest'],
     host_permissions: ['<all_urls>'],
     background: { service_worker: 'sw.js', type: 'module' },
-    action: { default_popup: 'popup.html', default_title: 'WebMCP Firewall' },
+    // The app icon (scripts/icons.ts draws it; the build copies assets/icons/*.png to icons/).
+    icons: { 16: 'icons/icon-16.png', 32: 'icons/icon-32.png', 48: 'icons/icon-48.png', 128: 'icons/icon-128.png' },
+    action: { default_popup: 'popup.html', default_title: 'WebMCP Firewall', default_icon: { 16: 'icons/icon-16.png', 32: 'icons/icon-32.png' } },
     // The dashboard. No web_accessible_resources and no externally_connectable: no page can frame or message it.
     options_page: 'dashboard.html',
     // The organization's policy (spec §8): the schema declares types only; src/engine/policy.ts checks values.

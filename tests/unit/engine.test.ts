@@ -285,10 +285,10 @@ describe('Engine: calls', () => {
     void h.send(call('c1', 'r', TRANSFER_ARGS));
     void h.send(call('c2', 'r', TRANSFER_ARGS));
     await flush();
-    expect(h.badges.at(-1)).toEqual([7, { text: '2', color: '#b3261e', grey: false }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '2', color: '#d33a2f', textColor: '#ffffff', grey: false }]);
     h.approvals.answer('a-1', 'deny');
     await flush();
-    expect(h.badges.at(-1)).toEqual([7, { text: '1', color: '#b3261e', grey: false }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '1', color: '#d33a2f', textColor: '#ffffff', grey: false }]);
   });
 
   it('malformed settings: allow, tab inactive (rules), firewall_inactive logged', async () => {
@@ -300,7 +300,7 @@ describe('Engine: calls', () => {
     const status = await h.engine.status(7);
     expect(status).toMatchObject({ status: 'inactive', reason: 'rules' });
     expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'rules' }]);
-    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#777777', grey: true }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#6f767e', textColor: '#ffffff', grey: true }]);
   });
 
   it('first-party page caller with LV-01 taint is allowed (first-party); an agent is blocked', async () => {
@@ -1587,7 +1587,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.deps.killSwitch.set('shop.example.test', true);
     expect(await h.engine.setKillSwitch(7, false)).toEqual({ ok: true });
     const badge = h.badges.at(-1);
-    expect(badge).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
+    expect(badge).toEqual([7, { text: 'off', color: '#6f767e', textColor: '#ffffff', grey: true }]);
     expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, killSwitchVia: 'example.test', status: 'kill-switch' });
     const scan = await h.engine.scanInput(7);
     expect(scan.ok && scan.input.killSwitchVia).toBe('example.test');
@@ -1607,7 +1607,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.engine.setKillSwitch(7, true);
     expect(await h.deps.killSwitch.isOn('localhost')).toBe(true);
     expect(await h.events('kill-switch')).toMatchObject([{ site: 'localhost', on: true }]);
-    expect(h.badges.at(-1)).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: 'off', color: '#6f767e', textColor: '#ffffff', grey: true }]);
     await h.engine.setKillSwitch(7, false);
     expect(await h.deps.killSwitch.isOn('localhost')).toBe(false);
   });
@@ -1658,7 +1658,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     expect(await h.engine.status(7, { locked: ['localhost'] })).toMatchObject({ status: 'active', killSwitch: false, killSwitchBy: null, killSwitchLocked: true });
     await h.deps.killSwitch.setPolicyHosts(['localhost'], () => true);
     expect(await h.engine.status(7)).toMatchObject({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'organization', killSwitchLocked: true });
-    expect(h.badges.at(-1)).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: 'off', color: '#6f767e', textColor: '#ffffff', grey: true }]);
     await h.deps.killSwitch.setPolicyHosts([], () => true);
     expect(await h.engine.status(7)).toMatchObject({ status: 'active', killSwitch: false, killSwitchBy: null, killSwitchLocked: false });
   });
@@ -1670,7 +1670,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     const [e] = await h.events('firewall_inactive');
     expect(e?.type === 'firewall_inactive' && e.detail).toMatch(/^bad\[31my+…$/);
     expect(e?.type === 'firewall_inactive' && e.detail!.length).toBeLessThanOrEqual(257);
-    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#777777', grey: true }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#6f767e', textColor: '#ffffff', grey: true }]);
   });
 
   it('status carries the inactive detail for the popup to explain', async () => {
@@ -1686,7 +1686,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send(reconcile(['get_balance', 'x']));
     h.engine.onTopNavigation(7, 'doc-2');
     expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false, killSwitchVia: null, killSwitchBy: null, killSwitchLocked: false, logDropped: 0, decoyHit: null, failOpen: null });
-    expect(h.badges.at(-1)).toEqual([7, { text: '', color: '#b3261e', grey: false }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '', color: '#d33a2f', textColor: '#ffffff', grey: false }]);
   });
 
   it('a message from a new top document is a top navigation', async () => {
@@ -3470,7 +3470,7 @@ describe('Engine: M2 task 1 (hardening from the M1 backlog)', () => {
     await h.send({ kind: 'inactive', reason: 'timeout' });
     expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'timeout' });
     expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'timeout' }]);
-    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#777777', grey: true }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#6f767e', textColor: '#ffffff', grey: true }]);
   });
 
   it('LV-08: 500 never-returning third-party calls from a sandboxed frame cannot evict an agent\'s call', async () => {

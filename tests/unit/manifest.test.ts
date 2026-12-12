@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { manifest } from '../../src/manifest';
 
 const m = manifest('0.1.0');
@@ -32,4 +33,12 @@ test('the managed storage schema is declared, and permissions stay exactly the s
   expect(m.storage).toEqual({ managed_schema: 'managed_schema.json' });
   expect(m.permissions).toEqual(['storage', 'unlimitedStorage', 'declarativeNetRequest']);
   expect(m.host_permissions).toEqual(['<all_urls>']);
+});
+
+test('icons at 16, 32, 48, 128 and an action icon at 16 and 32', () => {
+  expect(m.icons).toEqual({ 16: 'icons/icon-16.png', 32: 'icons/icon-32.png', 48: 'icons/icon-48.png', 128: 'icons/icon-128.png' });
+  expect(m.action).toEqual({ default_popup: 'popup.html', default_title: 'WebMCP Firewall', default_icon: { 16: 'icons/icon-16.png', 32: 'icons/icon-32.png' } });
+  // The build copies assets/icons/*.png to icons/: every path the manifest names is a committed file.
+  const paths = [...Object.values(m.icons ?? {}), ...Object.values((m.action?.default_icon ?? {}) as Record<string, string>)];
+  for (const p of paths) expect(existsSync(p.replace(/^icons\//, 'assets/icons/')), p).toBe(true);
 });

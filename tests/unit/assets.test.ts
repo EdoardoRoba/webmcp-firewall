@@ -3,9 +3,12 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { decodePng } from '../../scripts/png';
 import { decodeCharacterReferences, remoteAssetProblems } from '../../scripts/remote-assets-check';
 import { NAMED_COLOURS } from '../helpers/css-colours';
+import { createHash } from 'node:crypto';
 import { manifest } from '../../src/manifest';
+import { APP_ICON, appIconSvg } from '../../src/ui/shared/app-icon';
 
 /** Files under `dir` (any depth) whose name matches `re`. */
 function filesUnder(dir: string, re: RegExp): string[] {
@@ -131,11 +134,12 @@ describe('nothing is loaded from outside the extension', () => {
 describe('manifest: permissions, host permissions and CSP unchanged', () => {
   it('exactly the current lists, and no CSP, web-accessible resources or external messaging', () => {
     const m = manifest('0.1.0');
-    // The exact top-level keys. Tasks 4 and 8 extend this list on purpose (`icons`; `version_name`;
-    // `action.default_icon` sits inside `action`); nothing else may appear.
+    // The exact top-level keys. Task 4 added `icons` (and `action.default_icon`, inside `action`);
+    // Task 8 extends this list on purpose (`version_name`); nothing else may appear.
     expect(Object.keys(m).sort()).toEqual(
-      ['action', 'background', 'content_scripts', 'description', 'host_permissions', 'manifest_version', 'minimum_chrome_version', 'name', 'options_page', 'permissions', 'storage', 'version'].sort(),
+      ['action', 'background', 'content_scripts', 'description', 'host_permissions', 'icons', 'manifest_version', 'minimum_chrome_version', 'name', 'options_page', 'permissions', 'storage', 'version'].sort(),
     );
+    expect(Object.keys(m.action ?? {}).sort()).toEqual(['default_icon', 'default_popup', 'default_title']);
     expect(m.permissions).toEqual(['storage', 'unlimitedStorage', 'declarativeNetRequest']);
     expect(m.host_permissions).toEqual(['<all_urls>']);
     expect(m.optional_permissions).toBeUndefined();
@@ -143,5 +147,73 @@ describe('manifest: permissions, host permissions and CSP unchanged', () => {
     expect(m.content_security_policy).toBeUndefined();
     expect(m.web_accessible_resources).toBeUndefined();
     expect(m.externally_connectable).toBeUndefined();
+  });
+});
+
+describe('the app icon', () => {
+  const ICONS = { 'icon-16': 16, 'icon-32': 32, 'icon-48': 48, 'icon-128': 128, 'grey-16': 16, 'grey-32': 32 } as const;
+
+  it('the icon SVG is drawn from APP_ICON', () => {
+    const svg = readFileSync('assets/icon/icon.svg', 'utf8');
+    expect(svg).toContain(`viewBox="${APP_ICON.viewBox}"`);
+    expect(svg).toContain(`d="${APP_ICON.shield}"`);
+    const { x, y, width, height, rx } = APP_ICON.bar;
+    expect(svg).toContain(`<rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${rx}"`);
+    expect(svg).toContain(`fill="${APP_ICON.fill}"`);
+    // Exactly what scripts/icons.ts writes, and nothing in it loads anything (no url(), no href).
+    expect(svg).toBe(appIconSvg('active'));
+    expect(svg).not.toMatch(/url\(|href|<image|<style|<script/i);
+  });
+
+  it('the grey icon is a hollow shield: stroke only, no fill, the bar in the grey', () => {
+    const grey = appIconSvg('grey');
+    expect(grey).toContain(`<path d="${APP_ICON.shield}" fill="none" stroke="${APP_ICON.greyFill}"`);
+    expect(grey).not.toContain(APP_ICON.fill);
+    expect(grey).toContain(`fill="${APP_ICON.greyFill}"/>`);
+    expect(grey).not.toMatch(/url\(|href/i);
+  });
+
+  it('icon PNGs have their sizes', () => {
+    for (const [name, size] of Object.entries(ICONS)) {
+      const png = readFileSync(`assets/icons/${name}.png`);
+      expect(png.subarray(0, 8).toString('hex'), name).toBe('89504e470d0a1a0a');
+      expect(png.subarray(12, 16).toString('latin1'), name).toBe('IHDR');
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)], name).toEqual([size, size]);
+      // 8-bit RGBA: transparent around the shield.
+      expect([png[24], png[25]], name).toEqual([8, 6]);
+    }
+    expect(readdirSync('assets/icons').sort()).toEqual([...Object.keys(ICONS).map((n) => `${n}.png`), 'icons.json'].sort());
+  });
+
+  it('the PNGs show the drawing: a filled shield with a white bar, a hollow grey shield, transparent around', () => {
+    const hex = (c: string): number[] => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16));
+    for (const [name, size] of Object.entries(ICONS)) {
+      const p = decodePng(readFileSync(`assets/icons/${name}.png`));
+      const at = (x: number, y: number): number[] => {
+        const i = (Math.round((y * size) / 128) * size + Math.round((x * size) / 128)) * 4;
+        return [...p.rgba.subarray(i, i + 4)];
+      };
+      const grey = name.startsWith('grey');
+      // The shield's body (above the bar), the bar's centre, its left edge, and a corner.
+      expect(at(64, 40), `${name} body`).toEqual(grey ? [0, 0, 0, 0] : [...hex(APP_ICON.fill), 255]);
+      expect(at(64, 65), `${name} bar`).toEqual([...hex(grey ? APP_ICON.greyFill : APP_ICON.barFill), 255]);
+      // The left side, solid (a 16 px grey stroke is 1.5 px wide: its edge pixel is nearly so).
+      const side = at(22, 50);
+      const want = hex(grey ? APP_ICON.greyFill : APP_ICON.fill);
+      expect(side.slice(0, 3).every((c, i) => Math.abs(c - want[i]!) <= 2) && side[3]! >= 224, `${name} side ${side.join(',')}`).toBe(true);
+      expect(at(0, 0)[3], `${name} corner`).toBe(0);
+      // Transparent padding: nothing drawn in the outer 12/128 of the square (the store's 128 px
+      // icon asks for transparent space around a shape of about 96 px).
+      for (let y = 0; y < size; y++)
+        for (let x = 0; x < size; x++) {
+          const inside = x >= (12 * size) / 128 && x < size - (12 * size) / 128 && y >= (12 * size) / 128 && y < size - (12 * size) / 128;
+          if (!inside) expect(p.rgba[(y * size + x) * 4 + 3], `${name} (${x}, ${y})`).toBe(0);
+        }
+    }
+  });
+
+  it('icons.json matches the SVG', () => {
+    const meta = JSON.parse(readFileSync('assets/icons/icons.json', 'utf8')) as { sourceSha256: string };
+    expect(meta.sourceSha256).toBe(createHash('sha256').update(readFileSync('assets/icon/icon.svg')).digest('hex'));
   });
 });

@@ -13,7 +13,7 @@ import { PORT_NAME, STORAGE_KEYS } from '../shared/constants';
 import { POLICY_CHANGED } from '../shared/page-api';
 import { isHookMessage, type EngineMessage } from '../shared/protocol';
 import { ApprovalManager } from './approvals';
-import type { Badge } from './badge';
+import { applyBadge, type Badge, type IconOutcome } from './badge';
 import { Engine, RECONNECT, senderFrom } from './engine';
 import { dnrKillSwitch } from './killswitch';
 import { idbLogStore, idbScanStore, type LogEvent } from './log';
@@ -32,8 +32,11 @@ const ignore = (): void => undefined;
  * Test hooks (e2e fixtures read them with `worker.evaluate`, see `__fwTest` below); null in the
  * production bundle, where `__TEST_HOOKS__` is false and everything that reads them is folded away.
  * `managed`: the e2e policy seam's override of the managed read (null: the real read).
+ * `icons`: per tab, the last toolbar icon this worker instance set and how the set ended.
  */
-const testHooks: { stallMs: number; managed: { fail: boolean; value: unknown } | null } | null = __TEST_HOOKS__ ? { stallMs: 0, managed: null } : null;
+const testHooks: { stallMs: number; managed: { fail: boolean; value: unknown } | null; icons: Record<number, { grey: boolean } & IconOutcome> } | null = __TEST_HOOKS__
+  ? { stallMs: 0, managed: null, icons: {} }
+  : null;
 
 // ---- settings, cached until they change ---------------------------------------------------------
 
@@ -85,48 +88,13 @@ const settingsWritten = stored.written;
 
 // ---- badge and icon -----------------------------------------------------------------------------
 
-const ICON_SIZE = 32;
-const icons = new Map<boolean, ImageData | null>();
-
-/** A 32×32 shield, blue or grey. Null if it cannot be drawn (the default icon stays). */
-function iconFor(grey: boolean): ImageData | null {
-  if (icons.has(grey)) return icons.get(grey)!;
-  let data: ImageData | null = null;
-  try {
-    const canvas = new OffscreenCanvas(ICON_SIZE, ICON_SIZE);
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.fillStyle = grey ? '#9e9e9e' : '#1a73e8';
-      ctx.beginPath();
-      ctx.moveTo(16, 2);
-      ctx.lineTo(29, 7);
-      ctx.lineTo(29, 15);
-      ctx.quadraticCurveTo(29, 26, 16, 30);
-      ctx.quadraticCurveTo(3, 26, 3, 15);
-      ctx.lineTo(3, 7);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(10, 14, 12, 3);
-      data = ctx.getImageData(0, 0, ICON_SIZE, ICON_SIZE);
-    }
-  } catch {
-    data = null;
-  }
-  icons.set(grey, data);
-  return data;
-}
-
+/**
+ * The engine derives each tab's badge from that tab's state every time it changes (also after a
+ * worker restart, from the state the relays replay); this only hands it to Chrome. The icon is set
+ * by path (the PNGs in icons/); a failed set leaves the badge text, which says the state in words.
+ */
 function setBadge(tabId: number | null, b: Badge): void {
-  const target = tabId === null ? {} : { tabId };
-  try {
-    chrome.action.setBadgeText({ ...target, text: b.text }).catch(ignore);
-    chrome.action.setBadgeBackgroundColor({ ...target, color: b.color }).catch(ignore);
-    const icon = iconFor(b.grey);
-    if (icon) chrome.action.setIcon({ ...target, imageData: { [ICON_SIZE]: icon } }).catch(ignore);
-  } catch {
-    // the tab is gone
-  }
+  applyBadge(chrome.action, tabId, b, __TEST_HOOKS__ && testHooks && tabId !== null ? (o) => void (testHooks.icons[tabId] = { grey: b.grey, ...o }) : undefined);
 }
 
 // ---- approvals ----------------------------------------------------------------------------------

@@ -16,6 +16,7 @@
     "test": "vitest run",
     "e2e:native": "npm run build:test && playwright test",
     "browser:install": "tsx scripts/install-browser.ts",
+    "icons": "tsx scripts/icons.ts",
     "prepare": "git config core.hooksPath .githooks || true"
   },
   "dependencies": {
