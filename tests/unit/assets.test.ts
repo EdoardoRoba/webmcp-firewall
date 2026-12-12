@@ -140,6 +140,8 @@ describe('manifest: permissions, host permissions and CSP unchanged', () => {
       ['action', 'background', 'content_scripts', 'description', 'host_permissions', 'icons', 'manifest_version', 'minimum_chrome_version', 'name', 'options_page', 'permissions', 'storage', 'version'].sort(),
     );
     expect(Object.keys(m.action ?? {}).sort()).toEqual(['default_icon', 'default_popup', 'default_title']);
+    // A prerelease adds `version_name` (Task 8) and nothing else.
+    expect(Object.keys(manifest('0.4.0-beta.1')).sort()).toEqual([...Object.keys(m), 'version_name'].sort());
     expect(m.permissions).toEqual(['storage', 'unlimitedStorage', 'declarativeNetRequest']);
     expect(m.host_permissions).toEqual(['<all_urls>']);
     expect(m.optional_permissions).toBeUndefined();

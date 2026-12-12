@@ -15,13 +15,33 @@ function contentScript(file: string, world: 'ISOLATED' | 'MAIN'): ContentScript 
   };
 }
 
+/** A semver package version, with an optional prerelease tag. A part is 0 or has no leading zero. */
+const PACKAGE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$/;
+/** Chrome's limit for one part of `version`. */
+const MAX_VERSION_PART = 65535;
+
+/**
+ * The manifest's `version` (and `version_name` for a prerelease) from the package.json version, the
+ * one source of the version. Chrome takes 1 to 4 dot-separated integers from 0 to 65535 without
+ * leading zeros; the package version is semver `X.Y.Z` or `X.Y.Z-tag`, so `version` is `X.Y.Z` and
+ * a prerelease keeps its full name in `version_name`. Throws on anything else.
+ */
+export function manifestVersion(pkgVersion: string): { version: string; version_name?: string } {
+  const m = PACKAGE_VERSION.exec(pkgVersion);
+  if (m === null) throw new Error(`not a package version Chrome can take: ${JSON.stringify(pkgVersion)}`);
+  const parts = [m[1]!, m[2]!, m[3]!];
+  if (parts.some((p) => Number(p) > MAX_VERSION_PART)) throw new Error(`a version part is over ${MAX_VERSION_PART}: ${pkgVersion}`);
+  const version = parts.join('.');
+  return m[4] === undefined ? { version } : { version, version_name: pkgVersion };
+}
+
 /** Builds the extension manifest. Permissions are exactly those in the design; nothing else. */
-export function manifest(version: string): chrome.runtime.ManifestV3 {
+export function manifest(pkgVersion: string): chrome.runtime.ManifestV3 {
   return {
     manifest_version: 3,
     name: 'WebMCP Firewall',
     description: 'Gates WebMCP tool calls: allow, ask a person, or block. No data leaves the browser.',
-    version,
+    ...manifestVersion(pkgVersion),
     minimum_chrome_version: '158',
     permissions: ['storage', 'unlimitedStorage', 'declarativeNetRequest'],
     host_permissions: ['<all_urls>'],
