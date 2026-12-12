@@ -49,7 +49,7 @@ test('the production handler opens welcome.html on install and nothing on an upd
   await expect.poll(() => welcomes().length).toBe(1);
   const welcome = welcomes()[0]!;
   await welcome.waitForLoadState('load');
-  await expect(welcome.getByRole('heading', { level: 1 })).toHaveText('WebMCP Firewall is on');
+  await expect(welcome.getByRole('heading', { level: 1 })).toHaveText('Welcome to WebMCP Firewall');
   await expect(welcome.getByTestId('welcome-level')).toHaveText('Balanced (recommended). You can change it at any time in the dashboard.');
   // A fresh profile is never managed: nothing about an organization.
   await expect(welcome.getByTestId('welcome-does-note')).toHaveText('Other levels ask more or less often.');
@@ -76,6 +76,8 @@ test('the production handler opens welcome.html on install and nothing on an upd
   await expect((await dash).getByRole('heading', { level: 1 })).toBeVisible();
 });
 
+// The real guard is tests/unit/manifest.test.ts: the manifest has no web_accessible_resources (or
+// externally_connectable), so no page can embed or fetch any extension page. This only shows it in Chrome.
 test('a web page cannot load the welcome page (it is not a web-accessible resource)', async ({ context, extensionId }) => {
   const page = await context.newPage();
   await page.goto('http://localhost:5190/');

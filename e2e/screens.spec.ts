@@ -14,6 +14,7 @@ import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { BrowserContext, Page } from '@playwright/test';
 import { FAIL_OPEN_MS } from '../src/shared/constants';
+import { SCAN_TEXT } from '../src/ui/dashboard/ScanView';
 import { EMPTY_HELP } from '../src/ui/shared/EmptyState';
 import { CdpAgent } from './support/agent';
 import { expect, fixtureUrl, test, type Approvals } from './support/fixtures';
@@ -385,13 +386,13 @@ test('screens: empty states @screens', async ({ dashboard }) => {
   await expect(dash.getByTestId('rules-empty')).toContainText(EMPTY_HELP.rules);
   await shot(dash, 'empty-rules');
   await section(dash, 'scan');
-  await expect(dash.getByTestId('scan-no-tab')).toContainText(EMPTY_HELP.scanNoTab);
+  await expect(dash.getByTestId('scan-no-tab')).toHaveText(SCAN_TEXT.noTab);
   await shot(dash, 'empty-scan');
   await narrowShot(dash, 'empty-scan-320');
 });
 
 /** The welcome page (Task 7): wide and at 320 px, then under a policy that sets the level. */
-test('screens: the welcome page, a person\'s own browser and a level set by the organization @screens', async ({ context, dashboard, engine }) => {
+test('screens: the welcome page, a person\'s own browser, a level set by the organization, settings that cannot be used @screens', async ({ context, dashboard, engine }) => {
   const dash = await dashboard.open();
   const opened = context.waitForEvent('page');
   await dash.getByTestId('open-welcome').click();
@@ -402,4 +403,12 @@ test('screens: the welcome page, a person\'s own browser and a level set by the 
   await engine.setManaged({ preset: 'strict' });
   await expect(welcome.getByTestId('locked-note')).toBeVisible();
   await shot(welcome, 'welcome-locked');
+  // Stored settings that cannot be used (a level that does not exist): the firewall fails open, and
+  // the page says so first, under the title (fix round 1, I1).
+  await engine.setManaged(undefined);
+  await engine.setSettings({ preset: 'none-such' });
+  await welcome.reload();
+  await expect(welcome.getByTestId('welcome-settings-invalid')).toBeVisible();
+  await shot(welcome, 'welcome-settings-unusable');
+  await narrowShot(welcome, 'welcome-settings-unusable-320');
 });

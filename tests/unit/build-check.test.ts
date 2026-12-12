@@ -28,7 +28,7 @@ describe('production build check (final review 11)', () => {
     writeFileSync(join(dir, 'other.js'), 'h.realManaged();');
     writeFileSync(join(dir, 'clean.js'), 'const managed = 1;');
     expect(filesWithTestHooks(dir).sort()).toEqual(['other.js', 'sw.js']);
-    expect(TEST_HOOKS_MARKERS).toEqual(['__fwTest', '__fwTest.managed', 'setManaged', 'realManaged', 'appendLog']);
+    expect(TEST_HOOKS_MARKERS).toEqual(['__fwTest', '__fwTest.managed', 'setManaged', 'realManaged', 'appendLog', 'installs']);
   });
 
   it('lists files that name the log seam (appendLog) or the managed override', () => {

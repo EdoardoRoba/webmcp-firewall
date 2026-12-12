@@ -7,9 +7,10 @@ export const TEST_HOOKS_MARKER = '__fwTest';
 /**
  * Every name of the e2e-only worker hooks a production build must not contain: the hooks object,
  * the policy seam's override (`__fwTest.managed`, `setManaged`) and real read (`realManaged`), and
- * the log seam (`appendLog`). sw.ts folds them away when `__TEST_HOOKS__` is false.
+ * the log seam (`appendLog`), and the install seam's record (`installs`, a word no production file
+ * contains). sw.ts folds them away when `__TEST_HOOKS__` is false.
  */
-export const TEST_HOOKS_MARKERS: readonly string[] = Object.freeze([TEST_HOOKS_MARKER, `${TEST_HOOKS_MARKER}.managed`, 'setManaged', 'realManaged', 'appendLog']);
+export const TEST_HOOKS_MARKERS: readonly string[] = Object.freeze([TEST_HOOKS_MARKER, `${TEST_HOOKS_MARKER}.managed`, 'setManaged', 'realManaged', 'appendLog', 'installs']);
 
 /** Files under `dir` (relative paths, any depth) whose text contains any of TEST_HOOKS_MARKERS. */
 export function filesWithTestHooks(dir: string): string[] {
