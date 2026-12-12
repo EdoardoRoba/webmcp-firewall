@@ -21,6 +21,7 @@ import type { SettingsGetAnswer, SettingsView } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
 import type { download as saveFile } from '../shared/download';
 import { FOOTER_TEXT } from '../shared/text';
+import { LogView } from './LogView';
 import { Overview } from './Overview';
 import { Sites } from './Sites';
 
@@ -419,5 +420,7 @@ export function SectionView({ section, ...props }: { section: Section } & Sectio
   // Overview and Sites need settings (NEEDS_SETTINGS): the shell renders them only with a view.
   if (section === 'overview') return view === null ? null : <Overview {...props} view={view} />;
   if (section === 'sites') return view === null ? null : <Sites {...props} view={view} />;
+  // The log needs no settings: it reads nothing from `view`.
+  if (section === 'log') return <LogView {...props} />;
   return <Placeholder section={section} readOnly={props.readOnly} />;
 }

@@ -205,3 +205,39 @@ table.sites th[scope='row'] {
   font-weight: 400;
   overflow-wrap: anywhere;
 }
+/* The Advanced log: page-written cells wrap and never widen the table. */
+table.log {
+  border-collapse: collapse;
+  width: 100%;
+  table-layout: fixed;
+  font-size: 12px;
+}
+table.log th,
+table.log td {
+  text-align: left;
+  vertical-align: top;
+  padding: 4px 6px;
+  border-bottom: 1px solid rgba(127, 127, 127, 0.5);
+  overflow-wrap: anywhere;
+}
+table.log th[scope='row'] {
+  font-weight: 400;
+}
+form.log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 16px;
+  margin: 8px 0;
+}
+form.log-filters label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+section.trace {
+  border: 1px solid rgba(127, 127, 127, 0.5);
+  border-radius: 4px;
+  padding: 8px 12px;
+  margin: 8px 0;
+}

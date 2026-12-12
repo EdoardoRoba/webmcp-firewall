@@ -1,4 +1,10 @@
-/** Line diff for the approval page (pinned vs current description). Pure and bounded. */
+/**
+ * Line diff for the approval page and the log trace (pinned vs current description). Pure and
+ * bounded: each side is cut to DIFF_MAX_CHARS characters, then to DIFF_MAX_LINES lines, so the LCS
+ * table is at most (DIFF_MAX_LINES + 1)² cells and each comparison reads at most DIFF_MAX_CHARS
+ * characters. A cut side ends the diff with CUT_MARK.
+ */
+import { headUnits } from '../../shared/args-text';
 import { CUT_MARK } from './text';
 
 export interface DiffLine {
@@ -8,10 +14,13 @@ export interface DiffLine {
 
 /** Lines compared per side; past it the side is cut (LCS is O(n·m)). */
 export const DIFF_MAX_LINES = 200;
+/** Characters compared per side (16 KiB of UTF-16 units); past it the side is cut. */
+export const DIFF_MAX_CHARS = 16_384;
 
 function lines(s: string): { lines: string[]; cut: boolean } {
-  const all = s.split('\n');
-  return all.length > DIFF_MAX_LINES ? { lines: all.slice(0, DIFF_MAX_LINES), cut: true } : { lines: all, cut: false };
+  const long = s.length > DIFF_MAX_CHARS;
+  const all = (long ? headUnits(s, DIFF_MAX_CHARS) : s).split('\n');
+  return all.length > DIFF_MAX_LINES ? { lines: all.slice(0, DIFF_MAX_LINES), cut: true } : { lines: all, cut: long };
 }
 
 export function lineDiff(before: string, after: string): DiffLine[] {
