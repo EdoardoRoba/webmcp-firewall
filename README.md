@@ -117,7 +117,8 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   [When the browser starts](docs/policy.md#when-the-browser-starts), [Limits](docs/policy.md#limits)
   and [What has been tested](docs/policy.md#what-has-been-tested). At browser start the policy may
   not be handed over yet: the firewall waits up to about 2.5 seconds, then uses your own settings
-  and turns the icon grey until Chrome has delivered it. A browser never managed whose first policy
+  and turns the page's icon grey; that page keeps the notice until it is reloaded or left. A browser
+  never managed whose first policy
   read fails shows nothing. The policy browser tests run locally only, not on CI. Corrupted stored
   settings fail open, visibly, even under a policy. You can switch tools off yourself on at most
   4,990 sites.

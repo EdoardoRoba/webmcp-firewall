@@ -354,6 +354,9 @@ read.
   is used only if that read is late. A full browser restart clears it.
 - A browser getting a policy for the first time waits at most a tenth of a second for the first
   read: until a read returns a policy key, the person's own settings apply, without a notice.
+- If a cloud policy takes longer than 60 seconds to arrive and the browser is closed before it
+  arrives, the next start treats the browser as never managed until the policy arrives: the
+  person's own settings apply meanwhile, without a notice.
 - Kill-switch sites are an exception: they stay in force across restarts (see
   [Kill-switch sites](#kill-switch-sites)).
 
@@ -495,7 +498,7 @@ person's choice for a site does not apply to it.
 - A browser that once had a policy keeps a note of that until a confirmed read finds no policy and
   the log has its "No policy in force" row. From then on it counts as a browser that never had a
   policy: the Policy section goes (a person on it is moved to Overview), and the first decision
-  after a browser start no longer waits for Chrome's first read.
+  after a browser start waits at most a tenth of a second for Chrome's first read.
 
 ## The log
 
