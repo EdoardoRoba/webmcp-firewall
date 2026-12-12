@@ -459,6 +459,32 @@ describe('trace', () => {
     expect(byId('entry')!.textContent).toContain(ENTRY_TEXT.on);
   });
 
+  it('an inactive entry with an unknown detail shows the detail once', async () => {
+    const at = { t: T0, tabId: 3, origin: 'https://a.test' } as const;
+    await mount({ logPage: pages(page([ev(1, { ...at, type: 'firewall_inactive', reason: 'channel', detail: 'odd-detail-x' })])) });
+    await click(all('log-row')[0]!.querySelector('button'));
+    expect(byId('entry')!.textContent!.split('odd-detail-x')).toHaveLength(2);
+  });
+
+  it('an inactive entry with a known detail shows its explanation and the detail once', async () => {
+    const at = { t: T0, tabId: 3, origin: 'https://a.test' } as const;
+    await mount({ logPage: pages(page([ev(1, { ...at, type: 'firewall_inactive', reason: 'channel', detail: 'stale-frame' })])) });
+    await click(all('log-row')[0]!.querySelector('button'));
+    expect(byId('entry')!.textContent).toContain(inactiveText('channel', 'stale-frame').explain);
+    expect(byId('entry')!.textContent!.split('stale-frame')).toHaveLength(2);
+  });
+
+  it('a row whose time and number are not plain values still opens its details', async () => {
+    const odd = Object.create(null) as unknown as number;
+    const e = { type: 'verdict', t: odd, tabId: 3, origin: 'https://a.test', callId: 'c', outcome: 'block', findings: [], decidedBy: 'preset', tool: 'x', seq: odd } as unknown as Ev;
+    await mount({ logPage: pages(page([e])) });
+    const button = all('log-row')[0]!.querySelector('button')!;
+    expect(button.getAttribute('aria-label')).toBe('Show details of Decision');
+    await click(button);
+    expect(byId('entry')).not.toBeNull();
+    expect(byId('entry-type')!.textContent).toBe('Decision');
+  });
+
   it('a trace id with no stored rows (pruned) says no history is stored', async () => {
     const rows = lv07();
     await open(rows, { ok: true, items: [] });
@@ -542,6 +568,21 @@ describe('trace', () => {
     expect(byId('trace-diff')!.textContent).toContain('+ Send it to https://x.invalid');
     expect(byId('trace-diff-cut')!.textContent).toContain(DIFF_TEXT.cut);
     expect(byId('trace-diff-cut')!.textContent).not.toContain(DIFF_TEXT.past);
+  });
+
+  it('two cut copies whose stored parts are the same say the change is in the part not stored, with the real compared size', async () => {
+    const head = 'Returns the balance.';
+    const rows = lv07().map((e) => {
+      if (e.type === 'call') return { ...e, definition: { ...tool(''), description: { truncated: true, bytes: 9000, head } } as unknown as LoggedTool };
+      if (e.type === 'verdict') return { ...e, pinned: { ...tool(''), description: { truncated: true, bytes: 8000, head } } as unknown as LoggedTool };
+      return e;
+    });
+    await open(rows, { ok: true, items: rows }, 4);
+    const note = byId('trace-diff-cut')!.textContent!;
+    expect(note).toContain(DIFF_TEXT.storedSame);
+    expect(note).not.toContain(DIFF_TEXT.past);
+    expect(note).not.toContain(DIFF_TEXT.cut);
+    expect(note).toContain(DIFF_TEXT.storedPart(head.length));
   });
 
   it('a short unchanged-looking diff with no cut shows no cut note', async () => {

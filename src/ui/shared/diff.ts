@@ -67,7 +67,10 @@ export function lineDiff(before: string, after: string): DiffLine[] {
 export const DIFF_TEXT = Object.freeze({
   legend: '\u2212 only in the first-seen version, + only in the current one.',
   cut: `Only the first part of each description was compared (${DIFF_MAX_LINES} lines / 16 KiB).`,
+  /** A side was cut when it was stored, below the compare limits: the size actually compared. */
+  storedPart: (chars: number): string => `Only the stored part of each description was compared (at most ${chars.toLocaleString('en-US')} characters).`,
   past: 'The change is after the part shown here.',
+  storedSame: 'The stored copies are the same. The change is in a part that was not stored.',
   hidden: 'The descriptions differ, but not in a way these lines can show.',
 });
 
@@ -77,24 +80,33 @@ export interface DescriptionDiff {
   cut: boolean;
   /** The full texts differ, but the compared lines show no change. */
   hidden: boolean;
+  /** Whether a compare limit (DIFF_MAX_CHARS, DIFF_MAX_LINES) cut a side; false when only the stored copies were cut. */
+  limited: boolean;
+  /** Characters compared on the longer side (after any cut). */
+  compared: number;
+  /** Both sides were cut when stored and their stored parts are equal, yet the full values differ. */
+  storedSame: boolean;
 }
 
 /**
  * Pinned vs current description, page text made visible. `differ`: whether the full stored values
  * differ (default: `before !== after`); `alreadyCut`: a side was cut before it got here (a logged
- * TruncatedField). Bounded as `diffLines`: each side is cut to DIFF_MAX_CHARS before `visible`.
+ * TruncatedField); `bothCut`: both were. Bounded as `diffLines`: each side is cut to DIFF_MAX_CHARS before `visible`.
  */
-export function descriptionDiff(before: string, after: string, opts: { differ?: boolean; alreadyCut?: boolean } = {}): DescriptionDiff {
+export function descriptionDiff(before: string, after: string, opts: { differ?: boolean; alreadyCut?: boolean; bothCut?: boolean } = {}): DescriptionDiff {
   const d = diffLines(visible(headUnits(before, DIFF_MAX_CHARS)), visible(headUnits(after, DIFF_MAX_CHARS)));
-  const cut = d.cut || opts.alreadyCut === true || before.length > DIFF_MAX_CHARS || after.length > DIFF_MAX_CHARS;
+  const limited = d.cut || before.length > DIFF_MAX_CHARS || after.length > DIFF_MAX_CHARS;
+  const cut = limited || opts.alreadyCut === true || opts.bothCut === true;
   const differ = opts.differ ?? before !== after;
-  return { lines: d.lines, cut, hidden: differ && d.lines.every((l) => l.op === ' ') };
+  const hidden = differ && d.lines.every((l) => l.op === ' ');
+  const compared = Math.min(Math.max(before.length, after.length), DIFF_MAX_CHARS);
+  return { lines: d.lines, cut, hidden, limited, compared, storedSame: hidden && opts.bothCut === true && before === after };
 }
 
 /** The notes a description diff needs (empty: none). */
 export function diffNotes(d: DescriptionDiff): string[] {
   const notes: string[] = [];
-  if (d.cut) notes.push(DIFF_TEXT.cut);
-  if (d.hidden) notes.push(d.cut ? DIFF_TEXT.past : DIFF_TEXT.hidden);
+  if (d.cut) notes.push(!d.limited ? DIFF_TEXT.storedPart(d.compared) : DIFF_TEXT.cut);
+  if (d.hidden) notes.push(d.storedSame ? DIFF_TEXT.storedSame : d.cut ? DIFF_TEXT.past : DIFF_TEXT.hidden);
   return notes;
 }

@@ -155,7 +155,7 @@ export function traceView(items: readonly unknown[], clicked: Row, capped = fals
   if (pinned !== undefined) {
     // Compared on the full stored values (before any cut), so a change padded past the cut is still told.
     const before = descriptionOf(pinned);
-    diff = descriptionDiff(rawText(before), rawText(current), { differ: !sameStored(before, current), alreadyCut: isCut(before) || isCut(current) });
+    diff = descriptionDiff(rawText(before), rawText(current), { differ: !sameStored(before, current), alreadyCut: isCut(before) || isCut(current), bothCut: isCut(before) && isCut(current) });
   }
 
   let why: string[] = [TRACE_TEXT.noFindings];
@@ -415,7 +415,8 @@ export function entryFacts(row: Row): [string, string][] {
     if (r.type === 'firewall_inactive') {
       const t = inactiveText(typeof r.reason === 'string' ? r.reason : '', typeof r.detail === 'string' ? r.detail : undefined);
       facts.push([ENTRY_TEXT.status, t.status], [ENTRY_TEXT.explain, t.explain]);
-      if (typeof r.detail === 'string') facts.push([ENTRY_TEXT.detail, fieldBlock(r.detail, SHORT_CHARS)]);
+      // An unknown detail is already part of the explanation: shown once.
+      if (typeof r.detail === 'string' && !t.explain.endsWith(` Detail: ${shown(r.detail)}`)) facts.push([ENTRY_TEXT.detail, fieldBlock(r.detail, SHORT_CHARS)]);
       shownKeys.add('reason').add('detail');
     } else if (r.type === 'settings-write' || r.type === 'settings-reset') {
       facts.push([ENTRY_TEXT.fields, rowSummary(row).outcome]);

@@ -66,9 +66,9 @@ export const LOG_TEXT = Object.freeze({
 
 export const showing = (n: number): string => `Showing ${n.toLocaleString('en-US')} ${n === 1 ? 'entry' : 'entries'}.`;
 /** The row button's accessible name: time and type only (no page string beyond the treated type of an unknown row). */
-const openName = (time: string, type: string): string => `Show the call history of ${time}, ${type}`;
+const openName = (time: string, type: string): string => (time === '' ? `Show the call history of ${type}` : `Show the call history of ${time}, ${type}`);
 /** A row that is not part of a call opens the details of that entry. */
-const detailsName = (time: string, type: string): string => `Show details of ${type} at ${time}`;
+const detailsName = (time: string, type: string): string => (time === '' ? `Show details of ${type}` : `Show details of ${type} at ${time}`);
 
 interface Cells {
   key: string | number;
@@ -184,7 +184,10 @@ export function LogView({ api, readOnly }: SectionProps) {
   const [form, setForm] = useState<Form>(EMPTY_FORM);
   const [notes, setNotes] = useState<Notes>({});
   const [invalid, setInvalid] = useState(false);
-  const [open, setOpen] = useState<Row | null>(null);
+  // The open row and its table key: the panel's key is the row's list key, never built from row fields here.
+  const [opened, setOpened] = useState<{ row: Row; key: string } | null>(null);
+  const open = opened === null ? null : opened.row;
+  const setOpen = (row: Row | null, key = ''): void => setOpened(row === null ? null : { row, key });
   const filterRef = useRef<LogFilter>({});
   const token = useRef(0);
   const sinceRef = useRef<HTMLInputElement>(null);
@@ -322,7 +325,7 @@ export function LogView({ api, readOnly }: SectionProps) {
         </p>
       )}
       {open !== null && (
-        <Boundary key={`${open.seq}|${open.t}`}>
+        <Boundary key={opened!.key}>
           {isTraced(open) ? <Trace api={api} row={open} onClose={() => setOpen(null)} /> : <EntryDetails row={open} onClose={() => setOpen(null)} />}
         </Boundary>
       )}
@@ -368,7 +371,7 @@ export function LogView({ api, readOnly }: SectionProps) {
                         aria-label={name}
                         onClick={(ev) => {
                           opener.current = ev.currentTarget;
-                          setOpen(e);
+                          setOpen(e, String(key));
                         }}
                       >
                         {s.time}
