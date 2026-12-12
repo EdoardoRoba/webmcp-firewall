@@ -741,6 +741,18 @@ describe("kill switch: the organization's sites (M3 task 5)", () => {
     expect(unread).toMatchObject({ ok: true, locks: { killSwitchHosts: [] }, policy: { managed: false, policy: {} } });
   });
 
+  it('D1: a policy that sets other keys but no killSwitchSites shows the installed hosts as kept from an earlier policy', async () => {
+    const w = world();
+    await w.deps.killSwitch.setPolicyHosts(['kept.test'], () => true);
+    w.policyState.state = { ...UNMANAGED, managed: true, policy: { preset: 'strict' }, readAt: 1, confirmed: true, everManaged: true };
+    const got = await w.ask({ kind: 'settings-get' });
+    expect(got).toMatchObject({ ok: true, policy: { killSwitchFromEarlier: true, policy: { preset: 'strict', killSwitchSites: ['kept.test'] } } });
+    // An empty read at browser start: the hosts are shown, but not as kept by the other keys.
+    w.policyState.state = { ...UNMANAGED, readAt: 1 };
+    const start = await w.ask({ kind: 'settings-get' });
+    expect(start.ok && start.policy.killSwitchFromEarlier).toBeUndefined();
+  });
+
   it("settings reset and writes never touch the organization's rule", async () => {
     const w = world();
     await w.deps.killSwitch.setPolicyHosts(['org.test'], () => true);

@@ -6,8 +6,11 @@
  *   error is retried on the next call. The engine and the page API apply the policy over them.
  * - `written(s)`: a page wrote settings. The cache holds them at once (before the page is
  *   answered: the next call decides with them), and the log is pruned with the effective retention
- *   (the policy's over the person's), so a write never prunes below what the policy keeps. A
- *   person's write is not held back for `confirmed`: the person chose their own retention.
+ *   (the policy's over the person's), so a write never prunes below what the policy keeps. On a
+ *   profile that has never had a policy the write prunes at once (the person chose their own
+ *   retention); on one that has had a policy it prunes nothing until the policy is `confirmed`
+ *   (the sync's start prune then prunes), so a read Chrome answered before handing the policy over
+ *   never prunes an organization's longer history.
  * - `changed()`: the stored settings changed elsewhere (chrome.storage.onChanged): read again.
  * - `startPrune()`: the prune at worker start. It is destructive for an absent policy retention, so
  *   it waits for a `confirmed` policy state (see `PolicyState.confirmed`) and a known retention;
@@ -54,7 +57,10 @@ export function workerSettings(deps: WorkerSettingsDeps): WorkerSettings {
         cache = Promise.resolve(written);
         deps.policy
           .getState()
-          .then((state) => retention.apply(written, state))
+          // A profile that has had a policy waits for a confirmed read: at browser start Chrome
+          // may answer {} before the organization's policy (and its longer retention) arrives.
+          // The sync's next start prune runs once the policy is confirmed.
+          .then((state) => (!state.confirmed && state.everManaged ? false : retention.apply(written, state)))
           .catch(ignore);
       } catch {
         cache = null;

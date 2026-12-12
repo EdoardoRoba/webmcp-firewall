@@ -514,6 +514,82 @@ describe('policySync: fix round 1', () => {
     expect(again.rows).toEqual([]);
   });
 
+  it('A-I2: a policy removed while the browser was closed: after the confirmed "no policy" row the profile counts as never managed again', async () => {
+    const b = browser({ preset: 'strict' });
+    await worker(b).sync.start();
+    await flush();
+    expect(b.local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
+    b.session.data.clear();
+    setManaged(b, {});
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    // Not confirmed yet: the flag stays (a policy may still arrive).
+    expect(b.local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
+    expect((await w.policy.getState()).everManaged).toBe(true);
+    await w.fire();
+    expect(w.policyRows()).toEqual([policyRow(false, [])]);
+    expect(b.local.data.has(STORAGE_KEYS.policyEverManaged)).toBe(false);
+    expect((await w.policy.getState()).everManaged).toBe(false);
+    // Open pages are told, so they stop showing the policy.
+    expect(w.broadcast).toHaveBeenCalled();
+    // The next browser session behaves as never managed: no row, no flag.
+    b.session.data.clear();
+    const next = worker(b);
+    await next.sync.start();
+    await flush();
+    expect((await next.policy.getState()).everManaged).toBe(false);
+    await next.fire();
+    expect(next.rows).toEqual([]);
+  });
+
+  it('A-I2: a policy removed live: the "no policy" row, then the flag is cleared; a later policy sets it again', async () => {
+    const b = browser({ preset: 'strict' });
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    setManaged(b, {});
+    await w.sync.managedChanged();
+    await flush();
+    expect(w.policyRows()).toEqual([policyRow(true, ['preset']), policyRow(false, [])]);
+    expect(b.local.data.has(STORAGE_KEYS.policyEverManaged)).toBe(false);
+    expect((await w.policy.getState()).everManaged).toBe(false);
+    setManaged(b, { preset: 'relaxed' });
+    await w.sync.managedChanged();
+    await flush();
+    expect((await w.policy.getState()).everManaged).toBe(true);
+    expect(b.local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
+  });
+
+  it('A-I2: the flag is not cleared while the "no policy" row could not be written, nor while the organization\'s kill-switch rule could not be removed', async () => {
+    const b = browser({ preset: 'strict' });
+    let fail = true;
+    const w = worker(b, { failAppend: () => fail });
+    fail = false;
+    await w.sync.start();
+    await flush();
+    fail = true;
+    setManaged(b, {});
+    await w.sync.managedChanged();
+    await flush();
+    expect(b.local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
+    fail = false;
+    await w.sync.managedChanged();
+    await flush();
+    expect(b.local.data.has(STORAGE_KEYS.policyEverManaged)).toBe(false);
+
+    const k = browser({ killSwitchSites: ['a.test'] });
+    const kw = worker(k);
+    await kw.sync.start();
+    await flush();
+    k.dnr.updateDynamicRules = () => Promise.reject(new Error('refused'));
+    setManaged(k, {});
+    await kw.sync.managedChanged();
+    await flush();
+    expect(orgRule(k)).toEqual(['a.test']);
+    expect(k.local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
+  });
+
   it('M5: a log append that rejects is not an unhandled rejection; the row is tried again by the next sync', async () => {
     const b = browser({ preset: 'strict' });
     let fail = true;
@@ -561,6 +637,7 @@ describe('policySync: a policy not read yet', () => {
         src.confirms++;
       },
       isCurrent: () => true,
+      forgetManaged: () => undefined,
     };
     return src;
   }
@@ -671,7 +748,7 @@ describe("policySync: the organization's kill-switch sites (M3 task 5)", () => {
     expect(orgRule(b)).toEqual(['kept.test', 'new.test']);
   });
 
-  it('the field removed live: the confirmed sync removes the rule, and one row says so', async () => {
+  it('D1: the key missing while the policy sets another key (Chrome drops a value of the wrong JSON type) keeps the sites off, even confirmed', async () => {
     const b = browser({ killSwitchSites: ['a.test'], preset: 'strict' });
     const w = worker(b);
     await w.sync.start();
@@ -680,8 +757,56 @@ describe("policySync: the organization's kill-switch sites (M3 task 5)", () => {
     setManaged(b, { preset: 'strict' });
     await w.sync.managedChanged();
     await flush();
-    expect(orgRule(b)).toBeNull();
+    expect((await w.policy.getState()).confirmed).toBe(true);
+    expect(orgRule(b)).toEqual(['a.test']);
     expect(w.policyRows()).toEqual([policyRow(true, ['preset', 'killSwitchSites']), policyRow(true, ['preset'])]);
+  });
+
+  it('D1: the key missing beside a broken key keeps the sites off too', async () => {
+    const b = browser({ killSwitchSites: ['a.test'], preset: 'strict' });
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    b.session.data.clear(); // a new browser session: no last valid preset
+    setManaged(b, { preset: 'turbo' });
+    const later = worker(b);
+    await later.sync.start();
+    await later.sync.managedChanged();
+    await flush();
+    expect(orgRule(b)).toEqual(['a.test']);
+  });
+
+  it('D1: an empty list switches the sites back on', async () => {
+    const b = browser({ killSwitchSites: ['a.test'], preset: 'strict' });
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    setManaged(b, { killSwitchSites: [], preset: 'strict' });
+    await w.sync.managedChanged();
+    await flush();
+    expect(orgRule(b)).toBeNull();
+  });
+
+  it('D1: the whole policy removed (confirmed) switches the sites back on', async () => {
+    const b = browser({ killSwitchSites: ['a.test'], preset: 'strict' });
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    setManaged(b, {});
+    await w.sync.managedChanged();
+    await flush();
+    expect(orgRule(b)).toBeNull();
+  });
+
+  it('D1: a policy whose only key is killSwitchSites, dropped by Chrome, reads as removed: the sites are switched back on (documented)', async () => {
+    const b = browser({ killSwitchSites: ['a.test'] });
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    setManaged(b, {});
+    await w.sync.managedChanged();
+    await flush();
+    expect(orgRule(b)).toBeNull();
   });
 
   it('a broken list (one bad entry) after a valid one keeps the hosts off', async () => {

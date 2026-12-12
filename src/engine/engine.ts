@@ -2082,10 +2082,14 @@ export class Engine {
    */
   private async loadInputs(from?: Sender, rec?: TabRecord): Promise<{ settings: LoadedSettings; inputs: PolicyInputs; policy: ManagedPolicy }> {
     const [stored, state] = await Promise.all([this.loadStored(), this.policyState(from, rec)]);
-    // Decided before the policy was read, in a profile that has had one, and with no last valid one:
-    // the person's settings apply (fail open, visibly: spec §3). Greyed as some checks off, once per
-    // tab; the decision is unchanged. A profile that never had a policy is not greyed (nothing is missing).
-    if (from !== undefined && rec !== undefined && state.everManaged && state.readError === POLICY_READ_TEXT.notReadYet && state.lastValidFrom === 'none' && !rec.partials.has(POLICY_NOT_READ_DETAIL)) {
+    // Decided before the policy was read, in a profile that has had one, and with no last valid one;
+    // or on an empty read that is not confirmed yet (at browser start Chrome may answer {} before it
+    // hands the policy over): the person's settings apply (fail open, visibly: spec §3). Greyed as
+    // some checks off, once per tab; the decision is unchanged. A confirmed empty read (the policy is
+    // really gone) and a profile that never had a policy are not greyed (nothing is missing).
+    const notRead = state.readError === POLICY_READ_TEXT.notReadYet && state.lastValidFrom === 'none';
+    const emptyUnconfirmed = state.readError === null && !state.managed && !state.confirmed;
+    if (from !== undefined && rec !== undefined && state.everManaged && (notRead || emptyUnconfirmed) && !rec.partials.has(POLICY_NOT_READ_DETAIL)) {
       this.markInactive(from.tabId, rec, from.origin, 'engine-error', POLICY_NOT_READ_DETAIL);
     }
     let settings: LoadedSettings;

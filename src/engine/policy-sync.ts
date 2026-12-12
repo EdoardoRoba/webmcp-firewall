@@ -17,8 +17,9 @@
  *      readable policy, with the effective retention), then the organization's kill-switch rule
  *      (`applyKillSwitch`): hosts the policy adds are installed at once; a host is taken out of the
  *      installed rule only when `mayUndoPolicyEffects` holds for this state (current generation,
- *      confirmed, read) and `killSwitchSites` is not broken without a last valid value (a broken
- *      list never removes hosts), checked right before the rule update with no await between.
+ *      confirmed, read), `killSwitchSites` is not broken without a last valid value (a broken
+ *      list never removes hosts), and the list is set or the whole policy is gone (a missing list
+ *      beside other keys keeps the sites off), checked right before the rule update with no await between.
  *      Every sync applies again, so a failed apply is retried; its outcome is part of the
  *      fingerprint (`killSwitchApplied`), so a lasting failure is logged once per change;
  *   3. the `policy` log row, written only when the effective policy changed: its fingerprint
@@ -26,6 +27,8 @@
  *      (`STORAGE_KEYS.policyLogged`), so a worker start with the same policy writes nothing. The first
  *      worker of a browser session writes one row when a policy is in force, and one when a profile
  *      that had a policy finds none (removed while the browser was closed), once that is confirmed.
+ *      After that row (or the one for a policy removed live), the profile counts as never managed
+ *      again (`forgetManaged`), and open pages are told.
  *      A browser that has never had a policy (`!everManaged && !managed`) never gets a row. A row the
  *      log refuses is tried again by the next sync (nothing is stored for it); one the log stored
  *      before its trim failed (`LogTrimError`) counts as written;
@@ -53,6 +56,7 @@ import { LogTrimError, type LogStore } from './log';
 import type { KillSwitch } from './killswitch';
 import {
   KILL_SWITCH_NOT_APPLIED_ISSUE,
+  killSwitchKeptWhileAbsent,
   mayUndoPolicyEffects,
   POLICY_LIMITS,
   POLICY_READ_TEXT,
@@ -201,11 +205,13 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
   };
 
   /**
-   * Makes the organization's kill-switch rule hold `state`'s `killSwitchSites` (task-5-contract.md,
-   * preflight P7): called only for a current state that was read (a sync returns earlier for one not
-   * read yet or of an older generation). Adding hosts needs no confirmation. Taking a host out needs
-   * `mayUndoPolicyEffects` (current generation, confirmed, the managed area read) and a list that is
-   * not broken without a last valid value (`kept: 'unset'`): `setPolicyHosts` asks it right before
+   * Makes the organization's kill-switch rule hold `state`'s `killSwitchSites`: called only for a
+   * current state that was read (a sync returns earlier for one not read yet or of an older
+   * generation). Adding hosts needs no confirmation. Taking a host out needs
+   * `mayUndoPolicyEffects` (current generation, confirmed, the managed area read), a list that is
+   * not broken without a last valid value (`kept: 'unset'`), and a list that is set unless the
+   * whole policy is gone (`killSwitchKeptWhileAbsent`: a missing list beside other keys keeps the
+   * sites off; clearing is `[]`): `setPolicyHosts` asks it right before
    * the rule update, with no await between. An `invalidate()` landing while the update is out needs
    * nothing more: the trailing sync this module guarantees applies again. `confirmedHere`: this
    * sync confirmed the source after `read` was produced, so the state is read again (the same
@@ -219,7 +225,8 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
     try {
       const state = confirmedHere && !read.confirmed ? await deps.policy.getState() : read;
       const broken = state.issues.some((i) => i.field === 'killSwitchSites' && i.kept === 'unset');
-      const r = await ks.setPolicyHosts(state.policy.killSwitchSites ?? [], () => !broken && mayUndoPolicyEffects(deps.policy, state));
+      const keptAbsent = killSwitchKeptWhileAbsent(state);
+      const r = await ks.setPolicyHosts(state.policy.killSwitchSites ?? [], () => !broken && !keptAbsent && mayUndoPolicyEffects(deps.policy, state));
       return r.ok;
     } catch {
       return false;
@@ -287,7 +294,12 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
       seenHere = { fp, relevant: rel || removedMeanwhile };
       sessionSet({ [STORAGE_KEYS.policyLogged]: seenHere });
     }
-    if (event || (changed && (prev !== null || rel))) {
+    // The policy is confirmed gone, its "no policy" row is written and the organization's
+    // kill-switch rule is removed: from now on this profile counts as never managed (no grey at the
+    // next browser start, no row per browser session, no long wait). A later policy sets the flag again.
+    const gone = confirmed && known && logged && applied !== false && state.everManaged && !state.managed && state.readError === null && state.issues.length === 0 && deps.policy.isCurrent(state);
+    if (gone) deps.policy.forgetManaged();
+    if (gone || event || (changed && (prev !== null || rel))) {
       try {
         deps.broadcast();
       } catch {

@@ -1266,13 +1266,31 @@ describe('managedPolicySource', () => {
       expect(local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
     });
 
-    it("the flag is never cleared by the source (only a profile's own storage reset removes it)", async () => {
+    it('an empty read never clears the flag by itself: only forgetManaged() does (the sync, once the policy is confirmed gone)', async () => {
       const s = source({ local: everLocal(true) });
       await s.src.getState();
       s.src.invalidate();
       await s.src.getState();
       await flush();
       expect(s.local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
+      s.src.forgetManaged();
+      expect((await s.src.getState()).everManaged).toBe(false);
+      await flush();
+      expect(s.local.data.has(STORAGE_KEYS.policyEverManaged)).toBe(false);
+      // A later policy sets it again.
+      s.setManaged({ preset: 'strict' });
+      s.src.invalidate();
+      expect((await s.src.getState()).everManaged).toBe(true);
+      await flush();
+      expect(s.local.data.get(STORAGE_KEYS.policyEverManaged)).toBe(true);
+    });
+
+    it('A-T3a: the flag answers false but this browser session has a non-empty last valid policy: counted as ever managed', async () => {
+      const session = fakeStorageArea();
+      session.data.set(KEY, { preset: 'strict' });
+      const s = source({ session, local: everLocal(false) });
+      s.setManaged({});
+      expect((await s.src.getState()).everManaged).toBe(true);
     });
   });
 

@@ -1229,6 +1229,52 @@ describe('Engine: the organization policy (milestone 3)', () => {
     expect(await h.events('firewall_inactive')).toEqual([]);
   });
 
+  it('A-I2: a profile that has had a policy, at browser start where Chrome answers {} first: the call is decided with the person\'s settings and the tab greys as some checks off', async () => {
+    const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    const h = harness({ policy: source });
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'relaxed' } };
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'engine-error', detail: POLICY_NOT_READ_DETAIL }]);
+    expect(await h.engine.status(TOP.tabId)).toMatchObject({ status: 'inactive', detail: POLICY_NOT_READ_DETAIL, failOpen: null });
+  });
+
+  it('A-I2: a later worker of that browser session (the saved copy is empty) greys the same way while the empty read is not confirmed', async () => {
+    const session = fakeStorageArea();
+    session.data.set(STORAGE_KEYS.policyLastValid, {});
+    const source = managedPolicySource({ read: async () => ({}), session: session.area, local: everManagedLocal(), now: () => Date.now() });
+    const h = harness({ policy: source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'engine-error', detail: POLICY_NOT_READ_DETAIL }]);
+  });
+
+  it('A-I2: once the empty read is confirmed (the policy is really gone), nothing is greyed', async () => {
+    const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    source.confirm();
+    const h = harness({ policy: source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c1')).toHaveLength(1);
+    expect(await h.events('firewall_inactive')).toEqual([]);
+  });
+
+  it('A-I2: a profile that never had a policy is not greyed by an empty read', async () => {
+    const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: fakeStorageArea().area, now: () => Date.now() });
+    const h = harness({ policy: source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    await vi.advanceTimersByTimeAsync(POLICY_NEVER_MANAGED_WAIT_MS * 2);
+    await flush();
+    expect(h.verdicts('c1')).toHaveLength(1);
+    expect(await h.events('firewall_inactive')).toEqual([]);
+  });
+
   it('a policy source that rejects greys the tab and the call is decided without a policy', async () => {
     const failing = { ...noManagedPolicy, getState: () => Promise.reject(new Error('policy gone')) };
     const h = harness({ policy: failing });

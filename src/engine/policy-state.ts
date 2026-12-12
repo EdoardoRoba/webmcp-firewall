@@ -47,6 +47,12 @@ export interface PolicyState {
    * nothing is waited for long and nothing is greyed.
    */
   everManaged: boolean;
+  /**
+   * Only in the state shown to the person (`withKillSwitchInstalled`): the policy does not set
+   * `killSwitchSites`, but sites switched off by an earlier policy stay off because the policy
+   * still sets another key (`killSwitchKeptWhileAbsent`). They are listed in `policy.killSwitchSites`.
+   */
+  killSwitchFromEarlier?: true;
 }
 
 export type LastValidFrom = 'none' | 'session' | 'this-worker';

@@ -56,11 +56,24 @@ describe('workerSettings (sw.ts wiring)', () => {
     expect(prune.mock.calls.some(([, d]) => d === 30)).toBe(false);
   });
 
-  it("a person's write prunes with their retention even before the policy is confirmed (it is not held back)", async () => {
-    const { w, prune } = wiring(read({ confirmed: false, lastValidFrom: 'none' }));
+  it("on a never-managed profile a person's write prunes with their retention even before the policy is confirmed (it is not held back)", async () => {
+    const { w, prune } = wiring(read({ confirmed: false, lastValidFrom: 'none', everManaged: false }));
     w.written(stored({ logRetentionDays: 7 }));
     await flush();
     expect(prune).toHaveBeenCalledWith(42, 7);
+  });
+
+  it("on a profile that has had a policy a person's write does not prune before the policy is confirmed; the start prune does once it is", async () => {
+    // Browser start where Chrome answers {} before the organization's policy arrives: the person's
+    // 1 day must not prune an organization's longer history.
+    const { w, box, prune } = wiring(read({ confirmed: false, lastValidFrom: 'none', everManaged: true }));
+    w.written(stored({ logRetentionDays: 1 }));
+    await flush();
+    expect(prune).not.toHaveBeenCalled();
+    box.state = read({ confirmed: true, everManaged: true, managed: true, policy: { logRetentionDays: 365 } });
+    expect(await w.startPrune()).toBe(true);
+    expect(prune).toHaveBeenCalledTimes(1);
+    expect(prune).toHaveBeenCalledWith(42, 365);
   });
 
   it('the start prune waits for a confirmed policy, then prunes with the effective retention', async () => {

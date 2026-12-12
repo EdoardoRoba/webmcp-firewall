@@ -365,6 +365,13 @@ export interface ManagedPolicySource extends PolicySource {
   confirm(): void;
   /** `state` came from this source's current generation (no `invalidate()` since its read started). */
   isCurrent(state: PolicyState): boolean;
+  /**
+   * The policy is confirmed gone (policy-sync.ts, after the "no policy" row): this profile counts as
+   * never managed from now on. The stored `policyEverManaged` flag is removed and the next
+   * `getState` reads again (its state says `everManaged: false`). A later read that returns a field
+   * sets the flag again.
+   */
+  forgetManaged(): void;
 }
 
 export interface PolicySourceDeps {
@@ -576,7 +583,10 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
   const make = (gen: number, policy: ManagedPolicy, issues: PolicyIssue[], readAt: number | null, readError: string | null, from: LastValidFrom, delivered: boolean, prior: ManagedPolicy | null): PolicyState => {
     const own = delivered || (from !== 'none' && prior !== null && Object.keys(prior).length > 0);
     if (own) confirmedFrom = Math.min(confirmedFrom, gen);
-    const state = stateOf(policy, issues, readAt, readError, from, own || gen >= confirmedFrom, (ever ?? assumedEver) === true);
+    // A non-empty last valid policy of this browser session: a policy was in force, whatever the
+    // flag answered (a write that failed); the flag is stored again.
+    if (prior !== null && Object.keys(prior).length > 0 && ever !== true) markEver();
+    const state = stateOf(policy, issues, readAt, readError, from, own || gen >= confirmedFrom, everNow());
     genOf.set(state, gen);
     return state;
   };
@@ -591,27 +601,43 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
   /** Whether the flag is known to be stored: a failed write is tried again by the next read that returns a field. */
   let everSaved: 'no' | 'saving' | 'yes' = 'no';
   const nonEmptyCopy = (): boolean => last.known && last.policy !== null && Object.keys(last.policy).length > 0;
+  /** What a state says: the flag (or what this worker learnt), or a non-empty last valid policy of this browser session (a policy is in force). */
+  const everNow = (): boolean => (ever ?? assumedEver) === true || nonEmptyCopy();
+  /** Writes of the flag run one at a time and store the value in memory when they run, so a set and a removal cannot land out of order. */
+  let flagWrites: Promise<unknown> = Promise.resolve();
   const markEver = (): void => {
     ever = true;
     if (everSaved !== 'no') return;
     everSaved = 'saving';
-    try {
-      deps.local.set({ [EVER_KEY]: true }).then(
-        () => {
-          everSaved = 'yes';
-        },
-        () => {
-          everSaved = 'no';
-        },
-      );
-    } catch {
-      everSaved = 'no'; // known in memory for this worker; tried again by the next read that returns a field
-    }
+    flagWrites = flagWrites
+      .then(async () => {
+        if (ever !== true) return;
+        try {
+          await deps.local.set({ [EVER_KEY]: true });
+          if (ever === true) everSaved = 'yes';
+        } catch {
+          everSaved = 'no'; // known in memory for this worker; tried again by the next read that returns a field
+        }
+      })
+      .catch(ignore);
+  };
+  const forgetEver = (): void => {
+    ever = false;
+    assumedEver = false;
+    everSaved = 'no';
+    flagWrites = flagWrites
+      .then(async () => {
+        // A read that returned a field meanwhile set it again: nothing to remove.
+        if (ever !== false) return;
+        await deps.local.remove(EVER_KEY);
+      })
+      .catch(ignore); // the flag stays: the next browser session greys once more and confirms again
   };
   /**
    * Whether this profile has had a policy, read once per worker. The flag read is waited for up to
    * POLICY_READ_WAIT_MS: it runs beside the decision's own read of the stored settings on the same
-   * chrome.storage.local, so in a never-managed profile it adds no wait of its own. A non-empty last
+   * chrome.storage.local and answers with it, so in a never-managed profile the wait is that read's
+   * (the call waits for it anyway), and no more. A non-empty last
    * valid policy of this browser session answers at once (a policy is in force). When the flag read
    * fails, or has not answered within the bound, the session copy decides: with none, the profile
    * counts as never managed (the case of nearly every browser: no long wait, no false grey). A
@@ -767,6 +793,14 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
       confirmedFrom = Math.min(confirmedFrom, generation);
     },
     isCurrent: (state) => genOf.get(state) === generation,
+    forgetManaged() {
+      try {
+        forgetEver();
+      } catch {
+        // the flag stays: the next browser session greys once more and confirms again
+      }
+      generation++;
+    },
   };
 }
 
@@ -789,6 +823,18 @@ export function mayUndoPolicyEffects(source: Pick<ManagedPolicySource, 'isCurren
 
 // ---- the kill-switch sites as installed ---------------------------------------------------------
 
+/**
+ * Whether the organization's switched-off sites stay installed although `state` does not set
+ * `killSwitchSites`: the policy still sets (or names, broken) another key. Chrome drops a value of
+ * the wrong JSON type before the extension sees it, so a missing list beside other keys may be a
+ * typo, and a broken policy never loosens silently. Clearing is explicit (`"killSwitchSites": []`)
+ * or by removing the whole policy. Pure.
+ */
+export function killSwitchKeptWhileAbsent(state: PolicyState): boolean {
+  if (state.policy.killSwitchSites !== undefined) return false;
+  return Object.keys(state.policy).length > 0 || state.issues.some((i) => i.field !== 'policy' && i.field !== 'killSwitchSites');
+}
+
 /** The `killSwitchSites` issue when the organization's kill-switch rule could not be installed as the policy sets it. */
 export const KILL_SWITCH_NOT_APPLIED = 'could not be applied';
 
@@ -807,13 +853,15 @@ export function withKillSwitchInstalled(state: PolicyState, installed: readonly 
   const wanted = state.policy.killSwitchSites ?? [];
   const extra = installed === null ? [] : installed.filter((h) => !wanted.includes(h));
   if (extra.length === 0 && !failed) return state;
+  // Read and set by the policy's other keys: the sync keeps these hosts until the list is set again.
+  const fromEarlier = extra.length > 0 && state.readError === null && killSwitchKeptWhileAbsent(state);
   const policy = structuredClone(state.policy);
   if (extra.length > 0) policy.killSwitchSites = [...wanted, ...extra].slice(0, L.maxKillSwitchSites);
   const issues = state.issues.map((i) => ({ ...i }));
   if (failed && issues.length < L.maxIssues && !issues.some((i) => i.field === 'killSwitchSites' && i.error === KILL_SWITCH_NOT_APPLIED)) {
     issues.push({ field: 'killSwitchSites', error: KILL_SWITCH_NOT_APPLIED, kept: installed !== null && installed.length > 0 ? 'last-valid' : 'unset' });
   }
-  return { ...state, managed: state.managed || Object.keys(policy).length > 0, policy, issues };
+  return { ...state, managed: state.managed || Object.keys(policy).length > 0, policy, issues, ...(fromEarlier ? { killSwitchFromEarlier: true as const } : {}) };
 }
 
 /** The `policy` row's issue text for a kill-switch rule that could not be installed (`policySummary` form). */
