@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import { buildScanReport, type ScanInput, type ScanReport, type ScanTool } from '../../src/engine/scan';
 import { DEFAULT_SETTINGS } from '../../src/engine/settings';
 import { TabState, type Registration } from '../../src/engine/tab-state';
@@ -90,7 +91,7 @@ const report = (tools: ScanTool[], over: Partial<ScanReport> = {}): ScanReport =
 });
 
 const okScan = (r: ScanReport, stored = true): ScanNowAnswer => ({ ok: true, report: r, stored });
-const view = (): SettingsView => ({ settings: { ...structuredClone(DEFAULT_SETTINGS), advanced: true }, locks: ALL_UNLOCKED, managedRules: [] });
+const view = (): SettingsView => ({ settings: { ...structuredClone(DEFAULT_SETTINGS), advanced: true }, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
 
 let root: HTMLElement;
 const byId = (id: string) => root.querySelector<HTMLElement>(`[data-testid="${id}"]`);
@@ -122,7 +123,7 @@ async function mount(api: FirewallApi, opts: MountOpts = {}) {
   const write = vi.fn(() => Promise.resolve({ ok: false as const, error: 'storage' as const, errors: [] }));
   await act(async () => {
     render(
-      <SectionView section="scan" view={view()} api={api} refresh={() => Promise.resolve()} write={write} readOnly={opts.readOnly === true} scanTab={opts.scanTab === undefined ? 7 : opts.scanTab} download={dl} />,
+      <SectionView section="scan" view={view()} api={api} refresh={() => Promise.resolve()} write={write} readOnly={opts.readOnly === true} scanTab={opts.scanTab === undefined ? 7 : opts.scanTab} download={dl} policy={null} />,
       root,
     );
   });
@@ -732,7 +733,7 @@ describe('scan section', () => {
       scanHistory: vi.fn<FirewallApi['scanHistory']>(() => Promise.resolve({ ok: true, items: [] })),
     });
     await act(async () => {
-      render(<Dashboard api={api} initial={{ section: 'scan', scanTab: 4 }} download={vi.fn()} />, root);
+      render(<Dashboard api={api} initial={{ section: 'scan', scanTab: 4 }} download={vi.fn()} subscribePolicy={() => () => undefined} />, root);
     });
     await flush();
     expect(byId('scan')).not.toBeNull();

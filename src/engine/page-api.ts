@@ -7,21 +7,22 @@
  * here is on the call path: a failure answers the page and changes no decision. Writes that a
  * lock covers are refused (`locked`), and a policy that cannot be read refuses them too.
  */
-import { isPageRequest, MAX_GRANTS_LISTED, MAX_PINS_LISTED, MAX_SITES_LISTED, FAIL_OPEN_FLAG_COUNT, FAIL_OPEN_SCAN_MAX, RAW_SETTINGS_MAX_BYTES } from '../shared/page-api';
+import { APPROVAL_NOTE_WAIT_MS, isPageRequest, MAX_GRANTS_LISTED, MAX_PINS_LISTED, MAX_SITES_LISTED, FAIL_OPEN_FLAG_COUNT, FAIL_OPEN_SCAN_MAX, RAW_SETTINGS_MAX_BYTES } from '../shared/page-api';
 import type { FailOpenSite, PageKind, PageRequest, PageResponses, SettingsGetAnswer, SiteSummary } from '../shared/page-api';
 import type { Locks } from '../shared/locks';
 import type { InactiveReason } from '../shared/types';
 import type { ApprovalManager } from './approvals';
-import { cleanText, NOT_FAIL_OPEN_DETAILS, sameHost, type Engine } from './engine';
-import { coveringHost, plainHost, type KillSwitch } from './killswitch';
+import { cleanText, NOT_FAIL_OPEN_DETAILS, type Engine } from './engine';
+import { coveringHost, isHost, KillSwitchFullError, plainHost, plainHosts, type KillSwitch } from './killswitch';
 import { isPlainSiteKey, LOG_PAGE_MAX, MAX_SCAN_SITES, type LogCursor, type LogEvent, type LogStore, type ScanStore } from './log';
-import type { PinStore, PinView } from './pins';
+import { PIN_HASHED_KEY_PREFIX, type PinSiteSummary, type PinStore } from './pins';
+import { applyPolicy, locksFrom, withKillSwitchInstalled, type PolicyState } from './policy';
 import { buildScanReport, type ScanReport } from './scan';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SettingsWriter } from './settings';
 
 export interface PageApiDeps {
-  engine: Pick<Engine, 'status' | 'setKillSwitch' | 'scanInput'>;
-  approvals: Pick<ApprovalManager, 'get' | 'answer'>;
+  engine: Pick<Engine, 'status' | 'setKillSwitch' | 'scanInput' | 'approvalOutcome'>;
+  approvals: Pick<ApprovalManager, 'get' | 'answer' | 'closeAnswered'>;
   /** The worker's cached settings (what calls are decided with). */
   settings(): Promise<LoadedSettings>;
   writer: SettingsWriter;
@@ -115,7 +116,7 @@ const FAILED: { [K in PageKind]: () => PageResponses[K] } = {
   status: () => null,
   'approval-get': () => null,
   'approval-answer': () => false,
-  'kill-switch': () => undefined,
+  'kill-switch': () => ({ ok: false, error: 'storage' }),
   'kill-switch-host': () => ({ ok: false, error: 'storage' }),
   'settings-get': () => ({ ...STORAGE }),
   'settings-write': () => ({ ...STORAGE }),
@@ -123,6 +124,8 @@ const FAILED: { [K in PageKind]: () => PageResponses[K] } = {
   'sites-list': () => ({ ...STORAGE }),
   'pins-list': () => ({ ...STORAGE }),
   'pins-reset': () => ({ ok: false, removed: 0 }),
+  'pins-sites': () => ({ ...STORAGE }),
+  'pins-reset-all': () => ({ ok: false, removed: 0 }),
   'grants-list': () => ({ ...STORAGE }),
   'grants-revoke': () => ({ ok: false }),
   'log-page': () => null,
@@ -134,17 +137,6 @@ const FAILED: { [K in PageKind]: () => PageResponses[K] } = {
 };
 
 type Handlers = { [K in PageKind]: (req: Extract<PageRequest, { kind: K }>, deps: PageApiDeps) => Promise<PageResponses[K]> };
-
-/** A host as the kill switch takes it: what `new URL` gives as a hostname, at most 253 characters, no port. */
-function isHost(h: string): boolean {
-  if (h.length === 0 || h.length > 253) return false;
-  try {
-    const u = new URL(`http://${h}/`);
-    return u.hostname === h && u.port === '' && u.username === '' && u.password === '';
-  } catch {
-    return false;
-  }
-}
 
 type PersonBody = Extract<LogEvent, { type: 'kill-switch' | 'pins-reset' | 'grants-revoke' | 'settings-write' | 'settings-reset' }> extends infer E
   ? E extends LogEvent
@@ -158,6 +150,17 @@ async function personRow(d: PageApiDeps, body: PersonBody): Promise<void> {
     await d.log.append({ t: d.now(), tabId: null, origin: null, ...body, person: true } as LogEvent);
   } catch {
     // the action is done; a log that cannot store it does not undo that
+  }
+}
+
+/** The text a pin-reset row names for a hashed key: the pin's stored (cut) name, else a plain stand-in (never the hash). */
+export const PIN_LONG_NAME_TEXT = 'a tool with a long or unusual name';
+async function storedNameOf(d: PageApiDeps, site: string, key: string): Promise<string> {
+  try {
+    const found = (await d.pins.list(site, MAX_PINS_LISTED)).find((p) => p.key === key);
+    return found !== undefined && found.tool !== '' ? found.tool : PIN_LONG_NAME_TEXT;
+  } catch {
+    return PIN_LONG_NAME_TEXT;
   }
 }
 
@@ -188,9 +191,24 @@ async function locksOf(deps: PageApiDeps): Promise<Locks | null> {
   }
 }
 
-const isLocked = (locks: Locks, host: string): boolean => locks.killSwitchHosts.some((l) => sameHost(l, host));
-/** Policy keeps the host's switch on, or a parent host's (which covers it). */
-const isCoveredByLock = (locks: Locks, host: string): boolean => coveringHost(host, locks.killSwitchHosts) !== null;
+/**
+ * The hosts the organization keeps switched off: as the locks say (the policy in force, its last
+ * valid value included) together with what its installed rule holds (a rule that a late, failed or
+ * broken read has not been allowed to shrink still counts). A host they cover
+ * (`coveringHost`: the host or a parent host) cannot be turned off by the person, through any
+ * request. `policy`: the locks cannot be read; `storage`: the installed rule cannot be read.
+ */
+async function organizationHosts(d: PageApiDeps): Promise<{ ok: true; hosts: string[] } | { ok: false; error: 'policy' | 'storage' }> {
+  const locks = await locksOf(d);
+  if (locks === null) return { ok: false, error: 'policy' };
+  let installed: string[];
+  try {
+    installed = await d.killSwitch.policyHosts();
+  } catch {
+    return { ok: false, error: 'storage' };
+  }
+  return { ok: true, hosts: plainHosts([...locks.killSwitchHosts, ...installed]) };
+}
 
 /** The JSON text's UTF-8 size, without encoding a text that is short enough. */
 function jsonBytes(text: string): number {
@@ -220,38 +238,60 @@ function hostOfSite(site: string): string {
 const SITE_LOG_CHARS = 300;
 const NAME_LOG_CHARS = 256;
 
-/** Pins read to count them per site for `sites-list` (one storage entry, already read whole). */
-const SITES_PIN_SCAN = 50_000;
-
 const HANDLERS: Handlers = {
-  status: async (r, d) => d.engine.status(r.tabId),
+  status: async (r, d) => {
+    // killSwitchLocked: the engine uses the host setKillSwitch would use, with these locks (null:
+    // unreadable; the installed rule still counts there).
+    const [locks, origin] = await Promise.all([locksOf(d), d.tabOrigin(r.tabId).catch(() => undefined)]);
+    const locked = locks === null ? null : locks.killSwitchHosts;
+    return d.engine.status(r.tabId, origin === undefined ? { locked } : { origin, locked });
+  },
   'approval-get': async (r, d) => d.approvals.get(r.id),
-  'approval-answer': async (r, d) => d.approvals.answer(r.id, r.choice),
+  'approval-answer': async (r, d) => {
+    // An allow may still be turned into a block by a policy that changed while the person was asked,
+    // or applied once only: the window is told (and left open to say so) instead of closing as allowed.
+    const outcome = r.choice === 'deny' ? null : d.engine.approvalOutcome(r.id);
+    if (outcome === null) return d.approvals.answer(r.id, r.choice);
+    if (!d.approvals.answer(r.id, r.choice, { keepWindow: true })) return false;
+    let note: Awaited<typeof outcome> = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      note = await Promise.race([outcome, new Promise<null>((done) => (timer = setTimeout(() => done(null), APPROVAL_NOTE_WAIT_MS)))]);
+    } catch {
+      note = null;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      d.approvals.closeAnswered(r.id, note === null);
+    }
+    return note === null ? true : { ok: true, note };
+  },
   'kill-switch': async (r, d) => {
     let locked: readonly string[] = [];
     if (!r.on) {
-      // Turning off needs the locks; a policy that cannot be read refuses it.
-      const locks = await locksOf(d);
-      if (locks === null) return;
-      locked = locks.killSwitchHosts;
+      // Turning off needs the organization's hosts; when they cannot be read it is refused.
+      const org = await organizationHosts(d);
+      if (!org.ok) return org;
+      locked = org.hosts;
     }
     const origin = await d.tabOrigin(r.tabId);
-    await d.engine.setKillSwitch(r.tabId, r.on, origin, locked);
+    return d.engine.setKillSwitch(r.tabId, r.on, origin, locked);
   },
   'kill-switch-host': async (r, d) => {
     // `example.test.` and `example.test` are one host to the kill switch.
     const host = plainHost(r.host);
     if (!isHost(host)) return { ok: false, error: 'invalid' };
     if (!r.on) {
-      const locks = await locksOf(d);
-      if (locks === null) return { ok: false, error: 'policy' };
-      if (isLocked(locks, host)) return { ok: false, error: 'locked' };
+      // A subdomain of a host the organization switched off is covered by it: refused too. A parent
+      // of one is not: its own switch goes, the organization's rule stays.
+      const org = await organizationHosts(d);
+      if (!org.ok) return { ok: false, error: org.error };
+      if (coveringHost(host, org.hosts) !== null) return { ok: false, error: 'locked' };
     }
     let changed: boolean;
     try {
       changed = await d.killSwitch.set(host, r.on);
-    } catch {
-      return { ok: false, error: 'storage' };
+    } catch (e) {
+      return { ok: false, error: e instanceof KillSwitchFullError ? 'full' : 'storage' };
     }
     // A person's change, never throttled (spec §7: every kill-switch change is logged). A set that
     // changed nothing (already on, or a turn-off that removed nothing) answers ok and logs no row.
@@ -261,17 +301,28 @@ const HANDLERS: Handlers = {
   'settings-get': async (_r, d): Promise<SettingsGetAnswer> => {
     const read = await d.writer.read();
     if (!read.ok && read.error === 'storage') return { ok: false, error: 'storage' };
-    let locks: Locks;
-    let managed: Awaited<ReturnType<PolicySource['getManaged']>>;
+    // One state: the settings, the locks, the managed rules and the policy shown cannot come from two policies.
+    let policy: PolicyState;
     try {
-      [locks, managed] = await Promise.all([d.policy.getLocks(), d.policy.getManaged()]);
+      policy = await d.policy.getState();
     } catch {
       return { ok: false, error: 'policy' };
     }
-    const managedRules = managed?.rules ?? [];
-    if (read.ok) return { ok: true, settings: read.settings, locks, managedRules };
+    // The kill-switch sites as Chrome holds them: hosts the installed rule still holds are
+    // shown and locked, and a rule that could not be installed is an issue.
+    let installed: string[] | null;
+    try {
+      installed = await d.killSwitch.policyHosts();
+    } catch {
+      installed = null;
+    }
+    policy = withKillSwitchInstalled(policy, installed, d.killSwitch.policyApplyFailed());
+    const locks = locksFrom(policy.policy);
+    const managedRules = policy.policy.rules?.rules ?? [];
+    // The settings calls are decided with: the policy's values over the stored ones (`rev` stays the stored one).
+    if (read.ok) return { ok: true, settings: applyPolicy(read.settings, policy.policy), locks, managedRules, policy };
     if (read.error !== 'invalid') return { ok: false, error: 'storage' };
-    return { ok: false, error: 'invalid', errors: read.errors, rev: read.rev, ...rawData(read.raw), locks, managedRules };
+    return { ok: false, error: 'invalid', errors: read.errors, rev: read.rev, ...rawData(read.raw), locks, managedRules, policy };
   },
   'settings-write': async (r, d) => {
     // Read in order with writes: when the write succeeds at baseRev, this is what it replaced.
@@ -296,13 +347,18 @@ const HANDLERS: Handlers = {
   'sites-list': async (_r, d) => {
     const locks = await locksOf(d);
     if (locks === null) return { ok: false, error: 'policy' };
-    let pins: PinView[];
-    let hosts: string[];
+    // Pin counts come from the pin index (one small entry), never from the pins themselves.
+    let pinSites: PinSiteSummary[];
+    let off: { person: string[]; policy: string[] };
     try {
-      [pins, hosts] = await Promise.all([d.pins.list(undefined, SITES_PIN_SCAN), d.killSwitch.list()]);
+      [pinSites, off] = await Promise.all([d.pins.sites(), d.killSwitch.hosts()]);
     } catch {
       return { ok: false, error: 'storage' };
     }
+    // Off: by the person's switches or the organization's INSTALLED rule (never the policy alone).
+    const hosts = plainHosts([...off.person, ...off.policy]);
+    // Locked: what the organization keeps off, as its policy sets it or its rule holds it.
+    const locked = plainHosts([...locks.killSwitchHosts, ...off.policy]);
     // Settings that cannot be read list no site actions (the dashboard says so from settings-get).
     let actions: Settings['siteActions'] = [];
     try {
@@ -316,15 +372,15 @@ const HANDLERS: Handlers = {
       let e = sites.get(site);
       if (e === undefined) {
         const host = hostOfSite(site);
-        e = { site, host, killSwitch: false, killSwitchVia: null, killSwitchLocked: isCoveredByLock(locks, host), action: null, pins: 0, lastSeen: null };
+        e = { site, host, killSwitch: false, killSwitchVia: null, killSwitchLocked: coveringHost(host, locked) !== null, killSwitchBy: null, action: null, pins: 0, lastSeen: null };
         sites.set(site, e);
       }
       return e;
     };
-    for (const p of pins) {
+    for (const p of pinSites) {
       const e = entry(p.site);
-      e.pins++;
-      e.lastSeen = Math.max(e.lastSeen ?? -Infinity, p.pinnedAt);
+      e.pins = p.count;
+      e.lastSeen = p.lastPinnedAt;
     }
     for (const a of actions) entry(a.site).action = a.action;
     const covered = new Set([...sites.values()].map((e) => e.host));
@@ -334,9 +390,12 @@ const HANDLERS: Handlers = {
       const via = coveringHost(e.host, hosts);
       e.killSwitch = via !== null;
       e.killSwitchVia = via !== null && via !== plainHost(e.host) ? via : null;
+      const byPerson = coveringHost(e.host, off.person) !== null;
+      const byPolicy = coveringHost(e.host, off.policy) !== null;
+      e.killSwitchBy = byPerson && byPolicy ? 'both' : byPolicy ? 'organization' : byPerson ? 'person' : null;
     }
     const all = [...sites.values()].sort((a, b) => (a.site < b.site ? -1 : a.site > b.site ? 1 : 0));
-    const truncated = all.length > MAX_SITES_LISTED || pins.length >= SITES_PIN_SCAN;
+    const truncated = all.length > MAX_SITES_LISTED;
     return { ok: true, items: all.slice(0, MAX_SITES_LISTED), ...(truncated ? { truncated: true as const } : {}) };
   },
   'pins-list': async (r, d) => {
@@ -344,8 +403,20 @@ const HANDLERS: Handlers = {
     return { ok: true, items: items.slice(0, MAX_PINS_LISTED), ...(items.length > MAX_PINS_LISTED ? { truncated: true as const } : {}) };
   },
   'pins-reset': async (r, d) => {
+    // A hashed key (a long or unusual name) is logged as the tool's stored, cut name, not as the hash.
+    const named = r.tool !== undefined && r.tool.startsWith(PIN_HASHED_KEY_PREFIX) ? await storedNameOf(d, r.site, r.tool) : r.tool;
     const removed = await d.pins.remove(r.site, r.tool);
-    if (removed > 0) await personRow(d, { type: 'pins-reset', site: cleanText(r.site, SITE_LOG_CHARS), tool: r.tool === undefined ? null : cleanText(r.tool, NAME_LOG_CHARS), removed });
+    if (removed > 0) await personRow(d, { type: 'pins-reset', site: cleanText(r.site, SITE_LOG_CHARS), tool: named === undefined ? null : cleanText(named, NAME_LOG_CHARS), removed });
+    return { ok: true, removed };
+  },
+  'pins-sites': async (r, d) => {
+    const items = await d.pins.sites(MAX_SITES_LISTED + 1, r.match);
+    return { ok: true, items: items.slice(0, MAX_SITES_LISTED), ...(items.length > MAX_SITES_LISTED ? { truncated: true as const } : {}) };
+  },
+  'pins-reset-all': async (_r, d) => {
+    const removed = await d.pins.removeAll();
+    // Logged even when nothing was remembered: the person asked to forget everything.
+    await personRow(d, { type: 'pins-reset', site: null, tool: null, removed });
     return { ok: true, removed };
   },
   'grants-list': async (_r, d) => {

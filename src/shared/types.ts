@@ -48,7 +48,9 @@ export type DecidedBy =
   /** The person's setting for the site changed the preset's outcome (milestone 2). */
   | 'site-list'
   /** A decoy tool was called on the tab (milestone 2). */
-  | 'decoy';
+  | 'decoy'
+  /** The organization's policy blocks calls that would ask (`greyCaseAction: 'deny'`, milestone 3). */
+  | 'policy';
 
 export type Verdict =
   | { outcome: 'allow'; decidedBy: DecidedBy }

@@ -27,7 +27,9 @@ import type { SectionProps } from './Dashboard';
 import { FailOpen } from './FailOpen';
 import { LOG_FAILED, OUTCOME_LABELS, rowSummary, TYPE_LABELS, UNKNOWN_TYPE, UNSHOWN_ROW, type RowSummary } from './log-text';
 import { READ_ONLY_NOTE } from './shell-text';
+import { policyShown } from '../shared/policy';
 import { EntryDetails, isTraced, Trace } from './Trace';
+import { StackCell } from '../shared/StackCell';
 
 export { rowSummary } from './log-text';
 
@@ -64,7 +66,7 @@ export const LOG_TEXT = Object.freeze({
   badTab: 'A tab is a whole number of 0 or more, so this was left out.',
   badDate: 'This date could not be read, so it was left out.',
   filterInvalid: 'That filter could not be used.',
-  columns: ['Time', 'Site', 'Type', 'Tool', 'Outcome'] as readonly string[],
+  columns: ['Time', 'Site', 'Type', 'Tool', 'Outcome'] as const,
 });
 
 export const showing = (n: number): string => `Showing ${n.toLocaleString('en-US')} ${n === 1 ? 'entry' : 'entries'}.`;
@@ -114,7 +116,9 @@ export function parseSite(s: string): { origin: string } | { site: string } | nu
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) return null;
     const u = new URL(`http://${v}`);
     if (u.username !== '' || u.password !== '' || u.pathname !== '/' || u.search !== '' || u.hash !== '' || /[/?#@\s]/.test(v)) return null;
-    const site = siteKey(u.origin);
+    // An explicit port that is http's default (80) is kept: `host:80` is the key of https on 80
+    // (M2 ruling on default ports), read through https, which keeps that port.
+    const site = u.port === '' && /:\d+$/.test(v) ? siteKey(new URL(`https://${v}`).origin) : siteKey(u.origin);
     return site !== '' && site.length <= MAX_REQUEST_STRING ? { site } : null;
   } catch {
     return null;
@@ -191,7 +195,9 @@ interface List {
 }
 const START: List = { phase: 'loading', rows: [], next: null, capped: false, dropped: false };
 
-export function LogView({ api, view, readOnly, setLogFilter }: SectionProps) {
+export function LogView({ api, view, readOnly, setLogFilter, policy }: SectionProps) {
+  // The organization's policy rows exist only in a browser that is or was managed: no such filter otherwise.
+  const types = policyShown(view?.policy ?? policy) ? LOG_EVENT_TYPES : LOG_EVENT_TYPES.filter((t) => t !== 'policy');
   const [list, setList] = useState<List>(START);
   const [form, setForm] = useState<Form>(EMPTY_FORM);
   const [notes, setNotes] = useState<Notes>({});
@@ -301,7 +307,7 @@ export function LogView({ api, view, readOnly, setLogFilter }: SectionProps) {
           {LOG_TEXT.type}{' '}
           <select data-testid="log-filter-type" value={form.type} onChange={set('type')}>
             <option value="">{LOG_TEXT.any}</option>
-            {LOG_EVENT_TYPES.map((t) => (
+            {types.map((t) => (
               <option key={t} value={t}>
                 {TYPE_LABELS[t]}
               </option>
@@ -392,16 +398,16 @@ export function LogView({ api, view, readOnly, setLogFilter }: SectionProps) {
                         {s.time}
                       </button>
                     </td>
-                    <td class="value" data-label={LOG_TEXT.columns[1]}>
+                    <StackCell label={LOG_TEXT.columns[1]} class="value">
                       {s.site}
-                    </td>
-                    <td data-label={LOG_TEXT.columns[2]}>{s.type}</td>
-                    <td class="value" data-label={LOG_TEXT.columns[3]}>
+                    </StackCell>
+                    <StackCell label={LOG_TEXT.columns[2]}>{s.type}</StackCell>
+                    <StackCell label={LOG_TEXT.columns[3]} class="value">
                       {s.tool}
-                    </td>
-                    <td class="value" data-label={LOG_TEXT.columns[4]}>
+                    </StackCell>
+                    <StackCell label={LOG_TEXT.columns[4]} class="value">
                       {s.outcome}
-                    </td>
+                    </StackCell>
                   </tr>
                 );
               })}

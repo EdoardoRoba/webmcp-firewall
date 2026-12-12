@@ -9,6 +9,7 @@
 import { LOG_RETENTION_DAYS_DEFAULT, STORAGE_KEYS } from '../shared/constants';
 import { ALL_UNLOCKED, lockedFields, lockedPatchFields, type Locks } from '../shared/locks';
 import type { PresetName } from '../shared/types';
+import { UNMANAGED, type PolicyState } from './policy-state';
 import { PRESETS } from './presets';
 import { isSiteKey, legacySiteKey, plainSiteKey, validateRuleSet, type Rule, type RuleSet } from './rules';
 
@@ -80,20 +81,55 @@ function checkSiteActions(v: unknown): string | null {
   return null;
 }
 
-/** One check per settings field (`rev` excepted): the loader, the patch validator and the writer share them. */
-const FIELD_CHECKS: Record<keyof SettingsPatch, FieldCheck> = {
-  preset: (v) => (typeof v === 'string' && Object.hasOwn(PRESETS, v) ? null : 'preset: must be relaxed, balanced or strict'),
+/** The settings fields `checkSettingsField` checks; `siteActions` errors name their entry, so they keep their own prefix. */
+export type CheckedSettingsField = 'preset' | 'userRules' | 'decoys' | 'logRetentionDays' | 'advanced';
+
+/** Each check's error without the field name: the managed policy (policy.ts) reports its field separately. */
+const PLAIN_CHECKS: Record<CheckedSettingsField, FieldCheck> = {
+  preset: (v) => (typeof v === 'string' && Object.hasOwn(PRESETS, v) ? null : 'must be relaxed, balanced or strict'),
   userRules: (v) => {
     const r = validateRuleSet(v);
-    return r.ok ? null : `user rules: ${r.errors.slice(0, 5).join('; ')}`;
+    return r.ok ? null : r.errors.slice(0, 5).join('; ');
   },
-  siteActions: checkSiteActions,
-  decoys: (v) => (typeof v === 'boolean' ? null : 'decoys: must be true or false'),
+  decoys: (v) => (typeof v === 'boolean' ? null : 'must be true or false'),
   logRetentionDays: (v) =>
     Number.isInteger(v) && (v as number) >= LOG_RETENTION_MIN_DAYS && (v as number) <= LOG_RETENTION_MAX_DAYS
       ? null
-      : `logRetentionDays: must be a whole number from ${LOG_RETENTION_MIN_DAYS} to ${LOG_RETENTION_MAX_DAYS}`,
-  advanced: (v) => (typeof v === 'boolean' ? null : 'advanced: must be true or false'),
+      : `must be a whole number from ${LOG_RETENTION_MIN_DAYS} to ${LOG_RETENTION_MAX_DAYS}`,
+  advanced: (v) => (typeof v === 'boolean' ? null : 'must be true or false'),
+};
+const FIELD_PREFIX: Record<CheckedSettingsField, string> = {
+  preset: 'preset',
+  userRules: 'user rules',
+  decoys: 'decoys',
+  logRetentionDays: 'logRetentionDays',
+  advanced: 'advanced',
+};
+
+/**
+ * The settings check for one field: null when `value` passes, else the error without the field's
+ * name (`must be true or false`). The one copy of these checks: stored settings, patches and the
+ * managed policy all use it.
+ */
+export function checkSettingsField(field: CheckedSettingsField, value: unknown): string | null {
+  return PLAIN_CHECKS[field](value);
+}
+
+const prefixed =
+  (k: CheckedSettingsField): FieldCheck =>
+  (v) => {
+    const e = PLAIN_CHECKS[k](v);
+    return e === null ? null : `${FIELD_PREFIX[k]}: ${e}`;
+  };
+
+/** One check per settings field (`rev` excepted): the loader, the patch validator and the writer share them. */
+const FIELD_CHECKS: Record<keyof SettingsPatch, FieldCheck> = {
+  preset: prefixed('preset'),
+  userRules: prefixed('userRules'),
+  siteActions: checkSiteActions,
+  decoys: prefixed('decoys'),
+  logRetentionDays: prefixed('logRetentionDays'),
+  advanced: prefixed('advanced'),
 };
 const PATCH_KEYS = Object.keys(FIELD_CHECKS) as (keyof SettingsPatch)[];
 const isRev = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
@@ -183,8 +219,11 @@ export interface SettingsWriter {
   /**
    * Writes `DEFAULT_SETTINGS` with `rev` one past the stored one (1 when the stored value has no
    * readable rev, or its rev is the largest safe integer), also over a stored value that fails
-   * validation. Refused with `locked` while any lock is on, `policy` when the locks cannot be read,
-   * `storage` when the stored value cannot be read or written. Never rejects.
+   * validation. Under policy locks it resets only what the person owns: each locked field keeps its
+   * stored value when that passes its check, else it gets its default (a broken locked field is
+   * repaired, never loosened: the policy's value is what applies while the lock is on, and the
+   * person's own value returns when the policy stops setting the field). Refused with `policy` when
+   * the locks cannot be read, `storage` when the stored value cannot be read or written. Never rejects.
    */
   reset(): Promise<WriteResult>;
   /** The stored settings, in order with writes and resets. Never rejects. */
@@ -267,8 +306,6 @@ export function settingsWriter(area: chrome.storage.StorageArea, policy: PolicyS
       serial(async (): Promise<WriteResult> => {
         const locks = await locksOf();
         if (isResult(locks)) return locks;
-        const locked = lockedFields(locks);
-        if (locked.length > 0) return { ok: false, error: 'locked', errors: locked };
         let raw: unknown;
         try {
           raw = await readRaw(area);
@@ -277,7 +314,14 @@ export function settingsWriter(area: chrome.storage.StorageArea, policy: PolicyS
           return storageFailure(e);
         }
         const rev = revOf(raw) ?? 0;
-        return store({ ...structuredClone(DEFAULT_SETTINGS), rev: rev < Number.MAX_SAFE_INTEGER ? rev + 1 : 1 });
+        // Under locks: what the person owns goes back to the defaults; a locked field keeps its stored
+        // value when that passes its check (else its default), so a reset writes no locked field.
+        const kept: Obj = {};
+        for (const k of lockedFields(locks)) {
+          const v = isObj(raw) ? raw[k] : undefined;
+          if (v !== undefined && FIELD_CHECKS[k](v) === null) kept[k] = structuredClone(v);
+        }
+        return store({ ...structuredClone(DEFAULT_SETTINGS), ...kept, rev: rev < Number.MAX_SAFE_INTEGER ? rev + 1 : 1 });
       }, storageFailure),
     read: () =>
       serial(
@@ -296,15 +340,24 @@ export function settingsWriter(area: chrome.storage.StorageArea, policy: PolicyS
   };
 }
 
-/** Where managed (enterprise) rules and policy locks come from. Milestone 3 implements it over `chrome.storage.managed`. */
+/**
+ * Where the organization's policy comes from: `managedPolicySource` (policy.ts) over
+ * `chrome.storage.managed`. `getLocks` and `getManaged` are `locksFrom` and the managed rules of
+ * one `getState()`; a consumer that needs more than one of them (a decision, `settings-get`) reads
+ * `getState()` once and derives the rest from that one state, so they cannot come from two
+ * different policies.
+ */
 export interface PolicySource {
   getManaged(): Promise<{ rules: Rule[] } | null>;
   getLocks(): Promise<Locks>;
+  /** Never rejects (test fakes may, and consumers handle it). */
+  getState(): Promise<PolicyState>;
 }
 
 export const noManagedPolicy: PolicySource = {
   getManaged: async () => null,
   getLocks: async () => ALL_UNLOCKED,
+  getState: async () => UNMANAGED,
 };
 
 /** A set of string keys in one storage entry. Store failures reject. */

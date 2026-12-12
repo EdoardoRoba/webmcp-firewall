@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { test as base, expect, type BrowserContext, type Page, type Worker } from '@playwright/test';
 import type { StatusView } from '../../src/engine/engine';
 import type { LogEvent } from '../../src/engine/log';
+import type { PolicyState } from '../../src/engine/policy';
 import { STORAGE_KEYS } from '../../src/shared/constants';
 import type { RecordedRequest } from '../fixtures/serve';
 import { launchWithExtension } from './browser';
@@ -73,8 +74,22 @@ export interface Engine {
   killWorker(page: Page, opts?: { wait?: boolean }): Promise<void>;
   /** The worker's `__fwTest.bootId`. */
   bootId(): Promise<string>;
-  /** Stored pins (chrome.storage.local), keyed `${site}|${tool}`. */
+  /** Stored pins (chrome.storage.local, every `pins.v2:` site entry), flattened to keys `${site}|${tool}`. */
   pins(): Promise<Record<string, unknown>>;
+  /**
+   * The policy seam (`__fwTest.setManaged`): the worker's managed read answers `value` (`undefined`:
+   * the real area again; `{ fail: true }` wins and the read rejects), then the same handler as a real
+   * `chrome.storage.onChanged` for the managed area runs. Resolves the policy state after it. The
+   * override is also kept in session storage, so a restarted worker (`killWorker`) reads it again,
+   * as it would read a real managed area.
+   */
+  setManaged(value: unknown, opts?: { fail?: true }): Promise<PolicyState>;
+  /** The policy state the worker's next decision uses. */
+  policy(): Promise<PolicyState>;
+  /** The real `chrome.storage.managed.get(null)` (`__fwTest.realManaged`), never the seam's override. */
+  realManaged(): Promise<unknown>;
+  /** Appends a row to the worker's log (`__fwTest.appendLog`), for example an old one a prune should remove. */
+  appendLog(e: LogEvent): Promise<number>;
 }
 
 export interface Server {
@@ -164,7 +179,16 @@ function engineFor(context: BrowserContext, extensionId: string): Engine {
     return live[live.length - 1] ?? (await context.waitForEvent('serviceworker', { predicate: (w) => w.url() === swUrl }));
   };
   type Hooks = {
-    __fwTest: { stallMs: number; bootId: string; log(t?: string[]): Promise<LogEvent[]>; status(tabId: number): Promise<StatusView> };
+    __fwTest: {
+      stallMs: number;
+      bootId: string;
+      log(t?: string[]): Promise<LogEvent[]>;
+      status(tabId: number): Promise<StatusView>;
+      setManaged(value: unknown, opts?: { fail?: true }): Promise<PolicyState>;
+      policy(): Promise<PolicyState>;
+      realManaged(): Promise<unknown>;
+      appendLog(e: LogEvent): Promise<number>;
+    };
   };
   const evaluate = async <R, A>(fn: (arg: A) => R | Promise<R>, arg: A): Promise<R> => (await worker()).evaluate(fn as (arg: unknown) => R | Promise<R>, arg as unknown);
   const tabId = async (prefix: string): Promise<number> =>
@@ -212,7 +236,20 @@ function engineFor(context: BrowserContext, extensionId: string): Engine {
       );
     },
     bootId,
-    pins: () => evaluate(async (key) => ((await chrome.storage.local.get(key))[key] ?? {}) as Record<string, unknown>, STORAGE_KEYS.pins),
+    pins: () =>
+      evaluate(async (prefix) => {
+        const all = (await chrome.storage.local.get(null)) as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        for (const [key, entry] of Object.entries(all)) {
+          if (!key.startsWith(prefix) || typeof entry !== 'object' || entry === null) continue;
+          for (const [tool, pin] of Object.entries(entry)) out[`${key.slice(prefix.length)}|${tool}`] = pin;
+        }
+        return out;
+      }, STORAGE_KEYS.pinSitePrefix),
+    setManaged: (value, opts) => evaluate(([v, o]) => (globalThis as unknown as Hooks).__fwTest.setManaged(v, o), [value, opts] as const),
+    policy: () => evaluate(() => (globalThis as unknown as Hooks).__fwTest.policy(), undefined),
+    realManaged: () => evaluate(() => (globalThis as unknown as Hooks).__fwTest.realManaged(), undefined),
+    appendLog: (e) => evaluate((row) => (globalThis as unknown as Hooks).__fwTest.appendLog(row), e),
   };
 }
 

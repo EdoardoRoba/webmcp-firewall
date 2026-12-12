@@ -197,6 +197,7 @@ export const DECIDED_BY: readonly unknown[] = Object.freeze([
   'fail-open',
   'site-list',
   'decoy',
+  'policy',
 ] satisfies DecidedBy[]);
 
 function isVerdict(x: unknown): x is Verdict {

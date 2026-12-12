@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApprovalManager } from '../../src/engine/approvals';
 import { APPROVALS_CAPPED_DETAIL, Engine, STALE_FRAME_DETAIL, type Sender } from '../../src/engine/engine';
-import { dnrKillSwitch } from '../../src/engine/killswitch';
+import { dnrKillSwitch, KillSwitchFullError, MAX_PERSON_KILL_SWITCHES, POLICY_KILL_SWITCH_RULE_ID } from '../../src/engine/killswitch';
 import { LOG_PAGE_MAX, memoryLogStore, MAX_SCAN_SITES, memoryScanStore, type LogEvent, type LogStore, type ScanStore } from '../../src/engine/log';
 import type { ScanReport } from '../../src/engine/scan';
+import { APPROVAL_NOTE_WAIT_MS } from '../../src/shared/page-api';
 import { failOpenSummary, fromExtensionPage, handlePageRequest, pageMessageListener, type ExtensionSelf, type PageApiDeps } from '../../src/engine/page-api';
 import { storagePinStore } from '../../src/engine/pins';
+import { KILL_SWITCH_NOT_APPLIED, managedPolicySource, UNMANAGED, type PolicyState } from '../../src/engine/policy';
 import { DEFAULT_SETTINGS, loadSettings, settingsWriter, storedKeySet, type LoadedSettings, type PolicySource, type Settings } from '../../src/engine/settings';
 import { STORAGE_KEYS } from '../../src/shared/constants';
 import { ALL_UNLOCKED, type Locks } from '../../src/shared/locks';
@@ -13,7 +15,10 @@ import {
   FAIL_OPEN_FLAG_COUNT,
   FAIL_OPEN_SCAN_MAX,
   isPageRequest,
+  isPolicyChanged,
+  isPolicyChangedFromWorker,
   MAX_SITES_LISTED,
+  POLICY_CHANGED,
   RAW_SETTINGS_MAX_BYTES,
   type PageKind,
   type PageRequest,
@@ -56,6 +61,8 @@ const SAMPLES: { [K in PageKind]: Extract<PageRequest, { kind: K }> } = {
   'sites-list': { kind: 'sites-list' },
   'pins-list': { kind: 'pins-list', site: 'a.test' },
   'pins-reset': { kind: 'pins-reset', site: 'a.test', tool: 'x' },
+  'pins-sites': { kind: 'pins-sites' },
+  'pins-reset-all': { kind: 'pins-reset-all' },
   'grants-list': { kind: 'grants-list' },
   'grants-revoke': { kind: 'grants-revoke', key: 'a.test|x' },
   'log-page': { kind: 'log-page', query: { pageSize: 50, types: ['verdict'], outcome: 'block', before: { t: 5, seq: 3 } } },
@@ -92,8 +99,9 @@ function world() {
   const pins = storagePinStore(local.area);
   const grants = storedKeySet(session.area, STORAGE_KEYS.grants);
   const killSwitch = dnrKillSwitch(fakeDnr(), local.area);
-  const policyState: { locks: Locks; managed: { rules: [] } | null } = { locks: ALL_UNLOCKED, managed: null };
-  const policy: PolicySource = { getManaged: async () => policyState.managed, getLocks: async () => policyState.locks };
+  // The locks the writer and the kill-switch handlers see; `state` is what settings-get reads (one state).
+  const policyState: { locks: Locks; managed: { rules: [] } | null; state: PolicyState } = { locks: ALL_UNLOCKED, managed: null, state: UNMANAGED };
+  const policy: PolicySource = { getManaged: async () => policyState.managed, getLocks: async () => policyState.locks, getState: async () => policyState.state };
   const writer = settingsWriter(local.area, policy);
   let cache: Promise<LoadedSettings> | null = null;
   const settings = (): Promise<LoadedSettings> => (cache ??= loadSettings(local.area));
@@ -285,6 +293,45 @@ describe('fromExtensionPage', () => {
   });
 });
 
+describe('approval-answer tells the window what became of an allow (Task 6)', () => {
+  function deps(outcome: Promise<'policy-blocked' | 'not-remembered' | null> | null, answered = true) {
+    const closeAnswered = vi.fn();
+    const answer = vi.fn(() => answered);
+    const d = { engine: { approvalOutcome: vi.fn(() => outcome) }, approvals: { get: vi.fn(), answer, closeAnswered } } as unknown as PageApiDeps;
+    return { d, closeAnswered, answer };
+  }
+  it('a note: answered with it, the window left open', async () => {
+    const { d, closeAnswered, answer } = deps(Promise.resolve('policy-blocked'));
+    expect(await handlePageRequest({ kind: 'approval-answer', id: 'a-1', choice: 'allow-once' }, d)).toEqual({ ok: true, note: 'policy-blocked' });
+    expect(answer).toHaveBeenCalledWith('a-1', 'allow-once', { keepWindow: true });
+    expect(closeAnswered).toHaveBeenCalledWith('a-1', false);
+  });
+  it('nothing to add: true, and the window closed by the engine', async () => {
+    const { d, closeAnswered } = deps(Promise.resolve(null));
+    expect(await handlePageRequest({ kind: 'approval-answer', id: 'a-1', choice: 'allow-site' }, d)).toBe(true);
+    expect(closeAnswered).toHaveBeenCalledWith('a-1', true);
+  });
+  it('a deny or an unknown approval: the plain answer, as before', async () => {
+    const deny = deps(Promise.resolve('policy-blocked'));
+    expect(await handlePageRequest({ kind: 'approval-answer', id: 'a-1', choice: 'deny' }, deny.d)).toBe(true);
+    expect(deny.answer).toHaveBeenCalledWith('a-1', 'deny');
+    const unknown = deps(null, false);
+    expect(await handlePageRequest({ kind: 'approval-answer', id: 'a-9', choice: 'allow-once' }, unknown.d)).toBe(false);
+  });
+  it('a verdict that never comes: true after the bound, the window closed', async () => {
+    vi.useFakeTimers();
+    try {
+      const { d, closeAnswered } = deps(new Promise(() => undefined));
+      const r = handlePageRequest({ kind: 'approval-answer', id: 'a-1', choice: 'allow-once' }, d);
+      await vi.advanceTimersByTimeAsync(APPROVAL_NOTE_WAIT_MS);
+      expect(await r).toBe(true);
+      expect(closeAnswered).toHaveBeenCalledWith('a-1', true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 /** Deps whose every method is a spy that records the call and answers `answer`. */
 function spyDeps(answer: () => unknown) {
   const calls: string[] = [];
@@ -294,12 +341,13 @@ function spyDeps(answer: () => unknown) {
       return answer();
     });
   const deps = {
-    engine: { status: spy('engine.status'), setKillSwitch: spy('engine.setKillSwitch'), scanInput: spy('engine.scanInput') },
-    approvals: { get: spy('approvals.get'), answer: spy('approvals.answer') },
+    // No outcome to wait for: an allow is answered as before (the note path has its own tests).
+    engine: { status: spy('engine.status'), setKillSwitch: spy('engine.setKillSwitch'), scanInput: spy('engine.scanInput'), approvalOutcome: vi.fn(() => null) },
+    approvals: { get: spy('approvals.get'), answer: spy('approvals.answer'), closeAnswered: spy('approvals.closeAnswered') },
     settings: spy('settings'),
     writer: { write: spy('writer.write'), reset: spy('writer.reset'), read: spy('writer.read') },
-    policy: { getManaged: spy('policy.getManaged'), getLocks: spy('policy.getLocks') },
-    pins: { get: spy('pins.get'), snapshot: spy('pins.snapshot'), put: spy('pins.put'), list: spy('pins.list'), remove: spy('pins.remove') },
+    policy: { getManaged: spy('policy.getManaged'), getLocks: spy('policy.getLocks'), getState: spy('policy.getState') },
+    pins: { get: spy('pins.get'), snapshot: spy('pins.snapshot'), put: spy('pins.put'), list: spy('pins.list'), remove: spy('pins.remove'), sites: spy('pins.sites'), removeAll: spy('pins.removeAll') },
     killSwitch: { isOn: spy('killSwitch.isOn'), set: spy('killSwitch.set'), list: spy('killSwitch.list') },
     grants: { has: spy('grants.has'), add: spy('grants.add'), list: spy('grants.list'), remove: spy('grants.remove') },
     log: { append: spy('log.append'), query: spy('log.query'), prune: spy('log.prune'), page: spy('log.page'), trace: spy('log.trace') },
@@ -372,7 +420,7 @@ describe('handlePageRequest never rejects', () => {
     status: null,
     'approval-get': null,
     'approval-answer': false,
-    'kill-switch': undefined,
+    'kill-switch': { ok: false, error: 'storage' },
     'kill-switch-host': { ok: false, error: 'storage' },
     'settings-get': { ok: false, error: 'storage' },
     'settings-write': { ok: false, error: 'storage' },
@@ -380,6 +428,8 @@ describe('handlePageRequest never rejects', () => {
     'sites-list': { ok: false, error: 'policy' },
     'pins-list': { ok: false, error: 'storage' },
     'pins-reset': { ok: false, removed: 0 },
+    'pins-sites': { ok: false, error: 'storage' },
+    'pins-reset-all': { ok: false, removed: 0 },
     'grants-list': { ok: false, error: 'storage' },
     'grants-revoke': { ok: false },
     'log-page': null,
@@ -457,19 +507,57 @@ describe('settings', () => {
     expect(w.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
   });
 
-  it('settings-reset writes the defaults, refreshes the cache, and refuses under a lock', async () => {
+  it('settings-reset writes the defaults, refreshes the cache, and keeps locked fields under a lock', async () => {
     const w = world();
     w.local.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', rev: 4 });
     expect(await w.ask({ kind: 'settings-reset' })).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, rev: 5 } });
     expect(w.onSettingsWritten).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, rev: 5 });
+    w.local.data.set(STORAGE_KEYS.settings, { ...DEFAULT_SETTINGS, decoys: true, preset: 'strict', rev: 5 });
     w.policyState.locks = { ...ALL_UNLOCKED, decoys: true };
-    expect(await w.ask({ kind: 'settings-reset' })).toMatchObject({ ok: false, error: 'locked' });
+    expect(await w.ask({ kind: 'settings-reset' })).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, decoys: true, rev: 6 } });
+    expect(w.onSettingsWritten).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, decoys: true, rev: 6 });
   });
 
   it('settings-get answers the settings, the locks and the managed rules', async () => {
     const w = world();
     w.local.data.set(STORAGE_KEYS.settings, { preset: 'strict', rev: 3 });
-    expect(await w.ask({ kind: 'settings-get' })).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'strict', rev: 3 }, locks: ALL_UNLOCKED, managedRules: [] });
+    expect(await w.ask({ kind: 'settings-get' })).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'strict', rev: 3 }, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
+  });
+
+  it('settings-get answers effective settings and the policy, all from one policy state', async () => {
+    const w = world();
+    w.local.data.set(STORAGE_KEYS.settings, { preset: 'balanced', decoys: false, logRetentionDays: 30, rev: 3 });
+    const managed = fakeStorageArea({ readOnly: true });
+    const rules = { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: 'transfer_*', action: 'block' }] };
+    managed.data.set('preset', 'strict');
+    managed.data.set('decoys', true);
+    managed.data.set('rules', JSON.stringify(rules));
+    const source = managedPolicySource({ read: () => managed.area.get(null), session: fakeStorageArea().area, local: fakeStorageArea().area, now: () => 7 });
+    const getState = vi.spyOn(source, 'getState');
+    const getLocks = vi.spyOn(source, 'getLocks');
+    const getManaged = vi.spyOn(source, 'getManaged');
+    const r = await w.ask({ kind: 'settings-get' }, { ...w.deps, policy: source });
+    expect(r).toEqual({
+      ok: true,
+      settings: { ...DEFAULT_SETTINGS, preset: 'strict', decoys: true, logRetentionDays: 30, rev: 3 },
+      locks: { ...ALL_UNLOCKED, preset: true, decoys: true },
+      managedRules: rules.rules,
+      policy: { managed: true, policy: { preset: 'strict', decoys: true, rules }, issues: [], readAt: 7, readError: null, lastValidFrom: 'none', confirmed: true, everManaged: true },
+    });
+    expect(getState).toHaveBeenCalledTimes(1);
+    expect(getLocks).not.toHaveBeenCalled();
+    expect(getManaged).not.toHaveBeenCalled();
+    // The stored settings are unchanged: the policy is applied in the answer only.
+    expect(w.local.data.get(STORAGE_KEYS.settings)).toMatchObject({ preset: 'balanced', decoys: false });
+  });
+
+  it('the invalid answer carries the policy (invalid stored settings still fail open under it)', async () => {
+    const w = world();
+    w.local.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', rev: 2 });
+    const state: PolicyState = { managed: true, policy: { preset: 'strict', killSwitchSites: ['example.test'] }, issues: [{ field: 'decoys', error: 'must be true or false', kept: 'unset' }], readAt: 5, readError: null, lastValidFrom: 'none', confirmed: true, everManaged: true };
+    w.policyState.state = state;
+    const r = await w.ask({ kind: 'settings-get' });
+    expect(r).toMatchObject({ ok: false, error: 'invalid', rev: 2, locks: { ...ALL_UNLOCKED, preset: true, killSwitchHosts: ['example.test'] }, managedRules: [], policy: state });
   });
 
   it('settings-get says the stored settings are invalid and returns them raw, as data, for export', async () => {
@@ -477,7 +565,7 @@ describe('settings', () => {
     const raw = { preset: 'paranoid', userRules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: 'x', action: 'block' }] }, rev: 6 };
     w.local.data.set(STORAGE_KEYS.settings, raw);
     const r = await w.ask({ kind: 'settings-get' });
-    expect(r).toMatchObject({ ok: false, error: 'invalid', rev: 6, raw, locks: ALL_UNLOCKED, managedRules: [] });
+    expect(r).toMatchObject({ ok: false, error: 'invalid', rev: 6, raw, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
     if (!r.ok && r.error === 'invalid') expect(r.errors[0]).toContain('preset');
     // The page can repair the bad field with a write based on the raw rev.
     expect(await w.ask({ kind: 'settings-write', baseRev: 6, patch: { preset: 'balanced' } })).toMatchObject({ ok: true, settings: { rev: 7 } });
@@ -496,15 +584,183 @@ describe('settings', () => {
     w.local.failWith = new Error('gone');
     expect(await w.ask({ kind: 'settings-get' })).toEqual({ ok: false, error: 'storage' });
     const p = world();
-    expect(await p.ask({ kind: 'settings-get' }, { ...p.deps, policy: { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')) } })).toEqual({ ok: false, error: 'policy' });
+    expect(await p.ask({ kind: 'settings-get' }, { ...p.deps, policy: { getManaged: async () => null, getLocks: async () => ALL_UNLOCKED, getState: () => Promise.reject(new Error('x')) } })).toEqual({ ok: false, error: 'policy' });
   });
 
   it('settings-write and kill-switch-host report a policy that cannot be read as policy', async () => {
     const w = world();
-    const policy: PolicySource = { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')) };
+    const policy: PolicySource = { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')), getState: async () => UNMANAGED };
     const d = { ...w.deps, writer: settingsWriter(w.local.area, policy), policy };
     expect(await w.ask({ kind: 'settings-write', baseRev: 0, patch: { decoys: true } }, d)).toMatchObject({ ok: false, error: 'policy' });
     expect(await w.ask({ kind: 'kill-switch-host', host: 'a.test', on: false }, d)).toEqual({ ok: false, error: 'policy' });
+  });
+});
+
+describe("kill switch: the organization's sites (M3 task 5)", () => {
+  const SHOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-shop', origin: 'http://a.example.test' };
+  const lockTo = (w: ReturnType<typeof world>, hosts: string[]) => {
+    w.policyState.locks = { ...ALL_UNLOCKED, killSwitchHosts: hosts };
+  };
+
+  it('subdomain of a policy host cannot be turned off', async () => {
+    const w = world();
+    await w.deps.killSwitch.set('a.example.test', true);
+    lockTo(w, ['example.test']);
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'a.example.test', on: false })).toEqual({ ok: false, error: 'locked' });
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'A.Example.Test.', on: false })).toEqual({ ok: false, error: 'locked' });
+    expect(await w.deps.killSwitch.isOn('a.example.test')).toBe(true);
+    expect(await w.log.query({ types: ['kill-switch'] })).toEqual([]);
+  });
+
+  it("a parent host can be turned back on when only a subdomain is the organization's; the organization's rule stays", async () => {
+    const w = world();
+    await w.deps.killSwitch.set('example.test', true);
+    await w.deps.killSwitch.setPolicyHosts(['a.example.test'], () => true);
+    lockTo(w, ['a.example.test']);
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'example.test', on: false })).toEqual({ ok: true });
+    expect(await w.deps.killSwitch.hosts()).toEqual({ person: [], policy: ['a.example.test'] });
+    expect(await w.deps.killSwitch.isOn('example.test')).toBe(false);
+    expect(await w.deps.killSwitch.isOn('www.a.example.test')).toBe(true);
+  });
+
+  it('the installed rule locks a host even when the policy read no longer names it (P7)', async () => {
+    const w = world();
+    await w.deps.killSwitch.set('kept.test', true);
+    await w.deps.killSwitch.setPolicyHosts(['kept.test'], () => true);
+    // The locks (from a late or failed read) say nothing: the installed rule still counts.
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'kept.test', on: false })).toEqual({ ok: false, error: 'locked' });
+    w.tabs.set(7, 'https://www.kept.test');
+    expect(await w.ask({ kind: 'kill-switch', tabId: 7, on: false })).toEqual({ ok: false, error: 'locked' });
+  });
+
+  it('popup kill switch answers locked', async () => {
+    const w = world();
+    w.tabs.set(7, 'http://a.example.test/');
+    await w.ask({ kind: 'kill-switch', tabId: 7, on: true });
+    const before = (await w.log.query({ types: ['kill-switch'] })).length;
+    lockTo(w, ['example.test']);
+    expect(await w.ask({ kind: 'kill-switch', tabId: 7, on: false })).toEqual({ ok: false, error: 'locked' });
+    expect(await w.deps.killSwitch.isOn('a.example.test')).toBe(true);
+    expect(await w.log.query({ types: ['kill-switch'] })).toHaveLength(before);
+    // Turning on is never refused.
+    expect(await w.ask({ kind: 'kill-switch', tabId: 7, on: true })).toEqual({ ok: true });
+  });
+
+  it('kill-switch answers policy when locks cannot be read, storage when the installed rule cannot', async () => {
+    const w = world();
+    w.tabs.set(7, 'https://a.test');
+    await w.deps.killSwitch.set('a.test', true);
+    const noLocks: PolicySource = { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')), getState: async () => UNMANAGED };
+    expect(await w.ask({ kind: 'kill-switch', tabId: 7, on: false }, { ...w.deps, policy: noLocks })).toEqual({ ok: false, error: 'policy' });
+    const noRule = { ...w.deps, killSwitch: { ...w.deps.killSwitch, policyHosts: () => Promise.reject(new Error('gone')) } };
+    expect(await w.ask({ kind: 'kill-switch', tabId: 7, on: false }, noRule)).toEqual({ ok: false, error: 'storage' });
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'a.test', on: false }, noRule)).toEqual({ ok: false, error: 'storage' });
+    expect(await w.deps.killSwitch.isOn('a.test')).toBe(true);
+  });
+
+  it('kill-switch answers no-page for a tab with no site, and the failed form is storage', async () => {
+    const w = world();
+    expect(await w.ask({ kind: 'kill-switch', tabId: 7, on: true })).toEqual({ ok: false, error: 'no-page' });
+    const throwing = { ...w.deps, engine: { ...w.deps.engine, setKillSwitch: () => Promise.reject(new Error('boom')) } } as unknown as PageApiDeps;
+    w.tabs.set(7, 'https://a.test');
+    expect(await w.ask({ kind: 'kill-switch', tabId: 7, on: true }, throwing)).toEqual({ ok: false, error: 'storage' });
+  });
+
+  it('kill-switch-host answers full at the cap', async () => {
+    const w = world();
+    const full = { ...w.deps, killSwitch: { ...w.deps.killSwitch, set: () => Promise.reject(new KillSwitchFullError()) } };
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'a.test', on: true }, full)).toEqual({ ok: false, error: 'full' });
+    expect(await w.log.query({ types: ['kill-switch'] })).toEqual([]);
+    expect(MAX_PERSON_KILL_SWITCHES).toBe(4990);
+  });
+
+  it('status carries killSwitchLocked', async () => {
+    const w = world();
+    await w.send({ kind: 'register', regId: 'r1', tool: TOOLS.get_balance, stripped: [], script: 'http://a.example.test/app.js', ok: true }, SHOP);
+    w.tabs.set(7, 'http://a.example.test');
+    expect(await w.ask({ kind: 'status', tabId: 7 })).toMatchObject({ killSwitch: false, killSwitchLocked: false, killSwitchBy: null });
+    // Locked by the policy's locks alone (its rule not installed): locked, but not off.
+    lockTo(w, ['example.test']);
+    expect(await w.ask({ kind: 'status', tabId: 7 })).toMatchObject({ killSwitch: false, killSwitchLocked: true, killSwitchBy: null });
+    // Installed: off by the organization, through the parent host.
+    await w.deps.killSwitch.setPolicyHosts(['example.test'], () => true);
+    expect(await w.ask({ kind: 'status', tabId: 7 })).toMatchObject({ status: 'kill-switch', killSwitch: true, killSwitchVia: 'example.test', killSwitchLocked: true, killSwitchBy: 'organization' });
+    // The person's own switch too: both.
+    await w.deps.killSwitch.set('a.example.test', true);
+    expect(await w.ask({ kind: 'status', tabId: 7 })).toMatchObject({ killSwitch: true, killSwitchVia: null, killSwitchLocked: true, killSwitchBy: 'both' });
+    // Locks unreadable: the installed rule still locks.
+    lockTo(w, []);
+    expect(await w.ask({ kind: 'status', tabId: 7 }, { ...w.deps, policy: { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')), getState: async () => UNMANAGED } })).toMatchObject({ killSwitchLocked: true });
+  });
+
+  it('status for a tab that has sent nothing yet uses the host setKillSwitch would use', async () => {
+    const w = world();
+    w.tabs.set(9, 'https://www.org.test');
+    await w.deps.killSwitch.setPolicyHosts(['org.test'], () => true);
+    expect(await w.ask({ kind: 'status', tabId: 9 })).toMatchObject({ status: 'idle', killSwitch: true, killSwitchBy: 'organization', killSwitchVia: 'org.test', killSwitchLocked: true });
+    expect(await w.ask({ kind: 'kill-switch', tabId: 9, on: false })).toEqual({ ok: false, error: 'locked' });
+  });
+
+  it('a policy host whose rule could not be installed is not shown off (P15), but stays locked', async () => {
+    const w = world();
+    lockTo(w, ['org.test']);
+    w.policyState.state = { ...UNMANAGED, managed: true, policy: { killSwitchSites: ['org.test'] }, readAt: 1, confirmed: true, everManaged: true };
+    const failing = { ...w.deps.killSwitch, policyApplyFailed: () => true };
+    const d = { ...w.deps, killSwitch: failing };
+    const sites = await w.ask({ kind: 'sites-list' }, d);
+    expect(sites).toEqual({ ok: true, items: [] });
+    w.tabs.set(7, 'https://org.test');
+    expect(await w.ask({ kind: 'status', tabId: 7 }, d)).toMatchObject({ killSwitch: false, killSwitchLocked: true });
+    const got = await w.ask({ kind: 'settings-get' }, d);
+    expect(got.ok && got.policy.issues).toEqual([{ field: 'killSwitchSites', error: KILL_SWITCH_NOT_APPLIED, kept: 'unset' }]);
+  });
+
+  it('sites-list says who: the person, the organization (its installed rule), or both', async () => {
+    const w = world();
+    await w.deps.killSwitch.set('mine.test', true);
+    await w.deps.killSwitch.set('both.test', true);
+    await w.deps.killSwitch.setPolicyHosts(['both.test', 'org.test'], () => true);
+    const r = await w.ask({ kind: 'sites-list' });
+    const by = (site: string) => (r.ok ? r.items.find((i) => i.site === site) : undefined);
+    expect(by('mine.test')).toMatchObject({ killSwitch: true, killSwitchBy: 'person', killSwitchLocked: false });
+    expect(by('org.test')).toMatchObject({ killSwitch: true, killSwitchBy: 'organization', killSwitchLocked: true });
+    expect(by('both.test')).toMatchObject({ killSwitch: true, killSwitchBy: 'both', killSwitchLocked: true });
+  });
+
+  it('settings-get shows the installed hosts the state does not name (P7), locked, and an apply failure as an issue', async () => {
+    const w = world();
+    await w.deps.killSwitch.setPolicyHosts(['kept.test'], () => true);
+    // A browser start: the read has not confirmed the empty policy, the rule from before stays.
+    w.policyState.state = { ...UNMANAGED, readAt: 1 };
+    const got = await w.ask({ kind: 'settings-get' });
+    expect(got).toMatchObject({ ok: true, locks: { killSwitchHosts: ['kept.test'] }, policy: { managed: true, policy: { killSwitchSites: ['kept.test'] }, issues: [] } });
+    const failed = await w.ask({ kind: 'settings-get' }, { ...w.deps, killSwitch: { ...w.deps.killSwitch, policyApplyFailed: () => true } });
+    expect(failed.ok && failed.policy.issues).toEqual([{ field: 'killSwitchSites', error: KILL_SWITCH_NOT_APPLIED, kept: 'last-valid' }]);
+    // A rule that cannot be read adds nothing.
+    const unread = await w.ask({ kind: 'settings-get' }, { ...w.deps, killSwitch: { ...w.deps.killSwitch, policyHosts: () => Promise.reject(new Error('gone')) } });
+    expect(unread).toMatchObject({ ok: true, locks: { killSwitchHosts: [] }, policy: { managed: false, policy: {} } });
+  });
+
+  it('D1: a policy that sets other keys but no killSwitchSites shows the installed hosts as kept from an earlier policy', async () => {
+    const w = world();
+    await w.deps.killSwitch.setPolicyHosts(['kept.test'], () => true);
+    w.policyState.state = { ...UNMANAGED, managed: true, policy: { preset: 'strict' }, readAt: 1, confirmed: true, everManaged: true };
+    const got = await w.ask({ kind: 'settings-get' });
+    expect(got).toMatchObject({ ok: true, policy: { killSwitchFromEarlier: true, policy: { preset: 'strict', killSwitchSites: ['kept.test'] } } });
+    // An empty read at browser start: the hosts are shown, but not as kept by the other keys.
+    w.policyState.state = { ...UNMANAGED, readAt: 1 };
+    const start = await w.ask({ kind: 'settings-get' });
+    expect(start.ok && start.policy.killSwitchFromEarlier).toBeUndefined();
+  });
+
+  it("settings reset and writes never touch the organization's rule", async () => {
+    const w = world();
+    await w.deps.killSwitch.setPolicyHosts(['org.test'], () => true);
+    await w.deps.killSwitch.set('mine.test', true);
+    expect(await w.ask({ kind: 'settings-write', baseRev: 0, patch: { siteActions: [{ site: 'org.test', action: 'allow' }] } })).toMatchObject({ ok: true });
+    expect(await w.ask({ kind: 'settings-reset' })).toMatchObject({ ok: true });
+    expect(await w.deps.killSwitch.hosts()).toEqual({ person: ['mine.test'], policy: ['org.test'] });
+    expect(POLICY_KILL_SWITCH_RULE_ID).toBe(1_000_000);
   });
 });
 
@@ -526,7 +782,7 @@ describe('kill switch', () => {
     w.tabs.set(7, 'https://a.test');
     await w.deps.killSwitch.set('a.test', true);
     w.policyState.locks = { ...ALL_UNLOCKED, killSwitchHosts: ['a.test'] };
-    expect(await w.ask({ kind: 'kill-switch', tabId: 7, on: false })).toBeUndefined();
+    expect(await w.ask({ kind: 'kill-switch', tabId: 7, on: false })).toEqual({ ok: false, error: 'locked' });
     expect(await w.deps.killSwitch.isOn('a.test')).toBe(true);
     w.policyState.locks = ALL_UNLOCKED;
     await w.ask({ kind: 'kill-switch', tabId: 7, on: false });
@@ -537,7 +793,7 @@ describe('kill switch', () => {
     const w = world();
     w.tabs.set(7, 'https://a.test');
     await w.deps.killSwitch.set('a.test', true);
-    await w.ask({ kind: 'kill-switch', tabId: 7, on: false }, { ...w.deps, policy: { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')) } });
+    await w.ask({ kind: 'kill-switch', tabId: 7, on: false }, { ...w.deps, policy: { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')), getState: async () => UNMANAGED } });
     expect(await w.deps.killSwitch.isOn('a.test')).toBe(true);
   });
 
@@ -588,10 +844,10 @@ describe('sites, pins, grants', () => {
     expect(await w.ask({ kind: 'sites-list' })).toEqual({
       ok: true,
       items: [
-        { site: 'a.test', host: 'a.test', killSwitch: true, killSwitchVia: null, killSwitchLocked: true, action: null, pins: 0, lastSeen: null },
-        { site: 'b.test:8080', host: 'b.test', killSwitch: true, killSwitchVia: null, killSwitchLocked: false, action: null, pins: 1, lastSeen: 3 },
-        { site: 'c.test', host: 'c.test', killSwitch: false, killSwitchVia: null, killSwitchLocked: false, action: 'allow', pins: 2, lastSeen: 9 },
-        { site: 'd.test', host: 'd.test', killSwitch: false, killSwitchVia: null, killSwitchLocked: false, action: 'block', pins: 0, lastSeen: null },
+        { site: 'a.test', host: 'a.test', killSwitch: true, killSwitchVia: null, killSwitchLocked: true, killSwitchBy: 'person', action: null, pins: 0, lastSeen: null },
+        { site: 'b.test:8080', host: 'b.test', killSwitch: true, killSwitchVia: null, killSwitchLocked: false, killSwitchBy: 'person', action: null, pins: 1, lastSeen: 3 },
+        { site: 'c.test', host: 'c.test', killSwitch: false, killSwitchVia: null, killSwitchLocked: false, killSwitchBy: null, action: 'allow', pins: 2, lastSeen: 9 },
+        { site: 'd.test', host: 'd.test', killSwitch: false, killSwitchVia: null, killSwitchLocked: false, killSwitchBy: null, action: 'block', pins: 0, lastSeen: null },
       ],
     });
   });
@@ -649,8 +905,27 @@ describe('sites, pins, grants', () => {
   it('pins-list of an empty store is an empty list, a failing store is storage', async () => {
     const w = world();
     expect(await w.ask({ kind: 'pins-list' })).toEqual({ ok: true, items: [] });
-    w.local.data.set(STORAGE_KEYS.pins, 'corrupted');
+    await w.deps.pins.put('localhost:5180', 'x', { hash: 'h', tool: TOOLS.get_balance, ownerOrigin: null, pinnedAt: 1 });
+    w.local.data.set(`${STORAGE_KEYS.pinSitePrefix}localhost:5180`, 'corrupted');
     expect(await w.ask({ kind: 'pins-list' })).toEqual({ ok: false, error: 'storage' });
+    expect(await w.ask({ kind: 'pins-list', site: 'localhost:5180' })).toEqual({ ok: false, error: 'storage' });
+  });
+
+  it('sites-list counts pins from the index (pins.sites), never by listing the pins', async () => {
+    const w = world();
+    const pin = { hash: 'h', tool: TOOLS.get_balance, ownerOrigin: null, pinnedAt: 5 };
+    await w.deps.pins.put('a.test', 'x', pin);
+    await w.deps.pins.put('a.test', 'y', { ...pin, pinnedAt: 9 });
+    await w.deps.pins.put('b.test', 'x', pin);
+    const sites = vi.spyOn(w.deps.pins, 'sites');
+    const list = vi.spyOn(w.deps.pins, 'list');
+    const r = await w.ask({ kind: 'sites-list' });
+    expect(sites).toHaveBeenCalledTimes(1);
+    expect(list).not.toHaveBeenCalled();
+    expect(r.ok && r.items.map((i) => [i.site, i.pins, i.lastSeen])).toEqual([
+      ['a.test', 2, 9],
+      ['b.test', 1, 5],
+    ]);
   });
 
   it('grants-revoke removes the grant: the next call is asked again', async () => {
@@ -873,6 +1148,41 @@ describe('carried fixes (Task 8)', () => {
     ]);
   });
 
+  it('A-T1: forgetting a tool stored under a hashed key logs its stored, cut name, never the hash', async () => {
+    const w = world();
+    const name = 'n'.repeat(300);
+    const base = { hash: 'h', tool: { name, description: 'd', inputSchema: { type: 'object' } }, ownerOrigin: 'http://localhost:5180', pinnedAt: 1 };
+    await w.deps.pins.put('localhost:5180', name, base as never);
+    const [item] = await w.deps.pins.list('localhost:5180');
+    const key = item!.key ?? '';
+    expect(key.startsWith('sha256:')).toBe(true);
+    await w.ask({ kind: 'pins-reset', site: 'localhost:5180', tool: key });
+    await flush();
+    const [row] = await w.log.query({ types: ['pins-reset'] });
+    expect(row).toMatchObject({ type: 'pins-reset', removed: 1 });
+    expect(String((row as { tool: string }).tool)).not.toContain('sha256:');
+    expect((row as { tool: string }).tool).toBe(item!.tool);
+  });
+
+  it('pins-sites lists every site with its count and size; pins-reset-all forgets them all and logs a person row', async () => {
+    const w = world();
+    await w.send(register(TOOLS.get_balance, { regId: 'g' }));
+    await w.send(register(TOOLS.add_payee, { regId: 'a' }));
+    await flush();
+    const sites = await w.ask({ kind: 'pins-sites' });
+    expect(sites).toMatchObject({ ok: true, items: [{ site: 'localhost:5180', count: 2 }] });
+    expect(sites && 'items' in sites && sites.items[0]!.bytes).toBeGreaterThan(0);
+    expect(await w.ask({ kind: 'pins-sites', match: 'LOCALHOST' })).toMatchObject({ ok: true, items: [{ site: 'localhost:5180' }] });
+    expect(await w.ask({ kind: 'pins-sites', match: 'nothing' })).toEqual({ ok: true, items: [] });
+    expect(isPageRequest({ kind: 'pins-sites', match: 5 })).toBe(false);
+    expect(await w.ask({ kind: 'pins-reset-all' })).toEqual({ ok: true, removed: 2 });
+    expect(await w.ask({ kind: 'pins-sites' })).toEqual({ ok: true, items: [] });
+    await w.ask({ kind: 'pins-reset-all' }, { ...w.deps, pins: { ...w.deps.pins, removeAll: () => Promise.reject(new Error('x')) } });
+    await flush();
+    const rows = await w.log.query({ types: ['pins-reset'] });
+    expect(rows).toEqual([expect.objectContaining({ type: 'pins-reset', site: null, tool: null, removed: 2, person: true })]);
+  });
+
   it('d: grants-revoke logs a person row only when it succeeded', async () => {
     const w = world();
     await w.deps.grants.add('localhost:5180|transfer_funds');
@@ -890,15 +1200,17 @@ describe('carried fixes (Task 8)', () => {
     expect(r1.ok).toBe(true);
     // Refused writes log nothing.
     expect((await w.ask({ kind: 'settings-write', baseRev: 0, patch: { preset: 'relaxed' } })).ok).toBe(false);
+    // Under a lock the reset keeps the locked level: only the person's own fields are logged as changed.
     w.policyState.locks = { ...ALL_UNLOCKED, preset: true };
-    expect((await w.ask({ kind: 'settings-reset' })).ok).toBe(false);
+    expect((await w.ask({ kind: 'settings-reset' })).ok).toBe(true);
     w.policyState.locks = ALL_UNLOCKED;
     expect((await w.ask({ kind: 'settings-reset' })).ok).toBe(true);
     await flush();
     const rows = (await w.log.query({ types: ['settings-write', 'settings-reset'] })).reverse();
     expect(rows).toEqual([
       expect.objectContaining({ type: 'settings-write', fields: ['preset', 'userRules'], person: true, tabId: null, origin: null }),
-      expect.objectContaining({ type: 'settings-reset', fields: ['preset', 'userRules'], person: true }),
+      expect.objectContaining({ type: 'settings-reset', fields: ['userRules'], person: true }),
+      expect.objectContaining({ type: 'settings-reset', fields: ['preset'], person: true }),
     ]);
     expect(JSON.stringify(rows)).not.toContain(secret);
     expect(JSON.stringify(rows)).not.toContain('strict');
@@ -951,5 +1263,34 @@ describe('Task 8 fix round 1: answers and person rows', () => {
     const rows = (await w.log.query({ types: ['settings-write'] })).reverse();
     // Y changed the preset (strict → balanced); compared with the rev-0 read it would look unchanged.
     expect(rows.map((e) => e.type === 'settings-write' && e.fields)).toEqual([['preset'], ['preset']]);
+  });
+});
+
+describe('policy-changed broadcast (Task 3b)', () => {
+  it('isPolicyChanged accepts exactly { kind: "policy-changed" }', () => {
+    expect(isPolicyChanged(POLICY_CHANGED)).toBe(true);
+    expect(isPolicyChanged({ kind: 'policy-changed' })).toBe(true);
+    expect(isPolicyChanged({ kind: 'policy-changed', policy: { preset: 'strict' } })).toBe(false);
+    expect(isPolicyChanged({ kind: 'status' })).toBe(false);
+    expect(isPolicyChanged(null)).toBe(false);
+    expect(isPolicyChanged('policy-changed')).toBe(false);
+    expect(Object.keys(POLICY_CHANGED)).toEqual(['kind']);
+  });
+
+  it('isPolicyChangedFromWorker accepts it only from this extension and not from a tab (a content script)', () => {
+    const id = 'abcdefghijklmnopabcdefghijklmnop';
+    expect(isPolicyChangedFromWorker(POLICY_CHANGED, { id, url: `chrome-extension://${id}/sw.js` }, id)).toBe(true);
+    expect(isPolicyChangedFromWorker(POLICY_CHANGED, { id, tab: { id: 1 } as chrome.tabs.Tab, url: 'https://example.test/' }, id)).toBe(false);
+    expect(isPolicyChangedFromWorker(POLICY_CHANGED, { id: 'other' }, id)).toBe(false);
+    expect(isPolicyChangedFromWorker(POLICY_CHANGED, undefined, id)).toBe(false);
+    expect(isPolicyChangedFromWorker({ kind: 'policy-changed', x: 1 }, { id }, id)).toBe(false);
+  });
+
+  it('a policy-changed message sent to the worker is not a request: no answer, no effect', () => {
+    const w = world();
+    const sendResponse = vi.fn();
+    expect(isPageRequest(POLICY_CHANGED)).toBe(false);
+    expect(pageMessageListener(w.deps, SELF)(POLICY_CHANGED, POPUP, sendResponse)).toBe(false);
+    expect(sendResponse).not.toHaveBeenCalled();
   });
 });

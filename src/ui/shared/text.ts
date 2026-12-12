@@ -3,6 +3,7 @@
  * names, details, finding reasons): callers render the results as Preact text nodes only.
  */
 import { CUT_MARK, headUnits, invisibleToken, visible } from '../../shared/args-text';
+import { NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS } from '../../shared/constants';
 import { invisiblePattern } from '../../shared/invisible';
 import type { Finding } from '../../shared/types';
 
@@ -74,6 +75,13 @@ export const FAIL_OPEN_PAST = "Tool calls there ran without the firewall's check
 export const NOT_CHECKING = 'Not checking this page';
 /** A stale frame's grey (not failing open): calls are still decided, and the frame reconnects. */
 const STALE_HEADLINE = 'Part of this page is reconnecting to the firewall';
+const STALE_TOP_HEADLINE = 'An earlier page in this tab is still sending messages';
+/** The log could not be trimmed (not failing open): calls are still checked. */
+const LOG_TRIM_HEADLINE = "The firewall's log could not be trimmed";
+/** A grey where only some checks are off (PARTIAL_CHECK_DETAILS): calls are still decided by the rest. */
+export const PARTIAL_HEADLINE = 'Some checks are off on this page';
+/** The status line (log, entry details) of such a grey. */
+export const PARTIAL_STATUS = 'Some checks off';
 
 const REASONS: Record<string, string> = {
   timeout: `The firewall did not answer in time. ${FAIL_OPEN}`,
@@ -86,13 +94,24 @@ const REASONS: Record<string, string> = {
 
 const DETAILS: Record<string, string> = {
   'stale-frame': 'A frame on this page is out of date with the firewall; it reconnects on its own.',
+  'log-trim-failed': 'The firewall saved a log entry but could not remove old entries to keep the log within its size limit. It tries again with the next entry. Tool calls on this page are still checked.',
+  'stale-top': 'An earlier page in this tab sent the firewall a late message, which it ignored. Tool calls on this page are still checked. This clears when this page next uses its tools, or when you reload it.',
   'unknown-registration': 'A tool was called that the firewall never saw registered.',
   'replay-truncated': 'Some tool registrations were lost when the firewall restarted; their calls are checked as unknown tools.',
   'relay-stopped': 'The firewall lost contact with part of this page for a while. Tool calls there in that time ran without its checks, and may still.',
   'queue-truncated': 'The firewall lost some reports from this page while it was out of contact. Tool calls there may not have been fully checked.',
   'decoy-restore-late': 'The firewall restarted and was slow to restore that a trap tool had been used on this page. Tool calls made in that moment may not have been blocked for it.',
   'calls-evicted': 'Too many tool calls were running on this page at once, so the firewall lost track of some of them. Their results and side effects were not checked.',
+  'policy-not-read': "Your organization's settings had not been read yet when this page's tools were used. Your own settings applied to them; other checks still ran.",
   'liar store full': "The firewall's list of tools that changed data while saying they only read it is full. A tool that did so on this page is not remembered, so its later calls are not treated as suspect.",
+  'pins-full':
+    "The firewall remembers at most 200 tool versions (1 MB) per site, and this site has reached that. Some of its tools are not remembered, so a later change to them is not noticed. Other checks still run. You can forget this site's versions in Settings.",
+  'pins-full-third-party':
+    "Tools added by other websites' scripts on this site may use at most a quarter of its remembered tool versions (50 versions or 256 KB per site, 250 or 1 MB for a site and its subdomains), so that ordinary widgets from other websites leave room for the site's own tools. That is reached: some tools added by other websites' scripts on this site are not remembered, so a later change to them is not noticed. The site's own tools are still remembered. Other checks still run.",
+  'pins-full-domain':
+    'The firewall remembers at most 1,000 tool versions (4 MB), on at most 100 sites, for a site and its subdomains together, and that is reached. Some tools on this page are not remembered, so a later change to them is not noticed. Other checks still run. You can forget versions in Settings.',
+  'pins-full-store':
+    "The firewall's memory of tool versions is full for every site (10,000 versions, 32 MB or 2,000 sites in all). Tools on this page that it had not seen before are not remembered, so a later change to them is not noticed. Other checks still run. Forget versions in Settings to make room.",
 };
 
 const APPROVAL_CAP_DETAILS = new Set(['approvals-cancelled', 'approvals-capped', 'approvals-rate']);
@@ -107,9 +126,6 @@ function formDetail(detail: string): string | null {
   return null;
 }
 
-/** engine-error details that grey the tab without failing open (engine.ts NOT_FAIL_OPEN_DETAILS). */
-const NOT_FAIL_OPEN_DETAILS = new Set([...APPROVAL_CAP_DETAILS, 'stale-frame']);
-
 /**
  * Status line and explanation for an inactive tab. Unknown reasons and details are shown raw, as
  * visible text. `failOpen`: the cause is known to fail open (StatusView.failOpen), so neither the
@@ -121,8 +137,10 @@ export function inactiveText(reason: unknown, detail?: unknown, opts: { failOpen
   if (opts.failOpen !== true && r === 'engine-error' && APPROVAL_CAP_DETAILS.has(d)) {
     return { status: APPROVALS_BLOCKED, headline: APPROVALS_BLOCKED, explain: "The firewall is still on: this page's calls that need approval are blocked until it is reloaded.", blocking: true };
   }
-  const status = `Inactive: ${shown(r)}`;
-  const headline = opts.failOpen !== true && r === 'engine-error' && d === 'stale-frame' ? STALE_HEADLINE : NOT_CHECKING;
+  const partial = opts.failOpen !== true && r === 'engine-error' && PARTIAL_CHECK_DETAILS.has(d);
+  const status = partial ? PARTIAL_STATUS : opts.failOpen !== true && r === 'engine-error' && d === 'log-trim-failed' ? LOG_TRIM_HEADLINE : `Not checking (${shown(r)})`;
+  const stale = opts.failOpen !== true && r === 'engine-error';
+  const headline = partial ? PARTIAL_HEADLINE : stale && d === 'stale-frame' ? STALE_HEADLINE : stale && d === 'stale-top' ? STALE_TOP_HEADLINE : stale && d === 'log-trim-failed' ? LOG_TRIM_HEADLINE : NOT_CHECKING;
   const base = Object.hasOwn(REASONS, r) ? REASONS[r]! : `The firewall stopped checking this page. ${FAIL_OPEN}`;
   let explain = base;
   if (d !== '') {

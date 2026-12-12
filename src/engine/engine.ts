@@ -57,7 +57,8 @@
  * so a grey it caused clears on the current top document's next live message (A3). Any other
  * inactive report keeps the tab grey until the next top navigation.
  */
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON } from '../shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, LOG_TRIM_FAILED_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL, STALE_TOP_DETAIL } from '../shared/constants';
+import { canonicalJson } from '../shared/canonical';
 import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
@@ -65,13 +66,14 @@ import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnaps
 import { approvalArgs, type ApprovalManager, type Choice } from './approvals';
 import { badgeFor, type TabStatus } from './badge';
 import { formRegistration, runCallChecks, runFormChecks } from './checks';
-import { decide, type Decision } from './decide';
-import { coveringHost, plainHost, type KillSwitch } from './killswitch';
-import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogStore } from './log';
+import { decide, loggedReason, type Decision, type DecisionInput } from './decide';
+import { coveringHost, KillSwitchFullError, plainHost, type KillSwitch } from './killswitch';
+import { capForLog, LogTrimError, type LogCategory, type LogEvent, type LoggedTool, type LogStore } from './log';
 import { canaryFrom, decoyCandidate, DECOY_EARLIER, DECOY_RESTORE_LATE_DETAIL, trapFindings } from './decoys';
 import { addCanary, filterOutput, needsSpotlight } from './output-filter';
-import { pinHash, type PinnedDef, type PinStore } from './pins';
-import { PRESETS, type Preset } from './presets';
+import { pinHash, type PinnedDef, type PinStore, type PutResult } from './pins';
+import { effectiveSettings, POLICY_READ_TEXT, UNMANAGED, type GreyCaseAction, type ManagedPolicy, type PolicyState } from './policy';
+import { PRESETS } from './presets';
 import { siteKey, type Rule } from './rules';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SiteAction } from './settings';
 import type { ScanInput } from './scan';
@@ -81,7 +83,10 @@ import { memoryTabMemory, type KeptSites, type StoredDecoy, type TabMemory } fro
 import { TabState, type Registration } from './tab-state';
 
 export interface EngineDeps {
-  /** Cached by the caller; invalidated by chrome.storage.onChanged. */
+  /**
+   * The stored settings, cached by the caller; invalidated by chrome.storage.onChanged. The engine
+   * applies the policy to them itself (`loadInputs`), from the same policy state as the managed rules.
+   */
   settings(): Promise<LoadedSettings>;
   policy: PolicySource;
   pins: PinStore;
@@ -121,6 +126,13 @@ export interface Sender {
    */
   urlHost?: string;
   /**
+   * Only for an opaque document whose URL is http(s) (`url.protocol`, so not `blob:` or
+   * `filesystem:` URLs, whose origin is the creator's): the site key of that URL's origin. Rules
+   * name sites, so a rule for the host applies to its sandboxed page too (Task 4). From Chrome's
+   * `sender.url`, never from the page.
+   */
+  urlSite?: string;
+  /**
    * `port.sender.documentLifecycle` when Chrome gives it (`active`, `prerender`, `cached`,
    * `pending_deletion`). A document that is not active never navigates the tab (decision 4).
    */
@@ -156,11 +168,47 @@ export interface StatusView {
    * off by its own switch, or on. The popup cannot turn a parent's switch off; the dashboard can.
    */
   killSwitchVia: string | null;
+  /**
+   * Who has this tab's host switched off (own host or a parent, see killSwitchVia): the person, the
+   * organization (its installed kill-switch rule; never the policy alone, so a rule that could not
+   * be installed never reads as off), both, or null (on).
+   */
+  killSwitchBy: KillSwitchBy;
+  /**
+   * The organization keeps this tab's host switched off (`coveringHost` over its installed hosts
+   * and the locks the page API passes): the kill switch cannot be turned off for it. Computed from
+   * the same host `setKillSwitch` uses, so the popup's disabled switch and the refusal agree.
+   */
+  killSwitchLocked: boolean;
+  /**
+   * The installed kill-switch rules could not be read for this tab's host just now
+   * (`getDynamicRules` failed): `killSwitch` is then the last known state, not a fresh one, and the
+   * popup says it could not check. Absent when the read worked or the tab has no host.
+   */
+  killSwitchUnknown?: true;
   /** Decisions on this tab not logged in any form (past every log budget). */
   logDropped: number;
   /** The decoy tool called on this tab's top document (or the tool whose call echoed its canary), or null. Text from the page. */
   decoyHit: string | null;
 }
+
+/** Who has a host switched off (StatusView.killSwitchBy). */
+export type KillSwitchBy = 'person' | 'organization' | 'both' | null;
+
+interface KillSwitchRead {
+  on: boolean;
+  via: string | null;
+  by: KillSwitchBy;
+  /** The organization's installed rule covers the host. */
+  policyCovers: boolean;
+}
+
+/**
+ * What `Engine.setKillSwitch` answers. `locked`: the organization keeps the host switched off (a
+ * turn-off refused); `no-page`: the tab has no host to switch; `full`: the person has the most
+ * switches allowed (MAX_PERSON_KILL_SWITCHES); `storage`: the switch could not be changed.
+ */
+export type KillSwitchAnswer = { ok: true } | { ok: false; error: 'locked' | 'no-page' | 'full' | 'storage' };
 
 /**
  * What `Engine.scanInput` answers: the input of a scan report, or why there is none. `no-page`: no
@@ -228,10 +276,6 @@ const COMPACT_REASON_CHARS = 200;
 const MAX_REMOVED_TABS = 256;
 /** `stripped` entries logged per registration (each cleaned and cut). */
 const MAX_STRIPPED_LOGGED = 50;
-/** `firewall_inactive` detail (engine-error) logged once per tab when a stale frame first sends. */
-export const STALE_FRAME_DETAIL = 'stale-frame';
-/** `firewall_inactive` detail (engine-error) when a proven liar cannot be kept: the liar set is full (MAX_STORED_KEYS). */
-export const LIAR_STORE_FULL_DETAIL = 'liar store full';
 /** What `onHookMessage` resolves to when the port should be closed (its relay reconnects and replays). */
 export const RECONNECT = 'reconnect';
 /** Names a reconcile list keeps (the hook caps at the same number). */
@@ -252,14 +296,15 @@ export { TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, 
 export const UNKNOWN_TOOL = '(unknown tool)';
 export const LIST_TRUNCATED = '(list truncated)';
 export const MORE_UNWRAPPED = '(more)';
-/** `firewall_inactive` details (engine-error) when a tab's approval caps are reached. */
-export const APPROVALS_CANCELLED_DETAIL = 'approvals-cancelled';
-export const APPROVALS_CAPPED_DETAIL = 'approvals-capped';
-export const APPROVALS_RATE_DETAIL = 'approvals-rate';
 export const DENIED_REASON = 'denied by the person using this browser';
+/**
+ * The person allowed a call, but the organization's policy changed while they were asked and now
+ * blocks it: the policy wins (the block's own reason follows this text).
+ */
+export const POLICY_CHANGED_REASON = "your organization's policy changed while you were asked and now blocks this call";
 export const OPAQUE_PREFIX = 'opaque:';
-/** engine-error details that grey the tab without failing open: calls are still blocked, or the grey heals itself. */
-export const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, STALE_FRAME_DETAIL]);
+// The engine-error details that do not fail open live in shared/constants (the popup reads them too).
+export { APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, LOG_TRIM_FAILED_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL, STALE_TOP_DETAIL };
 
 /**
  * The never-throttled slot of a `firewall_inactive` row (its first per tab and top document, its
@@ -268,6 +313,9 @@ export const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([APPROVALS_CAN
  * a later real fail-open needs. `detail` is the cleaned detail.
  */
 export function inactiveSlot(reason: InactiveReason, detail: string | undefined): string {
+  // A partial grey (some checks off) has a slot of its own per detail: an earlier approval-cap or
+  // stale-frame row cannot hide it, and it cannot use up theirs.
+  if (reason === 'engine-error' && detail !== undefined && PARTIAL_CHECK_DETAILS.has(detail)) return `${reason}|partial:${detail}`;
   return reason === 'engine-error' && detail !== undefined && NOT_FAIL_OPEN_DETAILS.has(detail) ? `${reason}|not-fail-open` : reason;
 }
 
@@ -301,6 +349,8 @@ interface TabRecord {
   killSwitch: boolean;
   /** See StatusView.killSwitchVia. */
   killSwitchVia: string | null;
+  /** See StatusView.killSwitchBy. */
+  killSwitchBy: KillSwitchBy;
   inactiveLogs: number;
   /** Slots (`inactiveSlot`) already logged as `firewall_inactive` (the first of each is never throttled). */
   inactiveLogged: Set<string>;
@@ -324,6 +374,8 @@ interface TabRecord {
   staleFrames: Set<string>;
   /** A proven liar could not be kept because the liar set is full (greyed and logged once, A6). */
   liarStoreFull: boolean;
+  /** Partial greys (PARTIAL_CHECK_DETAILS) made on this tab, each greyed and logged once; the scan names them. */
+  partials: Set<string>;
   /** Some inactive report other than stale-frame was made (then the grey is never cleared on heal). */
   otherInactive: boolean;
   /** Approval windows opened, and approvals cancelled by the hook, on this tab (fix round 4). */
@@ -402,7 +454,16 @@ interface Waiting {
   final: Promise<FinalVerdict>;
   /** The hook stopped waiting (`cancel`): the approval was dropped, nothing more is logged. */
   cancelled: boolean;
+  /** Set with the final verdict when the window should say what became of the person's allow (`ApprovalNote`). */
+  note?: ApprovalNote;
 }
+
+/**
+ * What the approval window is told about the person's allow once it was decided: the organization's
+ * policy, changed while they were asked, blocks the call (`policy-blocked`); or "Allow on this site"
+ * was applied once because the policy does not let a choice be remembered (`not-remembered`).
+ */
+export type ApprovalNote = 'policy-blocked' | 'not-remembered';
 
 /** What `conclude` needs about one call or form submit. */
 interface Pending {
@@ -420,11 +481,26 @@ interface Pending {
   caller: CallerKind;
   /** For a third-party page caller: its script's origin, if known (shown in the approval window). */
   callerOrigin: string | null;
-  /** No session grant may be read or created for this decision (stand-in tool, opaque site). */
+  /** No session grant may be read or created for this decision (stand-in tool, opaque site, or `noGrantByPolicy`). */
   noGrant: boolean;
+  /** The policy sets `disableUserOverride`: the person's grants are not used (the window says so). */
+  noGrantByPolicy?: true;
   standIn: boolean;
   tid: string;
+  /** The effective policy the decision was made with (an answer is checked against the one in force then). */
+  policy: ManagedPolicy;
+  /** The document that called or submitted (its id and URL site): the re-decision builds its input from it, as the first decision did. */
+  document: DecidingDocument;
 }
+
+/** `policyRecheck`'s answer: the block the policy in force now gives (or null), and whether its lock is on. */
+interface Recheck {
+  block: Decision | null;
+  locked: boolean;
+}
+
+/** The deciding document's id and URL site, copied (the Sender stays with its port). */
+const deciding = (from: Sender): DecidingDocument => ({ documentId: from.documentId, ...(from.urlSite === undefined ? {} : { urlSite: from.urlSite }) });
 
 /** Filled while a call is decided, so the catch-all keeps an outcome already worked out. */
 interface Progress {
@@ -463,9 +539,46 @@ const siteOf = (origin: string): string => (isOpaque(origin) ? origin : siteKey(
 /** A script URL for the log: cleaned and cut like other page strings. */
 const loggedScript = (s: string | null): string | null => (s === null ? null : cleanText(s, SCRIPT_CHARS));
 
+/** The grey detail for each cap a pin can be kept out by. */
+const PINS_FULL_DETAILS: Record<Exclude<PutResult, 'stored'>, string> = {
+  'site-full': PINS_FULL_DETAIL,
+  'third-party-full': PINS_THIRD_PARTY_FULL_DETAIL,
+  'domain-full': PINS_DOMAIN_FULL_DETAIL,
+  'store-full': PINS_STORE_FULL_DETAIL,
+};
+
+/** Partial greys, most serious first: each refuses more of the site's own tools than the next. */
+const PARTIAL_ORDER: readonly string[] = [PINS_STORE_FULL_DETAIL, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, LIAR_STORE_FULL_DETAIL, POLICY_NOT_READ_DETAIL];
+const partialRank = (d: string | undefined): number => {
+  const i = d === undefined ? -1 : PARTIAL_ORDER.indexOf(d);
+  return i === -1 ? PARTIAL_ORDER.length : i;
+};
+function mostSeriousPartial(ds: ReadonlySet<string>): string | null {
+  let best: string | null = null;
+  for (const d of ds) if (best === null || partialRank(d) < partialRank(best)) best = d;
+  return best;
+}
+
+/**
+ * A stored pin's definition for the log: a part the store cut is a TruncatedField of its full size
+ * and its stored head (as the log cuts its own copies, so the trace compares them as cut).
+ */
+function loggedPin(pin: PinnedDef): LoggedTool {
+  const t = loggedTool(pin.tool);
+  const c = pin.cut;
+  if (c === undefined || Object.keys(c).length === 0) return t;
+  return {
+    ...t,
+    // Some part was not stored, so a change can lie where no stored copy shows it.
+    storedCut: true as const,
+    ...(c.description !== undefined ? { description: { truncated: true as const, bytes: c.description, head: pin.tool.description } } : {}),
+    ...(c.inputSchema !== undefined ? { inputSchema: { truncated: true as const, bytes: c.inputSchema, head: '' } } : {}),
+  };
+}
+
 /** The pinned definition for a verdict row, only when a finding is about a changed pin. */
 const pinnedFor = (findings: Finding[], pin: PinnedDef | null): { pinned: LoggedTool } | Record<string, never> =>
-  pin !== null && findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party') ? { pinned: loggedTool(pin.tool) } : {};
+  pin !== null && findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party') ? { pinned: loggedPin(pin) } : {};
 
 /** A tool definition for the log: names cleaned, large description and schema cut. */
 function loggedTool(t: ToolSnapshot): LoggedTool {
@@ -499,6 +612,8 @@ export function senderFrom(s: chrome.runtime.MessageSender | undefined, extensio
     if (origin === opaque) {
       const urlHost = urlHostOf(s.url);
       if (urlHost !== null) from.urlHost = urlHost;
+      const urlSite = urlSiteOf(s.url);
+      if (urlSite !== null) from.urlSite = urlSite;
     }
     const life = s as { documentLifecycle?: unknown; frameType?: unknown };
     if (typeof life.documentLifecycle === 'string') from.documentLifecycle = life.documentLifecycle;
@@ -531,6 +646,11 @@ export function withinInputLimits(v: unknown): boolean {
     for (const c of values) stack.push([c, depth + 1]);
   }
   return true;
+}
+
+/** The two healable stale greys: a stale subframe's, a departed top document's. */
+function isStaleDetail(d: string | undefined): boolean {
+  return d === STALE_FRAME_DETAIL || d === STALE_TOP_DETAIL;
 }
 
 /**
@@ -602,6 +722,87 @@ function urlHostOf(url: string | undefined): string | null {
   }
 }
 
+/** The site key of an http(s) URL's origin (the protocol is checked, not the origin), or null. */
+function urlSiteOf(url: string | undefined): string | null {
+  try {
+    const u = new URL(url ?? '');
+    return (u.protocol === 'http:' || u.protocol === 'https:') && u.hostname !== '' ? siteKey(u.origin) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What the organization's policy gives a decision: its rules, and the two fields that change decisions. */
+export interface PolicyInputs {
+  managedRules: Rule[];
+  /** `'ask'` when the policy does not set it. */
+  greyCaseAction: GreyCaseAction;
+  /** False only under `disableUserOverride: true`: the person's choices then never loosen a call. */
+  userOverride: boolean;
+}
+
+/**
+ * The decision inputs from one effective policy. A field the policy leaves unset (or a broken one
+ * with no last valid value) gives today's behaviour: no rules, ask, the person may override. Pure.
+ */
+export function policyFor(policy: ManagedPolicy): PolicyInputs {
+  return { managedRules: policy.rules?.rules ?? [], greyCaseAction: policy.greyCaseAction ?? 'ask', userOverride: policy.disableUserOverride !== true };
+}
+
+/** The deciding document as a decision needs it: its id and, for a sandboxed http(s) one, its URL's site. */
+export type DecidingDocument = Pick<Sender, 'documentId' | 'urlSite'>;
+
+/**
+ * What a call or form submit is decided with, apart from its checks' findings and the grant read:
+ * the one builder for `onCall`, `onFormSubmit` and `policyRecheck` (`decisionInputFor` completes it).
+ */
+export interface DecisionScope {
+  site: string;
+  grantKey: string;
+  /** A session grant may be read (not for a stand-in or an opaque document). Under the lock it is read only so the reason can say it was not used. */
+  grantReadable: boolean;
+  /** No grant is offered or stored: a stand-in, an opaque document, or the policy's lock. */
+  noGrant: boolean;
+  /** The policy's lock (`disableUserOverride`) is why no grant is offered or used. */
+  noGrantByPolicy: boolean;
+  input: Omit<DecisionInput, 'findings' | 'args' | 'caller' | 'grants'>;
+}
+
+/**
+ * Pure. The site and grant key are the registration's document's (`opaque:<id>` for an opaque one).
+ * Rules match the document's URL site when the registration's document is opaque and is the deciding
+ * document (the call's own document; a form's registration always is). An opaque document gets no
+ * site setting and no grant; a stand-in tool no site allow and no grant (its site ask or block stays).
+ */
+export function decisionScope(o: { reg: Registration; document: DecidingDocument; standIn: boolean; inputs: PolicyInputs; settings: Settings }): DecisionScope {
+  const { reg, document, standIn, inputs, settings } = o;
+  const opaque = isOpaque(reg.documentOrigin);
+  const site = siteOf(reg.documentOrigin);
+  const action = opaque ? null : siteActionFor(settings, site);
+  const ruleSite = opaque && document.documentId === reg.documentId ? document.urlSite : undefined;
+  return {
+    site,
+    grantKey: `${site}|${reg.tool.name}`,
+    grantReadable: !standIn && !opaque,
+    noGrant: standIn || opaque || !inputs.userOverride,
+    noGrantByPolicy: !inputs.userOverride,
+    input: {
+      preset: PRESETS[settings.preset],
+      reg,
+      site,
+      ...inputs,
+      userRules: settings.userRules.rules,
+      siteAction: standIn && action === 'allow' ? null : action,
+      ...(ruleSite === undefined ? {} : { ruleSite }),
+    },
+  };
+}
+
+/** The `DecisionInput` for a scope, with the checks' findings, the arguments, the caller and whether a grant was found. Pure. */
+export function decisionInputFor(scope: DecisionScope, o: { findings: Finding[]; args: unknown; caller: CallerKind; granted: boolean }): DecisionInput {
+  return { ...scope.input, findings: o.findings, args: o.args, caller: o.caller, grants: new Set(o.granted ? [scope.grantKey] : []) };
+}
+
 /** The host the tab's kill switch applies to: the top origin's, else (opaque top) its URL host, else `fallback`'s. */
 function killSwitchHost(rec: TabRecord | undefined, fallback: string | null = null): string | null {
   const h = hostOf(rec?.topOrigin ?? null) ?? rec?.topHost ?? hostOf(fallback);
@@ -646,12 +847,14 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
     tamperedDocs: new Set(),
     killSwitch: false,
     killSwitchVia: null,
+    killSwitchBy: null,
     inactiveLogs: 0,
     inactiveLogged: new Set(),
     registrationsCapped: false,
     registrationsIncomplete: false,
     opaqueLiars: new Set(),
     liarStoreFull: false,
+    partials: new Set(),
     cancelled: 0,
     logBudget: { page: 0, 'third-party': 0, external: 0, 'tool-lied': 0, compact: 0 },
     logDropped: 0,
@@ -703,8 +906,12 @@ export class Engine {
   private readonly approvalRateLogged = new Map<number, number>();
   /** Recently removed tabs (bounded): a late connect or message must not bring a record back. */
   private readonly removedTabs = new Set<number>();
-  /** Trust-on-first-use pin writes, one at a time, so the first registration wins. */
-  private pinQueue: Promise<unknown> = Promise.resolve();
+  /**
+   * Trust-on-first-use pin work per site, one at a time within a site (a get then a put), sites never waiting for
+   * each other (the first registration wins; a page flooding its own site's pins does not delay another site's). An entry is
+   * deleted when its chain settles, so the map holds only sites with pin work in flight.
+   */
+  private readonly pinQueues = new Map<string, Promise<void>>();
 
   private readonly memory: TabMemory;
   /**
@@ -986,21 +1193,31 @@ export class Engine {
     }
   }
 
-  async status(tabId: number): Promise<StatusView> {
+  /**
+   * The popup's view of the tab. `opts` (the page API's status handler): `origin`, the tab's origin
+   * for a tab that has sent nothing yet (the host `setKillSwitch` would use); `locked`, the hosts
+   * the organization keeps switched off as the locks say (null: the locks could not be read; the
+   * installed rule still counts). `killSwitchLocked` uses the same host as `setKillSwitch`.
+   */
+  async status(tabId: number, opts: { origin?: string; locked?: readonly string[] | null } = {}): Promise<StatusView> {
     const before = this.tabs.get(tabId);
-    const host = killSwitchHost(before);
-    if (before && host !== null) {
+    const host = killSwitchHost(before, opts.origin ?? null);
+    let ks: KillSwitchRead | null = null;
+    let unknown = false;
+    if (host !== null) {
       try {
-        const ks = await this.readKillSwitch(host);
-        if (this.tabs.get(tabId) === before) {
+        ks = await this.readKillSwitch(host);
+        if (before && this.tabs.get(tabId) === before) {
           before.killSwitchVia = ks.via;
+          before.killSwitchBy = ks.by;
           if (before.killSwitch !== ks.on) {
             before.killSwitch = ks.on;
             this.badge(tabId);
           }
         }
       } catch {
-        // keep the last known state
+        // keep the last known state, and say it was not checked
+        unknown = true;
       }
     }
     const rec = this.tabs.get(tabId);
@@ -1015,11 +1232,15 @@ export class Engine {
       blocked: rec?.state.counts.blocked ?? 0,
       cancelled: rec?.cancelled ?? 0,
       unwrapped: rec ? [...rec.unwrapped] : [],
-      killSwitch: rec?.killSwitch ?? false,
-      killSwitchVia: rec?.killSwitch === true ? rec.killSwitchVia : null,
+      // A tab with no record yet: what the store says for the host `setKillSwitch` would use.
+      killSwitch: rec ? rec.killSwitch : ks?.on === true,
+      killSwitchVia: rec ? (rec.killSwitch === true ? rec.killSwitchVia : null) : (ks?.via ?? null),
+      killSwitchBy: rec ? (rec.killSwitch === true ? rec.killSwitchBy : null) : (ks?.by ?? null),
+      killSwitchLocked: host !== null && (ks?.policyCovers === true || coveringHost(host, opts.locked ?? []) !== null),
       logDropped: rec?.logDropped ?? 0,
       decoyHit: rec?.decoyHit ?? null,
       failOpen: rec?.state.failOpen ? { ...rec.state.failOpen } : null,
+      ...(unknown ? { killSwitchUnknown: true as const } : {}),
     };
     if (status === 'inactive' && rec?.state.inactive) {
       view.reason = rec.state.inactive.reason;
@@ -1038,8 +1259,10 @@ export class Engine {
     try {
       const rec = this.tabs.get(tabId);
       if (rec === undefined || rec.topOrigin === null || isOpaque(rec.topOrigin)) return { ok: false, error: 'no-page' };
-      // Inactive wins over the kill switch here: a tab that failed open never gets a report.
-      if (rec.state.inactive !== null) return { ok: false, error: 'inactive', reason: rec.state.inactive.reason };
+      // Inactive wins over the kill switch here: a tab that failed open never gets a report. A tab
+      // greyed only because some checks are off is scanned; the report says which.
+      const onlyPartial = rec.state.failOpen === null && !rec.otherInactive && rec.staleFrames.size === 0 && rec.partials.size > 0;
+      if (rec.state.inactive !== null && !onlyPartial) return { ok: false, error: 'inactive', reason: rec.state.inactive.reason };
       const status = this.statusOf(rec, this.pendingFor(tabId));
       const regs = [...rec.state.registrations.values()].filter((r) => r.ok);
       const settings = await this.loadSettings();
@@ -1047,9 +1270,9 @@ export class Engine {
       const pins = new Map<string, PinnedDef | null>();
       const hashes = new Map<string, string>();
       const liars = new Set<string>();
-      // Two storage reads in all, whatever the number of tools: every pin, then every liar mark
-      // (`list` answers the stored keys in today's form, as `has` matches them).
-      const pinOf = await this.deps.pins.snapshot();
+      // Two storage reads in all, whatever the number of tools: the pins of the tab's own sites
+      // only, then every liar mark (`list` answers the stored keys in today's form, as `has` matches them).
+      const pinOf = await this.deps.pins.snapshot([...new Set(regs.filter((r) => !isOpaque(r.documentOrigin)).map((r) => siteOf(r.documentOrigin)))]);
       const liarKeys = new Set(await this.deps.liars.list());
       for (const r of regs) {
         const opaque = isOpaque(r.documentOrigin);
@@ -1077,6 +1300,7 @@ export class Engine {
           guardedForms: [...guarded],
           listsIncomplete: rec.truncatedDocs.size > 0,
           killSwitchVia: rec.killSwitch === true ? rec.killSwitchVia : null,
+          checksOff: [...rec.partials],
           topFrameId: 0,
         },
       };
@@ -1086,20 +1310,20 @@ export class Engine {
   }
 
   /**
-   * Turns the kill switch for the tab's top host on or off (`origin` when the tab sent nothing yet).
-   * Turning off a host in `locked` (policy keeps its switch on; compared as `sameHost`) is refused.
-   * Resolves whether the switch was set. Never rejects.
+   * Turns the PERSON's kill switch for the tab's top host on or off (`origin` when the tab sent
+   * nothing yet). Turning off a host that `locked` covers (the organization keeps it or a parent
+   * host switched off: `coveringHost`) is refused with `locked`, and nothing is logged. Never rejects.
    */
-  async setKillSwitch(tabId: number, on: boolean, origin?: string, locked: readonly string[] = []): Promise<boolean> {
+  async setKillSwitch(tabId: number, on: boolean, origin?: string, locked: readonly string[] = []): Promise<KillSwitchAnswer> {
     const rec = this.tabs.get(tabId);
     const host = killSwitchHost(rec, origin ?? null);
-    if (host === null) return false;
-    if (!on && locked.some((l) => sameHost(l, host))) return false;
+    if (host === null) return { ok: false, error: 'no-page' };
+    if (!on && coveringHost(host, locked) !== null) return { ok: false, error: 'locked' };
     let changed: boolean;
     try {
       changed = await this.deps.killSwitch.set(host, on);
-    } catch {
-      return false;
+    } catch (e) {
+      return { ok: false, error: e instanceof KillSwitchFullError ? 'full' : 'storage' };
     }
     const now = this.tabs.get(tabId);
     // Re-derived from the store, onto the tab's record as it is after the read: turning a subdomain
@@ -1111,6 +1335,7 @@ export class Engine {
       if (latest) {
         latest.killSwitch = ks.on;
         latest.killSwitchVia = ks.via;
+        latest.killSwitchBy = ks.by;
       }
     } catch {
       // the tab keeps the state it had
@@ -1127,7 +1352,7 @@ export class Engine {
       }
     }
     this.badge(tabId);
-    return true;
+    return { ok: true };
   }
 
   /**
@@ -1245,7 +1470,7 @@ export class Engine {
       // and replays, which clears its part of the grey; a frame of a page that is gone stays gone.
       if (!rec.staleSeen) {
         rec.staleSeen = true;
-        this.markInactive(from.tabId, rec, from.origin, 'engine-error', STALE_FRAME_DETAIL);
+        this.markInactive(from.tabId, rec, from.origin, 'engine-error', from.frameId === 0 ? STALE_TOP_DETAIL : STALE_FRAME_DETAIL);
       }
       // A3: a departed top document never comes back live, so only subframes wait to heal. The
       // grey from a top document's late message clears on the current top's next live message.
@@ -1296,9 +1521,11 @@ export class Engine {
    */
   private healStale(tabId: number, rec: TabRecord): void {
     if (rec.staleFrames.size > 0 || rec.otherInactive) return;
-    if (rec.state.inactive?.reason === 'engine-error' && rec.state.inactive.detail === STALE_FRAME_DETAIL) {
-      rec.state.inactive = null;
-      rec.staleSeen = false; // a further stale frame greys and logs again
+    // A further stale frame greys and logs again, also when a partial grey took the stale one's place.
+    rec.staleSeen = false;
+    if (rec.state.inactive?.reason === 'engine-error' && isStaleDetail(rec.state.inactive.detail)) {
+      const worst = mostSeriousPartial(rec.partials);
+      rec.state.inactive = worst === null ? null : { reason: 'engine-error', detail: worst };
       this.badge(tabId);
     }
   }
@@ -1363,10 +1590,22 @@ export class Engine {
     });
   }
 
-  /** Whether the host's tools are switched off, and the parent host whose switch does it (null: its own switch, or on). */
-  private async readKillSwitch(host: string): Promise<{ on: boolean; via: string | null }> {
-    const covering = coveringHost(host, await this.deps.killSwitch.list());
-    return { on: covering !== null, via: covering !== null && covering !== plainHost(host) ? covering : null };
+  /**
+   * Whether the host's tools are switched off (by the person's switches or the organization's
+   * installed rule), the parent host that does it (null: its own host, or on), who, and whether the
+   * organization's installed rule covers it.
+   */
+  private async readKillSwitch(host: string): Promise<KillSwitchRead> {
+    const { person, policy } = await this.deps.killSwitch.hosts();
+    const covering = coveringHost(host, [...person, ...policy]);
+    const byPerson = coveringHost(host, person) !== null;
+    const policyCovers = coveringHost(host, policy) !== null;
+    return {
+      on: covering !== null,
+      via: covering !== null && covering !== plainHost(host) ? covering : null,
+      by: byPerson && policyCovers ? 'both' : policyCovers ? 'organization' : byPerson ? 'person' : null,
+      policyCovers,
+    };
   }
 
   private async refreshKillSwitch(tabId: number, rec: TabRecord): Promise<void> {
@@ -1376,6 +1615,7 @@ export class Engine {
       const ks = await this.readKillSwitch(host);
       if (this.tabs.get(tabId) !== rec) return;
       rec.killSwitchVia = ks.via;
+      rec.killSwitchBy = ks.by;
       if (rec.killSwitch === ks.on) return;
       rec.killSwitch = ks.on;
       this.badge(tabId);
@@ -1649,15 +1889,26 @@ export class Engine {
         return;
       }
       if (existing !== null) return;
+      let stored: PutResult;
       try {
         const hash = await pinHash(reg.tool, reg.script);
-        await this.deps.pins.put(site, reg.tool.name, { hash, tool: reg.tool, ownerOrigin: reg.script, pinnedAt: this.deps.now() });
+        stored = await this.deps.pins.put(site, reg.tool.name, { hash, tool: reg.tool, ownerOrigin: reg.script, pinnedAt: this.deps.now(), ...(reg.thirdParty ? { thirdParty: true as const } : {}) });
       } catch (e) {
         this.markInactive(from.tabId, rec, from.origin, 'engine-error', `pin store: ${describe(e)}`);
+        return;
       }
+      // A full share keeps no new pin, so a later change to this tool is not noticed: never silent,
+      // greyed (not failing open: every other check runs) and logged once per tab and cap.
+      if (stored === 'stored') return;
+      const detail = PINS_FULL_DETAILS[stored];
+      if (!rec.partials.has(detail)) this.markInactive(from.tabId, rec, from.origin, 'engine-error', detail);
     };
-    const next = this.pinQueue.then(run);
-    this.pinQueue = next.catch(() => undefined);
+    const next = (this.pinQueues.get(site) ?? Promise.resolve()).then(run);
+    const tail = next.catch(() => undefined);
+    this.pinQueues.set(site, tail);
+    void tail.then(() => {
+      if (this.pinQueues.get(site) === tail) this.pinQueues.delete(site);
+    });
     return next;
   }
 
@@ -1727,7 +1978,6 @@ export class Engine {
     const { reg, standIn } = this.registrationFor(m, from, rec);
     const caller = this.callerOf(m, from, rec);
     const site = siteOf(reg.documentOrigin);
-    const noGrant = standIn || isOpaque(reg.documentOrigin);
     this.track(key, { tid, tabId: from.tabId, documentId: from.documentId, origin: from.origin, startedAt: this.deps.now(), reg, caller, site, running: false });
     this.log(
       from.tabId,
@@ -1750,18 +2000,19 @@ export class Engine {
     if (standIn) this.markInactive(from.tabId, rec, from.origin, 'engine-error', 'unknown-registration');
 
     await this.restoredOrLate();
-    const settings = await this.loadSettings();
+    const { settings, inputs, policy } = await this.withHeartbeat(key, m.callId, send, this.loadInputs(from, rec));
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
-    const preset = PRESETS[settings.settings.preset];
-    const grantKey = `${site}|${reg.tool.name}`;
+    const scope = decisionScope({ reg, document: from, standIn, inputs, settings: settings.settings });
+    const { grantKey } = scope;
     const fail = (what: string) => (e: unknown) => this.markInactive(from.tabId, rec, from.origin, 'engine-error', `${what}: ${describe(e)}`);
-    const [pin, liar, granted, managed] = await Promise.all([
+    const [pin, liar, granted] = await Promise.all([
       standIn || isOpaque(reg.documentOrigin) ? Promise.resolve(null) : this.deps.pins.get(site, reg.tool.name).catch((e) => (fail('pin store')(e), null)),
       isOpaque(reg.documentOrigin)
         ? Promise.resolve(rec.opaqueLiars.has(`${reg.documentId}|${reg.tool.name}`))
         : this.deps.liars.has(grantKey).catch((e) => (fail('liar store')(e), false)),
-      noGrant ? Promise.resolve(false) : this.deps.grants.has(grantKey).catch((e) => (fail('grant store')(e), false)),
-      this.managedRules(from, rec),
+      // Under the lock a grant cannot answer the call (it is read only for the log's note), so a
+      // failed read does not grey the tab (E4).
+      scope.grantReadable ? this.deps.grants.has(grantKey).catch((e) => (scope.noGrantByPolicy ? undefined : fail('grant store')(e), false)) : Promise.resolve(false),
     ]);
     // A hash that cannot be computed means no pin finding (fail open), never a false change.
     const currentHash = pin === null ? '' : await pinHash(reg.tool, reg.script).catch((e) => (fail('pin hash')(e), pin.hash));
@@ -1771,12 +2022,13 @@ export class Engine {
     findings.push(...this.decoyFindings(m, from, rec, reg, standIn, caller, tid));
     // A stand-in is not the site's tool: like a session grant, the person's allow for the site does
     // not answer for it (their ask or block for the site still applies: it never loosens a call).
-    const action = isOpaque(reg.documentOrigin) ? null : siteActionFor(settings.settings, site);
-    const siteAction = standIn && action === 'allow' ? null : action;
-    const decision = this.decideOn(findings, errors, preset, reg, site, m.args, caller, managed, settings.settings.userRules.rules, siteAction, granted, grantKey, from, rec);
+    const decision = this.decideOn({ input: decisionInputFor(scope, { findings, args: m.args, caller, granted }), errors, from, rec });
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
     const callerOrigin = caller === 'page-third-party' ? scriptOrigin(m.callerScript) : null;
-    await this.conclude({ kind: 'call', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args: m.args, pin, decision, caller, callerOrigin, noGrant, standIn, tid }, send);
+    await this.conclude(
+      { kind: 'call', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args: m.args, pin, decision, caller, callerOrigin, noGrant: scope.noGrant, standIn, tid, policy, document: deciding(from), ...(scope.noGrantByPolicy ? { noGrantByPolicy: true as const } : {}) },
+      send,
+    );
   }
 
   private async onFormSubmit(m: FormMsg, from: Sender, rec: TabRecord, send: Reply, progress: Progress, raw: Reply): Promise<void> {
@@ -1788,21 +2040,15 @@ export class Engine {
     const reg = formRegistration(m, from, this.deps.now());
     if (isOpaque(from.origin)) reg.thirdParty = true;
     const caller: CallerKind = m.agentInvoked ? 'external' : isOpaque(from.origin) ? 'page-third-party' : 'page-first-party';
-    const site = siteOf(from.origin);
-    const noGrant = isOpaque(from.origin);
     this.log(from.tabId, rec, from.origin, { type: 'form-submit', toolName: cleanText(m.toolName, NAME_CHARS), agentInvoked: m.agentInvoked, tid }, budgetOf(caller));
 
     await this.restoredOrLate();
-    const settings = await this.loadSettings();
+    const { settings, inputs, policy } = await this.withHeartbeat(key, m.callId, send, this.loadInputs(from, rec));
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
-    const preset = PRESETS[settings.settings.preset];
-    const grantKey = `${site}|${reg.tool.name}`;
-    const [granted, managed] = await Promise.all([
-      noGrant
-        ? Promise.resolve(false)
-        : this.deps.grants.has(grantKey).catch((e) => (this.markInactive(from.tabId, rec, from.origin, 'engine-error', `grant store: ${describe(e)}`), false)),
-      this.managedRules(from, rec),
-    ]);
+    const scope = decisionScope({ reg, document: from, standIn: false, inputs, settings: settings.settings });
+    const granted = scope.grantReadable
+      ? await this.deps.grants.has(scope.grantKey).catch((e) => (scope.noGrantByPolicy ? undefined : this.markInactive(from.tabId, rec, from.origin, 'engine-error', `grant store: ${describe(e)}`), false))
+      : false;
     const { findings, errors } = runFormChecks(m, reg);
     if (m.truncated) findings.push(FORM_TRUNCATED);
     // After a decoy hit, an agent's form submit is blocked like its calls.
@@ -1811,13 +2057,84 @@ export class Engine {
       if (rec.decoyHit !== null) findings.push(DECOY_EARLIER);
     }
     const args = {};
-    const siteAction = isOpaque(from.origin) ? null : siteActionFor(settings.settings, site);
-    const decision = this.decideOn(findings, errors, preset, reg, site, args, caller, managed, settings.settings.userRules.rules, siteAction, granted, grantKey, from, rec);
+    const decision = this.decideOn({ input: decisionInputFor(scope, { findings, args, caller, granted }), errors, from, rec });
     Object.assign(progress, { outcome: decision.outcome, reason: decision.reason, decidedBy: decision.decidedBy });
-    await this.conclude({ kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args, pin: null, decision, caller, callerOrigin: null, noGrant, standIn: false, tid }, send);
+    await this.conclude(
+      { kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site: scope.site, args, pin: null, decision, caller, callerOrigin: null, noGrant: scope.noGrant, standIn: false, tid, policy, document: deciding(from), ...(scope.noGrantByPolicy ? { noGrantByPolicy: true as const } : {}) },
+      send,
+    );
   }
 
+  /** The settings the engine runs with (the policy applied): see `loadInputs`. */
   private async loadSettings(): Promise<LoadedSettings> {
+    return (await this.loadInputs()).settings;
+  }
+
+  /**
+   * The settings and the policy's decision inputs (`policyFor`: managed rules, greyCaseAction,
+   * userOverride) a decision uses, all from ONE policy state, so they cannot
+   * come from two different policies: the stored settings with the policy's preset, trap tools and
+   * retention (`effectiveSettings`; stored settings that fail pass through and fail open, visibly,
+   * as before), and the policy's rules. The state comes from the source's memory; only the first
+   * read after a worker start (or a policy change) is waited for, at most POLICY_READ_WAIT_MS. A
+   * source that rejects (the worker's never does) counts as no policy and greys the tab when there
+   * is one to grey. Never rejects.
+   */
+  private async loadInputs(from?: Sender, rec?: TabRecord): Promise<{ settings: LoadedSettings; inputs: PolicyInputs; policy: ManagedPolicy }> {
+    const [stored, state] = await Promise.all([this.loadStored(), this.policyState(from, rec)]);
+    // Decided before the policy was read, in a profile that has had one, and with no last valid one;
+    // or on an empty read that is not confirmed yet (at browser start Chrome may answer {} before it
+    // hands the policy over): the person's settings apply (fail open, visibly: spec §3). Greyed as
+    // some checks off, once per tab; the decision is unchanged. A confirmed empty read (the policy is
+    // really gone) and a profile that never had a policy are not greyed (nothing is missing).
+    const notRead = state.readError === POLICY_READ_TEXT.notReadYet && state.lastValidFrom === 'none';
+    const emptyUnconfirmed = state.readError === null && !state.managed && !state.confirmed;
+    if (from !== undefined && rec !== undefined && state.everManaged && (notRead || emptyUnconfirmed) && !rec.partials.has(POLICY_NOT_READ_DETAIL)) {
+      this.markInactive(from.tabId, rec, from.origin, 'engine-error', POLICY_NOT_READ_DETAIL);
+    }
+    let settings: LoadedSettings;
+    try {
+      settings = effectiveSettings(stored, state.policy);
+    } catch (e) {
+      settings = { ok: false, error: `settings could not be read: ${describe(e)}` };
+    }
+    return { settings, inputs: policyFor(state.policy), policy: state.policy };
+  }
+
+  /**
+   * While a call's inputs load (the first read of the policy may be waited for, up to
+   * POLICY_READ_WAIT_MS), `pending` goes out at once and then every HEARTBEAT_MS, to the call's
+   * port and to every port that joined it (a re-sent call on a reconnected port), re-arming the
+   * hook's FAIL_OPEN_MS timer as during an approval, so the wait itself never makes a call fail open.
+   */
+  private async withHeartbeat<T>(key: string, callId: string, send: Reply, work: Promise<T>): Promise<T> {
+    const dead = new Set<Reply>();
+    const beat = (): void => {
+      const joiners = this.attached.get(key)?.joiners ?? [];
+      for (const r of [send, ...joiners]) {
+        if (dead.has(r)) continue;
+        try {
+          if (r({ kind: 'pending', callId }) === false) dead.add(r);
+        } catch {
+          dead.add(r);
+        }
+      }
+    };
+    beat();
+    let timer: ReturnType<typeof setInterval> | undefined;
+    try {
+      timer = setInterval(beat, HEARTBEAT_MS);
+    } catch {
+      timer = undefined;
+    }
+    try {
+      return await work;
+    } finally {
+      if (timer !== undefined) clearInterval(timer);
+    }
+  }
+
+  private async loadStored(): Promise<LoadedSettings> {
     try {
       return await this.deps.settings();
     } catch (e) {
@@ -1825,13 +2142,12 @@ export class Engine {
     }
   }
 
-  private async managedRules(from: Sender, rec: TabRecord): Promise<Rule[]> {
+  private async policyState(from?: Sender, rec?: TabRecord): Promise<PolicyState> {
     try {
-      const managed = await this.deps.policy.getManaged();
-      return managed === null ? [] : managed.rules;
+      return await this.deps.policy.getState();
     } catch (e) {
-      this.markInactive(from.tabId, rec, from.origin, 'rules', `managed policy: ${describe(e)}`);
-      return [];
+      if (from !== undefined && rec !== undefined) this.markInactive(from.tabId, rec, from.origin, 'rules', `managed policy: ${describe(e)}`);
+      return UNMANAGED;
     }
   }
 
@@ -1851,24 +2167,9 @@ export class Engine {
   }
 
   /** E1: decide on the findings whatever failed; failures grey the tab and are logged. */
-  private decideOn(
-    findings: Finding[],
-    errors: string[],
-    preset: Preset,
-    reg: Registration,
-    site: string,
-    args: unknown,
-    caller: CallerKind,
-    managedRules: Rule[],
-    userRules: Rule[],
-    siteAction: SiteAction | null,
-    granted: boolean,
-    grantKey: string,
-    from: Sender,
-    rec: TabRecord,
-  ): Decision {
+  private decideOn({ input, errors, from, rec }: { input: DecisionInput; errors: string[]; from: Sender; rec: TabRecord }): Decision {
     if (errors.length > 0) this.markInactive(from.tabId, rec, from.origin, 'engine-error', errors.join('; '));
-    const decision = decide({ findings, preset, reg, site, args, caller, managedRules, userRules, grants: new Set(granted ? [grantKey] : []), siteAction });
+    const decision = decide(input);
     if (decision.decidedBy === 'fail-open') this.markInactive(from.tabId, rec, from.origin, 'engine-error', decision.reason);
     return decision;
   }
@@ -1886,12 +2187,15 @@ export class Engine {
       return;
     }
     let outcome: Outcome = decision.outcome;
+    // The caller's reason, and the row's (E3: with the set-aside note while it is the decision's own).
     let reason = decision.reason;
+    let logged = loggedReason(decision);
     // Checked in this order, synchronously, before any window opens: the per-tab rate (fix round 5,
     // survives navigation), the per-navigation caps (fix round 4), the pending cap.
     if (outcome === 'ask' && this.recentApprovals(p.tabId).length >= APPROVAL_WINDOWS_PER_TAB_PER_MINUTE) {
       outcome = 'block';
       reason = APPROVALS_RATE_REASON;
+      logged = reason;
       // Always grey (a navigation within the minute gave a fresh record); log once a minute.
       const now = this.deps.now();
       const last = this.approvalRateLogged.get(p.tabId);
@@ -1905,6 +2209,7 @@ export class Engine {
       const cancelled = rec.approvalsCancelled >= MAX_CANCELLED_APPROVALS_PER_TAB;
       outcome = 'block';
       reason = cancelled ? APPROVALS_CANCELLED_REASON : APPROVALS_CAPPED_REASON;
+      logged = reason;
       if (!rec.approvalsCapped) {
         rec.approvalsCapped = true;
         this.markInactive(p.tabId, rec, p.origin, 'engine-error', cancelled ? APPROVALS_CANCELLED_DETAIL : APPROVALS_CAPPED_DETAIL);
@@ -1913,10 +2218,11 @@ export class Engine {
     if (outcome === 'ask' && this.pendingFor(p.tabId) >= MAX_PENDING_PER_TAB) {
       outcome = 'block';
       reason = TOO_MANY_PENDING;
+      logged = reason;
     }
     if (outcome !== 'ask') {
       const verdict: FinalVerdict = outcome === 'allow' ? { outcome, decidedBy: decision.decidedBy } : { outcome, reason, decidedBy: decision.decidedBy };
-      this.finalise(p, verdict);
+      this.finalise(p, verdict, logged);
       send({ kind: 'verdict', callId: p.callId, verdict });
       for (const j of this.detach(p.key)) j({ kind: 'verdict', callId: p.callId, verdict });
       return;
@@ -1932,10 +2238,14 @@ export class Engine {
       ...approvalArgs(p.args),
       findings: decision.findings,
       pinned: p.pin?.tool ?? null,
+      // The first-seen description was stored cut: its full size, so the window compares it as cut.
+      ...(p.pin?.cut?.description !== undefined ? { pinnedDescriptionBytes: p.pin.cut.description } : {}),
+      ...(p.pin?.cut !== undefined && Object.keys(p.pin.cut).length > 0 ? { pinnedCut: true as const } : {}),
       caller: p.caller,
       callerOrigin: p.callerOrigin,
       ...(p.standIn ? { standIn: true } : {}),
       ...(p.noGrant ? { noGrant: true } : {}),
+      ...(p.noGrantByPolicy ? { noGrantByPolicy: true } : {}),
     });
     rec.state.counts.asked++;
     rec.approvalsOpened++;
@@ -1945,9 +2255,10 @@ export class Engine {
     if (this.restoreSettled) void this.memory.setTimes(p.tabId, [...times]);
     else this.timesUnsaved.add(p.tabId);
     this.log(p.tabId, rec, p.origin, { type: 'approval-requested', approvalId, callId: p.callId, tool: cleanText(p.reg.tool.name, NAME_CHARS), tid: p.tid }, 'always');
-    this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason, ...pinnedFor(decision.findings, p.pin), tid: p.tid }, p.reg.tool.name, p.caller);
+    this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason: logged, ...pinnedFor(decision.findings, p.pin), tid: p.tid }, p.reg.tool.name, p.caller);
     const w: Waiting = { approvalId, tid: p.tid, final: Promise.resolve(null as unknown as FinalVerdict), cancelled: false };
-    w.final = choice.then((c) => this.personDecided(p, w, c));
+    // An allow is checked against the policy in force when it lands (it may have changed meanwhile).
+    w.final = choice.then(async (c) => this.personDecided(p, w, c, (c === 'allow-once' || c === 'allow-site') && !w.cancelled ? await this.policyRecheck(p) : null));
     this.waiting.set(p.key, w);
     this.badge(p.tabId);
     const a = this.attached.get(p.key);
@@ -1956,6 +2267,23 @@ export class Engine {
       a.joiners = [];
     }
     await this.waitFor(p.callId, w, send);
+  }
+
+  /**
+   * For the approval window's answer: resolves with what it should say about the person's answer
+   * once the call is decided (`ApprovalNote`), or null when there is nothing to add. Null at once
+   * when no approval with this id is waiting. Ask before the answer is given (a decided approval is
+   * no longer waiting). Never rejects.
+   */
+  approvalOutcome(approvalId: string): Promise<ApprovalNote | null> | null {
+    for (const w of this.waiting.values()) {
+      if (w.approvalId !== approvalId) continue;
+      return w.final.then(
+        () => w.note ?? null,
+        () => null,
+      );
+    }
+    return null;
   }
 
   /** Sends `ask`, then `pending` every HEARTBEAT_MS while the port is connected, then the final verdict. */
@@ -2003,8 +2331,38 @@ export class Engine {
     return a ? a.joiners : [];
   }
 
-  /** Never rejects: an internal failure here denies (the hook's cap would deny anyway). */
-  private personDecided(p: Pending, w: Waiting, c: Choice | 'timeout'): FinalVerdict {
+  /**
+   * The person allowed a call while its approval was open; the organization's policy may have
+   * changed since it was decided. With the same effective policy: null (their answer stands). With
+   * another one, the call is decided again with what is in force now (its own findings, the
+   * effective settings and the decision inputs of the current policy, `policyFor`; no session grant, as the person is
+   * answering): a block wins over the person's allow (`policyBlock`). An ask or an allow leaves their
+   * answer standing, and so does anything that cannot be read (their answer is what the call would
+   * get without the firewall's check). Never rejects.
+   */
+  private async policyRecheck(p: Pending): Promise<Recheck> {
+    const asBefore: Recheck = { block: null, locked: p.noGrantByPolicy === true };
+    try {
+      const state = await this.deps.policy.getState();
+      if (state.policy === p.policy || canonicalJson(state.policy) === canonicalJson(p.policy)) return asBefore;
+      const inputs = policyFor(state.policy);
+      const locked = !inputs.userOverride;
+      const settings = effectiveSettings(await this.loadStored(), state.policy);
+      if (!settings.ok) return { block: null, locked };
+      const scope = decisionScope({ reg: p.reg, document: p.document, standIn: p.standIn, inputs, settings: settings.settings });
+      const again = decide(decisionInputFor(scope, { findings: p.decision.findings, args: p.args, caller: p.caller, granted: false }));
+      return { block: again.outcome === 'block' && again.decidedBy !== 'fail-open' ? again : null, locked };
+    } catch {
+      return asBefore;
+    }
+  }
+
+  /**
+   * Never rejects: an internal failure here denies (the hook's cap would deny anyway). `policyBlock`:
+   * the person allowed, but the policy in force now blocks the call (see `policyRecheck`).
+   */
+  private personDecided(p: Pending, w: Waiting, c: Choice | 'timeout', recheck: Recheck | null = null): FinalVerdict {
+    const policyBlock = recheck?.block ?? null;
     if (this.waiting.get(p.key) === w) {
       this.waiting.delete(p.key);
       this.detach(p.key);
@@ -2015,19 +2373,35 @@ export class Engine {
         this.forgetCall(p.key);
         return timeout;
       }
-      // A stand-in or an opaque site never gets a session grant: "this site" would mean nothing.
-      const choice: Choice | 'timeout' = c === 'allow-site' && p.noGrant ? 'allow-once' : c;
+      // A stand-in or an opaque site never gets a session grant: "this site" would mean nothing. Nor
+      // does any call while the policy's lock (disableUserOverride) is in force, also when it arrived
+      // while the window was open: the row then says the allow was applied once, and why.
+      const locked = p.noGrantByPolicy === true || recheck?.locked === true;
+      const choice: Choice | 'timeout' = c === 'allow-site' && (p.noGrant || locked) ? 'allow-once' : c;
+      const notRemembered = c === 'allow-site' && locked;
       // Answered: a person's action; a timeout nobody answered is page-caused (kept).
-      this.log(p.tabId, p.rec, p.origin, { type: 'approval', approvalId: w.approvalId, callId: p.callId, choice, tid: p.tid }, choice === 'timeout' ? 'always' : 'person');
+      this.log(
+        p.tabId,
+        p.rec,
+        p.origin,
+        { type: 'approval', approvalId: w.approvalId, callId: p.callId, choice, ...(notRemembered ? { notRemembered: 'policy' as const } : {}), tid: p.tid },
+        choice === 'timeout' ? 'always' : 'person',
+      );
       let verdict: FinalVerdict;
-      if (choice === 'allow-once' || choice === 'allow-site') {
+      let logged: string | undefined;
+      if ((choice === 'allow-once' || choice === 'allow-site') && policyBlock !== null) {
+        verdict = { outcome: 'block', reason: `${POLICY_CHANGED_REASON}: ${policyBlock.reason}`, decidedBy: policyBlock.decidedBy };
+        logged = `${POLICY_CHANGED_REASON}: ${loggedReason(policyBlock)}`;
+        w.note = 'policy-blocked';
+      } else if (choice === 'allow-once' || choice === 'allow-site') {
         verdict = { outcome: 'allow', decidedBy: 'person' };
         if (choice === 'allow-site') {
           this.deps.grants.add(`${p.site}|${p.reg.tool.name}`).catch((e) => this.markInactive(p.tabId, p.rec, p.origin, 'engine-error', `grant store: ${describe(e)}`));
         }
       } else if (choice === 'deny') verdict = { outcome: 'block', reason: DENIED_REASON, decidedBy: 'person' };
       else verdict = timeout;
-      this.finalise(p, verdict);
+      if (notRemembered && verdict.outcome === 'allow') w.note = 'not-remembered';
+      this.finalise(p, verdict, logged);
       return verdict;
     } catch (e) {
       this.markInactive(p.tabId, p.rec, p.origin, 'engine-error', `approval: ${describe(e)}`);
@@ -2035,8 +2409,11 @@ export class Engine {
     }
   }
 
-  /** Counts, logs and tracks a final verdict. */
-  private finalise(p: Pending, verdict: FinalVerdict): void {
+  /**
+   * Counts, logs and tracks a final verdict. `logged`: the row's reason for a block when it is not
+   * the verdict's (E3: the set-aside note goes to the log only); an allow's row has the decision's.
+   */
+  private finalise(p: Pending, verdict: FinalVerdict, logged?: string): void {
     const counts = p.rec.state.counts;
     if (verdict.outcome === 'allow') {
       counts.allowed++;
@@ -2056,7 +2433,7 @@ export class Engine {
         outcome: verdict.outcome,
         findings: p.decision.findings,
         decidedBy: verdict.decidedBy,
-        reason: verdict.outcome === 'block' ? verdict.reason : p.decision.reason,
+        reason: verdict.outcome === 'block' ? (logged ?? verdict.reason) : loggedReason(p.decision),
         ...pinnedFor(p.decision.findings, p.pin),
         tid: p.tid,
       },
@@ -2214,7 +2591,7 @@ export class Engine {
     }
     try {
       // A6: a full set keeps no new liar, so its later calls are trusted as read-only: never silent.
-      if (!(await this.deps.liars.add(`${c.site}|${name}`)) && !rec.liarStoreFull) {
+      if (!(await this.deps.liars.add(`${c.site}|${name}`)) && !rec.liarStoreFull && !rec.partials.has(LIAR_STORE_FULL_DETAIL)) {
         rec.liarStoreFull = true;
         this.markInactive(from.tabId, rec, from.origin, 'engine-error', LIAR_STORE_FULL_DETAIL);
       }
@@ -2298,8 +2675,17 @@ export class Engine {
     if (fromHook || !(reason === 'engine-error' && d !== undefined && NOT_FAIL_OPEN_DETAILS.has(d))) {
       rec.state.failOpen = d === undefined ? { reason } : { reason, detail: d };
     }
-    if (!(reason === 'engine-error' && d === STALE_FRAME_DETAIL)) rec.otherInactive = true;
-    if (rec.state.inactive === null) rec.state.inactive = d === undefined ? { reason } : { reason, detail: d };
+    const partial = !fromHook && reason === 'engine-error' && d !== undefined && PARTIAL_CHECK_DETAILS.has(d);
+    // A partial grey neither stops the stale-frame grey from healing nor is hidden by it: it takes
+    // the place of a stale-frame grey (the more serious of the two), and stays when that heals.
+    if (partial) rec.partials.add(d);
+    else if (!(reason === 'engine-error' && isStaleDetail(d))) rec.otherInactive = true;
+    const shown = rec.state.inactive;
+    const staleShown = shown?.reason === 'engine-error' && isStaleDetail(shown.detail);
+    // Of partial greys the most serious is shown (one that refuses the site's own tools before the
+    // third-party share), so a sentence that is no longer true is never left on screen.
+    const lessSerious = shown?.reason === 'engine-error' && shown.detail !== undefined && PARTIAL_CHECK_DETAILS.has(shown.detail) && partialRank(d) < partialRank(shown.detail);
+    if (shown === null || (partial && (staleShown || lessSerious))) rec.state.inactive = d === undefined ? { reason } : { reason, detail: d };
     const slot = inactiveSlot(reason, d);
     const first = !rec.inactiveLogged.has(slot);
     if (log && (first || rec.inactiveLogs < MAX_INACTIVE_LOGS_PER_TAB)) {
@@ -2404,10 +2790,12 @@ export class Engine {
       appended = Promise.reject(e);
     }
     appended.catch((e: unknown) => {
+      // Stored, but the trim after it failed: not a lost row, and calls are still checked.
+      const trimOnly = e instanceof LogTrimError;
       // Not stored: counted with the other dropped log entries (the popup shows them).
-      rec.logDropped++;
+      if (!trimOnly) rec.logDropped++;
       try {
-        this.markInactive(tabId, rec, origin, 'engine-error', `log store: ${describe(e)}`, entry.type !== 'firewall_inactive');
+        this.markInactive(tabId, rec, origin, 'engine-error', trimOnly ? LOG_TRIM_FAILED_DETAIL : `log store: ${describe(e)}`, entry.type !== 'firewall_inactive');
       } catch {
         // nothing more to do
       }

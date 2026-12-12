@@ -1,23 +1,27 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import type { StatusView } from '../../src/engine/engine';
 import { DEFAULT_SETTINGS } from '../../src/engine/settings';
-import { ALL_UNLOCKED } from '../../src/shared/locks';
-import type { SettingsGetAnswer } from '../../src/shared/page-api';
-import { findTabId, Popup, POPUP_IDLE_INTRO } from '../../src/ui/popup/Popup';
+import { ALL_UNLOCKED, LOCKED_TEXT } from '../../src/shared/locks';
+import type { PageResponses, SettingsGetAnswer } from '../../src/shared/page-api';
+import { KILL_SWITCH_UNKNOWN, POPUP_KILL_SWITCH_NOT_APPLIED, POPUP_KILL_SWITCH_NOT_APPLIED_ON, POPUP_KILL_SWITCH_NOT_APPLIED_YOURS, POPUP_POLICY_NOTICE, POPUP_RELOAD_HINT } from '../../src/ui/popup/Popup';
+import { findTabId, KILL_SWITCH_ALSO_YOURS, KILL_SWITCH_FAILED, KILL_SWITCH_FULL, KILL_SWITCH_NO_PAGE, Popup, POPUP_IDLE_INTRO } from '../../src/ui/popup/Popup';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { inactiveText } from '../../src/ui/shared/text';
 import { fakeApi as baseFakeApi, statusView } from '../helpers/fake-api';
+import { BROKEN, KILL_NOT_APPLIED, MANAGED, NEVER_MANAGED_WITH_ISSUE } from '../helpers/policy-states';
+import type { PolicyState } from '../../src/engine/policy-state';
 
 const view = statusView;
-const answer = (advanced: boolean): SettingsGetAnswer => ({ ok: true, settings: { ...structuredClone(DEFAULT_SETTINGS), advanced }, locks: ALL_UNLOCKED, managedRules: [] });
+const answer = (advanced: boolean): SettingsGetAnswer => ({ ok: true, settings: { ...structuredClone(DEFAULT_SETTINGS), advanced }, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
 
 function fakeApi(...given: [StatusView | undefined | Error] | []) {
   const v = given.length > 0 ? given[0] : view();
   return baseFakeApi({
     status: vi.fn(() => (v instanceof Error ? Promise.reject(v) : Promise.resolve(v as StatusView))),
-    killSwitch: vi.fn(() => Promise.resolve()),
+    killSwitch: vi.fn(() => Promise.resolve({ ok: true as const })),
   }) satisfies FirewallApi;
 }
 
@@ -149,6 +153,8 @@ describe('Popup', () => {
     expect(button.textContent).toBe('Turn kill switch off');
     expect(button.disabled).toBe(true);
     expect(byId('kill-switch-via')!.textContent).toBe('Off because example⟨U+202E⟩.test is off. Change it in the dashboard, under Sites.');
+    // B-M7: the disabled switch says why.
+    expect(button.getAttribute('aria-describedby')).toBe(byId('kill-switch-via')!.id);
     await act(async () => button.click());
     await flush();
     expect(api.killSwitch).not.toHaveBeenCalled();
@@ -229,7 +235,7 @@ describe('Popup', () => {
     ['never answers', () => new Promise<never>(() => undefined)],
     ['rejects', () => Promise.reject(new Error('gone'))],
   ] as const)('a settings read that %s leaves the status and kill switch working', async (_l, get) => {
-    const api = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), killSwitch: vi.fn(() => Promise.resolve()), settingsGet: vi.fn(get) });
+    const api = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), killSwitch: vi.fn(() => Promise.resolve({ ok: true as const })), settingsGet: vi.fn(get) });
     const reload = await mount(api);
     expect(byId('status')!.textContent).toBe('Active');
     expect(byId('scan-site')).toBeNull();
@@ -291,5 +297,178 @@ describe('Popup: decoy alert', () => {
   it('no decoy alert without a hit', async () => {
     await mount(fakeApi(view({ decoyHit: null })));
     expect(byId('decoy-alert')).toBeNull();
+  });
+});
+
+describe('Popup: the kill switch the organization sets (M3 task 5)', () => {
+  it('locked kill switch is disabled with the note', async () => {
+    const api = fakeApi(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'organization', killSwitchLocked: true }));
+    const reload = await mount(api);
+    const button = byId('kill-switch') as HTMLButtonElement;
+    expect(button.textContent).toBe('Turn kill switch off');
+    expect(button.disabled).toBe(true);
+    expect(byId('kill-switch-locked')!.textContent).toBe(LOCKED_TEXT);
+    expect(button.getAttribute('aria-describedby')).toBe(byId('kill-switch-locked')!.id);
+    expect(byId('kill-switch-also-yours')).toBeNull();
+    await act(async () => button.click());
+    await flush();
+    expect(api.killSwitch).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('a parent host the organization switched off: only "Set by your organization", not the dashboard sentence', async () => {
+    await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true, killSwitchVia: 'example.test', killSwitchBy: 'organization', killSwitchLocked: true })));
+    expect(byId('kill-switch-locked')!.textContent).toBe(LOCKED_TEXT);
+    expect(byId('kill-switch-via')).toBeNull();
+    expect(text()).not.toContain('Change it in the dashboard');
+    expect((byId('kill-switch') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('off by the organization and by the person: both are said', async () => {
+    await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'both', killSwitchLocked: true })));
+    expect(byId('kill-switch-locked')!.textContent).toBe(LOCKED_TEXT);
+    expect(byId('kill-switch-also-yours')!.textContent).toBe(KILL_SWITCH_ALSO_YOURS);
+  });
+
+  it('a lock with the site not off (the rule could not be installed): the switch can still be turned on, and no lock note', async () => {
+    await mount(fakeApi(view({ killSwitch: false, killSwitchLocked: true })));
+    expect((byId('kill-switch') as HTMLButtonElement).disabled).toBe(false);
+    expect(byId('kill-switch')!.textContent).toBe('Kill switch for this site');
+    expect(byId('kill-switch-locked')).toBeNull();
+  });
+
+  it.each([
+    ['locked', { ok: false, error: 'locked' }, LOCKED_TEXT],
+    ['no-page', { ok: false, error: 'no-page' }, KILL_SWITCH_NO_PAGE],
+    ['full', { ok: false, error: 'full' }, KILL_SWITCH_FULL],
+    ['storage', { ok: false, error: 'storage' }, KILL_SWITCH_FAILED],
+    ['policy', { ok: false, error: 'policy' }, KILL_SWITCH_FAILED],
+    ['no answer', undefined, KILL_SWITCH_FAILED],
+  ] as const)('a refused toggle shows the error and does not reload (%s)', async (_l, answer, shown) => {
+    const api = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), killSwitch: vi.fn(() => Promise.resolve(answer as PageResponses['kill-switch'] | undefined)) });
+    const reload = await mount(api);
+    expect(byId('kill-switch-error')!.textContent).toBe('');
+    await act(async () => byId('kill-switch')!.click());
+    await flush();
+    expect(api.killSwitch).toHaveBeenCalledWith(42, true);
+    expect(reload).not.toHaveBeenCalled();
+    const error = byId('kill-switch-error')!;
+    expect(error.textContent).toBe(shown);
+    expect(error.getAttribute('role')).toBe('status');
+  });
+
+  it('a toggle that rejects shows the error and does not reload', async () => {
+    const api = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), killSwitch: vi.fn(() => Promise.reject(new Error('gone'))) });
+    const reload = await mount(api);
+    await act(async () => byId('kill-switch')!.click());
+    await flush();
+    expect(reload).not.toHaveBeenCalled();
+    expect(byId('kill-switch-error')!.textContent).toBe(KILL_SWITCH_FAILED);
+  });
+
+  it('ok reloads the tab, and a later ok clears an earlier error', async () => {
+    const answers: (PageResponses['kill-switch'] | undefined)[] = [{ ok: false, error: 'storage' }, { ok: true }];
+    const api = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), killSwitch: vi.fn(() => Promise.resolve(answers.shift())) });
+    const reload = await mount(api);
+    await act(async () => byId('kill-switch')!.click());
+    await flush();
+    expect(reload).not.toHaveBeenCalled();
+    await act(async () => byId('kill-switch')!.click());
+    await flush();
+    expect(reload).toHaveBeenCalledWith(42);
+    expect(byId('kill-switch-error')!.textContent).toBe('');
+  });
+});
+
+describe('Popup and the organization policy (Task 6, addendum)', () => {
+  const withPolicy = (policy: PolicyState): SettingsGetAnswer => ({ ...answer(false), policy }) as SettingsGetAnswer;
+  function api(v: StatusView, settings: SettingsGetAnswer = answer(false)) {
+    const a = fakeApi(v);
+    a.settingsGet.mockImplementation(() => Promise.resolve(settings));
+    return a;
+  }
+  async function mountWith(a: FirewallApi, subscribePolicy?: (f: () => void) => () => void) {
+    await act(async () => {
+      render(<Popup api={a} tabId={42} reload={vi.fn()} openDashboard={vi.fn()} openScan={vi.fn()} subscribePolicy={subscribePolicy} />, root);
+    });
+    await flush();
+  }
+
+  it('policy notice in the popup, only in a browser that is or was managed', async () => {
+    await mountWith(api(view(), withPolicy(BROKEN)));
+    expect(byId('policy-notice')!.textContent).toBe(POPUP_POLICY_NOTICE);
+    render(null, root);
+    await mountWith(api(view(), withPolicy(NEVER_MANAGED_WITH_ISSUE)));
+    expect(byId('policy-notice')).toBeNull();
+    expect(text()).not.toMatch(/organization/i);
+  });
+
+  it('"Set by your organization" only when the organization\'s rule is in force for the site', async () => {
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'person', killSwitchLocked: true })));
+    expect(byId('kill-switch-locked')).toBeNull();
+    render(null, root);
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'organization', killSwitchLocked: true })));
+    expect(byId('kill-switch-locked')!.textContent).toBe(LOCKED_TEXT);
+  });
+
+  it('the organization list could not be applied: the popup never says tools are off when they are not', async () => {
+    await mountWith(api(view({ killSwitch: false, killSwitchLocked: true }), withPolicy(KILL_NOT_APPLIED)));
+    expect(byId('kill-switch-not-applied')!.textContent).toBe(`${POPUP_KILL_SWITCH_NOT_APPLIED} ${POPUP_KILL_SWITCH_NOT_APPLIED_ON}`);
+    expect(byId('status')!.textContent).toBe('Active');
+    expect(byId('kill-switch-locked')).toBeNull();
+    expect((byId('kill-switch') as HTMLButtonElement).disabled).toBe(false);
+    render(null, root);
+    // Off by the person's own switch: said truly, and the refused turn-off is not offered.
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'person', killSwitchLocked: true }), withPolicy(KILL_NOT_APPLIED)));
+    expect(byId('kill-switch-not-applied')!.textContent).toBe(`${POPUP_KILL_SWITCH_NOT_APPLIED} ${POPUP_KILL_SWITCH_NOT_APPLIED_YOURS}`);
+    const button = byId('kill-switch') as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute('aria-describedby')).toBe('kill-switch-not-applied');
+  });
+
+  it('a switch that is on while the open page still has its tools asks for a reload', async () => {
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'organization', killSwitchLocked: true, tools: 2 })));
+    expect(byId('kill-switch-reload')!.textContent).toBe(POPUP_RELOAD_HINT);
+    render(null, root);
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'person', tools: 0 })));
+    expect(byId('kill-switch-reload')).toBeNull();
+    render(null, root);
+    await mountWith(api(view({ tools: 2 })));
+    expect(byId('kill-switch-reload')).toBeNull();
+  });
+
+  it('switches that could not be read: neither on nor off is claimed, and no switch is offered', async () => {
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchUnknown: true })));
+    expect(byId('status')!.textContent).toContain(KILL_SWITCH_UNKNOWN);
+    expect(text()).not.toContain('Kill switch on for this site');
+    expect(byId('kill-switch')).toBeNull();
+    render(null, root);
+    await mountWith(api(view({ killSwitchUnknown: true })));
+    expect(byId('status')!.textContent).toBe('Active');
+    expect(byId('kill-switch-unknown')!.textContent).toBe(KILL_SWITCH_UNKNOWN);
+    expect(byId('kill-switch')).toBeNull();
+  });
+
+  it('under "could not check", nothing is said about who switched it off (M9)', async () => {
+    await mountWith(api(view({ status: 'kill-switch', killSwitch: true, killSwitchUnknown: true, killSwitchLocked: true, killSwitchBy: 'both' })));
+    expect(byId('status')!.textContent).toContain(KILL_SWITCH_UNKNOWN);
+    expect(byId('kill-switch-locked')).toBeNull();
+    expect(byId('kill-switch-also-yours')).toBeNull();
+    expect(byId('kill-switch-via')).toBeNull();
+  });
+
+  it('policy-changed reads the status and the policy again', async () => {
+    let fire = (): void => undefined;
+    const a = api(view(), withPolicy(MANAGED));
+    await mountWith(a, (f) => {
+      fire = f;
+      return () => undefined;
+    });
+    expect(a.status).toHaveBeenCalledTimes(1);
+    a.settingsGet.mockImplementation(() => Promise.resolve(withPolicy(BROKEN)));
+    await act(async () => fire());
+    await flush();
+    expect(a.status).toHaveBeenCalledTimes(2);
+    expect(byId('policy-notice')).not.toBeNull();
   });
 });

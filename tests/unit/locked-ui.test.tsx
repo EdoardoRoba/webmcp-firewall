@@ -48,3 +48,25 @@ it('unlocked renders no note', async () => {
   expect((byId('box') as HTMLInputElement).matches(':disabled')).toBe(false);
   expect(root.querySelector('fieldset')).toBeNull();
 });
+
+it('B-M6: the focus moves to the note when the lock arrives, and back to the control when it lifts', async () => {
+  await mount(false);
+  (byId('box') as HTMLInputElement).focus();
+  await mount(true);
+  expect(document.activeElement).toBe(byId('locked-note'));
+  await mount(false);
+  expect(document.activeElement).toBe(byId('box'));
+});
+
+it('B-M6: a lock that lifts while the focus is elsewhere leaves it there', async () => {
+  const other = document.createElement('button');
+  document.body.append(other);
+  try {
+    await mount(true);
+    other.focus();
+    await mount(false);
+    expect(document.activeElement).toBe(other);
+  } finally {
+    other.remove();
+  }
+});

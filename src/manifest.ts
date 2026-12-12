@@ -1,3 +1,6 @@
+/** The managed storage schema's file at the extension root (copied from `schemas/managed_schema.json` by the build). */
+export const MANAGED_SCHEMA_FILE = 'managed_schema.json';
+
 type ContentScript = NonNullable<chrome.runtime.ManifestV3['content_scripts']>[number];
 
 /** Every content script runs before page scripts, in every frame, including about:blank and srcdoc frames. */
@@ -26,6 +29,8 @@ export function manifest(version: string): chrome.runtime.ManifestV3 {
     action: { default_popup: 'popup.html', default_title: 'WebMCP Firewall' },
     // The dashboard. No web_accessible_resources and no externally_connectable: no page can frame or message it.
     options_page: 'dashboard.html',
+    // The organization's policy (spec §8): the schema declares types only; src/engine/policy.ts checks values.
+    storage: { managed_schema: MANAGED_SCHEMA_FILE },
     // Order matters: the ISOLATED relay must be in place before the MAIN-world hook runs.
     content_scripts: [contentScript('relay.js', 'ISOLATED'), contentScript('hook.js', 'MAIN')],
   };

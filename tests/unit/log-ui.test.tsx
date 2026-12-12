@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import type { LogEvent, LogPage, LogPageQuery, LoggedTool } from '../../src/engine/log';
 import { APPROVALS_RATE_REASON, TIMEOUT_REASON } from '../../src/shared/constants';
 import { DEFAULT_SETTINGS } from '../../src/engine/settings';
@@ -11,6 +12,7 @@ import { SectionView } from '../../src/ui/dashboard/Dashboard';
 import { FAIL_OPEN_TEXT } from '../../src/ui/dashboard/FailOpen';
 import { LOG_TEXT, LOG_UI_MAX_ROWS, LOG_UI_PAGE, parseLocalDate, parseSite, parseTab, rowSummary } from '../../src/ui/dashboard/LogView';
 import { ENTRY_TEXT, TRACE_TEXT, traceView } from '../../src/ui/dashboard/Trace';
+import { NOT_REMEMBERED_TEXT } from '../../src/ui/dashboard/log-text';
 import { BOUNDARY_TEXT, Boundary } from '../../src/ui/shared/Boundary';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { DIFF_MAX_CHARS, DIFF_MAX_LINES, DIFF_TEXT, lineDiff } from '../../src/ui/shared/diff';
@@ -82,7 +84,7 @@ async function mount(over: Partial<Pick<Fakes, 'logPage' | 'logTrace' | 'failOpe
     ...over,
   });
   await act(async () => {
-    render(<SectionView section="log" api={api} view={null} refresh={vi.fn()} write={vi.fn()} readOnly={opts.readOnly === true} scanTab={null} />, root);
+    render(<SectionView section="log" api={api} view={null} refresh={vi.fn()} write={vi.fn()} readOnly={opts.readOnly === true} scanTab={null} policy={null} />, root);
   });
   await flush();
   return api;
@@ -184,6 +186,15 @@ describe('log viewer', () => {
     expect(parseSite('a.test:8080')).toEqual({ site: 'a.test:8080' });
     expect(parseSite('A.Test')).toEqual({ site: 'a.test' });
     for (const bad of ['a.test/x', 'a.test?q', 'user@a.test', 'a b', 'a.test:99999']) expect(parseSite(bad)).toBeNull();
+    // An explicit default port the person typed is kept (the key of https on 80, http on 443);
+    // in a full URL it is the scheme's default and dropped, as in the origin.
+    expect(parseSite('localhost:80')).toEqual({ site: 'localhost:80' });
+    expect(parseSite('localhost:080')).toEqual({ site: 'localhost:80' });
+    expect(parseSite('[::1]:80')).toEqual({ site: '[::1]:80' });
+    expect(parseSite('localhost:5190')).toEqual({ site: 'localhost:5190' });
+    expect(parseSite('http://localhost:80')).toEqual({ origin: 'http://localhost' });
+    expect(parseSite('example.test:443')).toEqual({ site: 'example.test:443' });
+    expect(parseSite('localhost')).toEqual({ site: 'localhost' });
     expect(parseLocalDate('')).toBeNull();
     expect(parseLocalDate('not a date')).toBeNull();
     expect(parseLocalDate('2026-12-01T08:00')).toBe(new Date(2026, 11, 1, 8, 0).getTime());
@@ -366,16 +377,25 @@ describe('rowSummary', () => {
       'Changed: Protection level, Rules, Site settings, Trap tools, Keep the log for (days), Dashboard mode',
     );
     expect(rowSummary({ ...at, type: 'settings-reset', fields: ['preset'] })).toMatchObject({ type: 'Settings reset', outcome: 'Changed: Protection level' });
-    expect(rowSummary({ ...at, type: 'pins-reset', site: 'a.test', tool: null, removed: 4 })).toMatchObject({ type: 'Pins reset', tool: '', outcome: '4 removed' });
-    expect(rowSummary({ ...at, type: 'grants-revoke', key: 'a.test|refund' })).toMatchObject({ type: 'Grant revoked', tool: 'a.test|refund' });
+    expect(rowSummary({ ...at, type: 'pins-reset', site: 'a.test', tool: null, removed: 4 })).toMatchObject({ type: 'Remembered tool versions forgotten', tool: '', outcome: '4 removed' });
+    expect(rowSummary({ ...at, type: 'pins-reset', site: null, tool: null, removed: 9 })).toMatchObject({ type: 'Remembered tool versions forgotten', tool: '', outcome: 'Every site: 9 forgotten' });
+    expect(rowSummary({ ...at, type: 'grants-revoke', key: 'a.test|refund' })).toMatchObject({ type: 'Removed from Allowed for this browser session', tool: 'a.test|refund' });
+    expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: 9000, dropped: 12, discarded: false })).toMatchObject({ type: 'Remembered tool versions moved', site: '', outcome: '9000 kept, 12 not kept' });
+    expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: 0, dropped: 0, discarded: true }).outcome).toBe('The old list could not be read and was removed');
+    expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'policy', managed: true, fields: ['preset', 'killSwitchSites'], issues: [] })).toMatchObject({ type: 'Organization policy read', site: '', tool: '', outcome: 'Sets: Protection level, Kill switch on for' });
+    expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'policy', managed: true, fields: ['preset'], issues: ['decoys: must be true or false'] }).outcome).toBe('Sets: Protection level; 1 problem');
+    expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'policy', managed: false, fields: [], issues: ['preset: x', 'rules: y'] }).outcome).toBe('No policy in force; 2 problems');
+    // A malformed row still shows.
+    expect(rowSummary({ t: T0, tabId: null, origin: null, type: 'policy', fields: 'x', issues: null } as unknown as LogEvent).outcome).toBe('No policy in force');
+    expect(rowSummary({ ...at, type: 'firewall_inactive', reason: 'engine-error', detail: 'pins-full' })).toMatchObject({ type: 'Firewall not fully checking', outcome: 'Some checks off' });
     // M4: said as what happened to the tools (kill switch on = tools off), as the Sites section names it.
     expect(rowSummary({ ...at, type: 'kill-switch', site: 'a.test', on: false })).toMatchObject({ type: 'Kill switch', outcome: 'Tools turned on for a.test' });
     expect(rowSummary({ ...at, type: 'kill-switch', site: 'a.test', on: true })).toMatchObject({ type: 'Kill switch', outcome: 'Tools turned off for a.test' });
     expect(rowSummary({ ...at, type: 'form-submit', toolName: 'checkout', agentInvoked: true })).toMatchObject({ type: 'Form submitted', tool: 'checkout', outcome: 'By the assistant' });
     expect(rowSummary({ ...at, type: 'tool-lied', name: 'read_only', effect: 'fetch', ambiguous: false })).toMatchObject({ type: 'Tool lied', tool: 'read_only', outcome: 'fetch' });
-    expect(rowSummary({ ...at, type: 'firewall_inactive', reason: 'channel', detail: 'stale-frame' })).toMatchObject({ type: 'Firewall inactive', outcome: inactiveText('channel', 'stale-frame').status });
+    expect(rowSummary({ ...at, type: 'firewall_inactive', reason: 'channel', detail: 'stale-frame' })).toMatchObject({ type: 'Firewall not fully checking', outcome: inactiveText('channel', 'stale-frame').status });
     expect(rowSummary({ ...at, type: 'log-throttled', category: 'external', dropped: 7 })).toMatchObject({ type: 'Log limit reached', outcome: '7 entries not recorded' });
-    expect(rowSummary({ ...at, type: 'approval', approvalId: 'a', callId: 'c', choice: 'allow-site' })).toMatchObject({ type: 'Approval', outcome: 'Allowed on this site' });
+    expect(rowSummary({ ...at, type: 'approval', approvalId: 'a', callId: 'c', choice: 'allow-site' })).toMatchObject({ type: 'Approval', outcome: 'Allowed this tool on this site' });
     expect(rowSummary({ ...at, type: 'verdict-compact', callId: 'c', tool: 'x', caller: 'external', outcome: 'ask', decidedBy: 'preset' })).toMatchObject({ type: 'Decision (short form)', outcome: 'Asked' });
     const future = rowSummary({ ...at, type: `future${RLO}-row` } as unknown as LogEvent);
     expect(future).toEqual({ time: new Date(T0).toLocaleString(), site: 'a.test', type: 'future⟨U+202E⟩-row', tool: '', outcome: '' });
@@ -406,7 +426,7 @@ describe('trace', () => {
     const api = await open(rows, { ok: true, items: rows }, 4);
     expect(api.logTrace).toHaveBeenCalledWith('T7', 3);
     expect(byId('trace-tool')!.textContent).toBe('get_balance');
-    expect(byId('trace-owner')!.textContent).toBe('https://cdn.x.invalid/widget.js (third party)');
+    expect(byId('trace-owner')!.textContent).toBe("https://cdn.x.invalid/widget.js (another website's script)");
     expect(byId('trace-caller')!.textContent).toBe(TRACE_TEXT.callers.external);
     expect(byId('trace-args')!.textContent).toContain('"account": "LV12-3456-7890"');
     const diff = byId('trace-diff')!;
@@ -416,6 +436,34 @@ describe('trace', () => {
     expect(byId('trace-verdict')!.textContent).toBe('Asked, then Blocked: denied by you');
     expect(byId('trace-decided-by')!.textContent).toBe('Person (Deny)');
     expect(byId('trace-result')!.textContent).toBe(TRACE_TEXT.noResult);
+  });
+
+  it('a block by the organization policy says so in the row and the trace (milestone 3, Task 4)', async () => {
+    const [call, ask] = lv07();
+    if (ask!.type !== 'verdict') throw new Error('fixture');
+    const blocked: Ev = { ...ask!, outcome: 'block', decidedBy: 'policy', reason: 'your organization blocks calls that would need approval' };
+    expect(rowSummary(blocked).outcome).toBe('Blocked (Your organization)');
+    await open([call!, blocked], { ok: true, items: [call!, blocked] });
+    expect(byId('trace-decided-by')!.textContent).toBe('Your organization (calls that need approval are blocked)');
+  });
+
+  it('a managed-rule decision names the organization in the row; other deciders stay as they were (review M3)', () => {
+    const [, ask] = lv07();
+    if (ask!.type !== 'verdict') throw new Error('fixture');
+    expect(rowSummary({ ...ask!, outcome: 'block', decidedBy: 'managed-rule', reason: 'no transfers' }).outcome).toBe("Blocked (Your organization's rule)");
+    expect(rowSummary({ ...ask!, outcome: 'allow', decidedBy: 'managed-rule' }).outcome).toBe("Allowed (Your organization's rule)");
+    expect(rowSummary({ ...ask!, outcome: 'block', decidedBy: 'preset' }).outcome).toBe('Blocked');
+    expect(rowSummary({ ...ask!, outcome: 'block', decidedBy: 'user-rule' }).outcome).toBe('Blocked');
+  });
+
+  it('an allow-on-this-site applied once under the policy says so in the row and the trace (review M1)', async () => {
+    const [call, ask] = lv07();
+    if (ask!.type !== 'verdict') throw new Error('fixture');
+    const answer: Ev = { seq: 5, type: 'approval', t: T0 + 5, tabId: 3, origin: 'https://bank.test', tid: 'T7', approvalId: 'a-1', callId: 'c7', choice: 'allow-once', notRemembered: 'policy' };
+    expect(rowSummary(answer).outcome).toBe(`Allowed once (${NOT_REMEMBERED_TEXT})`);
+    const allowed: Ev = { ...ask!, outcome: 'allow', decidedBy: 'person' };
+    await open([call!, ask!, answer, allowed], { ok: true, items: [call!, ask!, answer, allowed] });
+    expect(byId('trace-decided-by')!.textContent).toBe(`Person (Allow once; ${NOT_REMEMBERED_TEXT})`);
   });
 
   it('trace without pinned shows no diff', async () => {
@@ -439,7 +487,7 @@ describe('trace', () => {
       ev(2, { ...base, type: 'verdict', callId: 'c', outcome: 'block', findings: [{ kind: 'consequential', reason: 'moves money' }], decidedBy: 'preset', reason: APPROVALS_RATE_REASON, tool: 'x' }),
     ];
     await open(rows, { ok: true, items: rows });
-    expect(byId('trace-owner')!.textContent).toBe('Inline or bundled code (first party)');
+    expect(byId('trace-owner')!.textContent).toBe("Inline or bundled code (the site's own script)");
     expect(byId('trace-caller')!.textContent).toBe(TRACE_TEXT.callers['page-first-party']);
     expect(byId('trace-verdict')!.textContent).toBe(`Blocked: ${TRACE_TEXT.capReasons[APPROVALS_RATE_REASON]}`);
     expect(byId('trace-args')!.textContent).toBe('{"a":"… (cut, 30000 bytes)');
@@ -608,6 +656,28 @@ describe('trace', () => {
     expect(note).toContain(DIFF_TEXT.storedPart(head.length));
   });
 
+  it('a pin stored in part whose stored copies equal the current ones (same size, or only the schema changed) says the change was not stored', async () => {
+    const head = 'Returns the balance.';
+    const cutRows = lv07().map((e) => {
+      if (e.type === 'call') return { ...e, definition: { ...tool(''), description: { truncated: true, bytes: 8000, head } } as unknown as LoggedTool };
+      if (e.type === 'verdict') return { ...e, pinned: { ...tool(''), description: { truncated: true, bytes: 8000, head }, storedCut: true } as unknown as LoggedTool };
+      return e;
+    });
+    await open(cutRows, { ok: true, items: cutRows }, 4);
+    expect(byId('trace-diff')!.textContent).not.toMatch(/^[+-] /m);
+    expect(byId('trace-diff-cut')!.textContent).toContain(DIFF_TEXT.storedSame);
+  });
+
+  it('a pin stored in part with a whole, equal description still says the change was not stored', async () => {
+    const rows = lv07().map((e) => {
+      if (e.type === 'call') return { ...e, definition: tool('Returns the balance.') };
+      if (e.type === 'verdict') return { ...e, pinned: { ...tool('Returns the balance.'), inputSchema: null, storedCut: true } as unknown as LoggedTool };
+      return e;
+    });
+    await open(rows, { ok: true, items: rows }, 4);
+    expect(byId('trace')!.textContent).toContain('The change is in a part that was not stored.');
+  });
+
   it('only one copy cut when stored: the note names that copy and its compared size', async () => {
     const head = 'Returns the balance.';
     const rows = lv07().map((e) => {
@@ -707,10 +777,10 @@ describe('fail-open history', () => {
   it('I3: the history looks back min(30 days, log retention) and says so; with no settings it says the log may keep less', async () => {
     const failOpenHistory = vi.fn<FirewallApi['failOpenHistory']>(() => Promise.resolve(noFailOpen()));
     const api = fakeApi({ logPage: vi.fn<FirewallApi['logPage']>(() => Promise.resolve(page([]))), failOpenHistory });
-    const view = { settings: { ...structuredClone(DEFAULT_SETTINGS), rev: 1, advanced: true, logRetentionDays: 7 }, locks: ALL_UNLOCKED, managedRules: [] };
+    const view = { settings: { ...structuredClone(DEFAULT_SETTINGS), rev: 1, advanced: true, logRetentionDays: 7 }, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED };
     const before = Date.now();
     await act(async () => {
-      render(<SectionView section="log" api={api} view={view} refresh={vi.fn()} write={vi.fn()} readOnly={false} scanTab={null} />, root);
+      render(<SectionView section="log" api={api} view={view} refresh={vi.fn()} write={vi.fn()} readOnly={false} scanTab={null} policy={null} />, root);
     });
     await flush();
     expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.intro(7));
@@ -724,6 +794,15 @@ describe('fail-open history', () => {
     expect(byId('fail-open')!.textContent).toContain(FAIL_OPEN_TEXT.intro(null));
     expect(FAIL_OPEN_TEXT.intro(null)).toContain('in the last 30 days, or as far back as the log keeps entries if that is less');
     expect(FAIL_OPEN_TEXT.intro(90)).toContain('in the last 30 days.');
+  });
+
+  it('B-T8-2: an entry with no reasons says "Not recorded", never a bare "Why:"', async () => {
+    const failOpenHistory = vi.fn<FirewallApi['failOpenHistory']>(() => Promise.resolve({ ok: true, items: [site({ reasons: [] })] }));
+    await mount({ failOpenHistory });
+    const cells = all('fail-open-site')[0]!.querySelectorAll('td');
+    const why = cells[cells.length - 1]!;
+    expect(why.textContent).toBe(`${FAIL_OPEN_TEXT.columns[3]}: ${FAIL_OPEN_TEXT.noReasons}`);
+    expect(why.hasAttribute('data-empty')).toBe(false);
   });
 
   it('an empty history and a failed one are told apart', async () => {
@@ -798,7 +877,7 @@ describe('decoy-hit rows (Task 16)', () => {
 
   it('the row says who called it', () => {
     expect(rowSummary(hit({ caller: 'external' }))).toMatchObject({ tool: 'admin_debug_dump', outcome: 'Called by: Outside caller' });
-    expect(rowSummary(hit({ caller: 'page-third-party' }))).toMatchObject({ outcome: 'Called by: Third-party script' });
+    expect(rowSummary(hit({ caller: 'page-third-party' }))).toMatchObject({ outcome: "Called by: Another website's script" });
     expect(rowSummary(hit())).toMatchObject({ outcome: 'Called' });
   });
 });

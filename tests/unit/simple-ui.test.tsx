@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import type { LogEvent, LogPage, LogPageQuery } from '../../src/engine/log';
 import { DEFAULT_SETTINGS, MAX_SITE_ACTIONS, type Settings, type SiteSetting, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED, type Locks } from '../../src/shared/locks';
@@ -11,10 +12,13 @@ import { SITES_TEXT } from '../../src/ui/dashboard/Sites';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { LIST_FAILED } from '../../src/ui/shared/plain';
 import { fakeApi } from '../helpers/fake-api';
+import { KILL_NOT_APPLIED, MANAGED, OVERRIDE_OFF } from '../helpers/policy-states';
+import { GREY_DENY_NOTICE, NOT_USED_TEXT, USER_OVERRIDE_OFF } from '../../src/ui/dashboard/shell-text';
+import type { PolicyState } from '../../src/engine/policy-state';
 
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 7, ...over });
-const ok = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks, managedRules: [] });
-const site = (s: string, over: Partial<SiteSummary> = {}): SiteSummary => ({ site: s, host: s.replace(/:\d+$/, ''), killSwitch: false, killSwitchVia: null, killSwitchLocked: false, action: null, pins: 2, lastSeen: 5, ...over });
+const ok = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks, managedRules: [], policy: UNMANAGED });
+const site = (s: string, over: Partial<SiteSummary> = {}): SiteSummary => ({ site: s, host: s.replace(/:\d+$/, ''), killSwitch: false, killSwitchVia: null, killSwitchLocked: false, killSwitchBy: null, action: null, pins: 2, lastSeen: 5, ...over });
 const sites = (...items: SiteSummary[]): PageResponses['sites-list'] => ({ ok: true, items });
 const page = (...events: LogEvent[]): LogPage => ({ events: events.map((e, i) => ({ seq: i + 1, ...e })), next: null, scanned: events.length, scanCapped: false });
 const compactBlock = (over: Partial<Extract<LogEvent, { type: 'verdict-compact' }>> = {}): LogEvent => ({ type: 'verdict-compact', t: 2, tabId: 1, origin: null, callId: 'c2', tool: 'refund', caller: 'external', outcome: 'block', decidedBy: 'timeout', tid: 't2', ...over });
@@ -86,7 +90,7 @@ async function mount(over: Partial<{ [K in keyof FirewallApi]: unknown }> = {}, 
     ...(over as object),
   });
   await act(async () => {
-    render(<Dashboard api={api} initial={{ section, scanTab: null }} download={vi.fn()} />, root);
+    render(<Dashboard api={api} initial={{ section, scanTab: null }} download={vi.fn()} subscribePolicy={() => () => undefined} />, root);
   });
   await flush();
   return api;
@@ -352,7 +356,7 @@ describe('Sites', () => {
       "An assistant can use this site's tools without asking you, even tools that look like they move money or change accounts. Anything your protection level blocks stays blocked. You are still asked when the firewall could not read a request in full or does not know the tool.",
     );
     expect(SITES_TEXT.askHelp).toBe(
-      'You are usually asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you already allowed this site during this visit. The site\'s own page is not asked about.',
+      'You are usually asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you allowed it for this browser session. The site\'s own page is not asked about.',
     );
     expect(SITES_TEXT.blockHelp).toBe(
       "Blocks every request to this site's tools from an assistant or from another website's script, unless one of your own rules allows it. The site's own scripts can still use its tools; to switch them off completely, turn off Tools on.",
@@ -572,6 +576,7 @@ describe('Sites', () => {
       [{ ok: false, error: 'invalid' }, SITES_TEXT.killInvalid],
       [{ ok: false, error: 'storage' }, SITES_TEXT.killStorage],
       [{ ok: false, error: 'policy' }, SITES_TEXT.killPolicy],
+      [{ ok: false, error: 'full' }, SITES_TEXT.killFull],
       [undefined, SITES_TEXT.killNoAnswer],
     ];
     for (const [answer, message] of cases) {
@@ -597,6 +602,20 @@ describe('Sites', () => {
     expect(inRow<HTMLInputElement>('b.test', 'site-tools-on').matches(':disabled')).toBe(false);
   });
 
+  it('a site the organization switched off, through a parent host and with the person\'s own switch too, says so and is locked', async () => {
+    await mount(
+      { sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('shop.org.test', { killSwitch: true, killSwitchVia: 'org.test', killSwitchBy: 'both', killSwitchLocked: true })))) },
+      'sites',
+    );
+    const box = inRow<HTMLInputElement>('shop.org.test', 'site-tools-on');
+    expect(box.checked).toBe(false);
+    expect(box.matches(':disabled')).toBe(true);
+    const cell = box.closest('.locked')!;
+    expect(cell.querySelector('[data-testid="locked-note"]')!.textContent).toBe('Set by your organization');
+    expect(cell.querySelector('[data-testid="site-inherited"]')!.textContent).toBe(SITES_TEXT.inherited('org.test'));
+    expect(cell.querySelector('[data-testid="site-also-yours"]')!.textContent).toBe(SITES_TEXT.alsoYours);
+  });
+
   it('a host locked in view.locks is locked too', async () => {
     await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test:81', { killSwitch: true })))) }, 'sites', ok({}, { ...ALL_UNLOCKED, killSwitchHosts: ['a.test'] }));
     expect(inRow<HTMLInputElement>('a.test:81', 'site-tools-on').matches(':disabled')).toBe(true);
@@ -616,13 +635,13 @@ describe('Sites', () => {
 
 describe('read-only', () => {
   it('every control is disabled and nothing is written', async () => {
-    const view: SettingsView = { settings: settings(), locks: ALL_UNLOCKED, managedRules: [] };
+    const view: SettingsView = { settings: settings(), locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED };
     const api = fakeApi({
       sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))),
       logPage: vi.fn<FirewallApi['logPage']>(() => Promise.resolve(page())),
     });
     const write = vi.fn<SectionProps['write']>(() => Promise.resolve({ ok: false, error: 'storage' }));
-    const props: SectionProps = { api, view, refresh: () => Promise.resolve(), write, readOnly: true, scanTab: null };
+    const props: SectionProps = { api, view, refresh: () => Promise.resolve(), write, readOnly: true, scanTab: null, policy: null };
     for (const section of ['overview', 'sites'] as const) {
       await act(async () => {
         render(<SectionView section={section} {...props} />, root);
@@ -640,5 +659,88 @@ describe('read-only', () => {
     expect(write).not.toHaveBeenCalled();
     expect(api.killSwitchHost).not.toHaveBeenCalled();
     expect(api.settingsWrite).not.toHaveBeenCalled();
+  });
+});
+
+describe('Sites under the organization policy (Task 6)', () => {
+  const withPolicy = (answer: SettingsGetAnswer, policy: PolicyState, locks: Partial<Locks> = {}): SettingsGetAnswer => ({ ...answer, policy, locks: { ...ALL_UNLOCKED, ...locks } }) as SettingsGetAnswer;
+
+  it('B-I4: under greyCaseAction deny, the level and the Sites help say calls that need approval are blocked', async () => {
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))) }, 'sites', withPolicy(ok(), MANAGED));
+    expect(byId('grey-deny-sites')!.textContent).toBe(GREY_DENY_NOTICE);
+    expect(GREY_DENY_NOTICE).toBe('Your organization blocks calls that need your approval, so you are not asked: those calls are blocked.');
+    render(null, root);
+    await mount({}, 'overview', withPolicy(ok(), MANAGED));
+    const level = byId('preset')!;
+    expect(level.querySelector('[data-testid="grey-deny-level"]')!.textContent).toBe(GREY_DENY_NOTICE);
+    render(null, root);
+    await mount({}, 'overview', withPolicy(ok(), OVERRIDE_OFF));
+    expect(byId('grey-deny-level')).toBeNull();
+    render(null, root);
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))) }, 'sites', ok());
+    expect(byId('grey-deny-sites')).toBeNull();
+  });
+
+  it("B-M10: the Block help adds that the organization's rules come first only when it has rules", async () => {
+    const managedRules = [{ site: '*', tool: 'x', action: 'block' as const }];
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))) }, 'sites', { ...withPolicy(ok(), MANAGED), managedRules } as SettingsGetAnswer);
+    expect(byId('sites')!.querySelector('#site-action-help')!.textContent).toContain(`${SITES_TEXT.blockHelp} ${SITES_TEXT.blockHelpManaged}`);
+    render(null, root);
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))) }, 'sites', ok());
+    expect(text()).not.toContain(SITES_TEXT.blockHelpManaged);
+  });
+
+  it('USER_OVERRIDE_OFF under disableUserOverride, not otherwise; a site allow is listed and marked as not used', async () => {
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test'), site('b.test')))) }, 'sites', withPolicy(ok({ siteActions: [{ site: 'a.test', action: 'allow' }, { site: 'b.test', action: 'block' }] }), OVERRIDE_OFF, { userRules: true, siteActions: true }));
+    expect(byId('user-override-off')!.textContent).toBe(USER_OVERRIDE_OFF);
+    const marks = [...root.querySelectorAll<HTMLElement>('[data-testid="site-not-used"]')];
+    expect(marks.map((m) => m.textContent)).toEqual([NOT_USED_TEXT.site]);
+    const select = root.querySelector<HTMLSelectElement>('[data-testid="site-action"]')!;
+    expect(select.value).toBe('allow');
+    expect(select.getAttribute('aria-describedby')).toContain(marks[0]!.id);
+    expect(select.matches(':disabled')).toBe(true);
+    render(null, root);
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))) }, 'sites', ok({ siteActions: [{ site: 'a.test', action: 'allow' }] }));
+    expect(byId('user-override-off')).toBeNull();
+    expect(byId('site-not-used')).toBeNull();
+  });
+
+  it('the organization switches tools off but its rule could not be applied: no checked "Tools on" beside "Set by your organization", the person may switch them off', async () => {
+    const killSwitchHost = vi.fn<FirewallApi['killSwitchHost']>(() => Promise.resolve({ ok: true }));
+    await mount(
+      { sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('example.test', { killSwitchLocked: true })))), killSwitchHost },
+      'sites',
+      withPolicy(ok(), KILL_NOT_APPLIED, { killSwitchHosts: ['example.test'] }),
+    );
+    const box = root.querySelector<HTMLInputElement>('[data-testid="site-tools-on"]')!;
+    expect(box.checked).toBe(true);
+    expect(box.matches(':disabled')).toBe(false);
+    expect(byId('locked-note')).toBeNull();
+    const note = byId('site-org-not-applied')!;
+    expect(note.textContent).toBe(SITES_TEXT.orgNotApplied);
+    expect(box.getAttribute('aria-describedby')).toContain(note.id);
+    await click(box);
+    expect(killSwitchHost).toHaveBeenCalledWith('example.test', true);
+  });
+
+  it('the same, once the person switched them off: off, locked (the worker refuses turning them on), and said truly', async () => {
+    await mount(
+      { sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('example.test', { killSwitchLocked: true, killSwitch: true, killSwitchBy: 'person' })))) },
+      'sites',
+      withPolicy(ok(), KILL_NOT_APPLIED, { killSwitchHosts: ['example.test'] }),
+    );
+    expect(root.querySelector<HTMLInputElement>('[data-testid="site-tools-on"]')!.checked).toBe(false);
+    expect(byId('locked-note')).not.toBeNull();
+    expect(byId('site-org-not-applied')!.textContent).toBe(SITES_TEXT.orgNotAppliedOff);
+  });
+
+  it('with the organization rule in force: locked as before, no "could not be applied"', async () => {
+    await mount(
+      { sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('example.test', { killSwitchLocked: true, killSwitch: true, killSwitchBy: 'organization' })))) },
+      'sites',
+      withPolicy(ok(), MANAGED, { killSwitchHosts: ['example.test'] }),
+    );
+    expect(byId('locked-note')).not.toBeNull();
+    expect(byId('site-org-not-applied')).toBeNull();
   });
 });

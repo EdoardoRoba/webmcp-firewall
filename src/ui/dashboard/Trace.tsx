@@ -20,7 +20,7 @@ import type { FirewallApi } from '../shared/api';
 import { descriptionDiff, type DescriptionDiff } from '../shared/diff';
 import { DiffView } from '../shared/DiffView';
 import { argsText, ARGS_MAX_CHARS, DESCRIPTION_CHARS, findingText, inactiveText, SHORT_CHARS, shown } from '../shared/text';
-import { fieldBlock, fieldText, LOG_FAILED, localTime, outcomeLabel, rowSummary, typeLabel, UNSHOWN_ROW } from './log-text';
+import { fieldBlock, fieldText, LOG_FAILED, localTime, NOT_REMEMBERED_TEXT, outcomeLabel, rowSummary, typeLabel, UNSHOWN_ROW } from './log-text';
 
 /** Output characters shown in the Result line. */
 const RESULT_CHARS = 2000;
@@ -40,7 +40,7 @@ export const TRACE_TEXT = Object.freeze({
   caller: 'Called by',
   args: 'Arguments',
   description: 'Description',
-  diff: 'Pinned vs current description',
+  diff: 'Remembered vs current version',
   why: 'Why',
   verdict: 'Verdict',
   decidedBy: 'Decided by',
@@ -58,8 +58,8 @@ export const TRACE_TEXT = Object.freeze({
   fromFirst: ` (from the first ${TRACE_MAX} entries)`,
   argsIncomplete: 'Some of the input is not shown.',
   inline: 'Inline or bundled code',
-  firstParty: 'first party',
-  thirdParty: 'third party',
+  firstParty: "the site's own script",
+  thirdParty: "another website's script",
   partyUnknown: 'owner not known',
   callers: Object.freeze({
     external: 'An outside caller (an AI assistant, or page code that hid where it came from)',
@@ -70,15 +70,16 @@ export const TRACE_TEXT = Object.freeze({
     preset: 'Protection level',
     'user-rule': 'Rule (yours)',
     'managed-rule': "Rule (your organization's)",
-    'session-grant': 'Earlier answer (allowed on this site)',
+    'session-grant': 'Your earlier answer (Allow this tool on this site)',
     person: 'Person',
     timeout: 'No answer in 2 minutes',
-    'first-party': 'First party (logged only)',
+    'first-party': "The site's own script (logged only)",
     'fail-open': 'Fail-open (the firewall could not check)',
     'site-list': 'Site setting',
     decoy: 'Trap tool (one was used on this page)',
-  }) as Readonly<Record<DecidedBy, string>>,
-  choices: Object.freeze({ deny: 'Deny', 'allow-once': 'Allow once', 'allow-site': 'Allow on this site', timeout: 'no answer', cancelled: 'cancelled by the page' }) as Readonly<Record<string, string>>,
+    policy: 'Your organization (calls that need approval are blocked)',
+  } satisfies Record<DecidedBy, string>) as Readonly<Record<DecidedBy, string>>,
+  choices: Object.freeze({ deny: 'Deny', 'allow-once': 'Allow once', 'allow-site': 'Allow this tool on this site', timeout: 'no answer', cancelled: 'cancelled by the page' }) as Readonly<Record<string, string>>,
   /** The approval caps' reasons, read as what they are. */
   capReasons: Object.freeze({
     [APPROVALS_RATE_REASON]: 'approval limit: too many approval requests from this tab in a minute',
@@ -156,7 +157,11 @@ export function traceView(items: readonly unknown[], clicked: Row, capped = fals
   if (pinned !== undefined) {
     // Compared on the full stored values (before any cut), so a change padded past the cut is still told.
     const before = descriptionOf(pinned);
-    diff = descriptionDiff(rawText(before), rawText(current), { differ: !sameStored(before, current), alreadyCut: isCut(before) || isCut(current), bothCut: isCut(before) && isCut(current), beforeCut: isCut(before), afterCut: isCut(current) });
+    // A pin stored only in part (`storedCut`): the pinned row exists only with a pin finding, so the
+    // definitions differ even where the stored copies are the same; the change is in a part not stored.
+    const storedCut = (pinned as Rec).storedCut === true;
+    const d = descriptionDiff(rawText(before), rawText(current), { differ: storedCut || !sameStored(before, current), alreadyCut: isCut(before) || isCut(current), bothCut: isCut(before) && isCut(current), beforeCut: isCut(before), afterCut: isCut(current) });
+    diff = storedCut && d.hidden && (sameStored(before, current) || rawText(before) === rawText(current)) ? { ...d, storedSame: true } : d;
   }
 
   let why: string[] = [TRACE_TEXT.noFindings];
@@ -183,7 +188,9 @@ export function traceView(items: readonly unknown[], clicked: Row, capped = fals
     verdict = `${asked ? `Asked, then ${label}` : label}${reason === '' ? '' : `: ${reason}`}`;
     decidedBy = words(final.decidedBy);
     // The person's answer; a timeout already says itself.
-    if (final.decidedBy === 'person' && approval !== undefined && own(TRACE_TEXT.choices, approval.choice)) decidedBy = `${decidedBy} (${TRACE_TEXT.choices[approval.choice]})`;
+    if (final.decidedBy === 'person' && approval !== undefined && own(TRACE_TEXT.choices, approval.choice)) {
+      decidedBy = `${decidedBy} (${TRACE_TEXT.choices[approval.choice]}${approval.notRemembered === 'policy' ? `; ${NOT_REMEMBERED_TEXT}` : ''})`;
+    }
   }
   if (capped) {
     verdict += TRACE_TEXT.fromFirst;

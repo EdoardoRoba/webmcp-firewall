@@ -14,9 +14,9 @@ type Answer<K extends keyof PageResponses> = Promise<PageResponses[K] | undefine
 export interface FirewallApi {
   status(tabId: number): Promise<StatusView | null | undefined>;
   approvalGet(id: string): Promise<ApprovalRequest | null | undefined>;
-  approvalAnswer(id: string, choice: Choice): Promise<boolean | undefined>;
+  approvalAnswer(id: string, choice: Choice): Answer<'approval-answer'>;
   /** sw.ts finds the tab's origin itself. */
-  killSwitch(tabId: number, on: boolean): Promise<void>;
+  killSwitch(tabId: number, on: boolean): Answer<'kill-switch'>;
   killSwitchHost(host: string, on: boolean): Answer<'kill-switch-host'>;
   settingsGet(): Answer<'settings-get'>;
   settingsWrite(baseRev: number, patch: SettingsPatch): Answer<'settings-write'>;
@@ -24,6 +24,8 @@ export interface FirewallApi {
   sitesList(): Answer<'sites-list'>;
   pinsList(site?: string): Answer<'pins-list'>;
   pinsReset(site: string, tool?: string): Answer<'pins-reset'>;
+  pinsSites(match?: string): Answer<'pins-sites'>;
+  pinsResetAll(): Answer<'pins-reset-all'>;
   grantsList(): Answer<'grants-list'>;
   grantsRevoke(key: string): Answer<'grants-revoke'>;
   logPage(query: LogPageQuery): Answer<'log-page'>;
@@ -38,7 +40,7 @@ export const api: FirewallApi = {
   status: (tabId) => sendPage({ kind: 'status', tabId }),
   approvalGet: (id) => sendPage({ kind: 'approval-get', id }),
   approvalAnswer: (id, choice) => sendPage({ kind: 'approval-answer', id, choice }),
-  killSwitch: async (tabId, on) => void (await sendPage({ kind: 'kill-switch', tabId, on })),
+  killSwitch: (tabId, on) => sendPage({ kind: 'kill-switch', tabId, on }),
   killSwitchHost: (host, on) => sendPage({ kind: 'kill-switch-host', host, on }),
   settingsGet: () => sendPage({ kind: 'settings-get' }),
   settingsWrite: (baseRev, patch) => sendPage({ kind: 'settings-write', baseRev, patch }),
@@ -47,6 +49,8 @@ export const api: FirewallApi = {
   // An absent optional field is left out: the worker refuses a request with an undefined-valued key.
   pinsList: (site) => sendPage(site === undefined ? { kind: 'pins-list' } : { kind: 'pins-list', site }),
   pinsReset: (site, tool) => sendPage(tool === undefined ? { kind: 'pins-reset', site } : { kind: 'pins-reset', site, tool }),
+  pinsSites: (match) => sendPage(match === undefined || match === '' ? { kind: 'pins-sites' } : { kind: 'pins-sites', match }),
+  pinsResetAll: () => sendPage({ kind: 'pins-reset-all' }),
   grantsList: () => sendPage({ kind: 'grants-list' }),
   grantsRevoke: (key) => sendPage({ kind: 'grants-revoke', key }),
   logPage: (query) => sendPage({ kind: 'log-page', query }),

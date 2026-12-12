@@ -87,8 +87,21 @@ export interface ScanInput {
   listsIncomplete: boolean;
   /** The parent host whose kill switch covers this tab (StatusView.killSwitchVia), or null. */
   killSwitchVia: string | null;
+  /** The tab's partial greys (PARTIAL_CHECK_DETAILS): checks that are off on it, named in the notes. */
+  checksOff?: string[];
   topFrameId: 0;
 }
+
+/** What a scan of a tab with some checks off says (one sentence per partial grey). */
+const CHECKS_OFF_NOTES: Readonly<Record<string, string>> = Object.freeze({
+  'pins-full': "Some checks are off on this page: this site's share of remembered tool versions is full, so some of its tools have no first-seen version saved to compare with.",
+  'pins-full-third-party':
+    "Some checks are off on this page: the share of remembered tool versions for other websites' scripts on this site is full, so some tools they added have no first-seen version saved to compare with.",
+  'pins-full-domain': 'Some checks are off on this page: the share of remembered tool versions for this site and its subdomains is full, so some tools have no first-seen version saved to compare with.',
+  'pins-full-store': 'Some checks are off on this page: the remembered tool versions are full for every site, so some tools have no first-seen version saved to compare with.',
+  'policy-not-read': "Some checks are off on this page: your organization's settings had not been read yet when its tools were used, so your own settings applied to them.",
+  'liar store full': "Some checks are off on this page: the firewall's list of tools that changed data while saying they only read it is full, so such a tool may not be marked here.",
+});
 
 export const SCAN_MAX_TOOLS = 500;
 /** The store's limit (SCAN_REPORT_MAX_BYTES): a report is built at or under it. */
@@ -317,6 +330,7 @@ export function buildScanReport(i: ScanInput, now: number): ScanReport | null {
           : `The kill switch is on for ${via} and its subdomains, which include this site: its tools are switched off from the next page load.`,
       );
     }
+    for (const d of new Set(i.checksOff ?? [])) report.notes.push(CHECKS_OFF_NOTES[d] ?? 'Some checks are off on this page.');
     if (i.listsIncomplete) {
       report.truncated = true;
       report.notes.push("A page's tool or form list was cut or inconsistent: the unwrapped tools and guarded forms listed may be incomplete.");

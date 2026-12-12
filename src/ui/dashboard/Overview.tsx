@@ -17,9 +17,11 @@ import { siteKey } from '../../engine/rules';
 import type { SettingsView } from '../../shared/page-api';
 import type { PresetName } from '../../shared/types';
 import { Locked } from '../shared/Locked';
+import { greyDenied } from '../shared/policy';
 import { LIST_FAILED, plainBlock } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
+import { GREY_DENY_NOTICE } from './shell-text';
 
 /** Every string Overview shows (checked against the jargon list). */
 export const OVERVIEW_TEXT = Object.freeze({
@@ -111,8 +113,10 @@ function when(t: unknown): { text: string; iso: string | undefined } {
 const siteOf = (origin: unknown): string => (typeof origin === 'string' && origin !== '' && origin !== 'null' ? shownInline(siteKey(origin)) : OVERVIEW_TEXT.unknownSite);
 const toolOf = (tool: unknown): string => (typeof tool === 'string' && tool !== '' ? shownInline(tool) : OVERVIEW_TEXT.aTool);
 
-function ProtectionLevel({ view, write, readOnly }: { view: SettingsView } & Pick<SectionProps, 'write' | 'readOnly'>) {
+function ProtectionLevel({ view, write, readOnly, policy }: { view: SettingsView } & Pick<SectionProps, 'write' | 'readOnly' | 'policy'>) {
   const [busy, setBusy] = useState(false);
+  // Under greyCaseAction 'deny' the levels' "asks" become blocks: said once, inside the box.
+  const denied = greyDenied(view.policy ?? policy);
   const locked = view.locks.preset === true;
   const choose = async (preset: PresetName): Promise<void> => {
     if (busy || locked || readOnly || view.settings.preset === preset) return;
@@ -134,6 +138,11 @@ function ProtectionLevel({ view, write, readOnly }: { view: SettingsView } & Pic
             </span>
           </label>
         ))}
+        {denied && (
+          <p class="notice" data-testid="grey-deny-level">
+            {GREY_DENY_NOTICE}
+          </p>
+        )}
       </fieldset>
     </Locked>
   );
@@ -218,12 +227,12 @@ function RecentBlocks({ api }: Pick<SectionProps, 'api'>) {
   );
 }
 
-export function Overview({ api, view, write, readOnly }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
+export function Overview({ api, view, write, readOnly, policy }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
   return (
     <section aria-labelledby="section-title">
       <h2 id="section-title">{OVERVIEW_TEXT.title}</h2>
       <p data-testid="intro">{OVERVIEW_TEXT.intro}</p>
-      <ProtectionLevel view={view} write={write} readOnly={readOnly} />
+      <ProtectionLevel view={view} write={write} readOnly={readOnly} policy={policy} />
       <RecentBlocks api={api} />
     </section>
   );

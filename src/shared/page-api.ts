@@ -13,16 +13,17 @@
  * row can come from a web page: pages render it as text only.
  */
 import type { ApprovalRequest, Choice } from '../engine/approvals';
-import type { StatusView } from '../engine/engine';
+import type { ApprovalNote, KillSwitchAnswer, KillSwitchBy, StatusView } from '../engine/engine';
 import type { LogEvent, LogPage, LogPageQuery } from '../engine/log';
-import type { PinView } from '../engine/pins';
+import type { PinSiteSummary, PinView } from '../engine/pins';
+import type { PolicyState } from '../engine/policy-state';
 import type { ScanReport } from '../engine/scan';
 import type { Rule } from '../engine/rules';
 import type { Settings, SettingsPatch, SiteAction, WriteResult } from '../engine/settings';
 import type { Locks } from './locks';
 import type { InactiveReason, Outcome } from './types';
 
-export type { PinView };
+export type { PinSiteSummary, PinView };
 
 export type PageRequest =
   | { kind: 'status'; tabId: number }
@@ -36,6 +37,10 @@ export type PageRequest =
   | { kind: 'sites-list' }
   | { kind: 'pins-list'; site?: string }
   | { kind: 'pins-reset'; site: string; tool?: string }
+  /** Per site: how many tool versions are remembered and their size (the pin index). */
+  | { kind: 'pins-sites'; match?: string }
+  /** Forgets every remembered tool version of every site (logged as a person's action). */
+  | { kind: 'pins-reset-all' }
   | { kind: 'grants-list' }
   | { kind: 'grants-revoke'; key: string }
   | { kind: 'log-page'; query: LogPageQuery }
@@ -52,9 +57,17 @@ export type PageRequest =
 export type PageKind = PageRequest['kind'];
 
 export interface SettingsView {
+  /**
+   * The settings calls are decided with: the stored settings with the policy's protection level,
+   * trap tools and log retention where it sets them (their `rev` is the stored one).
+   */
   settings: Settings;
+  /** `locksFrom(policy.policy)`. */
   locks: Locks;
+  /** The policy's rules. */
   managedRules: Rule[];
+  /** The organization's policy as the worker holds it (one state for every field of this answer). */
+  policy: PolicyState;
 }
 
 /**
@@ -62,11 +75,11 @@ export interface SettingsView {
  * stored value as plain JSON data, for the person to save before a reset; it is left out
  * (`rawOmitted`) when its JSON is over RAW_SETTINGS_MAX_BYTES or it is not JSON. `rev` is the stored
  * revision when readable: a `settings-write` based on it can repair the settings field by field.
- * `storage`: the settings could not be read; `policy`: the locks or managed rules could not be read.
+ * `storage`: the settings could not be read; `policy`: the policy source failed (the worker's never does).
  */
 export type SettingsGetAnswer =
   | ({ ok: true } & SettingsView)
-  | { ok: false; error: 'invalid'; errors: string[]; rev: number | null; raw?: unknown; rawOmitted?: 'too-large' | 'not-json'; locks: Locks; managedRules: Rule[] }
+  | { ok: false; error: 'invalid'; errors: string[]; rev: number | null; raw?: unknown; rawOmitted?: 'too-large' | 'not-json'; locks: Locks; managedRules: Rule[]; policy: PolicyState }
   | { ok: false; error: 'storage' | 'policy' };
 
 export interface SiteSummary {
@@ -78,8 +91,13 @@ export interface SiteSummary {
   killSwitch: boolean;
   /** The parent host whose switch turns this one off, or null (off by its own switch, or on). */
   killSwitchVia: string | null;
-  /** Policy keeps this host's kill switch on (for the host or a parent host): it cannot be turned off. */
+  /**
+   * The organization keeps this host switched off (for the host or a parent host, as its policy
+   * sets or its installed rule holds): the kill switch cannot be turned off here.
+   */
   killSwitchLocked: boolean;
+  /** Who has it switched off: the person, the organization (its installed rule), both, or null (on). */
+  killSwitchBy: KillSwitchBy;
   action: SiteAction | null;
   pins: number;
   /** When a tool was last pinned on the site; null with no pins. */
@@ -116,15 +134,24 @@ export type ScanNowAnswer =
 export interface PageResponses {
   status: StatusView | null;
   'approval-get': ApprovalRequest | null;
-  'approval-answer': boolean;
-  'kill-switch': void;
-  'kill-switch-host': { ok: boolean; error?: 'locked' | 'invalid' | 'storage' | 'policy' };
+  /**
+   * True: the answer was taken (false: unknown or already decided). `{ ok: true, note }`: taken, and
+   * the window should say what became of it (the engine's `ApprovalNote`); its window is then left
+   * open for the person to read and close.
+   */
+  'approval-answer': boolean | ApprovalAnswered;
+  /** `policy`: a turn-off when the locks cannot be read (refused). */
+  'kill-switch': KillSwitchAnswer | { ok: false; error: 'policy' };
+  /** `full`: the person has the most kill switches allowed (MAX_PERSON_KILL_SWITCHES). */
+  'kill-switch-host': { ok: boolean; error?: 'locked' | 'invalid' | 'storage' | 'policy' | 'full' };
   'settings-get': SettingsGetAnswer;
   'settings-write': WriteResult;
   'settings-reset': WriteResult;
   'sites-list': ListAnswer<SiteSummary, 'storage' | 'policy'>;
   'pins-list': ListAnswer<PinView>;
   'pins-reset': { ok: boolean; removed: number };
+  'pins-sites': ListAnswer<PinSiteSummary>;
+  'pins-reset-all': { ok: boolean; removed: number };
   'grants-list': ListAnswer<string>;
   'grants-revoke': { ok: boolean };
   'log-page': LogPage | null;
@@ -135,6 +162,15 @@ export interface PageResponses {
   'scan-history': ListAnswer<{ t: number; report: ScanReport }, 'storage' | 'invalid'>;
   'scan-sites': ListAnswer<string>;
 }
+
+/** An approval answer that was taken, with what the window should say about it. Written by the engine, never by a page. */
+export interface ApprovalAnswered {
+  ok: true;
+  note: ApprovalNote;
+}
+
+/** How long the `approval-answer` handler waits for the call's final verdict before answering plain `true`. */
+export const APPROVAL_NOTE_WAIT_MS = 3000;
 
 export const MAX_SITES_LISTED = 1000;
 export const MAX_PINS_LISTED = 2000;
@@ -194,6 +230,8 @@ export const LOG_EVENT_TYPES = [
   'grants-revoke',
   'settings-write',
   'settings-reset',
+  'pins-migrated',
+  'policy',
 ] as const satisfies readonly LogEvent['type'][];
 // Compile-time: every event type is listed (a new one must be added here to be filterable).
 const ALL_TYPES_LISTED: [Exclude<LogEvent['type'], (typeof LOG_EVENT_TYPES)[number]>] extends [never] ? true : never = true;
@@ -232,6 +270,8 @@ const SHAPES: Record<PageKind, { required: Record<string, Guard>; optional?: Rec
   'sites-list': { required: {} },
   'pins-list': { required: {}, optional: { site: str(MAX_REQUEST_STRING) } },
   'pins-reset': { required: { site: str(MAX_REQUEST_STRING) }, optional: { tool: str(MAX_REQUEST_STRING) } },
+  'pins-sites': { required: {}, optional: { match: str(MAX_REQUEST_STRING) } },
+  'pins-reset-all': { required: {} },
   'grants-list': { required: {} },
   'grants-revoke': { required: { key: str(MAX_REQUEST_STRING) } },
   'log-page': { required: { query: logQuery } },
@@ -259,5 +299,41 @@ export async function sendPage<K extends PageKind>(req: Extract<PageRequest, { k
     return (await chrome.runtime.sendMessage(req)) as PageResponses[K] | undefined;
   } catch {
     return undefined;
+  }
+}
+
+// ---- broadcasts from the worker ------------------------------------------------------------------
+
+/**
+ * Sent by the worker (`chrome.runtime.sendMessage`, which reaches this extension's own pages and no
+ * content script) when the organization's effective policy changed: an open page reads
+ * `settings-get` again. It carries no policy content.
+ */
+export interface PolicyChangedMessage {
+  kind: 'policy-changed';
+}
+
+export const POLICY_CHANGED: PolicyChangedMessage = Object.freeze({ kind: 'policy-changed' });
+
+/** Exactly `{ kind: 'policy-changed' }`. Never throws. */
+export function isPolicyChanged(m: unknown): m is PolicyChangedMessage {
+  try {
+    return isPlainObject(m) && m.kind === 'policy-changed' && Object.keys(m).length === 1;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A `policy-changed` message an extension page should act on: the shape, sent by this extension
+ * (`selfId`) and not from a tab (a content script can also reach extension pages with
+ * `chrome.runtime.sendMessage`; the worker has no tab). Acting on it only re-reads `settings-get`,
+ * so a forged one costs one read. Never throws.
+ */
+export function isPolicyChangedFromWorker(m: unknown, sender: chrome.runtime.MessageSender | undefined, selfId: string): boolean {
+  try {
+    return isPolicyChanged(m) && sender !== undefined && sender !== null && sender.id === selfId && sender.tab === undefined;
+  } catch {
+    return false;
   }
 }

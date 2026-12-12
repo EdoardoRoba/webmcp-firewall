@@ -270,6 +270,10 @@ main.dashboard nav a[aria-current='page'] {
   margin: 0;
   padding: 0;
 }
+/* The same control unlocked: its wrapper takes no room, so the layout is the control's own. */
+.lockable {
+  display: contents;
+}
 table.sites {
   border-collapse: collapse;
   width: 100%;
@@ -418,6 +422,11 @@ button.link:hover:not(:disabled) {
   background: none;
   text-decoration-thickness: 2px;
 }
+/* A stacked cell's column name (StackCell.tsx): seen only in the narrow card layout below, where
+   the table head is out of sight; aria-hidden, as the column header names the cell to a screen reader. */
+.cell-label {
+  display: none;
+}
 /* Narrow windows: each table row becomes a card with its column names, so no cell is squeezed
    into breaking words (V2, V3). Site names keep their words whole and wrap only when too long. */
 @media (max-width: 480px) {
@@ -451,18 +460,41 @@ button.link:hover:not(:disabled) {
     padding: 2px 0;
     overflow-wrap: break-word;
   }
-  table.stack td[data-label]:empty {
-    display: none;
+  /* A cell with nothing but its label (StackCell sets data-empty): collapsed out of sight, but
+     kept in the accessibility tree, so the row keeps its cells under their column headers. */
+  table.stack td[data-empty] {
+    height: 0;
+    overflow: hidden;
+    padding: 0;
+    border: 0;
+    clip-path: inset(50%);
   }
   dd {
     margin-left: 12px;
   }
-  table.stack td[data-label]::before {
-    content: attr(data-label) ': ';
+  table.stack .cell-label {
+    display: inline;
     font-weight: 600;
   }
   main.dashboard {
     padding: 12px;
+  }
+  /* The Policy section's fields stack like the table cards: each name above its value (PolicyView.tsx). */
+  dl.policy-facts {
+    display: block;
+  }
+  dl.policy-facts > div {
+    border-bottom: 1px solid var(--line);
+    padding: 6px 0;
+  }
+}
+/* The Policy section's fields: one name and value per row, kept together. */
+dl.policy-facts > div {
+  display: contents;
+}
+@media (max-width: 480px) {
+  dl.policy-facts > div {
+    display: block;
   }
 }
 dt {
@@ -473,4 +505,9 @@ dt {
   table.scan th:nth-child(6) {
     width: 22%;
   }
+}
+/* The organization's kill-switch hosts, listed under their field. */
+dl.policy-facts ul {
+  margin: 0;
+  padding-left: 1.2em;
 }

@@ -9,7 +9,8 @@
  * `chrome.webNavigation` is not available (no permission): a top navigation is detected by the
  * engine from a message with a new top-frame documentId.
  */
-import { LOG_RETENTION_DAYS_DEFAULT, PORT_NAME, STORAGE_KEYS } from '../shared/constants';
+import { PORT_NAME, STORAGE_KEYS } from '../shared/constants';
+import { POLICY_CHANGED } from '../shared/page-api';
 import { isHookMessage, type EngineMessage } from '../shared/protocol';
 import { ApprovalManager } from './approvals';
 import type { Badge } from './badge';
@@ -19,37 +20,68 @@ import { idbLogStore, idbScanStore, type LogEvent } from './log';
 import { pageMessageListener } from './page-api';
 import type { ScanReport } from './scan';
 import { storagePinStore } from './pins';
-import { loadSettings, noManagedPolicy, settingsWriter, storedKeySet, type LoadedSettings, type Settings } from './settings';
+import { managedPolicySource } from './policy';
+import { policySync, storageChangeListener } from './policy-sync';
+import { loadSettings, settingsWriter, storedKeySet } from './settings';
 import { storedTabMemory } from './tab-memory';
+import { workerSettings } from './worker-settings';
 
 const ignore = (): void => undefined;
 
+/**
+ * Test hooks (e2e fixtures read them with `worker.evaluate`, see `__fwTest` below); null in the
+ * production bundle, where `__TEST_HOOKS__` is false and everything that reads them is folded away.
+ * `managed`: the e2e policy seam's override of the managed read (null: the real read).
+ */
+const testHooks: { stallMs: number; managed: { fail: boolean; value: unknown } | null } | null = __TEST_HOOKS__ ? { stallMs: 0, managed: null } : null;
+
 // ---- settings, cached until they change ---------------------------------------------------------
 
-let settingsCache: Promise<LoadedSettings> | null = null;
-/** The log retention the log was last pruned with. */
-let retentionDays = LOG_RETENTION_DAYS_DEFAULT;
-/** Cached on success or on invalid settings; a storage read error is retried on the next call. */
-function settings(): Promise<LoadedSettings> {
-  if (settingsCache !== null) return settingsCache;
-  const loading = loadSettings(chrome.storage.local);
-  settingsCache = loading;
-  loading.then((r) => {
-    if (!r.ok && r.transient === true && settingsCache === loading) settingsCache = null;
-  }, ignore);
-  return loading;
-}
+/**
+ * The organization's policy (spec §8), read from `chrome.storage.managed` (read-only to the
+ * extension, unreachable by pages), with the last valid policy of this browser session kept in
+ * `chrome.storage.session` (see `managedPolicySource`). The engine and the page API apply it over
+ * the stored settings below.
+ */
+/**
+ * Test build only: the seam's override is also kept in `chrome.storage.session` (key
+ * `__fwTest.managed`), so a worker restart reads it again as the real managed area would be (the
+ * managed area outlives the worker; the module variable does not). Read back once at worker start;
+ * the first managed read waits for it.
+ */
+const restoredOverride: Promise<void> | null =
+  __TEST_HOOKS__ && testHooks
+    ? chrome.storage.session
+        .get('__fwTest.managed')
+        .then((got) => {
+          const o = (got as Record<string, unknown>)['__fwTest.managed'];
+          if (testHooks.managed === null && typeof o === 'object' && o !== null && typeof (o as { fail?: unknown }).fail === 'boolean') {
+            testHooks.managed = o as { fail: boolean; value: unknown };
+          }
+        })
+        .catch(ignore)
+    : null;
+const readManaged: () => Promise<unknown> =
+  __TEST_HOOKS__ && testHooks
+    ? // Test build only: the seam replaces just this raw read; everything after it is the real path.
+      async () => {
+        await restoredOverride;
+        const o = testHooks.managed;
+        if (o === null) return chrome.storage.managed.get(null);
+        if (o.fail) throw new Error('the managed area could not be read (test)');
+        return structuredClone(o.value);
+      }
+    : () => chrome.storage.managed.get(null);
+const policy = managedPolicySource({ read: readManaged, session: chrome.storage.session, local: chrome.storage.local, now: () => Date.now() });
+
+/**
+ * The stored settings, cached until they change, and log pruning with the effective retention
+ * (the policy's over the person's): see worker-settings.ts.
+ */
+const stored = workerSettings({ load: () => loadSettings(chrome.storage.local), policy, prune: (now, days) => log.prune(now, days), now: () => Date.now() });
+const settings = stored.settings;
 /** A page wrote settings: the next call decides with them (set before the page is answered). */
-function settingsWritten(s: Settings): void {
-  settingsCache = Promise.resolve({ ok: true, settings: structuredClone(s) });
-  if (s.logRetentionDays !== retentionDays) {
-    retentionDays = s.logRetentionDays;
-    log.prune(Date.now(), retentionDays).catch(ignore);
-  }
-}
-chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName === 'local' && Object.hasOwn(changes, STORAGE_KEYS.settings)) settingsCache = null;
-});
+const settingsWritten = stored.written;
 
 // ---- badge and icon -----------------------------------------------------------------------------
 
@@ -122,8 +154,18 @@ const approvals = new ApprovalManager({
 // ---- engine -------------------------------------------------------------------------------------
 
 const log = idbLogStore();
-const policy = noManagedPolicy;
-const pins = storagePinStore(chrome.storage.local);
+/**
+ * The pin store migrates the single-entry store of earlier versions on its first use; whichever
+ * operation's migration succeeds, one log row says when versions were lost (dropped or unreadable):
+ * those tools are remembered again on their next registration, so a change before then is trusted
+ * as new. In the person class: no page can cause it, and pages cannot push it out.
+ */
+const pins = storagePinStore(chrome.storage.local, undefined, {
+  onMigrated: (r) => {
+    if (r.dropped === 0 && !r.discarded) return;
+    log.append({ t: Date.now(), tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: r.migrated, dropped: r.dropped, discarded: r.discarded }).catch(ignore);
+  },
+});
 const grants = storedKeySet(chrome.storage.session, STORAGE_KEYS.grants);
 const killSwitch = dnrKillSwitch(chrome.declarativeNetRequest, chrome.storage.local);
 const engine = new Engine({
@@ -142,16 +184,35 @@ const engine = new Engine({
 });
 engineRef = engine;
 
-// Pruned with the stored retention (the default when the settings cannot be read).
-settings()
-  .then((r) => {
-    if (r.ok) retentionDays = r.settings.logRetentionDays;
-    return log.prune(Date.now(), retentionDays);
-  })
-  .catch(ignore);
+// Migrate the pins at start (a failure is retried by the next pin operation).
+pins.migrate().catch(ignore);
 
-/** Test hooks (Task 15's e2e fixtures read them with `worker.evaluate`); absent from the production bundle. */
-const testHooks: { stallMs: number } | null = __TEST_HOOKS__ ? { stallMs: 0 } : null;
+/**
+ * The policy kept live (policy-sync.ts): a change of the managed area reaches the next decision,
+ * is logged once (`policy` row) and tells open extension pages (`policy-changed`, no content).
+ * Started here: the first sync, then the log is pruned with the effective retention once the
+ * policy is confirmed (not one Chrome may not have handed over yet) and readable.
+ */
+const sync = policySync({
+  policy,
+  stored,
+  log,
+  // The organization's kill-switch sites: one dynamic rule, applied by every sync (see applyKillSwitch).
+  killSwitch,
+  session: chrome.storage.session,
+  broadcast: () => {
+    // Reaches this extension's own pages only (never a content script); no page open is no error.
+    chrome.runtime.sendMessage(POLICY_CHANGED).catch(ignore);
+  },
+  now: () => Date.now(),
+  later: (fn, ms) => void setTimeout(fn, ms),
+  wait: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+});
+void sync.start();
+
+// Every area fires here: only the managed area re-reads the policy (see storageChangeListener).
+chrome.storage.onChanged.addListener(storageChangeListener({ settingsChanged: () => stored.changed(), managedChanged: () => void sync.managedChanged() }, STORAGE_KEYS.settings));
+
 if (__TEST_HOOKS__ && testHooks) {
   (globalThis as Record<string, unknown>).__fwTest = Object.assign(testHooks, {
     log: (types?: LogEvent['type'][]) => log.query(types === undefined ? {} : { types }),
@@ -161,6 +222,24 @@ if (__TEST_HOOKS__ && testHooks) {
     restoreLate: () => engine.restoreLateCount(),
     /** Differs for every worker start: e2e proves a restart by a change. */
     bootId: crypto.randomUUID(),
+    /**
+     * The policy seam: replaces only the raw managed read (`value`; `undefined` reads the real area
+     * again; `{ fail: true }` wins over `value` and makes the read reject), then runs the same
+     * handler as a real `chrome.storage.onChanged` for the managed area. Resolves the state after it.
+     */
+    setManaged: async (value: unknown, opts?: { fail?: true }) => {
+      testHooks.managed = opts?.fail === true ? { fail: true, value: undefined } : value === undefined ? null : { fail: false, value: structuredClone(value) };
+      // Kept for the next worker of this browser session (see restoredOverride).
+      await (testHooks.managed === null ? chrome.storage.session.remove('__fwTest.managed') : chrome.storage.session.set({ '__fwTest.managed': testHooks.managed }));
+      await sync.managedChanged();
+      return policy.getState();
+    },
+    /** The policy state the next decision uses. */
+    policy: () => policy.getState(),
+    /** The real `chrome.storage.managed.get(null)`, never the override. */
+    realManaged: () => chrome.storage.managed.get(null),
+    /** Appends a row to the log as the worker would (e2e seeds old rows to see what a prune removes). */
+    appendLog: (e: LogEvent) => log.append(e),
   });
 }
 

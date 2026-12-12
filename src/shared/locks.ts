@@ -1,10 +1,12 @@
 /**
  * Policy locks: which settings an organization's policy sets. Every lockable control renders from
- * one `Locks` object, and the worker refuses a write to a locked field. In milestone 2 every lock
- * is off (`ALL_UNLOCKED`); milestone 3 maps managed policy (spec §8) onto this shape:
- * rules → userRules (and managed rules), preset, decoys, logRetentionDays,
- * killSwitchSites → killSwitchHosts, disableUserOverride → userRules + siteActions.
- * greyCaseAction has no milestone 2 control.
+ * one `Locks` object, and the worker refuses a write to a locked field. Without a policy every
+ * lock is off (`ALL_UNLOCKED`). Milestone 3 maps the managed policy (spec §8) onto this shape in
+ * `locksFrom` (src/engine/policy.ts):
+ * preset → preset, decoys → decoys, logRetentionDays → logRetentionDays (each locked while the
+ * policy sets it, whatever the value), disableUserOverride: true → userRules and siteActions,
+ * killSwitchSites → killSwitchHosts. The policy's `rules` are managed rules beside the person's
+ * own and lock nothing; greyCaseAction has no control of its own and locks nothing.
  */
 export interface Locks {
   preset: boolean;

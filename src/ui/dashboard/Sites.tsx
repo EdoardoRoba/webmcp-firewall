@@ -9,7 +9,8 @@
  * shell's `write` (the worker validates them); the select shows what the settings view holds, so a
  * refused write leaves the stored choice on screen. Kill-switch changes go to `killSwitchHost`; the
  * list is read again after each one. A row switched off through a parent host (`killSwitchVia`)
- * shows off and cannot be turned on here. Fails open, visibly: a failed read says so (never "No
+ * shows off and cannot be turned on here; nor can a row the organization keeps off
+ * (`killSwitchLocked`: "Set by your organization"; the worker refuses it anyway). Fails open, visibly: a failed read says so (never "No
  * sites yet"), and nothing here can block a site.
  */
 import { useEffect, useState } from 'preact/hooks';
@@ -19,9 +20,11 @@ import { headUnits } from '../../shared/args-text';
 import { LOCKED_TEXT } from '../../shared/locks';
 import type { PageResponses, SettingsView, SiteSummary } from '../../shared/page-api';
 import { Locked } from '../shared/Locked';
+import { greyDenied, killSwitchNotApplied, userOverrideOff } from '../shared/policy';
 import { LIST_FAILED } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
+import { GREY_DENY_NOTICE, NOT_USED_TEXT, USER_OVERRIDE_OFF } from './shell-text';
 
 /** `data-site` holds at most this many characters of the site key. */
 const DATA_SITE_CHARS = 300;
@@ -40,7 +43,7 @@ export const SITES_TEXT = Object.freeze({
   allowHelp:
     "An assistant can use this site's tools without asking you, even tools that look like they move money or change accounts. Anything your protection level blocks stays blocked. You are still asked when the firewall could not read a request in full or does not know the tool.",
   askHelp:
-    "You are usually asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you already allowed this site during this visit. The site's own page is not asked about.",
+    "You are usually asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you allowed it for this browser session. The site's own page is not asked about.",
   blockHelp:
     "Blocks every request to this site's tools from an assistant or from another website's script, unless one of your own rules allows it. The site's own scripts can still use its tools; to switch them off completely, turn off Tools on.",
   killHelp:
@@ -57,8 +60,15 @@ export const SITES_TEXT = Object.freeze({
   killLocked: LOCKED_TEXT,
   killInvalid: 'This site name could not be used, so nothing was changed.',
   killStorage: 'The change could not be saved. Your sites keep working; try again in a moment.',
+  killFull: 'You have reached the most sites you can switch tools off for. Switch tools back on for a site that no longer needs them switched off, then try again.',
+  /** Added to the Block help when the organization has rules: they are checked before the person's. */
+  blockHelpManaged: "Your organization's rules come first.",
+  alsoYours: 'You switched it off yourself too.',
   killPolicy: 'Some settings could not be read, so changes are paused. Your sites keep working; try again in a moment.',
   killNoAnswer: 'The firewall is not responding. Your sites keep working; try again in a moment.',
+  /** The organization's list names the host, but its rule is not installed (it could not be applied): tools are not off by it. */
+  orgNotApplied: 'Your organization switches tools off here, but this could not be applied. You can switch them off yourself.',
+  orgNotAppliedOff: 'Your organization switches tools off here, but this could not be applied. They are off because you switched them off.',
 });
 
 type ActionChoice = SiteAction | '';
@@ -74,7 +84,16 @@ function killMessage(host: string, r: KillAnswer): string {
   const shown = shownInline(host);
   if (typeof r !== 'object' || r === null) return `${shown}: ${SITES_TEXT.killNoAnswer}`;
   if (r.ok === true) return `${shown}: ${SITES_TEXT.saved}`;
-  const text = r.error === 'locked' ? SITES_TEXT.killLocked : r.error === 'invalid' ? SITES_TEXT.killInvalid : r.error === 'policy' ? SITES_TEXT.killPolicy : SITES_TEXT.killStorage;
+  const text =
+    r.error === 'locked'
+      ? SITES_TEXT.killLocked
+      : r.error === 'invalid'
+        ? SITES_TEXT.killInvalid
+        : r.error === 'policy'
+          ? SITES_TEXT.killPolicy
+          : r.error === 'full'
+            ? SITES_TEXT.killFull
+            : SITES_TEXT.killStorage;
   return `${shown}: ${text}`;
 }
 
@@ -88,7 +107,12 @@ export function withSiteAction(current: readonly SiteSetting[], site: string, ac
   return [...rest.slice(0, at), { site, action }, ...rest.slice(at)];
 }
 
-export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
+export function Sites({ api, view, write, readOnly, policy }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
+  const overrideOff = userOverrideOff(view.policy ?? policy);
+  /** The worker reports that the organization's rule could not be installed (the only time "could not be applied" is said). */
+  const applyFailed = killSwitchNotApplied(view.policy ?? policy);
+  const denied = greyDenied(view.policy ?? policy);
+  const orgRules = Array.isArray(view.managedRules) && view.managedRules.length > 0;
   const [list, setList] = useState<List>({ kind: 'loading' });
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -106,8 +130,16 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
     void load();
   }, []);
 
-  /** Policy keeps the host (or a parent host) switched off; compared in the plain host form. */
-  const hostLocked = (s: SiteSummary): boolean => s.killSwitchLocked === true || coveringHost(s.host, view.locks.killSwitchHosts) !== null;
+  /** The organization's list names the host (or a parent host), as its policy sets it or its rule holds it; compared in the plain host form. */
+  const orgListed = (s: SiteSummary): boolean => s.killSwitchLocked === true || coveringHost(s.host, view.locks.killSwitchHosts) !== null;
+  /** The organization's installed rule switches the host off. */
+  const orgInForce = (s: SiteSummary): boolean => s.killSwitchBy === 'organization' || s.killSwitchBy === 'both';
+  /**
+   * Listed but its rule is not installed: tools are not off by the organization. The person may
+   * still switch them off; once off (by them), the worker refuses turning them on, so it locks.
+   */
+  const orgNotApplied = (s: SiteSummary): boolean => orgListed(s) && !orgInForce(s);
+  const hostLocked = (s: SiteSummary): boolean => orgListed(s) && (orgInForce(s) || s.killSwitch === true);
   const inherited = (s: SiteSummary): string | null => (typeof s.killSwitchVia === 'string' && s.killSwitchVia !== '' ? s.killSwitchVia : null);
   const actionOf = (site: string): ActionChoice => view.settings.siteActions.find((a) => a.site === site)?.action ?? '';
 
@@ -148,14 +180,24 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
   return (
     <section aria-labelledby="section-title" data-testid="sites">
       <h2 id="section-title">{SITES_TEXT.title}</h2>
+      {overrideOff && (
+        <p class="notice" id="sites-user-override-off" data-testid="user-override-off">
+          {USER_OVERRIDE_OFF}
+        </p>
+      )}
       <dl id="site-action-help" class="explain">
         {CHOICES.map((c) => (
           <div key={c}>
             <dt>{CHOICE_TEXT[c]}</dt>
-            <dd>{CHOICE_HELP[c]}</dd>
+            <dd>{c === 'block' && orgRules ? `${CHOICE_HELP[c]} ${SITES_TEXT.blockHelpManaged}` : CHOICE_HELP[c]}</dd>
           </div>
         ))}
       </dl>
+      {denied && (
+        <p class="notice" data-testid="grey-deny-sites">
+          {GREY_DENY_NOTICE}
+        </p>
+      )}
       <p role="status" class="notice" data-testid="sites-message">
         {message}
       </p>
@@ -194,6 +236,9 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
             {list.items.map((s, i) => {
               const via = inherited(s);
               const disabled = readOnly || busy;
+              const notApplied = applyFailed && orgNotApplied(s);
+              const notUsed = overrideOff && actionOf(s.site) === 'allow';
+              const killDescribed = ['kill-help', ...(via === null ? [] : [`kill-via-${i}`]), ...(notApplied ? [`kill-not-applied-${i}`] : [])].join(' ');
               return (
                 <tr key={s.site} data-testid="site-row" data-site={headUnits(s.site, DATA_SITE_CHARS)}>
                   <th scope="row" id={`site-name-${i}`}>
@@ -208,7 +253,7 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
                           checked={s.killSwitch !== true && via === null}
                           disabled={disabled || via !== null}
                           aria-labelledby={`tools-label-${i} site-name-${i}`}
-                          aria-describedby={via === null ? 'kill-help' : `kill-help kill-via-${i}`}
+                          aria-describedby={killDescribed}
                           onChange={(e) => void setTools(s, e.currentTarget.checked)}
                         />{' '}
                         <span id={`tools-label-${i}`}>{SITES_TEXT.toolsOn}</span>
@@ -218,10 +263,20 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
                           {SITES_TEXT.inherited(shownInline(via))}
                         </p>
                       )}
+                      {notApplied && (
+                        <p id={`kill-not-applied-${i}`} class="alert" data-testid="site-org-not-applied">
+                          {s.killSwitch === true ? SITES_TEXT.orgNotAppliedOff : SITES_TEXT.orgNotApplied}
+                        </p>
+                      )}
+                      {s.killSwitchBy === 'both' && (
+                        <p class="explain" data-testid="site-also-yours">
+                          {SITES_TEXT.alsoYours}
+                        </p>
+                      )}
                     </Locked>
                   </td>
                   <td>
-                    <Locked locked={view.locks.siteActions === true}>
+                    <Locked locked={view.locks.siteActions === true} describedBy={overrideOff ? 'sites-user-override-off' : undefined}>
                       <label id={`action-label-${i}`} for={`site-action-${i}`}>
                         {SITES_TEXT.forThisSite}
                       </label>{' '}
@@ -231,7 +286,7 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
                         value={actionOf(s.site)}
                         disabled={disabled}
                         aria-labelledby={`action-label-${i} site-name-${i}`}
-                        aria-describedby="site-action-help"
+                        aria-describedby={notUsed ? `site-action-help site-not-used-${i}` : 'site-action-help'}
                         onChange={(e) => void setAction(s, e.currentTarget.value)}
                       >
                         {CHOICES.map((c) => (
@@ -240,6 +295,11 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
                           </option>
                         ))}
                       </select>
+                      {notUsed && (
+                        <p id={`site-not-used-${i}`} class="notice" data-testid="site-not-used">
+                          {NOT_USED_TEXT.site}
+                        </p>
+                      )}
                     </Locked>
                   </td>
                 </tr>

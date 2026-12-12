@@ -32,10 +32,12 @@ import type { SettingsView } from '../../shared/page-api';
 import type { Outcome } from '../../shared/types';
 import { Boundary, BOUNDARY_TEXT } from '../shared/Boundary';
 import { Locked } from '../shared/Locked';
-import { conditionsSummary, defaultPortNote, draftOf, moveRule, RULE_EDIT_TEXT, ruleOf, rulesKey, ruleWarning, siteNeverMatches, testRule, type RuleDraft } from '../shared/rule-edit';
+import { policyShown, userOverrideOff } from '../shared/policy';
+import { conditionsSummary, defaultPortNote, draftOf, moveRule, RULE_EDIT_TEXT, ruleOf, rulesKey, ruleWarning, siteNeverMatches, testRule, warningForBrowser, type RuleDraft } from '../shared/rule-edit';
 import { shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
-import { READ_ONLY_NOTE } from './shell-text';
+import { NOT_USED_TEXT, READ_ONLY_NOTE, USER_OVERRIDE_OFF } from './shell-text';
+import { StackCell } from '../shared/StackCell';
 
 const MAX_RULES = RULESET_LIMITS.maxRules;
 const MAX_CHARS = RULESET_LIMITS.maxStringChars;
@@ -48,9 +50,9 @@ const ACTIONS: readonly Outcome[] = ['allow', 'ask', 'block'];
 export const RULES_TEXT = Object.freeze({
   title: 'Rules',
   help: 'First matching rule wins. Rules come before the protection level.',
+  /** Shown only in a browser that is or was managed (a private person is never told about an organization). */
+  managedFacts: Object.freeze(["Your organization's rules, if any, are checked first.", 'When one of them matches, your rules are not used.']) as readonly string[],
   facts: Object.freeze([
-    "Your organization's rules, if any, are checked first.",
-    'When one of them matches, your rules are not used.',
     'A rule also comes before your choice for the site on the Sites page.',
     'An Allow rule lets a call through even when the protection level would block it.',
     "When the firewall could not read all of a call's input, an Allow rule does not let it through: you are asked instead. Ask and Block rules still apply.",
@@ -66,7 +68,7 @@ export const RULES_TEXT = Object.freeze({
   managedTitle: 'Rules set by your organization',
   managedNote: 'They are checked before yours and cannot be changed here.',
   yours: 'Your rules',
-  columns: Object.freeze(['#', 'Site', 'Tool', 'Conditions', 'Action', 'Note', 'Change']) as readonly string[],
+  columns: Object.freeze(['#', 'Site', 'Tool', 'Conditions', 'Action', 'Note', 'Change'] as const),
   empty: 'No rules yet.',
   edit: 'Edit',
   delete: 'Delete',
@@ -192,24 +194,24 @@ function RuleCells({ t, n }: { t: RowText; n: number }) {
   return (
     <>
       <th scope="row">{n}</th>
-      <td class="value" data-label={RULES_TEXT.columns[1]}>
+      <StackCell label={RULES_TEXT.columns[1]} class="value">
         {t.site}
         {t.portNote !== null && (
           <p class="notice" data-testid="rule-port-note">
             {t.portNote}
           </p>
         )}
-      </td>
-      <td class="value" data-label={RULES_TEXT.columns[2]}>
+      </StackCell>
+      <StackCell label={RULES_TEXT.columns[2]} class="value">
         {t.tool}
-      </td>
-      <td class="value" data-label={RULES_TEXT.columns[3]}>
+      </StackCell>
+      <StackCell label={RULES_TEXT.columns[3]} class="value">
         {t.conditions}
-      </td>
-      <td data-label={RULES_TEXT.columns[4]}>{t.action}</td>
-      <td class="value" data-label={RULES_TEXT.columns[5]}>
+      </StackCell>
+      <StackCell label={RULES_TEXT.columns[4]}>{t.action}</StackCell>
+      <StackCell label={RULES_TEXT.columns[5]} class="value">
         {t.note}
-      </td>
+      </StackCell>
     </>
   );
 }
@@ -219,16 +221,21 @@ function RuleCells({ t, n }: { t: RowText; n: number }) {
  * a long warning is read as one paragraph and never squeezed into the Action column. Each rule is a
  * `tbody` of its own, so the warning stays with its rule.
  */
-function RuleBody({ t, n, testid, children }: { t: RowText; n: number; testid: string; children: preact.ComponentChildren }) {
+function RuleBody({ t, n, testid, children, notUsed = false, managed = true }: { t: RowText; n: number; testid: string; children: preact.ComponentChildren; notUsed?: boolean; /** The browser is or was managed (the warnings may name the organization). */ managed?: boolean }) {
   return (
     <tbody data-testid={testid}>
       <tr>
         <RuleCells t={t} n={n} />
         {children}
       </tr>
-      {(t.never || t.warning !== null) && (
+      {(t.never || t.warning !== null || notUsed) && (
         <tr class="warning-row">
           <td colSpan={RULES_TEXT.columns.length}>
+            {notUsed && (
+              <p class="notice" data-testid="rule-not-used">
+                {NOT_USED_TEXT.rule}
+              </p>
+            )}
             {t.never && (
               <p class="alert" data-testid="rule-never">
                 {RULES_TEXT.neverMatches}
@@ -236,7 +243,7 @@ function RuleBody({ t, n, testid, children }: { t: RowText; n: number; testid: s
             )}
             {t.warning !== null && (
               <p class="alert" data-testid="rule-warning">
-                {t.warning}
+                {warningForBrowser(t.warning, managed)}
               </p>
             )}
           </td>
@@ -308,7 +315,9 @@ function fieldOf(error: string): Field | null {
   return null;
 }
 
-export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
+export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
+  const overrideOff = userOverrideOff(view.policy ?? policy);
+  const managedOnce = policyShown(view.policy ?? policy);
   const stored = storedRulesOf(view);
   const storedKey = rulesKey(stored.rules);
   const managed = managedRulesOf(view);
@@ -495,7 +504,7 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
   /** aria attributes of an editor input: invalid and described by the errors when an error is about it. */
   const aria = (f: Field) => (invalid.has(f) ? { 'aria-invalid': 'true' as const, 'aria-describedby': f === 'when' ? 'rule-errors rule-when-help' : 'rule-errors' } : f === 'when' ? { 'aria-describedby': 'rule-when-help' } : {});
 
-  const draftWarning = check?.ok === true ? ruleWarning(check.rule) : null;
+  const draftWarning = check?.ok === true ? warningForBrowser(ruleWarning(check.rule), managedOnce) : null;
   const full = working.length >= MAX_RULES;
   const editingAt = editing?.target == null ? -1 : working.indexOf(editing.target);
 
@@ -514,7 +523,7 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
       )}
       <p data-testid="rules-help">{RULES_TEXT.help}</p>
       <ul class="explain" data-testid="rules-facts">
-        {RULES_TEXT.facts.map((f) => (
+        {[...(managedOnce ? RULES_TEXT.managedFacts : []), ...RULES_TEXT.facts].map((f) => (
           <li key={f}>{f}</li>
         ))}
       </ul>
@@ -537,6 +546,11 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
       )}
 
       <h3 id="rules-yours">{RULES_TEXT.yours}</h3>
+      {overrideOff && (
+        <p class="notice" id="rules-user-override-off" data-testid="user-override-off">
+          {USER_OVERRIDE_OFF}
+        </p>
+      )}
       <p class="explain">{RULES_TEXT.syntax}</p>
       {!stored.readable && (
         <p class="alert" role="alert" data-testid="rules-unreadable">
@@ -548,7 +562,7 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
           {RULES_TEXT.lockDropped}
         </p>
       )}
-      <Locked locked={locked}>
+      <Locked locked={locked} describedBy={overrideOff ? 'rules-user-override-off' : undefined}>
         <fieldset class="plain" disabled={readOnly || busy}>
           {working.length === 0 ? (
             <p data-testid="rules-empty">{RULES_TEXT.empty}</p>
@@ -557,8 +571,8 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
               <table class="log stack" aria-labelledby="rules-yours" data-testid="rules-list">
                 <Head />
                 {working.map((r, i) => (
-                  <RuleBody key={i} t={rowTextOf(r)} n={i + 1} testid="rule-row">
-                    <td class="actions" data-label={RULES_TEXT.columns[6]}>
+                  <RuleBody key={i} t={rowTextOf(r)} n={i + 1} testid="rule-row" notUsed={overrideOff && isObj(r) && r.action === 'allow'} managed={managedOnce}>
+                    <StackCell label={RULES_TEXT.columns[6]} class="actions">
                       <button type="button" data-testid="rule-edit" aria-label={`${RULES_TEXT.edit} rule ${i + 1}`} disabled={rowsLocked} onClick={() => startEdit(r)}>
                         {RULES_TEXT.edit}
                       </button>{' '}
@@ -590,7 +604,7 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
                       >
                         {RULES_TEXT.down}
                       </button>
-                    </td>
+                    </StackCell>
                   </RuleBody>
                 ))}
               </table>

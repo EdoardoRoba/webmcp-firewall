@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import type { Rule, RuleSet } from '../../src/engine/rules';
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED, LOCKED_TEXT, type Locks } from '../../src/shared/locks';
@@ -10,10 +11,13 @@ import { ROW_TEXT_STATS, RULES_TEXT, type RulesDraft } from '../../src/ui/dashbo
 import { useState } from 'preact/hooks';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { Boundary, BOUNDARY_TEXT } from '../../src/ui/shared/Boundary';
-import { draftOf, RULE_EDIT_TEXT, rulesKey } from '../../src/ui/shared/rule-edit';
+import { draftOf, RULE_EDIT_TEXT, rulesKey, warningForBrowser } from '../../src/ui/shared/rule-edit';
 import { fakeApi } from '../helpers/fake-api';
+import { MANAGED, OVERRIDE_OFF } from '../helpers/policy-states';
+import { NOT_USED_TEXT, USER_OVERRIDE_OFF } from '../../src/ui/dashboard/shell-text';
 
-const W = RULE_EDIT_TEXT.warnings;
+/** The warnings as a browser never managed shows them (no clause about an organization's rules). */
+const W = Object.fromEntries(Object.entries(RULE_EDIT_TEXT.warnings).map(([k, v]) => [k, warningForBrowser(v, false)!])) as Record<keyof typeof RULE_EDIT_TEXT.warnings, string>;
 
 const RLO = String.fromCodePoint(0x202e);
 const ruleSet = (rules: Rule[]): RuleSet => ({ format: 'webmcp-firewall.rules', version: 1, rules });
@@ -22,6 +26,7 @@ const viewOf = (rules: Rule[] = [], over: { locks?: Locks; managedRules?: Rule[]
   settings: settings(rules, over.rev === undefined ? {} : { rev: over.rev }),
   locks: over.locks ?? ALL_UNLOCKED,
   managedRules: over.managedRules ?? [],
+  policy: UNMANAGED,
 });
 
 const cap: Rule = { site: 'localhost:5190', tool: 'transfer_test', when: { amount: { gt: 500 } }, action: 'block', note: 'Amount cap 500' };
@@ -69,7 +74,7 @@ type Write = (patch: SettingsPatch, opts?: unknown) => Promise<WriteResult>;
 /** The Rules section alone, with `write` answering ok (the patch applied) unless given. */
 async function mount(view: SettingsView, opts: { write?: Write; readOnly?: boolean } = {}) {
   const write = vi.fn<Write>(opts.write ?? ((patch) => Promise.resolve({ ok: true, settings: { ...view.settings, ...patch, rev: view.settings.rev + 1 } as Settings })));
-  const props = { api: fakeApi({}) as FirewallApi, refresh: vi.fn(() => Promise.resolve()), write, readOnly: opts.readOnly === true, scanTab: null };
+  const props = { api: fakeApi({}) as FirewallApi, refresh: vi.fn(() => Promise.resolve()), write, readOnly: opts.readOnly === true, scanTab: null, policy: null };
   await act(async () => {
     render(<SectionView section="rules" view={view} {...props} />, root);
   });
@@ -108,7 +113,10 @@ describe('rule editor', () => {
     expect(byId('rules')).not.toBeNull();
     expect(text()).toContain('First matching rule wins. Rules come before the protection level.');
     for (const fact of RULES_TEXT.facts) expect(text()).toContain(fact);
-    expect(RULES_TEXT.facts).toContain("Your organization's rules, if any, are checked first.");
+    // A browser never managed is not told about an organization.
+    for (const fact of RULES_TEXT.managedFacts) expect(text()).not.toContain(fact);
+    expect(text()).not.toMatch(/organization/i);
+    expect(RULES_TEXT.managedFacts).toContain("Your organization's rules, if any, are checked first.");
     expect(RULES_TEXT.facts).toContain('An Allow rule lets a call through even when the protection level would block it.');
     expect(byId('rules-empty')!.textContent).toBe(RULES_TEXT.empty);
     expect(byId('managed-rules')).toBeNull();
@@ -387,7 +395,7 @@ describe('fix round 1', () => {
     await fillRule({ note: 'B2' });
     await click(byId('rule-save'));
     expect(byId('rules-stale')!.textContent).toBe(RULES_TEXT.stale);
-    expect(all('rule-row').map((r) => r.querySelector('td')!.textContent)).toEqual(['a.test', 'b.test']);
+    expect(all('rule-row').map((r) => r.querySelector('td')!.textContent)).toEqual(['Site: a.test', 'Site: b.test']);
     expect(rowText(1)).toContain('B2');
     await click(byId('rules-apply'));
     expect(write).not.toHaveBeenCalled();
@@ -529,6 +537,7 @@ describe('fix round 2', () => {
           write={vi.fn()}
           readOnly={false}
           scanTab={null}
+          policy={null}
           rulesDraft={{
             value: v,
             set: (n) => {
@@ -611,11 +620,11 @@ describe('rule tester', () => {
 });
 
 describe('rules in the dashboard', () => {
-  const ok = (rules: Rule[], rev: number): SettingsGetAnswer => ({ ok: true, settings: settings(rules, { rev }), locks: ALL_UNLOCKED, managedRules: [] });
+  const ok = (rules: Rule[], rev: number): SettingsGetAnswer => ({ ok: true, settings: settings(rules, { rev }), locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
 
   async function mountDashboard(api: FirewallApi) {
     await act(async () => {
-      render(<Dashboard api={api} initial={{ section: 'rules', scanTab: null }} download={vi.fn()} />, root);
+      render(<Dashboard api={api} initial={{ section: 'rules', scanTab: null }} download={vi.fn()} subscribePolicy={() => () => undefined} />, root);
     });
     await flush();
   }
@@ -704,7 +713,7 @@ describe('rules in the dashboard', () => {
   function store(initial: Settings) {
     const db = { settings: initial, locks: ALL_UNLOCKED as Locks, invalid: false };
     const settingsGet = vi.fn<FirewallApi['settingsGet']>(() =>
-      Promise.resolve(db.invalid ? { ok: false, error: 'invalid', errors: ['x'], rev: db.settings.rev, locks: db.locks, managedRules: [] } : { ok: true, settings: structuredClone(db.settings), locks: db.locks, managedRules: [] }),
+      Promise.resolve(db.invalid ? { ok: false, error: 'invalid', errors: ['x'], rev: db.settings.rev, locks: db.locks, managedRules: [], policy: UNMANAGED } : { ok: true, settings: structuredClone(db.settings), locks: db.locks, managedRules: [], policy: UNMANAGED }),
     );
     const settingsWrite = vi.fn<FirewallApi['settingsWrite']>((rev, patch) => {
       if (rev !== db.settings.rev) return Promise.resolve({ ok: false, error: 'conflict' });
@@ -761,8 +770,56 @@ describe('rules in the dashboard', () => {
     await click(byId('mode-simple'));
     expect(byId('rules-unsaved')).toBeNull();
     expect(all('rules-lock-dropped')).toHaveLength(1);
-    expect(byId('rules-lock-dropped')!.textContent).toBe(RULES_TEXT.lockDropped);
+    expect(byId('rules-lock-dropped')!.querySelector('p')!.textContent).toBe(RULES_TEXT.lockDropped);
     expect(unloadPrevented()).toBe(false);
+  });
+
+  it('rules lock notice can be dismissed and clears on navigation', async () => {
+    const { db, api } = store(settings([cap, reads]));
+    await mountDashboard(api);
+    await click(inRow(0, 'rule-delete'));
+    db.locks = { ...ALL_UNLOCKED, userRules: true };
+    db.settings = { ...db.settings, rev: 8 };
+    await click(byId('mode-simple'));
+    expect(all('rules-lock-dropped')).toHaveLength(1);
+    await click(byId('rules-lock-dropped-dismiss'));
+    expect(byId('rules-lock-dropped')).toBeNull();
+    // Still locked, settings read again: the dismissed notice stays gone.
+    db.settings = { ...db.settings, rev: 9 };
+    await click(byId('mode-simple'));
+    expect(byId('rules-lock-dropped')).toBeNull();
+
+    // A second drop, then a move to another section: the notice is about the drop, and goes.
+    db.locks = ALL_UNLOCKED;
+    db.settings = { ...db.settings, rev: 10 };
+    await click(byId('mode-simple'));
+    await click(inRow(0, 'rule-delete'));
+    db.locks = { ...ALL_UNLOCKED, userRules: true };
+    db.settings = { ...db.settings, rev: 11 };
+    await click(byId('mode-simple'));
+    expect(all('rules-lock-dropped')).toHaveLength(1);
+    await click(byId('nav-overview'));
+    expect(byId('rules-lock-dropped')).toBeNull();
+    db.settings = { ...db.settings, rev: 12 };
+    await click(byId('mode-simple'));
+    expect(byId('rules-lock-dropped')).toBeNull();
+  });
+
+  it('after the notice is dismissed, a second lock without drafts says nothing', async () => {
+    const { db, api } = store(settings([cap, reads]));
+    await mountDashboard(api);
+    await click(inRow(0, 'rule-delete'));
+    db.locks = { ...ALL_UNLOCKED, userRules: true };
+    db.settings = { ...db.settings, rev: 8 };
+    await click(byId('mode-simple'));
+    await click(byId('rules-lock-dropped-dismiss'));
+    db.locks = ALL_UNLOCKED;
+    db.settings = { ...db.settings, rev: 9 };
+    await click(byId('mode-simple'));
+    db.locks = { ...ALL_UNLOCKED, userRules: true };
+    db.settings = { ...db.settings, rev: 10 };
+    await click(byId('mode-simple'));
+    expect(byId('rules-lock-dropped')).toBeNull();
   });
 
   it('rules locked, unlocked, then locked again with no drafts: the drop notice is not repeated', async () => {
@@ -801,5 +858,39 @@ describe('rules in the dashboard', () => {
     });
     errors.mockRestore();
     expect(byId('boundary')!.textContent).toContain(BOUNDARY_TEXT.rules);
+  });
+});
+
+describe('under the organization policy (Task 6)', () => {
+  const overrideLocks: Locks = { ...ALL_UNLOCKED, userRules: true, siteActions: true };
+  it('an allow-all warning names the organization only in a browser that is or was managed (fix round 1, M15)', async () => {
+    const allowAll = { site: 'localhost:5190', tool: '*', action: 'allow' as const };
+    await mount({ ...viewOf([allowAll]), policy: MANAGED });
+    expect(all('rule-row')[0]!.querySelector('[data-testid="rule-warning"]')!.textContent).toBe(RULE_EDIT_TEXT.warnings.everyToolOnSite);
+    render(null, root);
+    await mount(viewOf([allowAll]));
+    const shownText = all('rule-row')[0]!.querySelector('[data-testid="rule-warning"]')!.textContent!;
+    expect(shownText).toBe('This rule lets every call to any tool on this site through without asking, even calls the protection level would ask about or block. Only a trap tool being called on the tab blocks it, and a call whose input could not be read in full still asks you first.');
+    expect(shownText).not.toContain('organization');
+  });
+
+  it('USER_OVERRIDE_OFF under disableUserOverride, not otherwise; allow rules marked as not used, still listed', async () => {
+    await mount({ ...viewOf([cap, reads], { locks: overrideLocks }), policy: OVERRIDE_OFF });
+    expect(byId('user-override-off')!.textContent).toBe(USER_OVERRIDE_OFF);
+    expect(all('rule-row')).toHaveLength(2);
+    const marks = all('rule-not-used');
+    expect(marks).toHaveLength(1);
+    expect(marks[0]!.textContent).toBe(NOT_USED_TEXT.rule);
+    expect(marks[0]!.closest('[data-testid="rule-row"]')).toBe(all('rule-row')[1]);
+    // The disabled list says why, by its description.
+    const fieldset = root.querySelector('.locked > fieldset')!;
+    const ids = fieldset.getAttribute('aria-describedby')!.split(' ');
+    expect(ids.map((id) => root.querySelector(`[id="${id}"]`)?.textContent)).toEqual(['Set by your organization', USER_OVERRIDE_OFF]);
+    // The facts about the organization's rules show in a managed browser.
+    for (const fact of RULES_TEXT.managedFacts) expect(text()).toContain(fact);
+    render(null, root);
+    await mount(viewOf([cap, reads]));
+    expect(byId('user-override-off')).toBeNull();
+    expect(byId('rule-not-used')).toBeNull();
   });
 });

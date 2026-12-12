@@ -5,8 +5,9 @@
  * to a fixed length; the callers render the results as Preact text nodes only.
  */
 import { siteOfOrigin, type LogEvent } from '../../engine/log';
+import { POLICY_FIELD_LABELS } from '../../engine/policy';
 import { CUT_MARK, headUnits } from '../../shared/args-text';
-import type { CallerKind, Outcome } from '../../shared/types';
+import type { CallerKind, DecidedBy, Outcome } from '../../shared/types';
 import { inactiveText, shownInline, visible, visibleInline } from '../shared/text';
 
 /** A log read that failed: never shown as an empty log. */
@@ -26,33 +27,41 @@ export const TYPE_LABELS: Record<LogEvent['type'], string> = Object.freeze({
   approval: 'Approval',
   'verdict-compact': 'Decision (short form)',
   'form-submit': 'Form submitted',
-  firewall_inactive: 'Firewall inactive',
+  firewall_inactive: 'Firewall not fully checking',
   'kill-switch': 'Kill switch',
   'unwrapped-tool': 'Unwrapped tool',
   'unwrapped-tool-resolved': 'Unwrapped tool explained',
   'log-throttled': 'Log limit reached',
   'tool-lied': 'Tool lied',
   'decoy-hit': 'Trap tool used',
-  'pins-reset': 'Pins reset',
-  'grants-revoke': 'Grant revoked',
+  'pins-reset': 'Remembered tool versions forgotten',
+  'grants-revoke': 'Removed from Allowed for this browser session',
   'settings-write': 'Settings saved',
   'settings-reset': 'Settings reset',
+  'pins-migrated': 'Remembered tool versions moved',
+  policy: 'Organization policy read',
 });
 
 export const OUTCOME_LABELS: Record<Outcome, string> = Object.freeze({ allow: 'Allowed', ask: 'Asked', block: 'Blocked' });
 
+/** Deciders the Decision row names next to its outcome (the trace names every decider). */
+export const DECIDED_BY_LABELS: Partial<Record<DecidedBy, string>> = Object.freeze({ policy: 'Your organization', 'managed-rule': "Your organization's rule" });
+
+/** An approval row whose "Allow this tool on this site" was applied once because of the organization's policy. */
+export const NOT_REMEMBERED_TEXT = "not remembered for the site: your organization's policy does not allow it";
+
 export const CHOICE_LABELS: Record<string, string> = Object.freeze({
   deny: 'Denied',
   'allow-once': 'Allowed once',
-  'allow-site': 'Allowed on this site',
+  'allow-site': 'Allowed this tool on this site',
   timeout: 'No answer in 2 minutes',
   cancelled: 'Cancelled by the page',
 });
 
 const CALLER_SHORT: Record<CallerKind, string> = Object.freeze({
   external: 'Outside caller',
-  'page-first-party': 'Site script',
-  'page-third-party': 'Third-party script',
+  'page-first-party': "The site's own script",
+  'page-third-party': "Another website's script",
 });
 
 const own = <T extends object>(table: T, key: unknown): key is keyof T => typeof key === 'string' && Object.hasOwn(table, key);
@@ -153,7 +162,7 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
   switch (e.type) {
     case 'registration': {
       const t = e.tool as { name?: unknown } | null | undefined;
-      return { tool: fieldText(typeof t === 'object' && t !== null ? t.name : undefined), outcome: e.thirdParty === true ? 'Third-party script' : e.thirdParty === false ? 'Site script' : '' };
+      return { tool: fieldText(typeof t === 'object' && t !== null ? t.name : undefined), outcome: e.thirdParty === true ? CALLER_SHORT['page-third-party'] : e.thirdParty === false ? CALLER_SHORT['page-first-party'] : '' };
     }
     case 'unregistration':
     case 'unwrapped-tool':
@@ -169,12 +178,18 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
       return { tool: '', outcome: out === '' ? 'Succeeded' : `Succeeded: ${out}` };
     }
     case 'verdict':
-    case 'verdict-compact':
-      return { tool: fieldText(e.tool), outcome: outcomeLabel(e.outcome) };
+    case 'verdict-compact': {
+      const by = own(DECIDED_BY_LABELS, e.decidedBy) ? DECIDED_BY_LABELS[e.decidedBy] : undefined;
+      const outcome = outcomeLabel(e.outcome);
+      return { tool: fieldText(e.tool), outcome: by === undefined || outcome === '' ? outcome : `${outcome} (${by})` };
+    }
     case 'approval-requested':
       return { tool: fieldText(e.tool), outcome: '' };
     case 'approval':
-      return { tool: '', outcome: own(CHOICE_LABELS, e.choice) ? CHOICE_LABELS[e.choice]! : fieldText(e.choice) };
+      return {
+        tool: '',
+        outcome: `${own(CHOICE_LABELS, e.choice) ? CHOICE_LABELS[e.choice]! : fieldText(e.choice)}${e.notRemembered === 'policy' ? ` (${NOT_REMEMBERED_TEXT})` : ''}`,
+      };
     case 'form-submit':
       return { tool: fieldText(e.toolName), outcome: e.agentInvoked === true ? 'By the assistant' : 'Not by the assistant' };
     case 'firewall_inactive':
@@ -196,6 +211,7 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
       };
     case 'pins-reset': {
       const n = count(e.removed);
+      if (e.site === null) return { tool: '', outcome: n === null ? 'Every site' : `Every site: ${n} forgotten` };
       return { tool: fieldText(e.tool), outcome: n === null ? '' : `${n} removed` };
     }
     case 'grants-revoke':
@@ -203,9 +219,27 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
     case 'settings-write':
     case 'settings-reset':
       return { tool: '', outcome: fieldNames(e.fields) };
+    case 'pins-migrated': {
+      if (e.discarded === true) return { tool: '', outcome: 'The old list could not be read and was removed' };
+      const moved = count(e.migrated);
+      const lost = count(e.dropped);
+      return { tool: '', outcome: `${moved ?? 0} kept, ${lost ?? 0} not kept` };
+    }
+    case 'policy':
+      return { tool: '', outcome: policyOutcome(e) };
     default:
       return { tool: '', outcome: '' };
   }
+}
+
+/** A `policy` row: the fields set (as the Policy section labels them) and how many have a problem. Never its values. */
+function policyOutcome(e: Record<string, unknown>): string {
+  const fields = Array.isArray(e.fields) ? (e.fields as unknown[]) : [];
+  const names = fields.slice(0, MAX_FIELD_NAMES).map((f) => (typeof f === 'string' && Object.hasOwn(POLICY_FIELD_LABELS, f) ? POLICY_FIELD_LABELS[f as keyof typeof POLICY_FIELD_LABELS] : fieldText(f, 60)));
+  const more = fields.length > MAX_FIELD_NAMES ? ` and ${fields.length - MAX_FIELD_NAMES} more` : '';
+  const set = e.managed === true && names.length > 0 ? `Sets: ${names.join(', ')}${more}` : 'No policy in force';
+  const n = Array.isArray(e.issues) ? e.issues.length : 0;
+  return n === 0 ? set : `${set}; ${n === 1 ? '1 problem' : `${n} problems`}`;
 }
 
 /** One table row's cells. Pure; every page string through `shownInline`, cut to CELL_CHARS. Never throws. */

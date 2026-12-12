@@ -52,8 +52,11 @@ const RULE_KEYS = ['site', 'tool', 'when', 'action', 'note'];
 const CONDITION_KEYS = ['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'notIn', 'glob'];
 const ACTIONS: readonly unknown[] = ['allow', 'ask', 'block'] satisfies Outcome[];
 
+/** A key named in an error is cut, so one long key cannot make the message long. */
+const cutKey = (k: string): string => (k.length > 64 ? `${k.slice(0, 64)}...` : k);
+
 function unknownKeys(o: Obj, allowed: string[], path: string, errors: string[]): void {
-  for (const k of Object.keys(o)) if (!allowed.includes(k)) errors.push(`${path}: unknown key "${k}"`);
+  for (const k of Object.keys(o)) if (!allowed.includes(k)) errors.push(`${path}: unknown key "${cutKey(k)}"`);
 }
 
 function checkCondition(c: unknown, path: string, errors: string[]): void {
@@ -110,7 +113,7 @@ function checkRule(r: unknown, path: string, errors: string[]): void {
       else
         for (const [arg, c] of entries) {
           // Name in the path is cut, so one long name cannot make every error message long.
-          const at = `${path}.when.${arg.length > 64 ? `${arg.slice(0, 64)}...` : arg}`;
+          const at = `${path}.when.${cutKey(arg)}`;
           if (tooLong(arg)) errors.push(`${at}: argument name at most ${L.maxStringChars} characters`);
           checkCondition(c, at, errors);
         }

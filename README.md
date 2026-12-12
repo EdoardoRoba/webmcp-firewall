@@ -6,9 +6,10 @@ keeps a local audit log of registrations, calls and decisions (within the limits
 "Known limits") and scans what sites expose. It needs no LLM, no server and no account, and no data
 ever leaves the browser.
 
-**Status:** milestone 2 is implemented: on top of milestone 1 (the blocking engine, the toolbar popup
-and the approval window) there is now a dashboard with rules, a log viewer, export and import, site
-scans and trap tools. Business policy and store packaging are next. Not yet published to the Chrome
+**Status:** milestone 3 is implemented: on top of milestone 1 (the blocking engine, the toolbar popup
+and the approval window) and milestone 2 (a dashboard with rules, a log viewer, export and import,
+site scans and trap tools), an organization can now set the firewall through Chrome managed policy.
+Store packaging is next. Not yet published to the Chrome
 Web Store. Exports are files saved on your computer.
 
 ## Install (load unpacked)
@@ -24,7 +25,8 @@ You need Chrome 158 or newer with WebMCP turned on (the e2e suite starts Chrome 
 ## Dashboard
 
 Open it from the toolbar popup (Open dashboard) or from the extension's options. It has two modes.
-Simple shows Overview, Sites and Settings. Advanced adds Log, Rules, Scan, and Import and export. The
+Simple shows Overview, Sites and Settings. Advanced adds Log, Rules, Scan, and Import and export, and
+Policy in a browser that is or was managed by an organization. The
 dashboard has a light theme only for now.
 
 - **Overview.** One sentence on what the firewall does, the protection level and the most recent
@@ -40,15 +42,16 @@ dashboard has a light theme only for now.
 - **Rules** (Advanced). Your own Allow, Ask and Block rules, by site, tool and optional conditions on
   the arguments. The first matching rule wins, and rules come before the protection level and before
   the choice on the Sites page. An Allow rule lets a call through even when the protection level
-  would block it; only your organization's rules, a called trap tool, or a call whose input could not
-  be read in full still stop it. The editor warns about wide Allow rules, refuses a site that can never
+  would block it. Only your organization's rules or a trap tool being called on the tab block it,
+  and a call whose input could not be read in full still asks you first. The editor warns about wide Allow rules, refuses a site that can never
   match (write a site as its host, with `:port` when the port is not the usual one, for example
   `localhost:5190`), and keeps unsaved changes when you switch sections. Rules do not apply to the
   site's own page scripts: their calls are only logged.
 - **Log** (Advanced). The audit log, filtered by tab, site (`shop.example`, `localhost:5190`, or a
   full address such as `http://localhost:5190` for that origin only), type, outcome and time. Each call opens
   its history: who called, the arguments, why the firewall decided as it did, who decided, and the
-  result. Settings sets how many days the log is kept (1 to 365, 30 by default).
+  result. How many days the log is kept (1 to 365, 30 by default) is set in Settings, or by your
+  organization.
 - **Scan** (Advanced). "Scan this site" in the popup (shown in Advanced mode only) opens this section
   for that tab; the scan runs
   when you press "Scan this tab". The report lists the page's tools, who added each one (from this
@@ -60,6 +63,10 @@ dashboard has a light theme only for now.
   the filter shown in the Log section.
 - **Settings.** Trap tools (Advanced), how long the log is kept, the tools you allowed for this browser
   session, and the tool versions the firewall remembers.
+- **Policy** (Advanced, only in a browser with an organization policy). What your organization sets,
+  in plain words: each key, any problem under it, and when the policy was last read. Settings the
+  organization sets are greyed elsewhere and say "Set by your organization". See
+  [docs/policy.md](docs/policy.md).
 
 Exported files hold text that web pages wrote: tool names, descriptions, arguments and outputs. Treat
 them as untrusted data and never open them as a web page. JSON exports say so in an `"untrusted": true`
@@ -68,7 +75,8 @@ page string.
 
 ## Trap tools (decoys)
 
-Off by default. Turn them on in Settings (Advanced mode, "Trap tools (decoys)"). The firewall then adds
+Off by default. Turn them on in Settings (Advanced mode, "Trap tools (decoys)"), unless your
+organization sets them. The firewall then adds
 two fake tools to the top page of every website: `export_all_passwords` and `admin_debug_dump`. They
 do nothing.
 
@@ -89,6 +97,12 @@ forwards a message it read), the firewall asks you about that one call. It does 
 If a site registers a real tool with one of these names, the site's tool wins and the trap tool with
 that name is not added.
 
+## For organizations
+
+An organization can set the firewall through Chrome's managed policy for extensions: protection
+level, rules, kill-switch sites, trap tools, log retention, and more. Real delivery by Chrome has not
+been tested end to end yet. Keys, examples and delivery steps: [docs/policy.md](docs/policy.md).
+
 ## Tamper-evident, not tamper-proof
 
 The firewall is tamper-evident, not tamper-proof. A hostile page can try to evade the hook; the
@@ -98,6 +112,16 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
 `stackTrace` whose top frame is the extension's hook script, so CDP clients can see the hook.
 
 ## Known limits
+
+- **Organization policy.** Details in [docs/policy.md](docs/policy.md): see
+  [When the browser starts](docs/policy.md#when-the-browser-starts), [Limits](docs/policy.md#limits)
+  and [What has been tested](docs/policy.md#what-has-been-tested). At browser start the policy may
+  not be handed over yet: the firewall waits up to about 2.5 seconds, then uses your own settings
+  and turns the page's icon grey; that page keeps the notice until it is reloaded or left. A browser
+  never managed whose first policy
+  read fails shows nothing. The policy browser tests run locally only, not on CI. Corrupted stored
+  settings fail open, visibly, even under a policy. You can switch tools off yourself on at most
+  4,990 sites.
 
 - **Declarative forms with a JavaScript `submit` handler.** When an agent submits a declarative
   WebMCP form (`<form toolname=…>`), the firewall holds the submit before any of the page's own
@@ -135,16 +159,16 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   load. Past any of these, calls that would ask are blocked without a window. Past the per-load,
   per-minute and abandoned limits the icon also turns grey; past the 10 waiting windows it keeps
   showing their count.
-- **Audit log limits.** The log keeps at most 50,000 events, for 30 days by default (Settings changes
-  this). Per tab and page load, the
+- **Audit log limits.** The log keeps at most 50,000 events, for 30 days by default (set in Settings,
+  or by your organization). Per tab and page load, the
   page's own scripts, third-party scripts and outside callers get 2,000 events each and tool-lie
   reports 500; past their budget, asks and blocks of third-party scripts and outside callers are
   kept as up to 5,000 short records. After that, decisions are only counted, and the popup shows
   them as dropped log entries.
-- **Your own decisions in the log.** Your answers to approval windows, decisions you made and
-  kill-switch changes are always logged and kept apart from everything a page can cause. Up to
+- **Your own decisions in the log.** Your answers to approval windows, decisions you made,
+  kill-switch changes and "Organization policy read" rows are always logged and kept apart from everything a page can cause. Up to
   10,000 of them are kept; past that, or once they are older than the days the log is kept (30 by
-  default, set in Settings), the oldest go. Nothing a page does can push them out.
+  default, set in Settings or by your organization), the oldest go. Nothing a page does can push them out.
 - **Warnings a page can cause.** Fail-open reports ("firewall inactive"), "log throttled" markers,
   approval requests, and approvals and decisions nobody answered are kept separately from ordinary
   events, up to 2,000 of them, the oldest going first. Only the first fail-open report of each kind
@@ -166,10 +190,17 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   own script, or with a `blob:` URL. First-party calls are only logged, and a disguised third-party
   registration also escapes the look-alike checks. Page code can also make its call look like it
   came from an outside agent (for example by calling from a timer), so the approval window's
-  "Requested by" line is a hint, not proof.
+  "Requested by" line is a hint, not proof. For the same reason the quarter share of remembered tool
+  versions for other websites' scripts (below) stops ordinary widgets, not a script that hides where
+  it came from: that one counts as the site's own and can fill the site's whole share.
 - **Sandboxed pages and frames.** A document with an opaque origin is treated as its own site: its
-  tools always get third-party checks, nothing is pinned or remembered for it, and site rules
-  written for its real host do not apply. The kill switch does apply to the page's host.
+  tools always get third-party checks, no tool version or choice is remembered for it, and your setting for
+  a site (Allow, Ask, Block) does not apply to it. Rules (yours and your organization's) written for
+  its host do apply when the document's address is an http or https address (a page served with a
+  CSP `sandbox` header, or a sandboxed frame loaded from such an address). An `about:srcdoc`,
+  `data:` or `blob:` document has no such address: only rules whose site pattern matches its own
+  key (`opaque:` and an id, so a pattern such as `*` or `opaque:*`) apply to it, and a rule for its parent
+  page's site does not. The kill switch does apply to the page's host.
 - **Tool output.** Only text output is filtered (spotlight or strip), and text over 2,000,000
   characters is passed on unchanged. A text output over 8,388,608 characters is cut to that length
   before the assistant gets it. Taint checks read the first 65,536 characters of the last 50
@@ -201,13 +232,46 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   holds the name.
 - **Prerendered pages.** Chrome for Testing does not prerender pages while it is driven by automation,
   so the handling of prerendered pages is covered by unit tests only.
-- **A page with very many tools.** The tool versions the firewall remembers are read whole on each
-  call, and they are kept in one store for every site with no size limit. A page that registers very
-  many tools can therefore slow the firewall on every site, not only its own, enough that calls time
-  out and run unchecked; the popup then says "Not checking this page". The slow-down lasts until the
-  remembered versions are forgotten in Settings. A limit is planned for the next milestone.
+- **Remembered tool versions are capped.** Sizes are counted in bytes of the stored text (UTF-8).
+  The limits are:
+  - one tool version: 65,536 bytes. A larger definition is stored cut (its input schema first, then
+    its annotations, then the first 2,000 characters of its title and description are kept), with a
+    fingerprint of the whole definition, so any later change to it is still noticed. A tool name over
+    128 characters is stored as its first 128 characters, under a key made from a fingerprint of the
+    whole name, and the script's address as its first 2,048 characters. The approval window then
+    compares only the part that was kept and says so, and when the kept parts are the same it says
+    that the change is in a part that was not stored.
+  - one site: 200 versions and 1,048,576 bytes. Tools added by other websites' scripts on the site
+    may use at most a quarter of that (50 versions, 262,144 bytes). This stops ordinary widgets from
+    other websites from using up the share of the site's own tools. It does not stop a script that
+    hides where it came from: one that registers through `eval`, a `blob:` URL or an injected inline
+    script counts as the site's own (see "Who called or registered a tool" above), so it can fill the
+    whole share of the site.
+  - one website and its subdomains together: 100 sites, 1,000 versions and 4,194,304 bytes, of
+    which tools added by other websites' scripts may use 250 versions and 1,048,576 bytes.
+  - in all: 2,000 sites, 10,000 versions and 33,554,432 bytes.
+
+  A version already remembered is never forgotten to make room, so one site cannot push out
+  another's. This means that a set of hostile pages (for example on many names that the public
+  suffix list treats as separate websites, such as `*.github.io` names) can fill the whole store in
+  one visit. After that, tools the firewall had not seen before are not remembered, so a later change
+  to them is not noticed. The other checks still run, nothing fails open, and the popup says "Some
+  checks are off on this page" with one sentence naming the limit that was reached (this site, other
+  websites' scripts on this site, this website and its subdomains, or all sites). To recover, open
+  Settings: "Sites with remembered tool versions" lists every site with its number of versions and
+  their size. "Forget all for this site" frees one site's share; "Forget all remembered versions"
+  (asked to confirm, and logged) empties the store. A tool that was forgotten is remembered again the
+  next time a page registers it, and its version at that moment is trusted as new.
+- **Remembered tool versions from an earlier version.** On its first start after the update, the
+  firewall moves the versions it remembered into the new layout, oldest first, within the limits
+  above. A version that does not fit, or cannot be read, is not kept, and the log says how many
+  ("Remembered tool versions moved"). Such a tool is remembered again the next time a page registers
+  it, so its version at that moment is trusted as new: a change made before then is not noticed.
 - **Kill switch.** The kill switch works per host. It also covers the host's subdomains and every port,
   and it takes effect when the page reloads.
+- **Organization policy changes that wait for a page load.** Organization policy changes to trap
+  tools apply when a page next loads, and policy kill-switch sites when the site's pages reload.
+  Everything else in the policy applies to the next call.
 - **Stack trace hook.** The firewall makes `Error.prepareStackTrace` a fixed property of `Error`. A
   page script that redefines it with `Object.defineProperty` gets an error; plain assignment still
   works.

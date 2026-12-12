@@ -2,12 +2,13 @@ import { render } from 'preact';
 import { useState } from 'preact/hooks';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import type { LogEvent, LogFilter, LogPage, LogPageQuery } from '../../src/engine/log';
 import { RULESET_LIMITS, type Rule, type RuleSet } from '../../src/engine/rules';
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED, LOCKED_TEXT, type Locks } from '../../src/shared/locks';
 import type { SettingsGetAnswer, SettingsView } from '../../src/shared/page-api';
-import { Dashboard, READ_ONLY_NOTE, SectionView } from '../../src/ui/dashboard/Dashboard';
+import { Dashboard, DRAFT_LOCKED, READ_ONLY_NOTE, SectionView } from '../../src/ui/dashboard/Dashboard';
 import { IMPORT_EXPORT_TEXT } from '../../src/ui/dashboard/ImportExport';
 import type { RulesDraft } from '../../src/ui/dashboard/Rules';
 import type { FirewallApi } from '../../src/ui/shared/api';
@@ -17,7 +18,7 @@ import { fakeApi } from '../helpers/fake-api';
 
 const ruleSet = (rules: Rule[]): RuleSet => ({ format: 'webmcp-firewall.rules', version: 1, rules });
 const settings = (rules: Rule[] = [], over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), advanced: true, rev: 7, userRules: ruleSet(rules), ...over });
-const viewOf = (rules: Rule[] = [], locks: Locks = ALL_UNLOCKED): SettingsView => ({ settings: settings(rules), locks, managedRules: [] });
+const viewOf = (rules: Rule[] = [], locks: Locks = ALL_UNLOCKED): SettingsView => ({ settings: settings(rules), locks, managedRules: [], policy: UNMANAGED });
 
 const mine: Rule = { site: 'shop.test', tool: 'get_*', action: 'allow' };
 const a: Rule = { site: 'bank.test', tool: 'transfer', when: { amount: { gt: 500 } }, action: 'block' };
@@ -92,6 +93,7 @@ async function mount(view: SettingsView | null, opts: MountOpts = {}) {
     return (
       <SectionView
         section="import-export"
+        policy={null}
         view={v}
         api={api}
         refresh={() => Promise.resolve()}
@@ -360,6 +362,17 @@ describe('import and export section', () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it('B-M8: a lock arriving while an import waits for confirmation drops the preview and says so', async () => {
+    const v = viewOf([mine]);
+    const { write, rerender } = await mount(v);
+    await choose(fileOf([a]).file);
+    expect(byId('import-review')).not.toBeNull();
+    await rerender(viewOf([mine], { ...ALL_UNLOCKED, userRules: true }));
+    expect(byId('import-review')).toBeNull();
+    expect(byId('import-status')!.textContent).toBe(DRAFT_LOCKED);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('read-only (Simple mode) disables import, not exports', async () => {
     await mount(viewOf([mine]), { readOnly: true });
     expect(byId('read-only')!.textContent).toBe(READ_ONLY_NOTE);
@@ -430,10 +443,10 @@ describe('log export', () => {
 
   it('the shell passes the filter the Log section shows', async () => {
     const api = logApi(rows(2));
-    api.settingsGet.mockImplementation(() => Promise.resolve({ ok: true, settings: settings(), locks: ALL_UNLOCKED, managedRules: [] } satisfies SettingsGetAnswer));
+    api.settingsGet.mockImplementation(() => Promise.resolve({ ok: true, settings: settings(), locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED } satisfies SettingsGetAnswer));
     const dl = vi.fn();
     await act(async () => {
-      render(<Dashboard api={api} initial={{ section: 'log', scanTab: null }} download={dl} />, root);
+      render(<Dashboard api={api} initial={{ section: 'log', scanTab: null }} download={dl} subscribePolicy={() => () => undefined} />, root);
     });
     await flush();
     await type('log-filter-site', 'https://shop.test/path');
@@ -542,7 +555,7 @@ describe('log export', () => {
       throw new Error('no');
     });
     await act(async () => {
-      render(<SectionView section="import-export" view={viewOf()} api={api} refresh={() => Promise.resolve()} write={vi.fn()} readOnly={false} scanTab={null} download={dl} logFilter={{}} />, root);
+      render(<SectionView section="import-export" view={viewOf()} api={api} refresh={() => Promise.resolve()} write={vi.fn()} readOnly={false} scanTab={null} download={dl} logFilter={{}} policy={null} />, root);
     });
     await flush();
     await click(byId('export-log-csv'));

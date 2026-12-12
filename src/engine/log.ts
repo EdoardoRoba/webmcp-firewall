@@ -39,6 +39,7 @@
  */
 import { LOG_MAX_EVENTS, LOG_MAX_PAGE_WARNINGS, LOG_MAX_PERSON_EVENTS } from '../shared/constants';
 import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnapshot } from '../shared/types';
+import { utf8Length } from '../shared/utf8';
 import { siteKey } from './rules';
 
 /** A logged field that was too large: its size and its first LOG_FIELD_HEAD_CHARS characters. */
@@ -49,7 +50,8 @@ export interface TruncatedField {
 }
 
 /** A tool definition as logged: description and schema may be cut (see `capForLog`). */
-export type LoggedTool = Omit<ToolSnapshot, 'description' | 'inputSchema'> & { description: string | TruncatedField; inputSchema: unknown };
+/** `storedCut`: a first-seen definition the pin store kept only in part (pins.ts PinCut). */
+export type LoggedTool = Omit<ToolSnapshot, 'description' | 'inputSchema'> & { description: string | TruncatedField; inputSchema: unknown; storedCut?: true };
 
 /** Fields whose JSON is larger than this many UTF-8 bytes are logged as a TruncatedField. */
 export const LOG_FIELD_MAX_BYTES = 16_384;
@@ -71,24 +73,11 @@ export function capForLog<T>(v: T): T | TruncatedField {
   }
 }
 
-/** UTF-8 length of `s` (a lone surrogate counts 3, as TextEncoder writes U+FFFD), with no copy. */
-function utf8Length(s: string): number {
-  let n = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 0x80) n += 1;
-    else if (c < 0x800) n += 2;
-    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
-      n += 4;
-      i++;
-    } else n += 3;
-  }
-  return n;
-}
 
 /**
  * `person`: a person's own action (an answered approval: deny, allow once, allow for the site; a
- * verdict a person decided; a kill-switch change; a pins reset, grant revoke, settings write or reset). Trimmed by age, past LOG_MAX_PERSON_EVENTS of
+ * verdict a person decided; a kill-switch change; a pins reset, grant revoke, settings write or reset), and the
+ * firewall's own rows no page causes (`pins-migrated`, `policy`). Trimmed by age, past LOG_MAX_PERSON_EVENTS of
  * them (oldest first), or past LOG_MAX_EVENTS when nothing else is left (see the file header). Nothing a page can cause carries it.
  * `keep`: a never-throttled event a page can cause (the first `firewall_inactive` of each reason,
  * `log-throttled` markers, `approval-requested`, approvals and verdicts nobody answered (timeout,
@@ -119,7 +108,14 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
   /** An approval window was asked for (never throttled). */
   | { type: 'approval-requested'; approvalId: string; callId: string; tool: string }
   /** The person's answer, the timeout, or `cancelled` (the page stopped waiting); never throttled. */
-  | { type: 'approval'; approvalId: string; callId: string; choice: 'deny' | 'allow-once' | 'allow-site' | 'timeout' | 'cancelled' }
+  | {
+      type: 'approval';
+      approvalId: string;
+      callId: string;
+      choice: 'deny' | 'allow-once' | 'allow-site' | 'timeout' | 'cancelled';
+      /** The person chose "Allow on this site" but it was applied once: the organization's policy lets no choice be remembered (milestone 3). */
+      notRemembered?: 'policy';
+    }
   /** An ask or block decision past its caller's budget, logged without arguments or findings. */
   | { type: 'verdict-compact'; callId: string; tool: string; caller: CallerKind; outcome: Outcome; decidedBy: DecidedBy; reason?: string }
   | { type: 'form-submit'; toolName: string; agentInvoked: boolean }
@@ -143,13 +139,32 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
    * called, so the person can see why the tab's tools were blocked.
    */
   | { type: 'decoy-hit'; callId: string; tool: string; via: 'call' | 'canary'; caller?: CallerKind; callerScript?: string | null }
-  /** A person reset pins (Task 8): one tool, or every pin of the site (`tool: null`); `removed`: how many. */
-  | { type: 'pins-reset'; site: string; tool: string | null; removed: number }
+  /**
+   * A person reset pins (Task 8): one tool, every pin of the site (`tool: null`), or every pin of
+   * every site (`site: null`, M3); `removed`: how many.
+   */
+  | { type: 'pins-reset'; site: string | null; tool: string | null; removed: number }
   /** A person revoked a session grant (`${site}|${tool}`). */
   | { type: 'grants-revoke'; key: string }
   /** A person saved or reset the settings: the names of the fields that changed, never their values (rules can hold private data). */
   | { type: 'settings-write'; fields: string[] }
   | { type: 'settings-reset'; fields: string[] }
+  /**
+   * The firewall moved the remembered tool versions of an earlier version to one entry per site
+   * (logged at start, only when some were not kept or the old store was unreadable). `dropped`:
+   * versions not kept (past a cap, or malformed); a dropped tool is remembered again on its next
+   * registration, so a change made before then is trusted as new. Not page-caused: stored in the
+   * person class, which pages cannot push out.
+   */
+  | { type: 'pins-migrated'; migrated: number; dropped: number; discarded: boolean }
+  /**
+   * The organization's effective policy changed (or is in force at the first worker of a browser
+   * session): whether one is in force, the fields it sets and its issues (`${field}: ${error}`, at
+   * most 20, each at most 300 characters), never its values or rules. Written once per change
+   * (engine/policy-sync.ts), never for a browser that has never had a policy. Not page-caused:
+   * stored in the person class, which pages cannot push out.
+   */
+  | { type: 'policy'; managed: boolean; fields: string[]; issues: string[] }
 );
 
 /**
@@ -423,11 +438,28 @@ function cleanTraceArgs(tid: unknown, tabId: unknown): { tid: string; tabId: num
   return { tid, tabId };
 }
 
+/**
+ * `append` stored the event (its `seq` is given) but the trim after it failed. Distinct from a
+ * failed write, so a caller that retries a refused row (the policy sync) does not write it twice.
+ */
+export class LogTrimError extends Error {
+  constructor(
+    readonly seq: number,
+    cause: unknown,
+  ) {
+    super('the log could not be trimmed', { cause });
+    this.name = 'LogTrimError';
+  }
+}
+
 /** Oldest first: by time, then by seq. */
 const oldestFirst = (a: LogEvent, b: LogEvent): number => a.t - b.t || (a.seq ?? 0) - (b.seq ?? 0);
 
 export interface LogStore {
-  /** Stores a copy of the event (any `seq` it carries is ignored) and returns its new `seq`. */
+  /**
+   * Stores a copy of the event (any `seq` it carries is ignored) and returns its new `seq`. Rejects
+   * with `LogTrimError` when the event was stored but the trim that followed failed.
+   */
   append(e: LogEvent): Promise<number>;
   query(q: LogQuery): Promise<LogEvent[]>;
   /** Deletes events older than `retentionDays` before `now`; returns how many. */
@@ -755,7 +787,16 @@ export function idbLogStore(
         if (keep) appendedSince.kept++;
         if (person) appendedSince.person++;
       }
-      if (over()) await trimOnce();
+      if (over()) {
+        // An append that joined a trim already under way does not report its failure: the append
+        // that started it does (each failed trim is reported once, not by every row it covered).
+        const joined = trimming !== null;
+        try {
+          await trimOnce();
+        } catch (err) {
+          if (!joined) throw new LogTrimError(seq as number, err);
+        }
+      }
       return seq as number;
     },
     async query(q) {

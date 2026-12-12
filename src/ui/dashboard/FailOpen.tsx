@@ -9,6 +9,7 @@ import { FAIL_OPEN_FLAG_COUNT, FAIL_OPEN_SCAN_MAX, MAX_SITES_LISTED, type FailOp
 import type { FirewallApi } from '../shared/api';
 import { FAIL_OPEN, FAIL_OPEN_PAST, inactiveText } from '../shared/text';
 import { fieldText, LOG_FAILED, localTime } from './log-text';
+import { StackCell } from '../shared/StackCell';
 
 /** How far back the history looks at most; less when the log keeps fewer days. */
 export const FAIL_OPEN_DAYS = 30;
@@ -25,13 +26,15 @@ export const lookBackDays = (retention: number | null): number => (retention !==
 export const FAIL_OPEN_TEXT = Object.freeze({
   title: 'Fail-open history',
   intro: (retention: number | null) => `Sites where the firewall stopped checking tool calls ${lastDays(retention)}. Calls there ran without its checks.`,
-  columns: ['Site', 'Times', 'Last time', 'Why'] as readonly string[],
+  columns: ['Site', 'Times', 'Last time', 'Why'] as const,
   loading: 'Loading…',
   retry: 'Try again',
   empty: (retention: number | null) => `The firewall did not fail open on any site ${lastDays(retention)}.`,
   truncated: `Only the latest ${FAIL_OPEN_SCAN_MAX.toLocaleString('en-US')} entries were checked; there may be more.`,
   flag: 'Keeps failing open',
   flagHint: `Keeps failing open: ${FAIL_OPEN_FLAG_COUNT} or more times in the last 24 hours.`,
+  /** An entry whose reasons were not recorded (never a bare "Why:"). */
+  noReasons: 'Not recorded',
 });
 
 /** A fail-open reason in words: the popup's own explanation (`inactiveText`); an unknown reason is shown as text. */
@@ -110,15 +113,19 @@ export function FailOpen({ api, retentionDays = null, now = Date.now }: { api: F
                       </>
                     )}
                   </th>
-                  <td data-label={FAIL_OPEN_TEXT.columns[1]}>{typeof s.count === 'number' && Number.isSafeInteger(s.count) && s.count >= 0 ? String(s.count) : ''}</td>
-                  <td data-label={FAIL_OPEN_TEXT.columns[2]}>{localTime(s.last)}</td>
-                  <td data-label={FAIL_OPEN_TEXT.columns[3]}>
-                    <ul class="plain">
-                      {(Array.isArray(s.reasons) ? (s.reasons as unknown[]).slice(0, MAX_REASONS) : []).map((r, k) => (
-                        <li key={k}>{reasonWords(r)}</li>
-                      ))}
-                    </ul>
-                  </td>
+                  <StackCell label={FAIL_OPEN_TEXT.columns[1]}>{typeof s.count === 'number' && Number.isSafeInteger(s.count) && s.count >= 0 ? String(s.count) : ''}</StackCell>
+                  <StackCell label={FAIL_OPEN_TEXT.columns[2]}>{localTime(s.last)}</StackCell>
+                  <StackCell label={FAIL_OPEN_TEXT.columns[3]}>
+                    {Array.isArray(s.reasons) && s.reasons.length > 0 ? (
+                      <ul class="plain">
+                        {(s.reasons as unknown[]).slice(0, MAX_REASONS).map((r, k) => (
+                          <li key={k}>{reasonWords(r)}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      FAIL_OPEN_TEXT.noReasons
+                    )}
+                  </StackCell>
                 </tr>
               ))}
             </tbody>

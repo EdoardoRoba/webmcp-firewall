@@ -94,7 +94,7 @@ export interface DescriptionDiff {
 }
 
 /**
- * Pinned vs current description, page text made visible. `differ`: whether the full stored values
+ * Remembered vs current version, page text made visible. `differ`: whether the full stored values
  * differ (default: `before !== after`); `alreadyCut`: a side was cut before it got here (a logged
  * TruncatedField); `bothCut`: both were. Bounded as `diffLines`: each side is cut to DIFF_MAX_CHARS before `visible`.
  */

@@ -1,9 +1,9 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { build } from 'vite';
-import { manifest } from '../src/manifest';
 import { contentScriptConfig, pagesConfig, type BuildOptions } from '../vite.config';
-import { filesWithTestHooks, TEST_HOOKS_MARKER } from './test-hooks-check';
+import { writeExtensionFiles } from './extension-files';
+import { filesWithTestHooks, TEST_HOOKS_MARKERS } from './test-hooks-check';
 
 const test = process.argv.includes('--test');
 const options: BuildOptions = { outDir: test ? 'dist-test' : 'dist', testHooks: test };
@@ -20,12 +20,12 @@ for (const file of ['hook.js', 'relay.js']) {
   }
 }
 
-// The e2e-only worker hooks (stall, kill, boot id) must never ship.
+// The e2e-only worker hooks (stall, kill, boot id, the policy seam) must never ship.
 if (!test) {
   const leaked = filesWithTestHooks(options.outDir);
-  if (leaked.length > 0) throw new Error(`production build contains ${TEST_HOOKS_MARKER}: ${leaked.join(', ')}`);
+  if (leaked.length > 0) throw new Error(`production build contains test hooks (${TEST_HOOKS_MARKERS.join(', ')}): ${leaked.join(', ')}`);
 }
 
 const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };
-writeFileSync(join(options.outDir, 'manifest.json'), `${JSON.stringify(manifest(pkg.version), null, 2)}\n`);
+writeExtensionFiles(options.outDir, pkg.version);
 console.warn(`Built ${options.outDir}/ (test hooks ${test ? 'on' : 'off'})`);

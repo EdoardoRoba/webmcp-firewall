@@ -1,11 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { lineDiff } from '../../src/ui/shared/diff';
-import { ARG_HEAD_CHARS, ARG_MAX_NODES, ARG_STRING_CHARS, ARG_TAIL_CHARS, ARGS_MAX_CHARS, argsText, cut, findingText, inactiveText, visible, visibleInline } from '../../src/ui/shared/text';
+import { ARG_HEAD_CHARS, ARG_MAX_NODES, ARG_STRING_CHARS, ARG_TAIL_CHARS, ARGS_MAX_CHARS, argsText, cut, findingText, inactiveText, NOT_CHECKING, PARTIAL_HEADLINE, PARTIAL_STATUS, visible, visibleInline } from '../../src/ui/shared/text';
+import { NOT_FAIL_OPEN_DETAILS as ENGINE_NOT_FAIL_OPEN } from '../../src/engine/engine';
+import { NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS } from '../../src/shared/constants';
+import { CHOICE_LABELS, rowSummary, TYPE_LABELS } from '../../src/ui/dashboard/log-text';
+import { SCAN_TEXT } from '../../src/ui/dashboard/ScanView';
+import { SITES_TEXT } from '../../src/ui/dashboard/Sites';
+import { TRACE_TEXT } from '../../src/ui/dashboard/Trace';
+import { KILL_SWITCH_FULL, POPUP_POLICY_NOTICE } from '../../src/ui/popup/Popup';
+import { NOT_USED_TEXT, POLICY_NOTICE, USER_OVERRIDE_OFF } from '../../src/ui/dashboard/shell-text';
+import { POLICY_TEXT } from '../../src/ui/dashboard/PolicyView';
 
 describe('inactiveText', () => {
   it('keeps the brief\'s status line for a timeout', () => {
-    expect(inactiveText('engine-error', 'liar store full', { failOpen: true }).explain).toContain('is full');
-    expect(inactiveText('timeout')).toMatchObject({ status: 'Inactive: timeout', headline: 'Not checking this page', blocking: false });
+    expect(inactiveText('engine-error', 'liar store full').explain).toContain('is full');
+    expect(inactiveText('timeout')).toMatchObject({ status: 'Not checking (timeout)', headline: 'Not checking this page', blocking: false });
     // M5: the popup's line (headline) never carries the raw code; the log's (status) does.
     expect(inactiveText('<b>new-reason</b>').headline).toBe('Not checking this page');
     expect(inactiveText('engine-error', 'stale-frame').headline).toBe('Part of this page is reconnecting to the firewall');
@@ -13,10 +22,56 @@ describe('inactiveText', () => {
     expect(inactiveText('engine-error', 'approvals-capped').headline).toBe(inactiveText('engine-error', 'approvals-capped').status);
   });
 
+  it.each([
+    ['pins-full', /200 tool versions \(1 MB\) per site, and this site has reached that/],
+    ['pins-full-third-party', /Tools added by other websites' scripts on this site may use at most a quarter.*The site's own tools are still remembered/],
+    ['pins-full-domain', /1,000 tool versions \(4 MB\), on at most 100 sites, for a site and its subdomains together/],
+    ['pins-full-store', /full for every site \(10,000 versions, 32 MB or 2,000 sites in all\).*Forget versions in Settings/],
+  ])('%s: some checks are off, not "not checking", naming the cap that was hit', (detail, sentence) => {
+    const t = inactiveText('engine-error', detail);
+    expect(t.headline).toBe(PARTIAL_HEADLINE);
+    expect(t.status).toBe(PARTIAL_STATUS);
+    expect(t.blocking).toBe(false);
+    expect(t.explain).toMatch(sentence);
+    expect(t.explain).toContain('a later change to them is not noticed');
+    expect(t.explain).toContain('Other checks still run.');
+  });
+
+  it('liar store full: the same partial headline', () => {
+    expect(inactiveText('engine-error', 'liar store full')).toMatchObject({ headline: PARTIAL_HEADLINE, status: PARTIAL_STATUS, blocking: false });
+  });
+
+  it('a partial detail on a tab that fails open (a hook report can carry any detail) is not trusted', () => {
+    for (const d of ['pins-full', 'pins-full-third-party', 'pins-full-domain', 'pins-full-store', 'liar store full']) {
+      const t = inactiveText('engine-error', d, { failOpen: true });
+      expect(t.headline).toBe(NOT_CHECKING);
+      expect(t.status).toBe('Not checking (engine-error)');
+      expect(t.explain).toContain(`Detail: ${d}`);
+    }
+  });
+
+  it('the engine and the UI use one not-fail-open set, which holds the partial details', () => {
+    expect(ENGINE_NOT_FAIL_OPEN).toBe(NOT_FAIL_OPEN_DETAILS);
+    for (const d of PARTIAL_CHECK_DETAILS) expect(NOT_FAIL_OPEN_DETAILS.has(d)).toBe(true);
+    expect([...PARTIAL_CHECK_DETAILS].sort()).toEqual(['liar store full', 'pins-full', 'pins-full-domain', 'pins-full-store', 'pins-full-third-party', 'policy-not-read']);
+  });
+
   it.each(['channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error'])('explains %s', (reason) => {
     const t = inactiveText(reason);
-    expect(t.status).toBe(`Inactive: ${reason}`);
+    expect(t.status).toBe(`Not checking (${reason})`);
     expect(t.explain.length).toBeGreaterThan(10);
+  });
+
+  it('stale-top: headline and explain say an earlier page sent a late message, not that checking stopped', () => {
+    const t = inactiveText('engine-error', 'stale-top');
+    expect(t.headline).toBe('An earlier page in this tab is still sending messages');
+    expect(t.explain).toBe('An earlier page in this tab sent the firewall a late message, which it ignored. Tool calls on this page are still checked. This clears when this page next uses its tools, or when you reload it.');
+    expect(t.explain).not.toContain('on its own');
+    expect(t.blocking).toBe(false);
+    // A fail-open cause never gets the self-healing wording.
+    const failing = inactiveText('engine-error', 'stale-top', { failOpen: true });
+    expect(failing.headline).toBe(NOT_CHECKING);
+    expect(failing.explain).not.toContain('This clears when');
   });
 
   it('explains engine-error stale-frame', () => {
@@ -36,23 +91,23 @@ describe('inactiveText', () => {
 
   it('falls back to the raw reason and detail as text', () => {
     const t = inactiveText('<b>new-reason</b>', '<img src=x>');
-    expect(t.status).toBe('Inactive: <b>new-reason</b>');
+    expect(t.status).toBe('Not checking (<b>new-reason</b>)');
     expect(t.explain).toContain('<img src=x>');
-    expect(inactiveText(undefined).status).toBe('Inactive: unknown');
+    expect(inactiveText(undefined).status).toBe('Not checking (unknown)');
   });
 
   it('I1: with failOpen, neither the blocking nor the stale-frame wording is used', () => {
     const capped = inactiveText('engine-error', 'approvals-capped', { failOpen: true });
-    expect(capped).toMatchObject({ status: 'Inactive: engine-error', blocking: false });
+    expect(capped).toMatchObject({ status: 'Not checking (engine-error)', blocking: false });
     expect(capped.explain).toContain('run without');
     const stale = inactiveText('hook-error', 'stale-frame', { failOpen: true });
     expect(stale.explain).not.toMatch(/reconnects on its own/);
-    expect(inactiveText('timeout', undefined, { failOpen: true }).status).toBe('Inactive: timeout');
+    expect(inactiveText('timeout', undefined, { failOpen: true }).status).toBe('Not checking (timeout)');
   });
 
   it('I2: inactive reason and detail show invisible characters as tokens', () => {
     const t = inactiveText(`x${String.fromCodePoint(0x202e)}`, `form-raced:a${String.fromCodePoint(0x200b)}b`);
-    expect(t.status).toBe('Inactive: x⟨U+202E⟩');
+    expect(t.status).toBe('Not checking (x⟨U+202E⟩)');
     expect(t.explain).toContain('"a⟨U+200B⟩b"');
   });
 
@@ -300,5 +355,57 @@ describe('relay-stopped detail', () => {
       expect(t).toBe('The firewall lost some reports from this page while it was out of contact. Tool calls there may not have been fully checked.');
       expect(t).toContain('may not have been fully checked');
     }
+  });
+});
+
+describe('old wording forms are gone (Task 8)', () => {
+  const at = { t: 0, tabId: 1, origin: 'https://a.test' };
+
+  it('each new string is in its table', () => {
+    expect(TYPE_LABELS.firewall_inactive).toBe('Firewall not fully checking');
+    expect(TYPE_LABELS['grants-revoke']).toBe('Removed from Allowed for this browser session');
+    expect(CHOICE_LABELS['allow-site']).toBe('Allowed this tool on this site');
+    expect(TRACE_TEXT.diff).toBe('Remembered vs current version');
+    expect(TRACE_TEXT.decidedByWords['session-grant']).toBe('Your earlier answer (Allow this tool on this site)');
+    expect(TRACE_TEXT.choices['allow-site']).toBe('Allow this tool on this site');
+    expect(SCAN_TEXT.pin.new).toBe('Not remembered: no first-seen version is saved to compare with');
+  });
+
+  it("a script's caller and a registration's owner read the same in the log", () => {
+    const reg = (thirdParty: boolean) => rowSummary({ ...at, type: 'registration', tool: { name: 'x' }, thirdParty } as never).outcome;
+    expect(reg(false)).toBe("The site's own script");
+    expect(reg(true)).toBe("Another website's script");
+    expect(rowSummary({ ...at, type: 'call', tool: 'x', caller: 'page-first-party' } as never).outcome).toBe("The site's own script");
+    expect(rowSummary({ ...at, type: 'call', tool: 'x', caller: 'page-third-party' } as never).outcome).toBe("Another website's script");
+  });
+
+  it('none of the old strings is in an exported text table', () => {
+    const OLD = ['Firewall inactive', 'Grant revoked', 'Site script', 'Third-party script', 'Pinned vs current description', 'Earlier answer (allowed on this site)', 'Allow on this site', 'Not pinned: no first-seen version is saved to compare with'];
+    const texts = JSON.stringify([TYPE_LABELS, CHOICE_LABELS, TRACE_TEXT, SCAN_TEXT, SITES_TEXT, { KILL_SWITCH_FULL }]);
+    for (const old of OLD) expect(texts, old).not.toContain(old);
+  });
+
+  it('the kill-switch "full" message names no number (the cap counts rules, not sites)', () => {
+    expect(SITES_TEXT.killFull).toBe('You have reached the most sites you can switch tools off for. Switch tools back on for a site that no longer needs them switched off, then try again.');
+    expect(KILL_SWITCH_FULL).toBe('You have reached the most sites you can switch tools off for. Switch tools back on for a site that no longer needs them switched off, in the dashboard under Sites, then try again.');
+    for (const t of [SITES_TEXT.killFull, KILL_SWITCH_FULL]) expect(t).not.toMatch(/\d/);
+  });
+});
+
+describe('final fix wave: the policy texts say what the code does', () => {
+  it('B-I3: under disableUserOverride the editors are locked; existing choices count only where stricter', () => {
+    expect(USER_OVERRIDE_OFF).toBe(
+      'Your organization does not let you change your rules and site choices. The ones you already have are used only where they make the firewall stricter. A rule that would allow more, or ask where the protection level blocks, is not used.',
+    );
+    expect(NOT_USED_TEXT.rule).toBe('Not used: your organization uses your rules only where they make the firewall stricter.');
+    expect(NOT_USED_TEXT.site).toBe('Not used: your organization uses your site choices only where they make the firewall stricter.');
+    expect(POLICY_TEXT.overrideOff).toBe('Locked; yours are used only where they make the firewall stricter');
+    for (const t of [USER_OVERRIDE_OFF, NOT_USED_TEXT.rule, NOT_USED_TEXT.site, POLICY_TEXT.overrideOff]) expect(t).not.toMatch(/lets your|can only make/i);
+  });
+
+  it('B-M3: the whole-policy notice does not say "part" (the whole read may have failed)', () => {
+    expect(POLICY_NOTICE).toBe("Some or all of your organization's policy could not be used. Where it can, the firewall keeps the last valid setting it read in this browser session.");
+    expect(POPUP_POLICY_NOTICE).toBe("Some or all of your organization's policy could not be used. See the dashboard.");
+    expect(NOT_USED_TEXT.grantDeny).toBe("Not used while your organization's policy is in force: such calls are blocked instead.");
   });
 });

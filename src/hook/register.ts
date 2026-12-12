@@ -136,10 +136,15 @@ interface CallerEntry {
   linked: boolean;
 }
 
-/** Copies a page value into prototype-less JSON data; null with `ok: false` if it cannot be copied. */
-function snapshot(v: unknown): { ok: boolean; wire: string | null; value: unknown } {
+/**
+ * Copies a page value into prototype-less JSON data; null with `ok: false` if it cannot be copied.
+ * JSON text longer than a message can carry is not parsed: `value` is null and `oversize` is set,
+ * and each caller uses `wire` or sends the value as unread (arguments, schemas) instead.
+ */
+export function snapshot(v: unknown): { ok: boolean; wire: string | null; value: unknown; oversize?: true } {
   try {
     const wire = toWire(v);
+    if (wire.length > MAX_MESSAGE_CHARS) return { ok: true, wire, value: null, oversize: true };
     return { ok: true, wire, value: fromWire(wire) };
   } catch {
     return { ok: false, wire: null, value: null };
@@ -684,7 +689,10 @@ export function installRegistrationPatches(
         script,
         ok: true,
         error: undefined,
-        schemaUnserializable: schema.ok ? undefined : true,
+        // A schema too long for the message is reported as unread too (the engine analyses the
+        // tool as unknown); native still gets its prototype-less copy, parsed below. Judged by
+        // `sendable` (own fields only): an absent `oversize` would be read through Object.prototype.
+        schemaUnserializable: sendable(schema) ? undefined : true,
         scriptForeignExtension: foreign ? true : undefined,
       };
       // What native registers: the same values the engine sees. Prototype-less copies of schema

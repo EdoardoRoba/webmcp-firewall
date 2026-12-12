@@ -7,11 +7,35 @@ export interface FakeStorageArea {
   failWith: Error | null;
 }
 
-export function fakeStorageArea(): FakeStorageArea {
+const utf8 = (s: string): string => new TextDecoder().decode(new TextEncoder().encode(s));
+/** `v` as the real store gives it back: JSON, with every string (keys too) through UTF-8. */
+function throughUtf8(v: unknown): unknown {
+  const walk = (x: unknown): unknown => {
+    if (typeof x === 'string') return utf8(x);
+    if (Array.isArray(x)) return x.map(walk);
+    if (typeof x === 'object' && x !== null) return Object.fromEntries(Object.entries(x).map(([k, y]) => [utf8(k), walk(y)]));
+    return x;
+  };
+  return walk(JSON.parse(JSON.stringify(v) ?? 'null'));
+}
+
+/** The error a read-only area's `set`, `remove` and `clear` reject with. */
+export const READ_ONLY_ERROR = 'This is a read-only store.';
+
+/**
+ * `readOnly`: like `chrome.storage.managed`, the extension can read it but every write rejects;
+ * tests fill it through `data`. `utf8`: like the real store, values go through JSON in UTF-8, so a
+ * lone surrogate comes back as U+FFFD.
+ */
+export function fakeStorageArea(opts: { readOnly?: boolean; utf8?: boolean } = {}): FakeStorageArea {
   const data = new Map<string, unknown>();
   const fake: FakeStorageArea = { area: null as unknown as chrome.storage.StorageArea, data, failWith: null };
   const check = () => {
     if (fake.failWith) throw fake.failWith;
+  };
+  const writable = () => {
+    check();
+    if (opts.readOnly === true) throw new Error(READ_ONLY_ERROR);
   };
   const keysOf = (keys: unknown): string[] => {
     if (keys === null || keys === undefined) return [...data.keys()];
@@ -27,16 +51,21 @@ export function fakeStorageArea(): FakeStorageArea {
       return out;
     },
     async set(items: Record<string, unknown>) {
-      check();
-      for (const [k, v] of Object.entries(items)) data.set(k, structuredClone(v));
+      writable();
+      for (const [k, v] of Object.entries(items)) data.set(k, opts.utf8 === true ? throughUtf8(v) : structuredClone(v));
     },
     async remove(keys: string | string[]) {
-      check();
+      writable();
       for (const k of typeof keys === 'string' ? [keys] : keys) data.delete(k);
     },
     async clear() {
-      check();
+      writable();
       data.clear();
+    },
+    /** Chrome 130+ `StorageArea.getKeys`. */
+    async getKeys() {
+      check();
+      return [...data.keys()];
     },
   };
   fake.area = area as unknown as chrome.storage.StorageArea;

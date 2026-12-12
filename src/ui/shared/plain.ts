@@ -6,7 +6,7 @@
  */
 import { FINDING_ORDER, SITE_LIST_REASON } from '../../engine/decide';
 import type { LogEvent } from '../../engine/log';
-import { APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, TOO_MANY_PENDING } from '../../shared/constants';
+import { APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, TOO_MANY_PENDING, USER_OVERRIDE_NOTE } from '../../shared/constants';
 import type { DecidedBy, FindingKind } from '../../shared/types';
 
 /**
@@ -38,6 +38,8 @@ export const PLAIN_DECIDED_BY: Partial<Record<DecidedBy, string>> = Object.freez
   'user-rule': 'one of your rules',
   'site-list': 'your setting for this site',
   'managed-rule': "your organization's rule",
+  // greyCaseAction 'deny' (milestone 3): the call would have asked; the organization blocks those.
+  policy: 'your organization does not allow calls that need your approval',
   decoy: TRAP_USED,
 });
 
@@ -79,7 +81,7 @@ function decidingFinding(e: BlockRow, reason: string): FindingKind | null {
 
 /** Whether the decider's text names the block: the layers whose reason can be another layer's say so only for their own. */
 function ownReason(by: DecidedBy, reason: string | null): boolean {
-  if (by === 'site-list') return reason === SITE_LIST_REASON;
+  if (by === 'site-list') return reason === SITE_LIST_REASON || reason === `${SITE_LIST_REASON}; ${USER_OVERRIDE_NOTE}`;
   return true;
 }
 

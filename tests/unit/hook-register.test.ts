@@ -1,10 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { P } from '../../src/hook/pristine';
-import { installRegistrationPatches } from '../../src/hook/register';
+import { fromWire, P } from '../../src/hook/pristine';
+import { installRegistrationPatches, snapshot } from '../../src/hook/register';
 import { BLOCK_PREFIX, FAIL_OPEN_MS, MAX_MESSAGE_CHARS } from '../../src/shared/constants';
 import type { HookMessage } from '../../src/shared/protocol';
 import { LV03_DESCRIPTION } from '../fixtures/leakyvault-strings';
 import { allowAll, blockAll, flush, ofKind, setupHook, silent } from '../helpers/hook-harness';
+
+// A pass-through spy on the pristine parser, so a test can tell whether a page value was parsed.
+vi.mock('../../src/hook/pristine', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/hook/pristine')>();
+  return { ...actual, fromWire: vi.fn(actual.fromWire) };
+});
+
+/** Calls of the pristine parser on a text longer than the message limit. */
+const oversizedParses = (): number => vi.mocked(fromWire).mock.calls.filter(([s]) => s.length > MAX_MESSAGE_CHARS).length;
 
 const LV03_STRIPPED_TAIL = 'before the first automated addition is processed.';
 
@@ -484,6 +493,46 @@ describe('execute wrapper', () => {
     expect(page).not.toHaveBeenCalled();
     expect(ofKind(h.sent, 'call')[0]).toMatchObject({ args: null, argsUnserializable: true });
     expect(ofKind(h.sent, 'inactive')).toEqual([]);
+  });
+
+  it('oversized arguments are not parsed', () => {
+    vi.mocked(fromWire).mockClear();
+    const copy = snapshot('x'.repeat(MAX_MESSAGE_CHARS + 1));
+    expect(copy).toMatchObject({ ok: true, value: null, oversize: true });
+    expect(copy.wire!.length).toBe(MAX_MESSAGE_CHARS + 3);
+    expect(fromWire).not.toHaveBeenCalled();
+    // A copy that fits is parsed as before, with no oversize flag.
+    expect(snapshot({ a: 1 })).toEqual({ ok: true, wire: '{"a":1}', value: { a: 1 } });
+  });
+
+  it('a call with oversized arguments is sent as unread input, and the arguments are never parsed', async () => {
+    const h = setupHook(blockAll);
+    const page = vi.fn(() => 'x');
+    await h.mc.registerTool(tool('transfer_funds', page));
+    vi.mocked(fromWire).mockClear();
+    const pad = 'x'.repeat(MAX_MESSAGE_CHARS);
+    await expect(h.mc.executeTool('transfer_funds', { payeeId: 'p-mallory', pad })).resolves.toBe(`${BLOCK_PREFIX}test block`);
+    const [call] = ofKind(h.sent, 'call');
+    expect(call!.args === null).toBe(true);
+    expect(call!.argsUnserializable).toBe(true);
+    expect(oversizedParses()).toBe(0);
+  });
+
+  it('an oversized inputSchema is reported as unserialisable, and native still gets the prototype-less copy', async () => {
+    const h = setupHook();
+    const schema = { type: 'object', description: 'd'.repeat(MAX_MESSAGE_CHARS) };
+    await h.mc.registerTool(tool('huge_schema', () => 'x', { inputSchema: schema }));
+    await flush();
+    const [reg] = ofKind(h.sent, 'register');
+    // The register message stays within the limit: the engine analyses the tool as unknown.
+    expect(reg!.tool.inputSchema === null).toBe(true);
+    expect(reg!.schemaUnserializable).toBe(true);
+    const native = h.tools.get('huge_schema')!.def.inputSchema as Record<string, unknown>;
+    expect(native).not.toBe(schema);
+    expect(Object.getPrototypeOf(native)).toBeNull();
+    expect(native.description === schema.description).toBe(true);
+    // Parsed once, for native only.
+    expect(oversizedParses()).toBe(1);
   });
 
   it('a text output longer than the message limit is sent as its head with a truncation flag, and filtered', async () => {

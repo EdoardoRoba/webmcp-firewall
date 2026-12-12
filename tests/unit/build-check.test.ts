@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { filesWithTestHooks } from '../../scripts/test-hooks-check';
+import { filesWithTestHooks, TEST_HOOKS_MARKERS } from '../../scripts/test-hooks-check';
 
 let dir = '';
 afterEach(() => {
@@ -20,6 +20,23 @@ describe('production build check (final review 11)', () => {
     writeFileSync(join(dir, 'assets', 'chunk.js'), 'x.__fwTest');
     writeFileSync(join(dir, 'manifest.json'), '{}');
     expect(filesWithTestHooks(dir).sort()).toEqual([join('assets', 'chunk.js'), 'sw.js']);
+  });
+
+  it('lists files that name the policy seam (setManaged, realManaged) too', () => {
+    dir = mkdtempSync(join(tmpdir(), 'fw-build-'));
+    writeFileSync(join(dir, 'sw.js'), 'const h = { setManaged() {} };');
+    writeFileSync(join(dir, 'other.js'), 'h.realManaged();');
+    writeFileSync(join(dir, 'clean.js'), 'const managed = 1;');
+    expect(filesWithTestHooks(dir).sort()).toEqual(['other.js', 'sw.js']);
+    expect(TEST_HOOKS_MARKERS).toEqual(['__fwTest', '__fwTest.managed', 'setManaged', 'realManaged', 'appendLog']);
+  });
+
+  it('lists files that name the log seam (appendLog) or the managed override', () => {
+    dir = mkdtempSync(join(tmpdir(), 'fw-build-'));
+    writeFileSync(join(dir, 'sw.js'), 'const h = { appendLog: (e) => log.append(e) };');
+    writeFileSync(join(dir, 'other.js'), 'x.__fwTest.managed = null;');
+    writeFileSync(join(dir, 'clean.js'), 'log.append(e);');
+    expect(filesWithTestHooks(dir).sort()).toEqual(['other.js', 'sw.js']);
   });
 
   it('a clean build lists nothing', () => {

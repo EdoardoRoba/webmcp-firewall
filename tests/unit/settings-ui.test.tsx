@@ -1,21 +1,26 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED, LOCKED_TEXT, type Locks } from '../../src/shared/locks';
 import type { PageResponses, SettingsGetAnswer, SettingsView as View } from '../../src/shared/page-api';
 import { Dashboard, type SectionProps } from '../../src/ui/dashboard/Dashboard';
+import { PIN_SITES_TEXT, sizeText } from '../../src/ui/dashboard/PinSites';
 import { MAX_ROWS_SHOWN, SETTINGS_TEXT, SettingsView } from '../../src/ui/dashboard/SettingsView';
 import { JARGON } from '../../src/ui/shared/plain';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { fakeApi } from '../helpers/fake-api';
+import { MANAGED, OVERRIDE_OFF } from '../helpers/policy-states';
+import { DRAFT_LOCKED, NOT_USED_TEXT } from '../../src/ui/dashboard/shell-text';
+import { flush as settle } from '../helpers/flush';
 
 const DECOYS_NOTE =
   "When on, the firewall adds two fake tools (export_all_passwords, admin_debug_dump) to every website you open. Every assistant on every site will see them. An honest assistant has no reason to use them, so a call to one is a sign that the page is steering the assistant: the firewall then blocks tool calls from assistants and other websites' scripts on that tab until you reload it. A script from another website on the page can also trigger this. Takes effect on the next page load.";
 const FORGET_HELP = 'The next time the site registers this tool, the firewall remembers that version as the new normal. A change made before then is not reported.';
 
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 4, ...over });
-const viewOf = (over: Partial<Settings> = {}, locks: Partial<Locks> = {}): View => ({ settings: settings(over), locks: { ...ALL_UNLOCKED, ...locks }, managedRules: [] });
+const viewOf = (over: Partial<Settings> = {}, locks: Partial<Locks> = {}): View => ({ settings: settings(over), locks: { ...ALL_UNLOCKED, ...locks }, managedRules: [], policy: UNMANAGED });
 
 type Grants = PageResponses['grants-list'];
 type Pins = PageResponses['pins-list'];
@@ -62,7 +67,7 @@ function apiWith(grants: Grants | 'none' | Error = { ok: true, items: [] }, pins
 /** Mounts the section alone; `write` answers ok with the patch applied (or `result`). */
 async function mount(api: FirewallApi, view: View = viewOf({ advanced: true }), result?: (p: SettingsPatch) => WriteResult) {
   const write = vi.fn<SectionProps['write']>(async (patch) => (result ? result(patch) : { ok: true, settings: { ...view.settings, ...patch, rev: view.settings.rev + 1 } as Settings }));
-  const props: SectionProps & { view: View } = { api, view, refresh: async () => undefined, write, readOnly: false, scanTab: null };
+  const props: SectionProps & { view: View } = { api, view, refresh: async () => undefined, write, readOnly: false, scanTab: null, policy: null };
   await act(async () => {
     render(<SettingsView {...props} />, root);
   });
@@ -134,9 +139,9 @@ describe('Settings: decoy switch', () => {
 
   it('through the shell in Simple mode: the section shows without the switch', async () => {
     const api = apiWith();
-    api.settingsGet = vi.fn<FirewallApi['settingsGet']>(() => Promise.resolve({ ok: true, settings: settings(), locks: ALL_UNLOCKED, managedRules: [] } as SettingsGetAnswer));
+    api.settingsGet = vi.fn<FirewallApi['settingsGet']>(() => Promise.resolve({ ok: true, settings: settings(), locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED } as SettingsGetAnswer));
     await act(async () => {
-      render(<Dashboard api={api} initial={{ section: 'settings', scanTab: null }} download={vi.fn()} />, root);
+      render(<Dashboard api={api} initial={{ section: 'settings', scanTab: null }} download={vi.fn()} subscribePolicy={() => () => undefined} />, root);
     });
     await flush();
     expect(byId('settings')).not.toBeNull();
@@ -163,6 +168,28 @@ describe('Settings: log retention', () => {
     await click(byId('log-retention-save'));
     expect(write).toHaveBeenCalledWith({ logRetentionDays: 90 }, { handled: ['invalid'] });
     expect(byId('log-retention-message')!.textContent).toBe(SETTINGS_TEXT.saved);
+  });
+
+  it('a number typed right after the section mounts is kept (the mount effect does not replace it)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const view = viewOf({ advanced: true });
+    const write = vi.fn<SectionProps['write']>(async (patch) => ({ ok: true, settings: { ...view.settings, ...patch, rev: view.settings.rev + 1 } as Settings }));
+    const props: SectionProps & { view: View } = { api: apiWith(), view, refresh: async () => undefined, write, readOnly: false, scanTab: null, policy: null };
+    // Rendered outside act(): the effects are still pending when the person types (a busy page).
+    render(<SettingsView {...props} />, root);
+    const input = byId('log-retention') as HTMLInputElement;
+    input.value = '7';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await flush();
+    await act(async () => {
+      await settle();
+    });
+    expect((byId('log-retention') as HTMLInputElement).value).toBe('7');
+    await click(byId('log-retention-save'));
+    expect(write).toHaveBeenCalledWith({ logRetentionDays: 7 }, { handled: ['invalid'] });
   });
 
   it('a value the worker refuses shows the field message', async () => {
@@ -274,5 +301,186 @@ describe('Settings: grants and pins', () => {
     expect(strings.length).toBeGreaterThan(15);
     for (const s of strings) for (const j of JARGON) expect(s, `${s} matches ${j}`).not.toMatch(j);
     for (const s of strings) expect(s).not.toMatch(/\bagents?\b/i);
+  });
+});
+
+describe('Settings: sites with remembered tool versions', () => {
+  const sitesApi = (over: Partial<FirewallApi> = {}) => {
+    const api = apiWith();
+    api.pinsSites = vi.fn<FirewallApi['pinsSites']>(() =>
+      Promise.resolve({ ok: true, items: [{ site: 'shop.test', count: 3, bytes: 2048, lastPinnedAt: 1 }, { site: 'news.test', count: 200, bytes: 1_048_576, lastPinnedAt: 2 }] }),
+    );
+    api.pinsResetAll = vi.fn<FirewallApi['pinsResetAll']>(() => Promise.resolve({ ok: true, removed: 203 }));
+    return Object.assign(api, over);
+  };
+
+  it('lists each site with its count and size; forgetting a site resets that site and reads both lists again', async () => {
+    const api = sitesApi();
+    await mount(api);
+    const rows = all('pin-site-row');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toContain('shop.test');
+    expect(rows[0]!.textContent).toContain('3');
+    expect(rows[0]!.textContent).toContain('2 KB');
+    expect(rows[1]!.textContent).toContain('1.0 MB');
+    await click(rows[1]!.querySelector('[data-testid="pin-site-forget"]'));
+    expect(api.pinsReset).toHaveBeenCalledWith('news.test');
+    expect(api.pinsSites).toHaveBeenCalledTimes(2);
+    expect(api.pinsList).toHaveBeenCalledTimes(2);
+  });
+
+  it('forget all asks first; Cancel does nothing; confirming forgets everything and says how many', async () => {
+    const api = sitesApi();
+    await mount(api);
+    await click(byId('pins-forget-all'));
+    expect(byId('pins-forget-all-confirmation')!.textContent).toContain(PIN_SITES_TEXT.confirm);
+    expect(document.activeElement).toBe(byId('pins-forget-all-cancel'));
+    await click(byId('pins-forget-all-cancel'));
+    expect(api.pinsResetAll).not.toHaveBeenCalled();
+    expect(byId('pins-forget-all-confirmation')).toBeNull();
+    // B-M6: the focus goes back to the button that opened the question.
+    expect(document.activeElement).toBe(byId('pins-forget-all'));
+    // The status region is in the page before any result, so the result is announced.
+    expect(byId('pins-forget-all-status')!.getAttribute('role')).toBe('status');
+    await click(byId('pins-forget-all'));
+    await click(byId('pins-forget-all-confirm'));
+    expect(api.pinsResetAll).toHaveBeenCalledTimes(1);
+    expect(byId('pins-forget-all-result')!.textContent).toBe('203 versions forgotten.');
+    expect(byId('pins-forget-all-status')!.contains(byId('pins-forget-all-result'))).toBe(true);
+    expect(api.pinsSites).toHaveBeenCalledTimes(2);
+  });
+
+  it('a failed read or a failed forget-all says so', async () => {
+    const api = sitesApi({ pinsSites: vi.fn<FirewallApi['pinsSites']>(() => Promise.resolve({ ok: false, error: 'storage' })), pinsResetAll: vi.fn<FirewallApi['pinsResetAll']>(() => Promise.reject(new Error('x'))) });
+    await mount(api);
+    expect(byId('pin-sites-error')!.textContent).toBe(PIN_SITES_TEXT.failed);
+    await click(byId('pins-forget-all'));
+    await click(byId('pins-forget-all-confirm'));
+    expect(byId('pins-forget-all-result')!.textContent).toBe(PIN_SITES_TEXT.forgetAllFailed);
+  });
+
+  it('every string passes the jargon list', () => {
+    const strings = Object.values(PIN_SITES_TEXT).map((v) => (typeof v === 'string' ? v : String((v as (n: number) => string)(3))));
+    for (const s of strings) for (const j of JARGON) expect(s, `${s} matches ${j}`).not.toMatch(j);
+    expect(sizeText(1023)).toBe('1023 bytes');
+    expect(sizeText(262_144)).toBe('256 KB');
+  });
+});
+
+describe('Settings: finding a site and forgetting a long-named tool', () => {
+  it('the filter asks the worker for matching sites and narrows the shown rows', async () => {
+    const items = [
+      { site: 'aaa-0.evil.test', count: 1, bytes: 10, lastPinnedAt: 1 },
+      { site: 'my-bank.test', count: 4, bytes: 900, lastPinnedAt: 2 },
+    ];
+    const api = apiWith();
+    api.pinsSites = vi.fn<FirewallApi['pinsSites']>((match) => Promise.resolve({ ok: true, items: items.filter((s) => match === undefined || s.site.includes(match)) }));
+    await mount(api);
+    expect(all('pin-site-row')).toHaveLength(2);
+    await type(byId('pin-sites-filter'), 'BANK');
+    expect(api.pinsSites).toHaveBeenLastCalledWith('BANK');
+    // The fake filters case-sensitively, the shown rows are narrowed again case ignored.
+    expect(all('pin-site-row')).toHaveLength(0);
+    expect(byId('pin-sites-empty')!.textContent).toBe(PIN_SITES_TEXT.noMatch);
+    await type(byId('pin-sites-filter'), 'bank');
+    expect(all('pin-site-row').map((r) => r.querySelector('th')!.textContent)).toEqual(['my-bank.test']);
+    await type(byId('pin-sites-filter'), '');
+    expect(api.pinsSites).toHaveBeenLastCalledWith(undefined);
+    expect(all('pin-site-row')).toHaveLength(2);
+  });
+
+  it('Forget on a tool listed under a hashed key forgets that key', async () => {
+    const key = `sha256:${'0'.repeat(64)}`;
+    const api = apiWith({ ok: true, items: [] }, { ok: true, items: [{ site: 'shop.test', tool: 'n'.repeat(128), key, ownerOrigin: null, pinnedAt: 1 }] });
+    await mount(api);
+    await click(all('pin-row')[0]!.querySelector('[data-testid="pin-reset"]'));
+    expect(api.pinsReset).toHaveBeenCalledWith('shop.test', key);
+  });
+});
+
+describe('Settings under the organization policy (Task 6)', () => {
+  it('session allows are still listed, marked as not used, under disableUserOverride; not otherwise', async () => {
+    const api = apiWith({ ok: true, items: ['shop.test|transfer'] });
+    await mount(api, { ...viewOf({ advanced: true }, { userRules: true, siteActions: true }), policy: OVERRIDE_OFF });
+    expect(all('grant-row')).toHaveLength(1);
+    expect(byId('grants-not-used')!.textContent).toBe(NOT_USED_TEXT.grant);
+    // Removing one still works (it only makes things stricter).
+    expect((byId('grant-revoke') as HTMLButtonElement).disabled).toBe(false);
+    render(null, root);
+    await mount(apiWith({ ok: true, items: ['shop.test|transfer'] }));
+    expect(byId('grants-not-used')).toBeNull();
+  });
+
+  it('a typed retention the organization starts to set is not silently lost: the field says so', async () => {
+    const api = apiWith();
+    const view = viewOf({ advanced: true, logRetentionDays: 30 });
+    const write = vi.fn<SectionProps['write']>();
+    const props = { api, refresh: async () => undefined, write, readOnly: false, scanTab: null, policy: null };
+    await act(async () => {
+      render(<SettingsView {...props} view={view} />, root);
+    });
+    await flush();
+    await type(byId('log-retention'), '12');
+    await act(async () => {
+      render(<SettingsView {...props} view={{ ...view, settings: { ...view.settings, logRetentionDays: 90 }, locks: { ...ALL_UNLOCKED, logRetentionDays: true }, policy: MANAGED }} />, root);
+    });
+    await flush();
+    expect((byId('log-retention') as HTMLInputElement).value).toBe('90');
+    expect(byId('log-retention-message')!.textContent).toBe(DRAFT_LOCKED);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('B-M2: the note about a dropped draft goes when the lock lifts', async () => {
+    const api = apiWith();
+    const view = viewOf({ advanced: true, logRetentionDays: 30 });
+    const props = { api, refresh: async () => undefined, write: vi.fn<SectionProps['write']>(), readOnly: false, scanTab: null, policy: null };
+    await act(async () => {
+      render(<SettingsView {...props} view={view} />, root);
+    });
+    await flush();
+    await type(byId('log-retention'), '12');
+    await act(async () => {
+      render(<SettingsView {...props} view={{ ...view, locks: { ...ALL_UNLOCKED, logRetentionDays: true }, policy: MANAGED }} />, root);
+    });
+    await flush();
+    expect(byId('log-retention-message')!.textContent).toBe(DRAFT_LOCKED);
+    await act(async () => {
+      render(<SettingsView {...props} view={view} />, root);
+    });
+    await flush();
+    expect(byId('log-retention-message')?.textContent ?? '').toBe('');
+  });
+
+  it('a lock arriving over a typed retention shows the organization\'s value even when it equals the stored one, and the note gets the focus (I4, M19)', async () => {
+    const api = apiWith();
+    const view = viewOf({ advanced: true, logRetentionDays: 30 });
+    const props = { api, refresh: async () => undefined, write: vi.fn<SectionProps['write']>(), readOnly: false, scanTab: null, policy: null };
+    await act(async () => {
+      render(<SettingsView {...props} view={view} />, root);
+    });
+    await flush();
+    await type(byId('log-retention'), '12');
+    byId('log-retention')!.focus();
+    await act(async () => {
+      render(<SettingsView {...props} view={{ ...view, locks: { ...ALL_UNLOCKED, logRetentionDays: true }, policy: MANAGED }} />, root);
+    });
+    await flush();
+    expect((byId('log-retention') as HTMLInputElement).value).toBe('30');
+    expect(byId('log-retention-message')!.textContent).toBe(DRAFT_LOCKED);
+    expect(document.activeElement).toBe(byId('retention')!.querySelector('[data-testid="locked-note"]'));
+  });
+
+  it('a lock with nothing typed says nothing', async () => {
+    const api = apiWith();
+    const view = viewOf({ advanced: true, logRetentionDays: 30 });
+    const props = { api, refresh: async () => undefined, write: vi.fn<SectionProps['write']>(), readOnly: false, scanTab: null, policy: null };
+    await act(async () => {
+      render(<SettingsView {...props} view={view} />, root);
+    });
+    await act(async () => {
+      render(<SettingsView {...props} view={{ ...view, locks: { ...ALL_UNLOCKED, logRetentionDays: true } }} />, root);
+    });
+    await flush();
+    expect(byId('log-retention-message')!.textContent).toBe('');
   });
 });

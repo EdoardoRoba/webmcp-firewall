@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { FINDING_ORDER, SITE_LIST_REASON } from '../../src/engine/decide';
-import { APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, TIMEOUT_REASON, TOO_MANY_PENDING } from '../../src/shared/constants';
+import { APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, GREY_DENY_REASON, TIMEOUT_REASON, TOO_MANY_PENDING, USER_OVERRIDE_NOTE } from '../../src/shared/constants';
 import type { LogEvent } from '../../src/engine/log';
 import { LOCKED_TEXT } from '../../src/shared/locks';
 import type { DecidedBy, Finding, FindingKind } from '../../src/shared/types';
@@ -8,7 +8,7 @@ import { CONFLICT_NOTICE, DASHBOARD_ERROR, POLICY_ERROR, READ_ONLY_NOTE, SECTION
 import { OVERVIEW_TEXT } from '../../src/ui/dashboard/Overview';
 import { SETTINGS_TEXT } from '../../src/ui/dashboard/SettingsView';
 import { SITES_TEXT } from '../../src/ui/dashboard/Sites';
-import { ANSWERED_TITLE, APPROVAL_TITLE, CALLER_TEXT, CLOSED_TITLE } from '../../src/ui/approval/Approval';
+import { ANSWERED_TITLE, APPROVAL_TITLE, CALLER_TEXT, CLOSED_TITLE, NO_GRANT_BY_POLICY } from '../../src/ui/approval/Approval';
 import { DECOY_ALERT, killSwitchViaText, POPUP_IDLE_INTRO, UNWRAPPED_ALERT } from '../../src/ui/popup/Popup';
 import { BOUNDARY_TEXT } from '../../src/ui/shared/Boundary';
 import { DIFF_TEXT } from '../../src/ui/shared/diff';
@@ -62,6 +62,7 @@ describe('plain text', () => {
       'user-rule': 'one of your rules',
       'site-list': 'your setting for this site',
       'managed-rule': "your organization's rule",
+      policy: 'your organization does not allow calls that need your approval',
       decoy: "a trap tool was used on this page, so the firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it",
     });
   });
@@ -70,9 +71,9 @@ describe('plain text', () => {
     const shell = [CONFLICT_NOTICE, WRITE_ERROR, WRITE_INVALID, POLICY_ERROR, DASHBOARD_ERROR, READ_ONLY_NOTE, SETTINGS_INVALID, BACKUP_ERROR, RESET_ERROR, FOOTER_TEXT, ...Object.values(SECTION_LABELS), ...strings(SHELL_TEXT)];
     // The popup and the approval window are seen in Simple mode too.
     const reasons = ['timeout', 'channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error'];
-    const details = ['stale-frame', 'unknown-registration', 'replay-truncated', 'relay-stopped', 'queue-truncated', 'decoy-restore-late', 'calls-evicted', 'form-raced:pay', 'form-respondwith:pay', 'approvals-capped', 'liar store full'];
+    const details = ['stale-frame', 'stale-top', 'unknown-registration', 'replay-truncated', 'relay-stopped', 'queue-truncated', 'decoy-restore-late', 'calls-evicted', 'form-raced:pay', 'form-respondwith:pay', 'approvals-capped', 'liar store full'];
     const inactive = [...reasons.map((r) => inactiveText(r)), ...details.flatMap((d) => [inactiveText('engine-error', d), inactiveText('engine-error', d, { failOpen: true })])].flatMap((t) => [t.status, t.explain]);
-    const windows = [DECOY_ALERT, UNWRAPPED_ALERT, POPUP_IDLE_INTRO, killSwitchViaText('example.test'), POPUP_NOT_RESPONDING, NOT_RESPONDING, EXPIRED, APPROVALS_BLOCKED, ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, APPROVAL_TITLE, CLOSED_TITLE, ANSWERED_TITLE, ...Object.values(CALLER_TEXT), ...strings(BOUNDARY_TEXT), DIFF_TEXT.legend, DIFF_TEXT.cut, DIFF_TEXT.storedPart(1000), DIFF_TEXT.oneStored('first-seen', 1000), DIFF_TEXT.oneStored('current', 1000), DIFF_TEXT.past, DIFF_TEXT.storedSame, DIFF_TEXT.hidden, ...inactive];
+    const windows = [DECOY_ALERT, UNWRAPPED_ALERT, POPUP_IDLE_INTRO, killSwitchViaText('example.test'), POPUP_NOT_RESPONDING, NOT_RESPONDING, EXPIRED, APPROVALS_BLOCKED, ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, APPROVAL_TITLE, CLOSED_TITLE, ANSWERED_TITLE, NO_GRANT_BY_POLICY, USER_OVERRIDE_NOTE, ...Object.values(CALLER_TEXT), ...strings(BOUNDARY_TEXT), DIFF_TEXT.legend, DIFF_TEXT.cut, DIFF_TEXT.storedPart(1000), DIFF_TEXT.oneStored('first-seen', 1000), DIFF_TEXT.oneStored('current', 1000), DIFF_TEXT.past, DIFF_TEXT.storedSame, DIFF_TEXT.hidden, ...inactive];
     const all = [...Object.values(PLAIN_FINDING), ...Object.values(PLAIN_DECIDED_BY), PLAIN_FALLBACK, CAP_TEXT, NOT_ASKED_TEXT, LIST_FAILED, LOCKED_TEXT, ...strings(OVERVIEW_TEXT), ...strings(SITES_TEXT), ...strings(SETTINGS_TEXT), ...windows, ...shell];
     expect(all.length).toBeGreaterThan(120);
     for (const s of all) {
@@ -99,6 +100,10 @@ describe('plainBlock', () => {
     expect(plainBlock(verdict({ decidedBy: 'user-rule', reason: 'my note' }))).toBe('Blocked because one of your rules.');
     expect(plainBlock(verdict({ decidedBy: 'managed-rule', reason: 'rule' }))).toBe("Blocked because your organization's rule.");
     expect(plainBlock(verdict({ decidedBy: 'site-list', reason: SITE_LIST_REASON }))).toBe('Blocked because your setting for this site.');
+    expect(plainBlock(verdict({ decidedBy: 'policy', reason: GREY_DENY_REASON, findings: [finding('consequential')] }))).toBe('Blocked because your organization does not allow calls that need your approval.');
+    // Under the lock the reason carries the note; the site setting still names itself.
+    expect(plainBlock(verdict({ decidedBy: 'site-list', reason: `${SITE_LIST_REASON}; ${USER_OVERRIDE_NOTE}` }))).toBe('Blocked because your setting for this site.');
+    expect(plainBlock(verdict({ decidedBy: 'policy', reason: `${GREY_DENY_REASON}; ${USER_OVERRIDE_NOTE}` }))).toBe('Blocked because your organization does not allow calls that need your approval.');
     expect(plainBlock(verdict({ decidedBy: 'decoy', findings: [finding('decoy-called')] }))).toBe("Blocked because a trap tool was used on this page, so the firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it.");
     // M1: the finding says the same (true for a third-party script caller too), never "the assistant used".
     expect(PLAIN_FINDING['decoy-called']).toBe(PLAIN_DECIDED_BY.decoy);
