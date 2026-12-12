@@ -1,23 +1,80 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { contrastRatio, minimumFor, UI_COLOURS, UI_VARS } from '../../src/ui/shared/contrast';
+import { contrastRatio, minimumFor, THEMES, UI_COLOURS, UI_PAIRS, UI_THEMES, type PairKind, type Theme, type UiVar } from '../../src/ui/shared/contrast';
 
 const CSS = readFileSync('src/ui/shared/ui.css', 'utf8');
 const stripComments = (css: string): string => css.replace(/\/\*[\s\S]*?\*\//g, '');
 const NO_COMMENTS = stripComments(CSS);
 
-/** The `:root` block, and its custom properties. */
-const rootOf = (css: string): string => /:root\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
-const ROOT = rootOf(NO_COMMENTS);
-const rootVars = (): Map<string, string> => new Map([...ROOT.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1]!, m[2]!.trim().toLowerCase()]));
+/** A block of a stylesheet: its prelude (selector or at-rule), its own declarations, and the blocks inside it. */
+export interface CssBlock {
+  prelude: string;
+  decls: string;
+  children: CssBlock[];
+}
+
+/**
+ * Reads a comment-free stylesheet into nested blocks by counting braces (so a `:root` inside
+ * `@media (prefers-color-scheme: dark) { … }` is read as inside it, however it is indented).
+ * `topLevel` is any text outside every block, such as an `@import …;` statement.
+ */
+export function parseCss(src: string): { blocks: CssBlock[]; topLevel: string; errors: string[] } {
+  const top: CssBlock = { prelude: '', decls: '', children: [] };
+  const stack: CssBlock[] = [top];
+  const errors: string[] = [];
+  let buf = '';
+  let quote: string | null = null;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]!;
+    if (quote !== null) {
+      buf += c;
+      if (c === '\\') buf += src[++i] ?? '';
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      buf += c;
+    } else if (c === '{') {
+      // Declarations before a nested block belong to the parent; the text after the last `;` is the prelude.
+      const cut = buf.lastIndexOf(';');
+      const parent = stack.at(-1)!;
+      parent.decls += buf.slice(0, cut + 1);
+      const block: CssBlock = { prelude: buf.slice(cut + 1).trim(), decls: '', children: [] };
+      parent.children.push(block);
+      stack.push(block);
+      buf = '';
+    } else if (c === '}') {
+      if (stack.length === 1) errors.push('unbalanced braces: a } with no {');
+      else stack.pop()!.decls += buf;
+      buf = '';
+    } else buf += c;
+  }
+  if (stack.length > 1) errors.push('unbalanced braces: a { that is never closed');
+  return { blocks: top.children, topLevel: top.decls + buf, errors };
+}
 
 /** CSS named colours (CSS Color 4) and system colours. */
 const NAMED =
   'aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen ' +
   'accentcolor accentcolortext activetext buttonborder buttonface buttontext canvas canvastext field fieldtext graytext highlight highlighttext linktext mark marktext selecteditem selecteditemtext visitedtext';
 const COLOUR_TOKEN = new RegExp(`#[0-9a-f]+\\b|\\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\\(|\\b(?:${NAMED.split(' ').join('|')})\\b`, 'gi');
-/** The values a colour may take outside :root. */
+const hasColour = (v: string): boolean => (v.match(COLOUR_TOKEN) ?? []).length > 0;
+/** The values a colour may take outside the two :root blocks. */
 const ALLOWED_OUTSIDE = /^(?:var\(--[\w-]+\)|inherit|currentcolor|transparent)$/i;
+const RRGGBB = /^#[0-9a-f]{6}$/i;
+const DARK_MEDIA = /^@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)$/i;
+/** Text drawn in these properties' colour: `transparent` there hides the words. */
+const TEXT_COLOUR = new Set(['color', '-webkit-text-fill-color']);
+/** Ways to change a colour after the pairs are checked, banned outright. */
+const BANNED_PROPS = new Set(['filter', 'backdrop-filter', '-webkit-backdrop-filter', 'box-shadow', 'text-shadow', 'mix-blend-mode', 'background-blend-mode']);
+/** Remote or extra assets, banned anywhere in the stylesheet. */
+const BANNED_ANYWHERE: [RegExp, string][] = [
+  [/@import\b/i, '@import'],
+  [/@font-face\b/i, '@font-face'],
+  [/\burl\(/i, 'url('],
+  [/\bimage-set\(/i, 'image-set('],
+];
 
 /** Declarations `[property, value]` of a block body. */
 const declarations = (body: string): [string, string][] =>
@@ -35,42 +92,111 @@ function belowOne(v: string): boolean {
   return m[2] === '%' ? n < 100 : n < 1;
 }
 
+/** Colour tokens of a value, split at spaces outside parentheses. */
+const tokens = (value: string): string[] => value.split(/\s+(?![^(]*\))/);
+
+/** The colour variables of the light `:root` and the dark `:root`, as `ui.css` defines them. */
+export function themesOf(css: string): Record<Theme, Map<string, string>> {
+  const { blocks } = parseCss(stripComments(css));
+  const read = (b: CssBlock | undefined): Map<string, string> =>
+    new Map(declarations(b?.decls ?? '').filter(([p, v]) => p.startsWith('--') && RRGGBB.test(v)).map(([p, v]) => [p, v.toLowerCase()]));
+  const dark = blocks.find((b) => DARK_MEDIA.test(b.prelude))?.children.find((c) => c.prelude === ':root');
+  return { light: read(blocks.find((b) => b.prelude === ':root')), dark: read(dark) };
+}
+
 /**
- * Every way a colour could escape the pairs in UI_COLOURS: a :root colour that is not `#rrggbb`; a
- * colour outside :root that is not a variable (or inherit, currentColor, transparent); color-mix;
- * any filter; an opacity below 1.
+ * Every way a colour could escape the pairs in UI_PAIRS. Reads the stylesheet as nested blocks
+ * (parseCss): exactly one top-level `:root` (light) and exactly one `@media (prefers-color-scheme: dark)`
+ * holding exactly one `:root` (dark) and nothing else; the dark `:root` defines only `#rrggbb`
+ * variables, the same names as the light `:root`'s colour variables; a token is a value, never
+ * another token; no variable is defined anywhere else; a `var()` names a defined token; outside the
+ * two `:root` blocks a colour is a variable, `inherit`, `currentColor` or `transparent`, and text is
+ * never `transparent`; no color-mix, filter, backdrop-filter, shadow, blend mode, opacity below 1,
+ * `url(`, `image-set(`, `@import` or `@font-face`.
  */
 export function colourGuard(css: string): string[] {
   const src = stripComments(css);
   const out: string[] = [];
-  if ((src.match(/:root\s*\{/g) ?? []).length > 1) out.push(':root: more than one :root block');
-  for (const [prop, value] of declarations(rootOf(src))) {
-    if (!prop.startsWith('--')) {
-      // Not a variable: a colour in it must still come from a variable (color-scheme is a keyword).
-      for (const token of value.split(/\s+(?![^(]*\))/)) {
-        if (prop !== 'color-scheme' && (token.match(COLOUR_TOKEN) ?? []).length > 0 && !ALLOWED_OUTSIDE.test(token)) out.push(`:root ${prop}: ${token}`);
+  for (const [re, name] of BANNED_ANYWHERE) if (re.test(src)) out.push(`${name}: not allowed in the stylesheet`);
+  const { blocks, topLevel, errors } = parseCss(src);
+  out.push(...errors);
+  if (topLevel.trim() !== '') out.push(`a statement outside every block: ${topLevel.trim()}`);
+
+  // The light :root: colour variables are #rrggbb; other tokens (fonts, sizes) hold no colour.
+  const lights = blocks.filter((b) => b.prelude === ':root');
+  if (lights.length !== 1) out.push(`:root: ${lights.length} top-level :root blocks, expected exactly one`);
+  const lightColours = new Set<string>();
+  const otherTokens = new Set<string>();
+  for (const light of lights) {
+    if (light.children.length > 0) out.push(':root: a block nested in the light :root');
+    for (const [prop, value] of declarations(light.decls)) {
+      if (!prop.startsWith('--')) {
+        // Not a variable: a colour in it must still come from a variable (color-scheme is a keyword).
+        if (prop === 'color-scheme') continue;
+        for (const token of tokens(value)) if (hasColour(token) && !ALLOWED_OUTSIDE.test(token)) out.push(`:root ${prop}: ${token}`);
+        continue;
       }
-      continue;
+      if (/var\(/i.test(value)) out.push(`:root ${prop}: a token defined from another token (${value})`);
+      if (hasColour(value)) {
+        if (!RRGGBB.test(value)) out.push(`:root ${prop}: ${value} is not #rrggbb`);
+        lightColours.add(prop);
+      } else otherTokens.add(prop);
     }
-    if ((value.match(COLOUR_TOKEN) ?? []).length > 0 && !/^#[0-9a-f]{6}$/i.test(value)) out.push(`:root ${prop}: ${value} is not #rrggbb`);
   }
-  let roots = 0;
-  for (const m of src.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    const selector = m[1]!.trim();
-    // The first :root is checked above; any other is reported there and its colours checked here.
-    if (selector === ':root' && roots++ === 0) continue;
-    for (const [prop, value] of declarations(m[2]!)) {
-      if (/color-mix\(/i.test(value)) out.push(`${selector} ${prop}: color-mix`);
-      if (prop === 'filter' || prop === 'backdrop-filter') out.push(`${selector} ${prop}: ${value}`);
-      if (prop === 'opacity' && belowOne(value)) out.push(`${selector} opacity: ${value}`);
-      if (prop.startsWith('--')) out.push(`${selector} ${prop}: a variable defined outside :root`);
-      for (const token of value.split(/\s+(?![^(]*\))/)) {
-        if ((token.match(COLOUR_TOKEN) ?? []).length > 0 && !ALLOWED_OUTSIDE.test(token)) out.push(`${selector} ${prop}: ${token}`);
+
+  // The dark block: one :root, colour variables only, the light names exactly.
+  const darks = blocks.filter((b) => DARK_MEDIA.test(b.prelude));
+  if (darks.length !== 1) out.push(`@media (prefers-color-scheme: dark): ${darks.length} blocks, expected exactly one`);
+  for (const dark of darks) {
+    if (declarations(dark.decls).length > 0) out.push('@media (prefers-color-scheme: dark): declarations outside its :root');
+    const roots = dark.children.filter((c) => c.prelude === ':root');
+    for (const c of dark.children.filter((x) => x.prelude !== ':root')) out.push(`@media (prefers-color-scheme: dark) ${c.prelude}: only one :root may be inside`);
+    if (roots.length !== 1) out.push(`@media (prefers-color-scheme: dark): ${roots.length} :root blocks inside, expected exactly one`);
+    for (const root of roots) {
+      if (root.children.length > 0) out.push('dark :root: a block nested in the dark :root');
+      const names = new Set<string>();
+      for (const [prop, value] of declarations(root.decls)) {
+        if (!prop.startsWith('--')) {
+          out.push(`dark :root ${prop}: the dark :root defines only colour variables`);
+          continue;
+        }
+        if (!RRGGBB.test(value)) out.push(`dark :root ${prop}: ${value} is not #rrggbb`);
+        if (!lightColours.has(prop)) out.push(`dark :root ${prop}: not a colour variable of the light :root`);
+        names.add(prop);
       }
+      for (const name of lightColours) if (!names.has(name)) out.push(`dark :root: ${name} is missing`);
     }
   }
-  return out;
+
+  // Every other block, at any depth.
+  const walk = (b: CssBlock): void => {
+    const sel = b.prelude;
+    if (/prefers-color-scheme/i.test(sel)) out.push(`${sel}: the only colour-scheme block is @media (prefers-color-scheme: dark), at the top level`);
+    if (/:root\b/.test(sel)) out.push(`${sel}: a :root block other than the light one and the dark one`);
+    for (const [prop, value] of declarations(b.decls)) {
+      if (prop.startsWith('--')) out.push(`${sel} ${prop}: a variable defined outside the two :root blocks`);
+      if (/color-mix\(/i.test(value)) out.push(`${sel} ${prop}: color-mix`);
+      if (BANNED_PROPS.has(prop) && !/^(?:none|normal)$/i.test(value)) out.push(`${sel} ${prop}: ${value}`);
+      if (prop === 'opacity' && belowOne(value)) out.push(`${sel} opacity: ${value}`);
+      if (TEXT_COLOUR.has(prop) && /^transparent$/i.test(value)) out.push(`${sel} ${prop}: transparent text`);
+      for (const token of tokens(value)) if (hasColour(token) && !ALLOWED_OUTSIDE.test(token)) out.push(`${sel} ${prop}: ${token}`);
+    }
+    b.children.forEach(walk);
+  };
+  for (const b of blocks) if (!lights.includes(b) && !darks.includes(b)) walk(b);
+
+  // Every token used is defined (a colour one in both themes: a missing dark name is reported above).
+  for (const m of src.matchAll(/var\(\s*(--[\w-]+)/g)) {
+    const name = m[1]!;
+    if (!lightColours.has(name) && !otherTokens.has(name)) out.push(`var(${name}): used but not defined in the light :root`);
+  }
+  return [...new Set(out)];
 }
+
+/** The two :root blocks as the guard accepts them, for the self-tests. */
+const OK_LIGHT = ':root {\n  color-scheme: light dark;\n  --fg: #000000;\n  --bg: #ffffff;\n  --danger: #b3261e;\n  --space-1: 4px;\n}\n';
+const OK_DARK = '@media (prefers-color-scheme: dark) {\n  :root {\n    --fg: #ffffff;\n    --bg: #000000;\n    --danger: #f2958c;\n  }\n}\n';
+const OK = OK_LIGHT + OK_DARK;
 
 describe('contrastRatio', () => {
   it('black on white is 21:1, a colour on itself 1:1, and order does not matter', () => {
@@ -85,49 +211,119 @@ describe('contrastRatio', () => {
     expect(() => contrastRatio('#fff', '#000000')).toThrow();
     expect(() => contrastRatio('red', '#000000')).toThrow();
   });
+
+  it('the minimum by kind: text 4.5, large text 3, graphics 3, decorative dividers 1.3', () => {
+    const at = (kind: PairKind): number => minimumFor({ fg: '#000000', bg: '#ffffff', kind });
+    expect([at('text'), at('large'), at('graphic'), at('decorative')]).toEqual([4.5, 3, 3, 1.3]);
+  });
 });
 
-describe('UI colours', () => {
-  it('every UI colour pair meets its minimum', () => {
-    const failing = Object.entries(UI_COLOURS)
-      .map(([name, p]) => ({ name, ratio: contrastRatio(p.fg, p.bg), min: minimumFor(p) }))
-      .filter((r) => r.ratio < r.min);
+describe('UI colours, light and dark', () => {
+  const css = themesOf(CSS);
+
+  it('two schemes: light by default, dark under prefers-color-scheme, the same colour variables', () => {
+    const { blocks } = parseCss(NO_COMMENTS);
+    const light = blocks.filter((b) => b.prelude === ':root');
+    const dark = blocks.filter((b) => DARK_MEDIA.test(b.prelude));
+    expect(light).toHaveLength(1);
+    expect(dark).toHaveLength(1);
+    // Form controls and scrollbars follow the theme; native checkboxes take the accent.
+    expect(light[0]!.decls).toMatch(/color-scheme:\s*light dark;/);
+    expect(light[0]!.decls).toMatch(/accent-color:\s*var\(--accent\);/);
+    expect([...css.dark.keys()].sort()).toEqual([...css.light.keys()].sort());
+    expect(css.light.size).toBe(25);
+    // The page's own text and background come from the variables, not the browser's defaults.
+    expect(NO_COMMENTS).toMatch(/body\s*\{[^}]*color:\s*var\(--fg\)[^}]*background:\s*var\(--bg\)/);
+  });
+
+  it('UI_THEMES matches ui.css, both blocks', () => {
+    for (const theme of THEMES) expect(Object.fromEntries(css[theme]), theme).toEqual(UI_THEMES[theme]);
+    expect(THEMES).toEqual(['light', 'dark']);
+  });
+
+  it('every pair passes in both themes, computed from the values in ui.css', () => {
+    const failing: string[] = [];
+    for (const theme of THEMES) {
+      for (const [key, p] of Object.entries(UI_PAIRS)) {
+        const fg = css[theme].get(p.fg);
+        const bg = css[theme].get(p.bg);
+        expect(fg, `${theme} ${key}: ${p.fg}`).toMatch(RRGGBB);
+        expect(bg, `${theme} ${key}: ${p.bg}`).toMatch(RRGGBB);
+        const ratio = contrastRatio(fg!, bg!);
+        const min = minimumFor({ fg: fg!, bg: bg!, kind: p.kind });
+        if (ratio < min) failing.push(`${theme} ${key}: ${ratio.toFixed(2)} < ${min}`);
+      }
+    }
     expect(failing).toEqual([]);
-    expect(Object.keys(UI_COLOURS).length).toBeGreaterThan(15);
+    // The plan's 54 pairs, the 15 the components use (preflight P25), and 2 found in ui.css.
+    expect(Object.keys(UI_PAIRS)).toHaveLength(71);
+    // UI_COLOURS is every pair in both themes, with the values of that theme.
+    expect(Object.keys(UI_COLOURS)).toHaveLength(71 * 2);
+    for (const theme of THEMES) for (const [key, p] of Object.entries(UI_PAIRS)) expect(UI_COLOURS[`${theme} ${key}`]).toEqual({ fg: UI_THEMES[theme][p.fg], bg: UI_THEMES[theme][p.bg], kind: p.kind });
+  });
+
+  it('every colour variable is in some pair; decorative only for --line-subtle; keys name their variables', () => {
+    const named = new Set<UiVar>();
+    for (const [key, p] of Object.entries(UI_PAIRS)) {
+      expect(key.endsWith(`: ${p.fg} on ${p.bg}`), key).toBe(true);
+      named.add(p.fg).add(p.bg);
+      if (p.kind === 'decorative') expect(p.fg, key).toBe('--line-subtle');
+      if (p.fg === '--line-subtle') expect(p.kind, key).toBe('decorative');
+    }
+    expect([...named].sort()).toEqual(Object.keys(UI_THEMES.light).sort());
+  });
+
+  it('the plan\'s values: --fg on --bg 16.91 light and 15.03 dark; disabled controls kept over 4:1', () => {
+    expect(contrastRatio(UI_THEMES.light['--fg'], UI_THEMES.light['--bg'])).toBeCloseTo(16.91, 2);
+    expect(contrastRatio(UI_THEMES.dark['--fg'], UI_THEMES.dark['--bg'])).toBeCloseTo(15.03, 2);
+    for (const theme of THEMES) expect(contrastRatio(UI_THEMES[theme]['--disabled-fg'], UI_THEMES[theme]['--disabled-bg'])).toBeGreaterThan(4);
   });
 
   it('the greyed locked state keeps its text at 4.5:1 or more (the tint and the note show it, not faded text)', () => {
-    const locked = Object.entries(UI_COLOURS).filter(([name]) => name.includes('locked'));
-    expect(locked.length).toBeGreaterThan(0);
-    for (const [, p] of locked.filter(([, p]) => p.graphic !== true)) expect(contrastRatio(p.fg, p.bg)).toBeGreaterThanOrEqual(4.5);
+    const locked = Object.entries(UI_COLOURS).filter(([, p]) => p.kind === 'text').filter(([name]) => name.endsWith('on --locked-bg'));
+    expect(locked.length).toBeGreaterThanOrEqual(2 * 5);
+    for (const [name, p] of locked) expect(contrastRatio(p.fg, p.bg), name).toBeGreaterThanOrEqual(4.5);
     expect(NO_COMMENTS).not.toMatch(/\.locked[^{]*\{[^}]*opacity/);
   });
 
-  it('UI_COLOURS matches ui.css', () => {
-    const vars = rootVars();
-    const colourVars = [...vars].filter(([, v]) => /^#[0-9a-f]{6}$/.test(v));
-    expect(colourVars.length).toBeGreaterThan(10);
-    // Every :root colour has the value UI_VARS gives it, and nothing is missing either way.
-    expect(Object.fromEntries(colourVars)).toEqual(Object.fromEntries(Object.entries(UI_VARS).map(([k, v]) => [k, v.toLowerCase()])));
-    // Every colour variable is in some pair, and every pair names variables with their values.
-    const named = new Set<string>();
-    for (const [name, p] of Object.entries(UI_COLOURS)) {
-      const m = /: (--[\w-]+) on (--[\w-]+)$/.exec(name);
-      expect(m, name).not.toBeNull();
-      expect(p.fg).toBe(UI_VARS[m![1] as keyof typeof UI_VARS]);
-      expect(p.bg).toBe(UI_VARS[m![2] as keyof typeof UI_VARS]);
-      named.add(m![1]!).add(m![2]!);
+  it('every variable ui.css uses is a token of the light :root, and a colour one of both', () => {
+    for (const m of NO_COMMENTS.matchAll(/var\((--[\w-]+)\)/g)) {
+      const name = m[1]!;
+      if (css.light.has(name)) expect(css.dark.has(name), name).toBe(true);
+      else expect(NO_COMMENTS, name).toMatch(new RegExp(`:root\\s*\\{[^}]*${name}\\s*:`));
     }
-    expect([...named].sort()).toEqual(Object.keys(UI_VARS).sort());
-    // Every variable ui.css uses is defined in :root.
-    for (const m of NO_COMMENTS.matchAll(/var\((--[\w-]+)\)/g)) expect(vars.has(m[1]!), m[1]).toBe(true);
   });
+});
 
-  it('ui.css uses no colour outside its :root variables, no colour that is not #rrggbb, no filter, no faded text', () => {
+describe('the colour guard', () => {
+  it('ui.css uses no colour outside its two :root blocks, no colour that is not #rrggbb, no filter, no faded text', () => {
     expect(colourGuard(CSS)).toEqual([]);
   });
 
-  it('the guard reports each way around it', () => {
+  it('reads the dark block as written in ui.css, and the same block with its inner } at column 0', () => {
+    const { blocks } = parseCss(NO_COMMENTS);
+    const dark = blocks.find((b) => DARK_MEDIA.test(b.prelude))!;
+    expect(dark.children.map((c) => c.prelude)).toEqual([':root']);
+    expect(dark.children[0]!.children).toEqual([]);
+    // The as-written dark block, cut out of ui.css, beside the as-written light :root: no finding.
+    const darkSource = /@media \(prefers-color-scheme: dark\) \{\n[\s\S]*?\n\}/.exec(NO_COMMENTS)?.[0] ?? '';
+    const lightSource = /(?:^|\n):root \{\n[\s\S]*?\n\}/.exec(NO_COMMENTS)?.[0] ?? '';
+    expect(darkSource).not.toBe('');
+    expect(colourGuard(`${lightSource}\n${darkSource}\n`)).toEqual([]);
+    // Unindented, the inner } no longer ends a regex match early; the parser still reads it as inside.
+    const flat = darkSource.replace(/\n {2,}/g, '\n');
+    expect(colourGuard(`${lightSource}\n${flat}\n`)).toEqual([]);
+    expect(themesOf(`${lightSource}\n${flat}\n`).dark.size).toBe(25);
+  });
+
+  it('every @media block closes at column 0 with its inner rules indented, so the a11y regexes read whole blocks (P26)', () => {
+    const { blocks } = parseCss(NO_COMMENTS);
+    const media = blocks.filter((b) => b.prelude.startsWith('@media'));
+    const byRegex = [...NO_COMMENTS.matchAll(/(@media[^{]*)\{([\s\S]*?)\n\}/g)].map((m) => [m[1]!.trim(), parseCss(m[2]!).blocks.length]);
+    expect(byRegex).toEqual(media.map((b) => [b.prelude, b.children.length]));
+  });
+
+  it('reports each way around it', () => {
     const bypasses: [string, string][] = [
       ['a { color: gray; }', 'a color: gray'],
       ['a { border: 1px solid silver; }', 'a border: silver'],
@@ -135,32 +331,63 @@ describe('UI colours', () => {
       ['a { color: rgb(1, 2, 3); }', 'a color: rgb(1, 2, 3)'],
       ['a { outline: 2px solid Highlight; }', 'a outline: Highlight'],
       ['a { color: color-mix(in srgb, var(--fg) 40%, white); }', 'a color: color-mix'],
+      ['a { color: light-dark(var(--fg), var(--bg)); }', 'a color: light-dark('],
+      ['a { color: var(--fg, red); }', 'a color: var(--fg, red)'],
       ['a { filter: opacity(0.5); }', 'a filter: opacity(0.5)'],
+      ['a { backdrop-filter: blur(2px); }', 'a backdrop-filter: blur(2px)'],
+      ['a { mix-blend-mode: difference; }', 'a mix-blend-mode: difference'],
+      ['a { background-blend-mode: multiply; }', 'a background-blend-mode: multiply'],
       ['a { opacity: 40%; }', 'a opacity: 40%'],
       ['a { opacity: .6; }', 'a opacity: .6'],
+      ['a { box-shadow: 0 1px 2px var(--fg); }', 'a box-shadow: 0 1px 2px var(--fg)'],
+      ['a { text-shadow: 0 0 1px var(--fg); }', 'a text-shadow: 0 0 1px var(--fg)'],
+      ['a { color: transparent; }', 'a color: transparent text'],
+      ['a { -webkit-text-fill-color: transparent; }', 'a -webkit-text-fill-color: transparent text'],
+      ['a { background: url(https://fonts.example.invalid/x.woff2); }', 'url(: not allowed'],
+      ['@import url(x.css);', '@import: not allowed'],
+      ['@import "x.css";', 'a statement outside every block: @import "x.css";'],
+      ['@font-face { font-family: X; src: local(X); }', '@font-face: not allowed'],
+      ['a { background: image-set("x.png" 1x); }', 'image-set(: not allowed'],
+      ['a { --x: #000000; }', 'a --x: a variable defined outside the two :root blocks'],
+      ['a { color: var(--nowhere); }', 'var(--nowhere): used but not defined in the light :root'],
+      ['@media (max-width: 480px) {\n  a { color: red; }\n}', 'a color: red'],
+      // The light :root.
       [':root { --x: #aaa; } a { color: var(--x); }', ':root --x: #aaa is not #rrggbb'],
       [':root { --x: rgb(1, 2, 3); }', ':root --x: rgb(1, 2, 3) is not #rrggbb'],
       [':root { --x: silver; }', ':root --x: silver is not #rrggbb'],
-      ['a { --x: #000000; }', 'a --x: a variable defined outside :root'],
-      // A second :root block would be read by the browser but not by the pairs above.
-      [':root { --fg: #000000; } :root { --fg: #777777; }', ':root: more than one :root block'],
-      // A colour property set directly in :root, not through a variable.
+      [':root { --x: var(--fg); }', ':root --x: a token defined from another token'],
       [':root { --fg: #000000; color: gray; }', ':root color: gray'],
       [':root { --fg: #000000; background: #fff; }', ':root background: #fff'],
+      // A second :root would be read by the browser but not by the pairs.
+      [`${OK} :root { --fg: #777777; }`, ':root: 2 top-level :root blocks'],
+      [`${OK} @media (max-width: 480px) {\n  :root {\n    --fg: #777777;\n  }\n}`, ':root: a :root block other than the light one and the dark one'],
+      [`${OK} html:root { color: var(--fg); }`, 'html:root: a :root block other than'],
+      // The dark block.
+      [OK_LIGHT, '@media (prefers-color-scheme: dark): 0 blocks, expected exactly one'],
+      [`${OK}${OK_DARK}`, '@media (prefers-color-scheme: dark): 2 blocks, expected exactly one'],
+      [OK_LIGHT + OK_DARK.replace('    --danger: #f2958c;\n', ''), 'dark :root: --danger is missing'],
+      [OK_LIGHT + OK_DARK.replace('--fg: #ffffff;', '--fg: #ffffff;\n    --extra: #123456;'), 'dark :root --extra: not a colour variable of the light :root'],
+      [OK_LIGHT + OK_DARK.replace('--fg: #ffffff;', '--fg: #fff;'), 'dark :root --fg: #fff is not #rrggbb'],
+      [OK_LIGHT + OK_DARK.replace('--fg: #ffffff;', '--fg: #ffffff;\n    color-scheme: dark;'), 'dark :root color-scheme: the dark :root defines only colour variables'],
+      [OK_LIGHT + OK_DARK.replace('--fg: #ffffff;', '--fg: #ffffff;\n    --space-1: 8px;'), 'dark :root --space-1: not a colour variable of the light :root'],
+      [OK_LIGHT + OK_DARK.replace('  }\n}', '  }\n  a { color: var(--fg); }\n}'), '@media (prefers-color-scheme: dark) a: only one :root may be inside'],
+      [`${OK}@media (prefers-color-scheme: light) {\n  a { color: var(--fg); }\n}`, '@media (prefers-color-scheme: light): the only colour-scheme block'],
+      [`${OK}@media (prefers-color-scheme: dark) and (max-width: 480px) {\n  a { color: var(--fg); }\n}`, 'and (max-width: 480px): the only colour-scheme block'],
+      ['a { color: var(--fg); ', 'unbalanced braces'],
     ];
     for (const [css, expected] of bypasses) {
       const found = colourGuard(css);
-      expect(found.length, css).toBeGreaterThan(0);
-      expect(found.some((f) => f.startsWith(expected.split(':')[0]!) && f.includes(expected.split(': ').pop()!.split(' ')[0]!)), `${css} → ${found.join(' | ')}`).toBe(true);
+      expect(
+        found.some((f) => f.includes(expected)),
+        `${css} → ${found.join(' | ')}`,
+      ).toBe(true);
     }
-    // What is allowed: variables, inherit, currentColor, transparent, opacity 1 and 100%.
-    expect(colourGuard(':root { --fg: #000000; color-scheme: light; } a { color: var(--fg); border: 1px solid currentColor; background: transparent; color: inherit; opacity: 1; } b { opacity: 100%; }')).toEqual([]);
-  });
-
-  it('one light colour scheme: there is no dark theme, so the pairs above are what is shown', () => {
-    expect(ROOT).toMatch(/color-scheme:\s*light;/);
-    expect(NO_COMMENTS).not.toMatch(/prefers-color-scheme/);
-    // The page's own text and background come from the variables, not the browser's defaults.
-    expect(NO_COMMENTS).toMatch(/body\s*\{[^}]*color:\s*var\(--fg\)[^}]*background:\s*var\(--bg\)/);
+    // What is allowed: variables, inherit, currentColor, transparent backgrounds, opacity 1 and 100%,
+    // no shadow, a normal blend, rules inside other @media blocks.
+    expect(
+      colourGuard(
+        `${OK}a { color: var(--fg); border: 1px solid currentColor; background: transparent; color: inherit; opacity: 1; box-shadow: none; mix-blend-mode: normal; padding: var(--space-1); } b { opacity: 100%; }\n@media (max-width: 480px) {\n  a { color: var(--danger); }\n}\n`,
+      ),
+    ).toEqual([]);
   });
 });

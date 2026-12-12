@@ -1,25 +1,86 @@
 /* Shared styles for the popup, approval and dashboard pages (MV3 CSP: no inline styles or scripts). */
+/* Design tokens. Colours: light here, dark under prefers-color-scheme below, the same names in
+   both; every colour is #rrggbb and in a checked pair (contrast.ts UI_THEMES, UI_PAIRS). The theme
+   follows the system; color-scheme makes form controls and scrollbars follow it too. */
 :root {
-  /* One light scheme: every colour below is checked for contrast in contrast.ts (UI_COLOURS). */
-  color-scheme: light;
-  font: 14px/1.4 system-ui, sans-serif;
-  --fg: #000000;
+  color-scheme: light dark;
+  accent-color: var(--accent);
+  font: 14px/1.4 var(--font-sans);
   --bg: #ffffff;
-  --muted: #4d4d4d;
+  --surface: #f5f7fa;
+  --inset: #eceff3;
+  --fg: #1a1d21;
+  --muted: #50575f;
+  --placeholder: #646b73;
+  --line: #7d858f;
+  --line-subtle: #d3d8de;
+  --accent: #1d4fa8;
+  --accent-hover: #173f87;
+  --on-accent: #ffffff;
+  --focus: #1d4fa8;
   --danger: #b3261e;
-  --ok: #1e7b34;
-  --grey: #666666;
-  --on-strong: #ffffff;
-  --tint-code: #f0f0f0;
-  --tint-box: #f5f5f5;
-  --tint-badge: #e5e5e5;
-  --tint-locked: #ebebeb;
-  --button-bg: #efefef;
-  --disabled-fg: #767676;
-  --disabled-bg: #f7f7f7;
-  --placeholder: #6b6b6b;
-  --line: #858585;
-  --focus: #0b57d0;
+  --danger-hover: #8f1e18;
+  --on-danger: #ffffff;
+  --danger-bg: #fcecea;
+  --ok: #1b6e30;
+  --ok-bg: #e7f4ea;
+  --info-bg: #e8effa;
+  --grey: #5b6168;
+  --on-grey: #ffffff;
+  --grey-bg: #eceff3;
+  --locked-bg: #e9ebee;
+  --disabled-fg: #6e747b;
+  --disabled-bg: #f1f3f5;
+  /* Type: system fonts only, nothing is loaded. Sizes as size/line-height, for the font shorthand. */
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --text-xs: 12px/16px;
+  --text-sm: 13px/18px;
+  --text-md: 14px/20px;
+  --text-lg: 16px/22px;
+  --text-xl: 20px/26px;
+  --text-2xl: 24px/30px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+}
+/* The dark theme: colour variables only, every name of the light :root's colours. Inner rules are
+   indented and the closing brace is alone at column 0 (the stylesheet tests read blocks that way). */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121417;
+    --surface: #1b1f24;
+    --inset: #242931;
+    --fg: #e6e8eb;
+    --muted: #a9b0b8;
+    --placeholder: #959ca5;
+    --line: #7b838d;
+    --line-subtle: #363c44;
+    --accent: #8db4f5;
+    --accent-hover: #a9c6f7;
+    --on-accent: #0c1a33;
+    --focus: #8db4f5;
+    --danger: #f2958c;
+    --danger-hover: #f5aea7;
+    --on-danger: #2a0b08;
+    --danger-bg: #3a1d1b;
+    --ok: #7fcf95;
+    --ok-bg: #17301f;
+    --info-bg: #18263b;
+    --grey: #a2a9b1;
+    --on-grey: #121417;
+    --grey-bg: #272c33;
+    --locked-bg: #2a2f36;
+    --disabled-fg: #8a9199;
+    --disabled-bg: #1f2328;
+  }
 }
 /* Chrome's extension-page stylesheet sets body to 75%: body text takes the 14px set above. */
 body {
@@ -66,7 +127,7 @@ pre {
   overflow: auto;
   margin: 0;
   padding: 6px;
-  background: var(--tint-code);
+  background: var(--inset);
   border-radius: 4px;
   font-size: 12px;
 }
@@ -92,7 +153,7 @@ pre {
   display: inline-block;
   padding: 0 6px;
   border-radius: 8px;
-  background: var(--tint-badge);
+  background: var(--inset);
   font-size: 12px;
 }
 .warn,
@@ -122,14 +183,15 @@ button {
   padding: 6px 10px;
   text-align: left;
   color: var(--fg);
-  background: var(--button-bg);
+  background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 4px;
 }
 button:hover:not(:disabled) {
-  background: var(--tint-badge);
+  background: var(--inset);
 }
-/* Text fields, selects, checkboxes and radios keep the browser's own borders and accent colour. */
+/* Text fields and selects keep the browser's own borders (color-scheme picks the light or dark ones);
+   checkboxes and radios take --accent through accent-color. */
 input,
 select,
 textarea {
@@ -181,7 +243,7 @@ button:disabled .sub {
   text-align: center;
   font-weight: 700;
   background: var(--grey);
-  color: var(--on-strong);
+  color: var(--on-grey);
   border-radius: 3px;
 }
 .explain,
@@ -195,13 +257,13 @@ footer {
 }
 .badge.third-party {
   background: var(--danger);
-  color: var(--on-strong);
+  color: var(--on-danger);
   font-weight: 700;
 }
 /* Page-written text in a box of its own, so it cannot pass for the page's own sections. */
 .boxed {
   border: 1px solid var(--line);
-  background: var(--tint-box);
+  background: var(--surface);
   border-radius: 4px;
   padding: 6px;
   white-space: pre-wrap;
@@ -261,7 +323,7 @@ main.dashboard nav a[aria-current='page'] {
 }
 /* A control locked by policy: disabled, greyed by a tint and the note, never by fading its text (Locked.tsx). */
 .locked {
-  background: var(--tint-locked);
+  background: var(--locked-bg);
   border-radius: 4px;
   padding: 4px 6px;
 }
@@ -413,7 +475,7 @@ button.link {
   padding: 0;
   border: 0;
   background: none;
-  color: var(--focus);
+  color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 2px;
   font-size: inherit;
