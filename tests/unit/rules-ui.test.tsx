@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import type { Rule, RuleSet } from '../../src/engine/rules';
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED, LOCKED_TEXT, type Locks } from '../../src/shared/locks';
@@ -22,6 +23,7 @@ const viewOf = (rules: Rule[] = [], over: { locks?: Locks; managedRules?: Rule[]
   settings: settings(rules, over.rev === undefined ? {} : { rev: over.rev }),
   locks: over.locks ?? ALL_UNLOCKED,
   managedRules: over.managedRules ?? [],
+  policy: UNMANAGED,
 });
 
 const cap: Rule = { site: 'localhost:5190', tool: 'transfer_test', when: { amount: { gt: 500 } }, action: 'block', note: 'Amount cap 500' };
@@ -611,7 +613,7 @@ describe('rule tester', () => {
 });
 
 describe('rules in the dashboard', () => {
-  const ok = (rules: Rule[], rev: number): SettingsGetAnswer => ({ ok: true, settings: settings(rules, { rev }), locks: ALL_UNLOCKED, managedRules: [] });
+  const ok = (rules: Rule[], rev: number): SettingsGetAnswer => ({ ok: true, settings: settings(rules, { rev }), locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
 
   async function mountDashboard(api: FirewallApi) {
     await act(async () => {
@@ -704,7 +706,7 @@ describe('rules in the dashboard', () => {
   function store(initial: Settings) {
     const db = { settings: initial, locks: ALL_UNLOCKED as Locks, invalid: false };
     const settingsGet = vi.fn<FirewallApi['settingsGet']>(() =>
-      Promise.resolve(db.invalid ? { ok: false, error: 'invalid', errors: ['x'], rev: db.settings.rev, locks: db.locks, managedRules: [] } : { ok: true, settings: structuredClone(db.settings), locks: db.locks, managedRules: [] }),
+      Promise.resolve(db.invalid ? { ok: false, error: 'invalid', errors: ['x'], rev: db.settings.rev, locks: db.locks, managedRules: [], policy: UNMANAGED } : { ok: true, settings: structuredClone(db.settings), locks: db.locks, managedRules: [], policy: UNMANAGED }),
     );
     const settingsWrite = vi.fn<FirewallApi['settingsWrite']>((rev, patch) => {
       if (rev !== db.settings.rev) return Promise.resolve({ ok: false, error: 'conflict' });

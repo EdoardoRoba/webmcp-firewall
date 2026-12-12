@@ -16,6 +16,7 @@ import type { ApprovalRequest, Choice } from '../engine/approvals';
 import type { StatusView } from '../engine/engine';
 import type { LogEvent, LogPage, LogPageQuery } from '../engine/log';
 import type { PinSiteSummary, PinView } from '../engine/pins';
+import type { PolicyState } from '../engine/policy-state';
 import type { ScanReport } from '../engine/scan';
 import type { Rule } from '../engine/rules';
 import type { Settings, SettingsPatch, SiteAction, WriteResult } from '../engine/settings';
@@ -56,9 +57,17 @@ export type PageRequest =
 export type PageKind = PageRequest['kind'];
 
 export interface SettingsView {
+  /**
+   * The settings calls are decided with: the stored settings with the policy's protection level,
+   * trap tools and log retention where it sets them (their `rev` is the stored one).
+   */
   settings: Settings;
+  /** `locksFrom(policy.policy)`. */
   locks: Locks;
+  /** The policy's rules. */
   managedRules: Rule[];
+  /** The organization's policy as the worker holds it (one state for every field of this answer). */
+  policy: PolicyState;
 }
 
 /**
@@ -66,11 +75,11 @@ export interface SettingsView {
  * stored value as plain JSON data, for the person to save before a reset; it is left out
  * (`rawOmitted`) when its JSON is over RAW_SETTINGS_MAX_BYTES or it is not JSON. `rev` is the stored
  * revision when readable: a `settings-write` based on it can repair the settings field by field.
- * `storage`: the settings could not be read; `policy`: the locks or managed rules could not be read.
+ * `storage`: the settings could not be read; `policy`: the policy source failed (the worker's never does).
  */
 export type SettingsGetAnswer =
   | ({ ok: true } & SettingsView)
-  | { ok: false; error: 'invalid'; errors: string[]; rev: number | null; raw?: unknown; rawOmitted?: 'too-large' | 'not-json'; locks: Locks; managedRules: Rule[] }
+  | { ok: false; error: 'invalid'; errors: string[]; rev: number | null; raw?: unknown; rawOmitted?: 'too-large' | 'not-json'; locks: Locks; managedRules: Rule[]; policy: PolicyState }
   | { ok: false; error: 'storage' | 'policy' };
 
 export interface SiteSummary {

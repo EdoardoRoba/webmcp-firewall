@@ -9,7 +9,7 @@
  * `chrome.webNavigation` is not available (no permission): a top navigation is detected by the
  * engine from a message with a new top-frame documentId.
  */
-import { LOG_RETENTION_DAYS_DEFAULT, PORT_NAME, STORAGE_KEYS } from '../shared/constants';
+import { PORT_NAME, STORAGE_KEYS } from '../shared/constants';
 import { isHookMessage, type EngineMessage } from '../shared/protocol';
 import { ApprovalManager } from './approvals';
 import type { Badge } from './badge';
@@ -19,17 +19,26 @@ import { idbLogStore, idbScanStore, type LogEvent } from './log';
 import { pageMessageListener } from './page-api';
 import type { ScanReport } from './scan';
 import { storagePinStore } from './pins';
-import { loadSettings, noManagedPolicy, settingsWriter, storedKeySet, type LoadedSettings, type Settings } from './settings';
+import { managedPolicySource, retentionPruner } from './policy';
+import { loadSettings, settingsWriter, storedKeySet, type LoadedSettings, type Settings } from './settings';
 import { storedTabMemory } from './tab-memory';
 
 const ignore = (): void => undefined;
 
 // ---- settings, cached until they change ---------------------------------------------------------
 
+/**
+ * The organization's policy (spec §8), read from `chrome.storage.managed` (read-only to the
+ * extension, unreachable by pages), with the last valid policy of this browser session kept in
+ * `chrome.storage.session` (see `managedPolicySource`). The engine and the page API apply it over
+ * the stored settings below.
+ */
+const policy = managedPolicySource({ read: () => chrome.storage.managed.get(null), session: chrome.storage.session, now: () => Date.now() });
+
 let settingsCache: Promise<LoadedSettings> | null = null;
-/** The log retention the log was last pruned with. */
-let retentionDays = LOG_RETENTION_DAYS_DEFAULT;
-/** Cached on success or on invalid settings; a storage read error is retried on the next call. */
+/** Prunes the log with the effective retention (the policy's over the person's), whenever it changes. */
+const retention = retentionPruner((now, days) => log.prune(now, days), () => Date.now());
+/** The stored settings: cached on success or on invalid settings; a storage read error is retried on the next call. */
 function settings(): Promise<LoadedSettings> {
   if (settingsCache !== null) return settingsCache;
   const loading = loadSettings(chrome.storage.local);
@@ -41,11 +50,13 @@ function settings(): Promise<LoadedSettings> {
 }
 /** A page wrote settings: the next call decides with them (set before the page is answered). */
 function settingsWritten(s: Settings): void {
-  settingsCache = Promise.resolve({ ok: true, settings: structuredClone(s) });
-  if (s.logRetentionDays !== retentionDays) {
-    retentionDays = s.logRetentionDays;
-    log.prune(Date.now(), retentionDays).catch(ignore);
-  }
+  const written: LoadedSettings = { ok: true, settings: structuredClone(s) };
+  settingsCache = Promise.resolve(written);
+  // With the effective retention: a write of the person's own value never prunes below the policy's.
+  policy
+    .getState()
+    .then((state) => retention.apply(written, state))
+    .catch(ignore);
 }
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === 'local' && Object.hasOwn(changes, STORAGE_KEYS.settings)) settingsCache = null;
@@ -122,7 +133,6 @@ const approvals = new ApprovalManager({
 // ---- engine -------------------------------------------------------------------------------------
 
 const log = idbLogStore();
-const policy = noManagedPolicy;
 /**
  * The pin store migrates the single-entry store of earlier versions on its first use; whichever
  * operation's migration succeeds, one log row says when versions were lost (dropped or unreadable):
@@ -156,12 +166,10 @@ engineRef = engine;
 // Migrate the pins at start (a failure is retried by the next pin operation).
 pins.migrate().catch(ignore);
 
-// Pruned with the stored retention (the default when the settings cannot be read).
-settings()
-  .then((r) => {
-    if (r.ok) retentionDays = r.settings.logRetentionDays;
-    return log.prune(Date.now(), retentionDays);
-  })
+// Pruned at start with the effective retention (the person's, or the default when the settings
+// cannot be read, unless the policy sets one); not at all while the policy is unread or unreadable.
+Promise.all([settings(), policy.getState()])
+  .then(([stored, state]) => retention.apply(stored, state))
   .catch(ignore);
 
 /** Test hooks (Task 15's e2e fixtures read them with `worker.evaluate`); absent from the production bundle. */

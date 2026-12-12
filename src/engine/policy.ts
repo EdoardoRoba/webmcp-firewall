@@ -1,8 +1,9 @@
 /**
  * The business policy (spec §8): what an organization sets for the firewall through Chrome's
  * managed storage (`schemas/managed_schema.json`, named by the manifest's `storage.managed_schema`).
- * Pure: no chrome.*, no storage. Reading the managed area and keeping the last valid policy is the
- * policy source's job (Task 3); this file only defines the model and checks it.
+ * The model (`parsePolicy`, `withFallback`, `locksFrom`, `applyPolicy`) is pure. The policy source
+ * (`managedPolicySource`, at the end) reads the managed area through a function it is given and
+ * keeps the last valid policy in `chrome.storage.session`; it uses no other chrome.* API.
  *
  * The policy is written by an administrator but read here as untrusted input. `parsePolicy`:
  * - never throws, whatever it is given (getters and proxies included);
@@ -25,12 +26,16 @@
  * Error texts carry no field name (the field is a separate member), use plain words, quote no
  * policy string longer than 64 characters and are at most `maxIssueChars` long.
  */
-import { ALL_UNLOCKED, type Locks } from '../shared/locks';
+import { LOG_RETENTION_DAYS_DEFAULT, STORAGE_KEYS } from '../shared/constants';
 import { JSON_MAX_DEPTH, scanJsonText } from '../shared/json-scan';
+import { ALL_UNLOCKED, type Locks } from '../shared/locks';
 import type { PresetName } from '../shared/types';
 import { isHost, plainHost } from './killswitch';
+import { UNMANAGED, type PolicyState } from './policy-state';
 import type { RuleSet } from './rules';
-import { checkSettingsField, type Settings } from './settings';
+import { checkSettingsField, type LoadedSettings, type PolicySource, type Settings } from './settings';
+
+export { UNMANAGED, type PolicyState };
 
 export type GreyCaseAction = 'ask' | 'deny';
 
@@ -114,7 +119,7 @@ const TEXT = Object.freeze({
   entry: (i: number, what: string) => `entry ${count(i + 1)} (counting from 1): ${what}`,
   hostNotText: 'must be a host name such as example.test',
   hostTooLong: `at most ${L.maxHostChars} characters`,
-  hostForm: 'use a host name or IPv4 address, such as example.test (no address, port, wildcard or IPv6)',
+  hostForm: 'use a host name such as example.test, or an IPv4 address such as 192.0.2.1 (no web address, port, wildcard or IPv6)',
 });
 
 /** `s` at most `max` characters, `...` marking a cut; a surrogate pair is never split. */
@@ -128,7 +133,12 @@ function cutTo(s: string, max: number): string {
 const cut = (s: string): string => cutTo(s, L.maxIssueChars);
 
 type Obj = Record<string, unknown>;
-const isObj = (x: unknown): x is Obj => typeof x === 'object' && x !== null && !Array.isArray(x);
+/** A plain object: its prototype is `Object.prototype` or null (no array, Date, Map or class instance). May throw on a proxy. */
+function isObj(x: unknown): x is Obj {
+  if (typeof x !== 'object' || x === null || Array.isArray(x)) return false;
+  const proto: unknown = Object.getPrototypeOf(x);
+  return proto === Object.prototype || proto === null;
+}
 type Checked<T> = { ok: true; value: T } | { ok: false; error: string };
 const fail = (error: string): { ok: false; error: string } => ({ ok: false, error });
 
@@ -165,9 +175,11 @@ function isPolicyHost(h: string): boolean {
 
 function checkKillSwitchSites(v: unknown): Checked<string[]> {
   if (!Array.isArray(v)) return fail(TEXT.sitesNotList);
-  if (v.length > L.maxKillSwitchSites) return fail(TEXT.sitesTooMany);
+  // Read once: a proxy or getter cannot answer a small length to the check and a large one to the loop.
+  const n = v.length;
+  if (n > L.maxKillSwitchSites) return fail(TEXT.sitesTooMany);
   const out = new Set<string>();
-  for (let i = 0; i < v.length; i++) {
+  for (let i = 0; i < n; i++) {
     const e: unknown = v[i];
     if (typeof e !== 'string' || e.length === 0) return fail(TEXT.entry(i, TEXT.hostNotText));
     // Length first (one trailing dot allowed), so a huge entry is never lower-cased; ASCII before
@@ -299,4 +311,295 @@ export function applyPolicy(s: Settings, p: ManagedPolicy): Settings {
   if (p.decoys !== undefined) out.decoys = p.decoys;
   if (p.logRetentionDays !== undefined) out.logRetentionDays = p.logRetentionDays;
   return out;
+}
+
+/**
+ * The settings the engine runs with: `applyPolicy` when the stored settings loaded; stored settings
+ * that failed pass through unchanged (they fail open, visibly: plan decision 14). Read on every
+ * decision, so it copies nothing it does not change: the result shares `userRules` and
+ * `siteActions` with `loaded` (the engine never changes settings), and is `loaded` itself when the
+ * policy sets none of these fields.
+ */
+export function effectiveSettings(loaded: LoadedSettings, p: ManagedPolicy): LoadedSettings {
+  if (!loaded.ok) return loaded;
+  if (p.preset === undefined && p.decoys === undefined && p.logRetentionDays === undefined) return loaded;
+  const s = loaded.settings;
+  return { ok: true, settings: { ...s, preset: p.preset ?? s.preset, decoys: p.decoys ?? s.decoys, logRetentionDays: p.logRetentionDays ?? s.logRetentionDays } };
+}
+
+// ---- the policy source --------------------------------------------------------------------------
+
+/** How long a caller waits for a read of the managed area that has not answered (the first decision after a worker start, or after `invalidate`). */
+export const POLICY_READ_WAIT_MS = 1000;
+
+/** Texts of the states the source reports when the policy in force is not a fresh, complete read. */
+export const POLICY_READ_TEXT = Object.freeze({
+  readFailed: 'the policy could not be read',
+  notReadYet: 'the policy has not been read yet',
+  lastValidUnreadable: 'the last valid policy could not be read',
+});
+
+/** The policy source the worker uses; `invalidate` is called when the managed area changes. */
+export interface ManagedPolicySource extends PolicySource {
+  /** The next `getState` reads the managed area again. Reads already under way answer their own callers only. */
+  invalidate(): void;
+}
+
+export interface PolicySourceDeps {
+  /** Reads the whole managed area (`chrome.storage.managed.get(null)` in the worker). */
+  read(): Promise<unknown>;
+  /** `chrome.storage.session` in the worker: where the last valid policy is kept. */
+  session: chrome.storage.StorageArea;
+  now(): number;
+  /** Resolves after `ms` (default: `setTimeout`); tests pass one they control. */
+  wait?(ms: number): Promise<void>;
+}
+
+const describeError = (e: unknown): string => {
+  try {
+    return e instanceof Error ? `${e.name}: ${e.message}` : 'unknown error';
+  } catch {
+    return 'unknown error';
+  }
+};
+
+/** The managed policy as kept in session storage: `rules` is the checked rule set (an object), not its JSON text. */
+const STORED_CHECKS: typeof CHECKS = {
+  ...CHECKS,
+  rules: (v) => {
+    const error = checkSettingsField('userRules', v);
+    return error === null ? { ok: true, value: v as RuleSet } : fail(error);
+  },
+};
+
+/**
+ * The last valid policy read back from session storage, checked again field by field (storage is
+ * outside this worker's memory: an older version, or anything that wrote it, may have left other
+ * values there). A field that fails its check is dropped (it has no last valid value); a value
+ * that is not a plain object is no last valid policy (null). Bounded like `parsePolicy`: the rule
+ * set goes through `validateRuleSet`'s limits, hosts through the kill-switch check. Never throws.
+ */
+export function parseStoredPolicy(raw: unknown): ManagedPolicy | null {
+  let obj: Obj;
+  try {
+    if (!isObj(raw)) return null;
+    obj = raw;
+  } catch {
+    return null;
+  }
+  const out: ManagedPolicy = {};
+  for (const field of POLICY_FIELDS) {
+    try {
+      const v = Object.hasOwn(obj, field) ? obj[field] : undefined;
+      if (v === undefined) continue;
+      const checked = STORED_CHECKS[field](v);
+      if (checked.ok) (out as Obj)[field] = structuredClone(checked.value);
+    } catch {
+      // dropped: this field has no last valid value
+    }
+  }
+  return out;
+}
+
+function deepFreeze<T>(x: T): T {
+  if (typeof x === 'object' && x !== null && !Object.isFrozen(x)) {
+    Object.freeze(x);
+    for (const v of Object.values(x)) deepFreeze(v);
+  }
+  return x;
+}
+
+function stateOf(policy: ManagedPolicy, issues: PolicyIssue[], readAt: number | null, readError: string | null): PolicyState {
+  const managed = POLICY_FIELDS.some((f) => Object.hasOwn(policy, f));
+  return deepFreeze({ managed, policy, issues: issues.slice(0, L.maxIssues), readAt, readError: readError === null ? null : cut(readError) });
+}
+
+const wholeError = (error: string): { policy: ManagedPolicy; errors: PolicyError[] } => ({ policy: {}, errors: [{ field: 'policy', error }] });
+const ignore = (): void => undefined;
+
+/**
+ * The organization's policy, read from the managed area and kept as the effective `PolicyState`.
+ *
+ * `getState` answers one cached state per generation; `invalidate` starts a new generation (the
+ * next call reads again). A read that failed is not kept: the next call reads again, and answers
+ * the failed state while that read is out. A caller waits for a read that has not answered at most
+ * `POLICY_READ_WAIT_MS` (once per read: later callers do not wait again); past it, it gets the last
+ * valid policy this worker knows (none: unmanaged) with `readError: POLICY_READ_TEXT.notReadYet`.
+ *
+ * The last valid policy (spec §8: "the last valid value for this browser session") is the
+ * effective policy of the latest successful read. It is kept in memory and in
+ * `chrome.storage.session` (key `STORAGE_KEYS.policyLastValid`), which survives worker restarts,
+ * is cleared when the browser restarts, and stays at its default access level, so content scripts
+ * cannot read it (no code changes its access level). Every session read and write
+ * goes through one serial chain, and the write stores the in-memory copy as it is when the write
+ * runs, so an older value can never land after a newer one. Only a read of the current generation
+ * changes the last valid policy: a slow read that started before an `invalidate` answers its own
+ * callers and changes nothing.
+ *
+ * Failures never loosen what the last valid policy set:
+ * - the managed area cannot be read: every field keeps its last valid value (`kept: 'last-valid'`,
+ *   error `the policy could not be read`), `readError` says why, `readAt` stays the previous one;
+ * - a field fails its check: it keeps its last valid value, or is unset and reported;
+ * - session storage cannot be read: the in-memory copy counts; with none, the last valid policy is
+ *   unknown, not empty: a broken field is then unset, the failure is reported (a `policy` issue)
+ *   and nothing is written back, so a later read can still find the stored value.
+ * A field the administrator removed is not set (never broken) and its last valid value goes.
+ * Never rejects, never throws.
+ */
+export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource {
+  const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const KEY = STORAGE_KEYS.policyLastValid;
+  let generation = 0;
+  /** The last valid policy; `known` false until session storage was read or a read of this worker set it. */
+  let last: { known: boolean; policy: ManagedPolicy | null } = { known: false, policy: null };
+  let lastReadAt: number | null = null;
+
+  let chain: Promise<unknown> = Promise.resolve();
+  const serial = <T>(op: () => Promise<T>): Promise<T> => {
+    const next = chain.then(op);
+    chain = next.then(ignore, ignore);
+    return next;
+  };
+
+  type LastValid = { known: true; policy: ManagedPolicy | null } | { known: false; error: string };
+  const lastValid = async (): Promise<LastValid> => {
+    if (last.known) return { known: true, policy: last.policy };
+    try {
+      const got = (await serial(() => deps.session.get(KEY))) as Record<string, unknown> | undefined;
+      const stored = parseStoredPolicy(got?.[KEY]);
+      // A read of this worker that set the last valid policy meanwhile is newer than the stored copy.
+      if (!last.known) last = { known: true, policy: stored };
+      return { known: true, policy: last.policy };
+    } catch (e) {
+      return last.known ? { known: true, policy: last.policy } : { known: false, error: describeError(e) };
+    }
+  };
+  const persist = (): void => {
+    serial(async () => {
+      await deps.session.set({ [KEY]: last.policy ?? {} });
+    }).catch(ignore);
+  };
+
+  const readManaged = async (): Promise<{ ok: true; raw: unknown } | { ok: false; error: string }> => {
+    try {
+      return { ok: true, raw: await deps.read() };
+    } catch (e) {
+      return { ok: false, error: describeError(e) };
+    }
+  };
+
+  /** The state while the managed area has not answered: the last valid policy known now. */
+  const notReadYet = (): PolicyState => {
+    const fb = withFallback(wholeError(POLICY_READ_TEXT.notReadYet), last.known ? last.policy : null);
+    return stateOf(fb.policy, fb.issues, lastReadAt, POLICY_READ_TEXT.notReadYet);
+  };
+
+  async function load(gen: number): Promise<PolicyState> {
+    const [lv, read] = await Promise.all([lastValid(), readManaged()]);
+    const known = lv.known ? lv.policy : null;
+    const fb = withFallback(read.ok ? parsePolicy(read.raw) : wholeError(POLICY_READ_TEXT.readFailed), known);
+    const issues = fb.issues;
+    // Without a known last valid policy a broken field may have lost a value: say so, and keep what is stored.
+    const lastValidLost = !lv.known && issues.length > 0;
+    if (lastValidLost) issues.push({ field: 'policy', error: cut(`${POLICY_READ_TEXT.lastValidUnreadable}: ${lv.error}`), kept: 'unset' });
+    let readAt = lastReadAt;
+    if (read.ok) {
+      readAt = deps.now();
+      if (gen === generation) {
+        lastReadAt = readAt;
+        if (!lastValidLost) {
+          last = { known: true, policy: structuredClone(fb.policy) };
+          persist();
+        }
+      }
+    }
+    return stateOf(fb.policy, issues, readAt, read.ok ? null : `${POLICY_READ_TEXT.readFailed}: ${read.error}`);
+  }
+
+  interface Entry {
+    gen: number;
+    settled: PolicyState | null;
+    answer: Promise<PolicyState>;
+  }
+  let current: Entry | null = null;
+
+  /** A read for `gen`. Its callers wait for it at most POLICY_READ_WAIT_MS, or not at all when `meanwhile` (the failed state being retried) is given. */
+  const start = (gen: number, meanwhile: PolicyState | null): Entry => {
+    const entry: Entry = { gen, settled: null, answer: Promise.resolve(UNMANAGED) };
+    const loading = load(gen).then(
+      (s) => s,
+      (e: unknown) => {
+        const fb = withFallback(wholeError(POLICY_READ_TEXT.readFailed), last.known ? last.policy : null);
+        return stateOf(fb.policy, fb.issues, lastReadAt, `${POLICY_READ_TEXT.readFailed}: ${describeError(e)}`);
+      },
+    );
+    void loading.then((s) => {
+      entry.settled = s;
+    });
+    if (meanwhile !== null) entry.answer = Promise.resolve(meanwhile);
+    else {
+      let timer: Promise<PolicyState>;
+      try {
+        timer = wait(POLICY_READ_WAIT_MS).then(notReadYet, notReadYet);
+      } catch {
+        timer = Promise.resolve(notReadYet());
+      }
+      entry.answer = Promise.race([loading, timer]);
+    }
+    return entry;
+  };
+
+  const getState = (): Promise<PolicyState> => {
+    try {
+      if (current === null || current.gen !== generation) current = start(generation, null);
+      else if (current.settled !== null && current.settled.readError !== null) current = start(generation, current.settled);
+      return current.settled !== null ? Promise.resolve(current.settled) : current.answer.catch(notReadYet);
+    } catch {
+      return Promise.resolve(UNMANAGED);
+    }
+  };
+
+  return {
+    getState,
+    getLocks: async () => locksFrom((await getState()).policy),
+    getManaged: async () => {
+      const rules = (await getState()).policy.rules;
+      return rules === undefined ? null : { rules: rules.rules };
+    },
+    invalidate() {
+      generation++;
+    },
+  };
+}
+
+// ---- log retention ------------------------------------------------------------------------------
+
+/**
+ * The log retention in force: the policy's when it sets one (its last valid value included), else
+ * the person's (the default when the settings cannot be read). Null when it cannot be known: the
+ * policy has not been read or could not be, or its retention is broken with no last valid value;
+ * the organization may require a longer one, so nothing is pruned then.
+ */
+export function effectiveRetention(stored: LoadedSettings, state: PolicyState): number | null {
+  if (state.policy.logRetentionDays !== undefined) return state.policy.logRetentionDays;
+  if (state.readError !== null) return null;
+  if (state.issues.some((i) => i.field === 'logRetentionDays')) return null;
+  return stored.ok ? stored.settings.logRetentionDays : LOG_RETENTION_DAYS_DEFAULT;
+}
+
+/** Prunes the log when the effective retention differs from the one it last pruned with (the first known one always prunes). Never throws. */
+export function retentionPruner(prune: (now: number, days: number) => Promise<unknown>, now: () => number): { apply(stored: LoadedSettings, state: PolicyState): void } {
+  let pruned: number | null = null;
+  return {
+    apply(stored, state) {
+      try {
+        const days = effectiveRetention(stored, state);
+        if (days === null || days === pruned) return;
+        pruned = days;
+        prune(now(), days).catch(ignore);
+      } catch {
+        // the log is pruned at the next change
+      }
+    },
+  };
 }

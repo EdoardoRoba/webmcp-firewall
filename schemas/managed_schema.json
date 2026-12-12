@@ -28,15 +28,15 @@
     },
     "killSwitchSites": {
       "title": "Kill switch on for",
-      "description": "Host names (such as example.test) whose WebMCP tools are switched off, with their subdomains. At most 1,000 hosts, each at most 253 characters; no addresses, ports, wildcards or IPv6.",
+      "description": "Sites whose WebMCP tools are switched off, with their subdomains: use a host name such as example.test, or an IPv4 address such as 192.0.2.1 (no web address, port, wildcard or IPv6). At most 1,000 hosts, each at most 253 characters.",
       "type": "array",
       "items": {
         "type": "string"
       }
     },
     "disableUserOverride": {
-      "title": "Your own rules and site choices",
-      "description": "true: the person cannot change their own rules and site choices.",
+      "title": "The person's own rules and site choices",
+      "description": "true: the person cannot change their own rules and site choices, and the person's allow rules and site allows stop applying.",
       "type": "boolean"
     }
   }

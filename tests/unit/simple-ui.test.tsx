@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import type { LogEvent, LogPage, LogPageQuery } from '../../src/engine/log';
 import { DEFAULT_SETTINGS, MAX_SITE_ACTIONS, type Settings, type SiteSetting, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED, type Locks } from '../../src/shared/locks';
@@ -13,7 +14,7 @@ import { LIST_FAILED } from '../../src/ui/shared/plain';
 import { fakeApi } from '../helpers/fake-api';
 
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 7, ...over });
-const ok = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks, managedRules: [] });
+const ok = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks, managedRules: [], policy: UNMANAGED });
 const site = (s: string, over: Partial<SiteSummary> = {}): SiteSummary => ({ site: s, host: s.replace(/:\d+$/, ''), killSwitch: false, killSwitchVia: null, killSwitchLocked: false, action: null, pins: 2, lastSeen: 5, ...over });
 const sites = (...items: SiteSummary[]): PageResponses['sites-list'] => ({ ok: true, items });
 const page = (...events: LogEvent[]): LogPage => ({ events: events.map((e, i) => ({ seq: i + 1, ...e })), next: null, scanned: events.length, scanCapped: false });
@@ -616,7 +617,7 @@ describe('Sites', () => {
 
 describe('read-only', () => {
   it('every control is disabled and nothing is written', async () => {
-    const view: SettingsView = { settings: settings(), locks: ALL_UNLOCKED, managedRules: [] };
+    const view: SettingsView = { settings: settings(), locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED };
     const api = fakeApi({
       sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test')))),
       logPage: vi.fn<FirewallApi['logPage']>(() => Promise.resolve(page())),

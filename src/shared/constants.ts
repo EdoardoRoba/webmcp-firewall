@@ -34,6 +34,8 @@ export const STORAGE_KEYS = {
   grants: 'grants.v1',
   /** chrome.storage.session, one entry per tab (`${tabMemory}:${tabId}`): see engine/tab-memory.ts */
   tabMemory: 'tabmem.v1',
+  /** chrome.storage.session: the last valid managed policy of this browser session (engine/policy.ts `managedPolicySource`). */
+  policyLastValid: 'policy.lastValid.v1',
 } as const;
 /** `firewall_inactive` details (engine-error) when a tab's approval caps are reached. */
 export const APPROVALS_CANCELLED_DETAIL = 'approvals-cancelled';

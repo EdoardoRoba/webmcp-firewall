@@ -1,8 +1,18 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   applyPolicy,
+  effectiveRetention,
+  effectiveSettings,
   locksFrom,
+  managedPolicySource,
   parsePolicy,
+  parseStoredPolicy,
+  POLICY_READ_TEXT,
+  POLICY_READ_WAIT_MS,
+  retentionPruner,
+  UNMANAGED,
   POLICY_FIELD_LABELS,
   POLICY_FIELDS,
   POLICY_LIMITS,
@@ -11,10 +21,15 @@ import {
   withFallback,
   type ManagedPolicy,
   type PolicyError,
+  type PolicyState,
 } from '../../src/engine/policy';
+import { UNMANAGED as UNMANAGED_STATE } from '../../src/engine/policy-state';
 import { DEFAULT_SETTINGS, type Settings } from '../../src/engine/settings';
+import { LOG_RETENTION_DAYS_DEFAULT, STORAGE_KEYS } from '../../src/shared/constants';
 import { ALL_UNLOCKED } from '../../src/shared/locks';
 import { JARGON } from '../../src/ui/shared/plain';
+import { fakeStorageArea, READ_ONLY_ERROR, type FakeStorageArea } from '../helpers/fake-chrome';
+import { flush } from '../helpers/flush';
 
 const ONE_RULE = { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: 'example.test', tool: 'transfer_*', action: 'block' }] };
 const rulesOf = (n: number) => ({ format: 'webmcp-firewall.rules', version: 1, rules: Array.from({ length: n }, (_, i) => ({ site: `s${i}.test`, tool: '*', action: 'ask' })) });
@@ -114,11 +129,23 @@ describe('parsePolicy', () => {
     expect(policy).toEqual({});
     expect(errors).toHaveLength(1);
     expect(errors[0]!.field).toBe('killSwitchSites');
-    expect(errors[0]!.error).toContain('2');
+    expect(errors[0]!.error).toMatch(/^entry 2 \(counting from 1\): \S/);
   });
 
   it.each(['example.test', 'xn--bcher-kva.example.test', '127.0.0.1', 'localhost', 'a-b.example.test', `${'a'.repeat(63)}.test`])('accepts the kill-switch site %s', (host) => {
     expect(parsePolicy({ killSwitchSites: [host] })).toEqual({ policy: { killSwitchSites: [host] }, errors: [] });
+  });
+
+  it('the kill-switch list length is read once (a list cannot pass the count with one length and loop over another)', () => {
+    let reads = 0;
+    const sites = new Proxy(['example.test'], {
+      get(target, key, receiver) {
+        if (key === 'length') return ++reads === 1 ? 1 : 1e9;
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+    });
+    expect(parsePolicy({ killSwitchSites: sites })).toEqual({ policy: { killSwitchSites: ['example.test'] }, errors: [] });
+    expect(reads).toBe(1);
   });
 
   it('hosts are stored plain, each once', () => {
@@ -179,10 +206,10 @@ describe('parsePolicy', () => {
       expect(({} as Record<string, unknown>).y).toBeUndefined();
     });
 
-    it('a field inherited through the prototype is not read', () => {
+    it('a field inherited through the prototype is not read: an object with its own prototype is no policy', () => {
       const raw = Object.create({ preset: 'relaxed', decoys: false }) as Record<string, unknown>;
       raw.logRetentionDays = 7;
-      expect(parsePolicy(raw)).toEqual({ policy: { logRetentionDays: 7 }, errors: [] });
+      expect(parsePolicy(raw)).toEqual({ policy: {}, errors: [{ field: 'policy', error: expect.stringContaining('JSON object') }] });
     });
 
     it('a __proto__ key inside the rules JSON is refused by the rule set check and pollutes nothing', () => {
@@ -265,8 +292,55 @@ describe('parsePolicy', () => {
       expect(() => parsePolicy(hostile)).not.toThrow();
       const { policy, errors } = parsePolicy(hostile);
       expect(policy).toEqual({});
-      expect(errors.length).toBeGreaterThan(0);
+      // Each field's own read throws: every field is reported, alone, and nothing else is.
+      expect(errors).toEqual(POLICY_FIELDS.map((field) => ({ field, error: 'could not be read' })));
     });
+
+    it('a proxy whose prototype cannot be read is one policy error', () => {
+      const hostile = new Proxy(
+        {},
+        {
+          getPrototypeOf() {
+            throw new Error('boom');
+          },
+        },
+      );
+      expect(parsePolicy(hostile)).toEqual({ policy: {}, errors: [{ field: 'policy', error: expect.stringContaining('JSON object') }] });
+    });
+
+    it('a rules string of 50 MB is refused by its length alone', () => {
+      const parse = vi.spyOn(JSON, 'parse');
+      const huge = 'x'.repeat(50 * 1024 * 1024);
+      const { policy, errors } = parsePolicy({ rules: huge, decoys: true });
+      expect(parse).not.toHaveBeenCalled();
+      expect(policy).toEqual({ decoys: true });
+      expect(errors).toEqual([{ field: 'rules', error: 'at most 1,048,576 characters' }]);
+    });
+  });
+
+  it('a policy with no prototype is read like a plain one', () => {
+    const raw = Object.assign(Object.create(null) as Record<string, unknown>, { preset: 'strict', decoys: false });
+    expect(parsePolicy(raw)).toEqual({ policy: { preset: 'strict', decoys: false }, errors: [] });
+  });
+
+  it.each([
+    ['a Date', new Date(0)],
+    ['a Map', new Map([['preset', 'strict']])],
+    ['a class instance', new (class Policy {
+      preset = 'strict';
+    })()],
+  ])('a policy that is %s, not a plain object, gives one policy error', (_name, raw) => {
+    expect(parsePolicy(raw)).toEqual({ policy: {}, errors: [{ field: 'policy', error: expect.stringContaining('JSON object') }] });
+  });
+
+  it.each([
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['minus Infinity', Number.NEGATIVE_INFINITY],
+    ['minus zero', -0],
+    ['1e400 (Infinity once parsed)', JSON.parse('1e400') as number],
+  ])('refuses logRetentionDays %s', (_name, days) => {
+    expect(parsePolicy({ logRetentionDays: days })).toEqual({ policy: {}, errors: [{ field: 'logRetentionDays', error: 'must be a whole number from 1 to 365' }] });
   });
 
   it.each([null, undefined, 'strict', 42, true, [], [FULL]])('a non-object policy (%j) gives one policy error and no fields', (raw) => {
@@ -350,6 +424,20 @@ describe('locksFrom', () => {
     expect(locksFrom(p)).toEqual({ ...ALL_UNLOCKED, ...on });
   });
 
+  it('a broken field locks what its last valid value locked, and nothing without one', () => {
+    const broken = parsePolicy({ preset: 'turbo', killSwitchSites: ['https://example.test/'], disableUserOverride: 'yes' });
+    expect(locksFrom(withFallback(broken, { preset: 'strict', killSwitchSites: ['example.test'], disableUserOverride: true }).policy)).toEqual({
+      ...ALL_UNLOCKED,
+      preset: true,
+      userRules: true,
+      siteActions: true,
+      killSwitchHosts: ['example.test'],
+    });
+    expect(locksFrom(withFallback(broken, null).policy)).toEqual(ALL_UNLOCKED);
+    // A broken field whose last valid value was false locks nothing it did not lock before.
+    expect(locksFrom(withFallback(broken, { disableUserOverride: false }).policy)).toEqual(ALL_UNLOCKED);
+  });
+
   it('the locks share nothing with the policy', () => {
     const p: ManagedPolicy = { killSwitchSites: ['example.test'] };
     const locks = locksFrom(p);
@@ -401,5 +489,469 @@ describe('field list and wording', () => {
       expect(t).not.toContain('—');
     }
     expect(POLICY_NOT_SET_HINT).toContain(POLICY_NOT_SET_TEXT);
+  });
+});
+
+// ---- the policy source (Task 3a) --------------------------------------------------------------
+
+const KEY = STORAGE_KEYS.policyLastValid;
+
+/** A source over a read-only managed area and a session area; `wait` only resolves when the test says so. */
+function source(o: { session?: FakeStorageArea } = {}) {
+  const session = o.session ?? fakeStorageArea();
+  const managed = fakeStorageArea({ readOnly: true });
+  const reader: { next: (() => Promise<unknown>) | null } = { next: null };
+  let reads = 0;
+  let t = 1000;
+  const waits: { ms: number; go: () => void }[] = [];
+  const src = managedPolicySource({
+    read: () => {
+      reads++;
+      return reader.next !== null ? reader.next() : managed.area.get(null);
+    },
+    session: session.area,
+    now: () => t,
+    wait: (ms) => new Promise<void>((go) => waits.push({ ms, go })),
+  });
+  return {
+    src,
+    session,
+    managed,
+    reader,
+    reads: () => reads,
+    waits,
+    /** The administrator's policy (what Chrome hands over): replaces the managed area's content. */
+    setManaged(p: Record<string, unknown>) {
+      managed.data.clear();
+      for (const [k, v] of Object.entries(p)) managed.data.set(k, v);
+    },
+    later(ms: number) {
+      t += ms;
+    },
+    /** Makes the next reads wait until `release` is called with what they answer. */
+    hold() {
+      const held: { release: (v: unknown) => void; fail: (e: Error) => void }[] = [];
+      reader.next = () =>
+        new Promise((resolve, reject) => {
+          held.push({ release: resolve, fail: reject });
+        });
+      return held;
+    },
+  };
+}
+
+const issueFields = (s: PolicyState) => s.issues.map((i) => `${i.field}:${i.kept}`);
+
+describe('managedPolicySource', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('getState is cached until invalidate', async () => {
+    const s = source();
+    s.setManaged({ preset: 'strict' });
+    const a = await s.src.getState();
+    const b = await s.src.getState();
+    expect(s.reads()).toBe(1);
+    expect(b).toBe(a);
+    expect(a).toEqual({ managed: true, policy: { preset: 'strict' }, issues: [], readAt: 1000, readError: null });
+    s.src.invalidate();
+    s.later(5);
+    expect((await s.src.getState()).readAt).toBe(1005);
+    expect(s.reads()).toBe(2);
+  });
+
+  it('no policy reads as unmanaged, with the time it was read', async () => {
+    const s = source();
+    expect(await s.src.getState()).toEqual({ ...UNMANAGED, readAt: 1000 });
+    expect(UNMANAGED).toBe(UNMANAGED_STATE);
+    expect(UNMANAGED).toEqual({ managed: false, policy: {}, issues: [], readAt: null, readError: null });
+  });
+
+  it('a broken field after a valid one keeps the valid value', async () => {
+    const s = source();
+    s.setManaged({ preset: 'strict' });
+    await s.src.getState();
+    s.setManaged({ preset: 'turbo' });
+    s.src.invalidate();
+    const st = await s.src.getState();
+    expect(st.policy).toEqual({ preset: 'strict' });
+    expect(st.managed).toBe(true);
+    expect(st.readError).toBeNull();
+    expect(st.issues).toEqual([{ field: 'preset', error: 'must be relaxed, balanced or strict', kept: 'last-valid' }]);
+  });
+
+  it('last valid survives a new source (a worker restart in the same browser session)', async () => {
+    const session = fakeStorageArea();
+    const first = source({ session });
+    first.setManaged({ preset: 'strict', killSwitchSites: ['example.test'] });
+    await first.src.getState();
+    await flush();
+    expect(session.data.get(KEY)).toEqual({ preset: 'strict', killSwitchSites: ['example.test'] });
+    const second = source({ session });
+    second.setManaged({ preset: 'turbo', killSwitchSites: 'example.test' });
+    const st = await second.src.getState();
+    expect(st.policy).toEqual({ preset: 'strict', killSwitchSites: ['example.test'] });
+    expect(issueFields(st)).toEqual(['preset:last-valid', 'killSwitchSites:last-valid']);
+  });
+
+  it('an unreadable managed area keeps the last valid policy and says the read failed', async () => {
+    const s = source();
+    s.setManaged({ preset: 'strict', decoys: true });
+    await s.src.getState();
+    s.src.invalidate();
+    s.later(50);
+    s.managed.failWith = new Error('managed storage is gone');
+    const st = await s.src.getState();
+    expect(st.policy).toEqual({ preset: 'strict', decoys: true });
+    expect(st.managed).toBe(true);
+    expect(st.readAt).toBe(1000);
+    expect(st.readError).toBe('the policy could not be read: Error: managed storage is gone');
+    expect(st.issues).toHaveLength(POLICY_FIELDS.length);
+    expect(st.issues.filter((i) => i.kept === 'last-valid').map((i) => i.field)).toEqual(['preset', 'decoys']);
+    for (const i of st.issues) expect(i.error).toBe(POLICY_READ_TEXT.readFailed);
+  });
+
+  it('an unreadable managed area with no last valid policy is unmanaged, reported', async () => {
+    const s = source();
+    s.managed.failWith = new Error('x'.repeat(5000));
+    const st = await s.src.getState();
+    expect(st.managed).toBe(false);
+    expect(st.policy).toEqual({});
+    expect(st.readAt).toBeNull();
+    expect(st.readError!.length).toBeLessThanOrEqual(POLICY_LIMITS.maxIssueChars);
+    expect(st.issues.every((i) => i.kept === 'unset')).toBe(true);
+    expect(st.issues).toHaveLength(POLICY_FIELDS.length);
+  });
+
+  it('a failed read is retried by the next getState, which answers the failed state meanwhile', async () => {
+    const s = source();
+    s.setManaged({ preset: 'strict' });
+    s.managed.failWith = new Error('hiccup');
+    const failed = await s.src.getState();
+    expect(failed.readError).not.toBeNull();
+    s.managed.failWith = null;
+    expect(await s.src.getState()).toBe(failed);
+    await flush();
+    expect(await s.src.getState()).toEqual({ managed: true, policy: { preset: 'strict' }, issues: [], readAt: 1000, readError: null });
+    expect(s.reads()).toBe(2);
+  });
+
+  it('no earlier policy and a broken field: unset and reported', async () => {
+    const s = source();
+    s.setManaged({ preset: 'turbo', decoys: true });
+    const st = await s.src.getState();
+    expect(st.policy).toEqual({ decoys: true });
+    expect(st.issues).toEqual([{ field: 'preset', error: 'must be relaxed, balanced or strict', kept: 'unset' }]);
+    expect(st.readError).toBeNull();
+  });
+
+  it('a field the administrator removed is not set, not broken, and its last valid value is gone', async () => {
+    const s = source();
+    s.setManaged({ preset: 'strict', decoys: true });
+    await s.src.getState();
+    s.setManaged({ decoys: true });
+    s.src.invalidate();
+    expect(await s.src.getState()).toMatchObject({ policy: { decoys: true }, issues: [] });
+    await flush();
+    expect(s.session.data.get(KEY)).toEqual({ decoys: true });
+    // A later typo in the removed field has nothing to fall back on.
+    s.setManaged({ preset: 'turbo', decoys: true });
+    s.src.invalidate();
+    const st = await s.src.getState();
+    expect(st.policy).toEqual({ decoys: true });
+    expect(issueFields(st)).toEqual(['preset:unset']);
+  });
+
+  it('invalidate during a read does not cache the old answer', async () => {
+    const s = source();
+    const held = s.hold();
+    const old = s.src.getState();
+    await flush();
+    s.src.invalidate();
+    const fresh = s.src.getState();
+    await flush();
+    expect(held).toHaveLength(2);
+    held[1]!.release({ preset: 'strict' });
+    held[0]!.release({ preset: 'relaxed' });
+    expect((await fresh).policy).toEqual({ preset: 'strict' });
+    // The old read answers its own callers only.
+    expect((await old).policy).toEqual({ preset: 'relaxed' });
+    expect((await s.src.getState()).policy).toEqual({ preset: 'strict' });
+    expect(s.reads()).toBe(2);
+  });
+
+  it('a stale read does not overwrite a newer last valid', async () => {
+    const s = source();
+    const held = s.hold();
+    const old = s.src.getState();
+    await flush();
+    s.src.invalidate();
+    const fresh = s.src.getState();
+    await flush();
+    held[1]!.release({ preset: 'strict' });
+    await fresh;
+    await flush();
+    expect(s.session.data.get(KEY)).toEqual({ preset: 'strict' });
+    // The older read saw no policy; finishing late, it writes nothing back.
+    held[0]!.release({});
+    await old;
+    await flush();
+    expect(s.session.data.get(KEY)).toEqual({ preset: 'strict' });
+    s.reader.next = null;
+    s.setManaged({ preset: 'turbo' });
+    s.src.invalidate();
+    const st = await s.src.getState();
+    expect(st.policy).toEqual({ preset: 'strict' });
+    expect(issueFields(st)).toEqual(['preset:last-valid']);
+  });
+
+  it('a failed session read keeps the in-memory last valid', async () => {
+    const s = source();
+    s.setManaged({ preset: 'strict' });
+    await s.src.getState();
+    await flush();
+    s.session.failWith = new Error('session gone');
+    s.setManaged({ preset: 'turbo' });
+    s.src.invalidate();
+    const st = await s.src.getState();
+    expect(st.policy).toEqual({ preset: 'strict' });
+    expect(issueFields(st)).toEqual(['preset:last-valid']);
+  });
+
+  it('a failed session read with no in-memory copy is no "none": the field is unset, the failure reported, and nothing written back', async () => {
+    const session = fakeStorageArea();
+    session.data.set(KEY, { preset: 'strict' });
+    session.failWith = new Error('session gone');
+    const s = source({ session });
+    s.setManaged({ preset: 'turbo', decoys: true });
+    const st = await s.src.getState();
+    expect(st.policy).toEqual({ decoys: true });
+    expect(issueFields(st)).toEqual(['preset:unset', 'policy:unset']);
+    expect(st.issues[1]!.error).toBe(`${POLICY_READ_TEXT.lastValidUnreadable}: Error: session gone`);
+    // Still reported while it is cached, and the session copy was not replaced by a looser one.
+    expect(await s.src.getState()).toBe(st);
+    session.failWith = null;
+    await flush();
+    expect(session.data.get(KEY)).toEqual({ preset: 'strict' });
+    // Once the session can be read again, its last valid value counts.
+    s.src.invalidate();
+    const again = await s.src.getState();
+    expect(again.policy).toEqual({ preset: 'strict', decoys: true });
+    expect(issueFields(again)).toEqual(['preset:last-valid']);
+  });
+
+  it('a failed session read does not matter when every field is valid, and the new last valid is kept', async () => {
+    const session = fakeStorageArea();
+    session.failWith = new Error('session gone');
+    const s = source({ session });
+    s.setManaged({ preset: 'strict' });
+    expect(await s.src.getState()).toMatchObject({ policy: { preset: 'strict' }, issues: [], readError: null });
+    s.setManaged({ preset: 'turbo' });
+    s.src.invalidate();
+    expect((await s.src.getState()).policy).toEqual({ preset: 'strict' });
+  });
+
+  it('the last valid policy read from session storage is checked again, field by field', async () => {
+    const session = fakeStorageArea();
+    session.data.set(KEY, {
+      preset: 'turbo',
+      decoys: true,
+      logRetentionDays: 1e9,
+      greyCaseAction: 'deny',
+      killSwitchSites: ['https://example.test/'],
+      rules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: '*', action: 'maybe' }] },
+      disableUserOverride: 'yes',
+      extra: 1,
+    });
+    const s = source({ session });
+    s.managed.failWith = new Error('gone');
+    const st = await s.src.getState();
+    expect(st.policy).toEqual({ decoys: true, greyCaseAction: 'deny' });
+    expect(st.issues.filter((i) => i.kept === 'last-valid').map((i) => i.field)).toEqual(['greyCaseAction', 'decoys']);
+  });
+
+  it('getState never rejects', async () => {
+    const throwing = {
+      get: () => {
+        throw new Error('sync throw');
+      },
+      set: () => {
+        throw new Error('sync throw');
+      },
+    } as unknown as chrome.storage.StorageArea;
+    const src = managedPolicySource({
+      read: () => {
+        throw new Error('read throws');
+      },
+      session: throwing,
+      now: () => 1,
+      wait: () => new Promise<void>(() => undefined),
+    });
+    const st = await src.getState();
+    expect(st.managed).toBe(false);
+    expect(st.readError).toContain('read throws');
+    expect(await src.getLocks()).toEqual(ALL_UNLOCKED);
+    expect(await src.getManaged()).toBeNull();
+    const broken = managedPolicySource({ read: async () => ({}), session: throwing, now: () => Number.NaN });
+    await expect(broken.getState()).resolves.toMatchObject({ managed: false });
+  });
+
+  it(`the first read waits at most ${POLICY_READ_WAIT_MS} ms; past it the state is the last valid one, marked not read yet`, async () => {
+    const session = fakeStorageArea();
+    session.data.set(KEY, { preset: 'strict' });
+    const s = source({ session });
+    const held = s.hold();
+    const first = s.src.getState();
+    await flush();
+    expect(s.waits.map((w) => w.ms)).toEqual([POLICY_READ_WAIT_MS]);
+    s.waits[0]!.go();
+    const st = await first;
+    expect(st.policy).toEqual({ preset: 'strict' });
+    expect(st.readError).toBe(POLICY_READ_TEXT.notReadYet);
+    expect(st.readAt).toBeNull();
+    expect(st.issues.every((i) => i.error === POLICY_READ_TEXT.notReadYet)).toBe(true);
+    // Later calls do not wait again while the read is still out.
+    expect((await s.src.getState()).readError).toBe(POLICY_READ_TEXT.notReadYet);
+    expect(s.waits).toHaveLength(1);
+    held[0]!.release({ preset: 'relaxed' });
+    await flush();
+    expect(await s.src.getState()).toEqual({ managed: true, policy: { preset: 'relaxed' }, issues: [], readAt: 1000, readError: null });
+  });
+
+  it('past the wait with nothing known, the state is unmanaged and says it is not read yet', async () => {
+    const s = source();
+    s.hold();
+    const first = s.src.getState();
+    await flush();
+    s.waits[0]!.go();
+    const st = await first;
+    expect(st.managed).toBe(false);
+    expect(st.policy).toEqual({});
+    expect(st.readError).toBe(POLICY_READ_TEXT.notReadYet);
+  });
+
+  it('getLocks and getManaged come from the state', async () => {
+    const s = source();
+    const rules = { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: 'transfer_*', action: 'block' }] };
+    s.setManaged({ preset: 'strict', rules: JSON.stringify(rules), killSwitchSites: ['Example.test'] });
+    expect(await s.src.getLocks()).toEqual({ ...ALL_UNLOCKED, preset: true, killSwitchHosts: ['example.test'] });
+    expect(await s.src.getManaged()).toEqual({ rules: rules.rules });
+    expect(s.reads()).toBe(1);
+  });
+
+  it('the state is frozen: a caller cannot change what the next caller gets', async () => {
+    const s = source();
+    s.setManaged({ killSwitchSites: ['example.test'] });
+    const st = await s.src.getState();
+    expect(Object.isFrozen(st) && Object.isFrozen(st.policy) && Object.isFrozen(st.policy.killSwitchSites) && Object.isFrozen(st.issues)).toBe(true);
+  });
+
+  it('the managed area is read only through `read`; nothing writes it', async () => {
+    const s = source();
+    s.setManaged({ preset: 'strict' });
+    await s.src.getState();
+    await expect(s.managed.area.set({ preset: 'relaxed' })).rejects.toThrow(READ_ONLY_ERROR);
+    expect(s.managed.data.get('preset')).toBe('strict');
+  });
+
+  it('no source file changes the access level of session storage (content scripts must not read it)', () => {
+    const files: string[] = [];
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        const p = join(dir, name);
+        if (statSync(p).isDirectory()) walk(p);
+        else if (/\.tsx?$/.test(name)) files.push(p);
+      }
+    };
+    walk('src');
+    expect(files.length).toBeGreaterThan(10);
+    for (const f of files) expect(readFileSync(f, 'utf8'), f).not.toContain('setAccessLevel');
+  });
+});
+
+describe('parseStoredPolicy', () => {
+  it('keeps each valid field and drops the rest', () => {
+    expect(parseStoredPolicy({ preset: 'strict', decoys: 'yes', rules: ONE_RULE })).toEqual({ preset: 'strict', rules: ONE_RULE });
+  });
+
+  it.each([undefined, null, 'strict', 42, [], new Map(), new Date(0)])('a stored value that is not a plain object (%#) is no last valid policy', (raw) => {
+    expect(parseStoredPolicy(raw)).toBeNull();
+  });
+
+  it('a getter that throws drops that field only; a proxy never throws out', () => {
+    const raw = { decoys: true };
+    Object.defineProperty(raw, 'preset', {
+      enumerable: true,
+      get() {
+        throw new Error('boom');
+      },
+    });
+    expect(parseStoredPolicy(raw)).toEqual({ decoys: true });
+    const hostile = new Proxy({}, { getPrototypeOf: () => { throw new Error('boom'); } });
+    expect(parseStoredPolicy(hostile)).toBeNull();
+  });
+
+  it('a rule set over the limits is dropped, and the result shares nothing with the input', () => {
+    expect(parseStoredPolicy({ rules: rulesOf(1001) })).toEqual({});
+    const sites = ['example.test'];
+    const out = parseStoredPolicy({ killSwitchSites: sites });
+    sites.push('other.test');
+    expect(out).toEqual({ killSwitchSites: ['example.test'] });
+  });
+});
+
+describe('effective settings and retention', () => {
+  const stored: Settings = { ...structuredClone(DEFAULT_SETTINGS), logRetentionDays: 30 };
+  const state = (p: Partial<PolicyState>): PolicyState => ({ ...UNMANAGED, readAt: 1, ...p });
+
+  it('effectiveSettings applies the policy to valid settings and passes a failure through unchanged', () => {
+    expect(effectiveSettings({ ok: true, settings: stored }, { preset: 'strict' })).toEqual({ ok: true, settings: { ...stored, preset: 'strict' } });
+    const invalid = { ok: false as const, error: 'preset: must be relaxed, balanced or strict' };
+    expect(effectiveSettings(invalid, { preset: 'strict' })).toBe(invalid);
+    const loaded = { ok: true as const, settings: stored };
+    expect(effectiveSettings(loaded, { greyCaseAction: 'deny' })).toBe(loaded);
+    // The same result as applyPolicy, for every field the policy can set.
+    for (const p of [{ preset: 'relaxed' }, { decoys: true }, { logRetentionDays: 365 }, { preset: 'strict', decoys: false, logRetentionDays: 1 }] as ManagedPolicy[]) {
+      expect(effectiveSettings(loaded, p)).toEqual({ ok: true, settings: applyPolicy(stored, p) });
+    }
+    expect(stored).toEqual({ ...structuredClone(DEFAULT_SETTINGS), logRetentionDays: 30 });
+  });
+
+  it('effectiveRetention: the policy over the person; unknown while the policy is unread or its retention broken', () => {
+    expect(effectiveRetention({ ok: true, settings: stored }, state({ policy: { logRetentionDays: 365 } }))).toBe(365);
+    expect(effectiveRetention({ ok: true, settings: stored }, state({}))).toBe(30);
+    expect(effectiveRetention({ ok: false, error: 'x' }, state({}))).toBe(LOG_RETENTION_DAYS_DEFAULT);
+    expect(effectiveRetention({ ok: true, settings: stored }, state({ readError: POLICY_READ_TEXT.notReadYet }))).toBeNull();
+    expect(effectiveRetention({ ok: true, settings: stored }, state({ readError: 'x', policy: { logRetentionDays: 90 } }))).toBe(90);
+    expect(effectiveRetention({ ok: true, settings: stored }, state({ issues: [{ field: 'logRetentionDays', error: 'x', kept: 'unset' }] }))).toBeNull();
+  });
+
+  it('a settings write under a policy retention of 365 does not prune the log to the stored 30 days', () => {
+    const prune = vi.fn(async () => undefined);
+    const pruner = retentionPruner(prune, () => 5);
+    const managed = state({ managed: true, policy: { logRetentionDays: 365 } });
+    pruner.apply({ ok: true, settings: stored }, managed);
+    expect(prune).toHaveBeenCalledWith(5, 365);
+    pruner.apply({ ok: true, settings: { ...stored, advanced: true } }, managed);
+    expect(prune).toHaveBeenCalledTimes(1);
+    // The organisation's value goes away: the person's own applies, and the log is pruned with it.
+    pruner.apply({ ok: true, settings: stored }, state({}));
+    expect(prune).toHaveBeenLastCalledWith(5, 30);
+    // A policy that cannot be read prunes nothing.
+    pruner.apply({ ok: true, settings: { ...stored, logRetentionDays: 1 } }, state({ readError: 'x' }));
+    expect(prune).toHaveBeenCalledTimes(2);
+  });
+
+  it('a pruner whose prune rejects or throws never throws', () => {
+    const pruner = retentionPruner(() => Promise.reject(new Error('x')), () => 1);
+    expect(() => pruner.apply({ ok: true, settings: stored }, state({}))).not.toThrow();
+    const throwing = retentionPruner(() => {
+      throw new Error('x');
+    }, () => 1);
+    expect(() => throwing.apply({ ok: true, settings: stored }, state({}))).not.toThrow();
   });
 });

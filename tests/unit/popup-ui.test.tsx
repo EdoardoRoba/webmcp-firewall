@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import type { StatusView } from '../../src/engine/engine';
 import { DEFAULT_SETTINGS } from '../../src/engine/settings';
 import { ALL_UNLOCKED } from '../../src/shared/locks';
@@ -11,7 +12,7 @@ import { inactiveText } from '../../src/ui/shared/text';
 import { fakeApi as baseFakeApi, statusView } from '../helpers/fake-api';
 
 const view = statusView;
-const answer = (advanced: boolean): SettingsGetAnswer => ({ ok: true, settings: { ...structuredClone(DEFAULT_SETTINGS), advanced }, locks: ALL_UNLOCKED, managedRules: [] });
+const answer = (advanced: boolean): SettingsGetAnswer => ({ ok: true, settings: { ...structuredClone(DEFAULT_SETTINGS), advanced }, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
 
 function fakeApi(...given: [StatusView | undefined | Error] | []) {
   const v = given.length > 0 ? given[0] : view();

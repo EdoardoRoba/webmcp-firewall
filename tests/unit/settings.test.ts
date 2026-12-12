@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import {
   DEFAULT_SETTINGS,
   loadSettings,
@@ -192,7 +193,7 @@ describe('validateSettingsPatch', () => {
 });
 
 function policy(locks: Partial<Locks> = {}): PolicySource {
-  return { getManaged: async () => null, getLocks: async () => ({ ...ALL_UNLOCKED, ...locks }) };
+  return { getManaged: async () => null, getLocks: async () => ({ ...ALL_UNLOCKED, ...locks }), getState: async () => UNMANAGED };
 }
 
 describe('settingsWriter', () => {
@@ -233,7 +234,7 @@ describe('settingsWriter', () => {
 
   it('a policy that cannot be read refuses the write and the reset, reported as policy', async () => {
     const s = fakeStorageArea();
-    const w = settingsWriter(s.area, { getManaged: async () => null, getLocks: async () => Promise.reject(new Error('policy gone')) });
+    const w = settingsWriter(s.area, { getManaged: async () => null, getLocks: async () => Promise.reject(new Error('policy gone')), getState: async () => UNMANAGED });
     expect(await w.write(0, { decoys: true })).toMatchObject({ ok: false, error: 'policy' });
     expect(await w.reset()).toMatchObject({ ok: false, error: 'policy' });
     expect(s.data.has(STORAGE_KEYS.settings)).toBe(false);
@@ -430,6 +431,7 @@ describe('noManagedPolicy', () => {
   it('has no managed rules and no locks', async () => {
     expect(await noManagedPolicy.getManaged()).toBeNull();
     expect(await noManagedPolicy.getLocks()).toEqual(ALL_UNLOCKED);
+    expect(await noManagedPolicy.getState()).toBe(UNMANAGED);
   });
 });
 

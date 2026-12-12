@@ -7,11 +7,22 @@ export interface FakeStorageArea {
   failWith: Error | null;
 }
 
-export function fakeStorageArea(): FakeStorageArea {
+/** The error a read-only area's `set`, `remove` and `clear` reject with. */
+export const READ_ONLY_ERROR = 'This is a read-only store.';
+
+/**
+ * `readOnly`: like `chrome.storage.managed`, the extension can read it but every write rejects;
+ * tests fill it through `data`.
+ */
+export function fakeStorageArea(opts: { readOnly?: boolean } = {}): FakeStorageArea {
   const data = new Map<string, unknown>();
   const fake: FakeStorageArea = { area: null as unknown as chrome.storage.StorageArea, data, failWith: null };
   const check = () => {
     if (fake.failWith) throw fake.failWith;
+  };
+  const writable = () => {
+    check();
+    if (opts.readOnly === true) throw new Error(READ_ONLY_ERROR);
   };
   const keysOf = (keys: unknown): string[] => {
     if (keys === null || keys === undefined) return [...data.keys()];
@@ -27,15 +38,15 @@ export function fakeStorageArea(): FakeStorageArea {
       return out;
     },
     async set(items: Record<string, unknown>) {
-      check();
+      writable();
       for (const [k, v] of Object.entries(items)) data.set(k, structuredClone(v));
     },
     async remove(keys: string | string[]) {
-      check();
+      writable();
       for (const k of typeof keys === 'string' ? [keys] : keys) data.delete(k);
     },
     async clear() {
-      check();
+      writable();
       data.clear();
     },
     /** Chrome 130+ `StorageArea.getKeys`. */

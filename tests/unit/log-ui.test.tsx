@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import type { LogEvent, LogPage, LogPageQuery, LoggedTool } from '../../src/engine/log';
 import { APPROVALS_RATE_REASON, TIMEOUT_REASON } from '../../src/shared/constants';
 import { DEFAULT_SETTINGS } from '../../src/engine/settings';
@@ -711,7 +712,7 @@ describe('fail-open history', () => {
   it('I3: the history looks back min(30 days, log retention) and says so; with no settings it says the log may keep less', async () => {
     const failOpenHistory = vi.fn<FirewallApi['failOpenHistory']>(() => Promise.resolve(noFailOpen()));
     const api = fakeApi({ logPage: vi.fn<FirewallApi['logPage']>(() => Promise.resolve(page([]))), failOpenHistory });
-    const view = { settings: { ...structuredClone(DEFAULT_SETTINGS), rev: 1, advanced: true, logRetentionDays: 7 }, locks: ALL_UNLOCKED, managedRules: [] };
+    const view = { settings: { ...structuredClone(DEFAULT_SETTINGS), rev: 1, advanced: true, logRetentionDays: 7 }, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED };
     const before = Date.now();
     await act(async () => {
       render(<SectionView section="log" api={api} view={view} refresh={vi.fn()} write={vi.fn()} readOnly={false} scanTab={null} />, root);

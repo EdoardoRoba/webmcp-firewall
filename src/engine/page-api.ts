@@ -16,6 +16,7 @@ import { cleanText, NOT_FAIL_OPEN_DETAILS, sameHost, type Engine } from './engin
 import { coveringHost, isHost, plainHost, type KillSwitch } from './killswitch';
 import { isPlainSiteKey, LOG_PAGE_MAX, MAX_SCAN_SITES, type LogCursor, type LogEvent, type LogStore, type ScanStore } from './log';
 import type { PinSiteSummary, PinStore } from './pins';
+import { applyPolicy, locksFrom, type PolicyState } from './policy';
 import { buildScanReport, type ScanReport } from './scan';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SettingsWriter } from './settings';
 
@@ -249,17 +250,19 @@ const HANDLERS: Handlers = {
   'settings-get': async (_r, d): Promise<SettingsGetAnswer> => {
     const read = await d.writer.read();
     if (!read.ok && read.error === 'storage') return { ok: false, error: 'storage' };
-    let locks: Locks;
-    let managed: Awaited<ReturnType<PolicySource['getManaged']>>;
+    // One state: the settings, the locks, the managed rules and the policy shown cannot come from two policies.
+    let policy: PolicyState;
     try {
-      [locks, managed] = await Promise.all([d.policy.getLocks(), d.policy.getManaged()]);
+      policy = await d.policy.getState();
     } catch {
       return { ok: false, error: 'policy' };
     }
-    const managedRules = managed?.rules ?? [];
-    if (read.ok) return { ok: true, settings: read.settings, locks, managedRules };
+    const locks = locksFrom(policy.policy);
+    const managedRules = policy.policy.rules?.rules ?? [];
+    // The settings calls are decided with: the policy's values over the stored ones (`rev` stays the stored one).
+    if (read.ok) return { ok: true, settings: applyPolicy(read.settings, policy.policy), locks, managedRules, policy };
     if (read.error !== 'invalid') return { ok: false, error: 'storage' };
-    return { ok: false, error: 'invalid', errors: read.errors, rev: read.rev, ...rawData(read.raw), locks, managedRules };
+    return { ok: false, error: 'invalid', errors: read.errors, rev: read.rev, ...rawData(read.raw), locks, managedRules, policy };
   },
   'settings-write': async (r, d) => {
     // Read in order with writes: when the write succeeds at baseRev, this is what it replaced.

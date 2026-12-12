@@ -34,6 +34,7 @@ import { dnrKillSwitch } from '../../src/engine/killswitch';
 import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
 import { END_MARKER } from '../../src/engine/output-filter';
 import { memoryPinStore, PIN_HEAD_CHARS, PIN_LIMITS, storagePinStore, type PinStore } from '../../src/engine/pins';
+import { managedPolicySource } from '../../src/engine/policy';
 import { buildScanReport } from '../../src/engine/scan';
 import { memoryTabMemory, storedTabMemory } from '../../src/engine/tab-memory';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
@@ -577,6 +578,98 @@ describe('Engine: unserializable and unknown input', () => {
     expect(h.approvals.get('a-1')).toMatchObject({ thirdParty: true, standIn: true, tool: { name: 'some_tool' } });
     expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'engine-error', detail: 'unknown-registration' }]);
     expect(await h.events('call')).toMatchObject([{ tool: 'some_tool', definition: null }]);
+  });
+});
+
+describe('Engine: the organization policy (milestone 3)', () => {
+  /** A policy source over a read-only managed area, as sw.ts builds it. */
+  function policyWorld() {
+    const managed = fakeStorageArea({ readOnly: true });
+    const source = managedPolicySource({ read: () => managed.area.get(null), session: fakeStorageArea().area, now: () => Date.now() });
+    const set = (p: Record<string, unknown>) => {
+      managed.data.clear();
+      for (const [k, v] of Object.entries(p)) managed.data.set(k, v);
+    };
+    return { managed, source, set };
+  }
+
+  it('a managed change reaches the next call', async () => {
+    const p = policyWorld();
+    p.set({ preset: 'relaxed' });
+    const h = harness({ policy: p.source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    p.set({ preset: 'strict' });
+    p.source.invalidate();
+    void h.send(call('c2', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+  });
+
+  it('the policy level wins over the stored one, and the stored settings are not changed', async () => {
+    const p = policyWorld();
+    p.set({ preset: 'strict' });
+    const h = harness({ policy: p.source });
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'relaxed' } };
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect(h.settings.value).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'relaxed' } });
+  });
+
+  it('a decision takes its settings and managed rules from one policy state', async () => {
+    const p = policyWorld();
+    const rules = { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: 'transfer_*', action: 'block' }] };
+    p.set({ preset: 'relaxed', rules: JSON.stringify(rules) });
+    const getState = vi.spyOn(p.source, 'getState');
+    const getManaged = vi.spyOn(p.source, 'getManaged');
+    const getLocks = vi.spyOn(p.source, 'getLocks');
+    const h = harness({ policy: p.source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    getState.mockClear();
+    await h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([expect.objectContaining({ outcome: 'block' })]);
+    expect(getState).toHaveBeenCalledTimes(1);
+    expect(getManaged).not.toHaveBeenCalled();
+    expect(getLocks).not.toHaveBeenCalled();
+  });
+
+  it('trap tools set by the policy reach the page config', async () => {
+    const p = policyWorld();
+    p.set({ decoys: true });
+    const h = harness({ policy: p.source });
+    expect(await h.engine.configFor(TOP)).toEqual({ kind: 'config', decoys: true });
+    p.set({ decoys: false });
+    p.source.invalidate();
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, decoys: true } };
+    expect(await h.engine.configFor(TOP)).toEqual({ kind: 'config', decoys: false });
+  });
+
+  it('stored settings that fail validation still fail open under a valid policy, visibly', async () => {
+    const p = policyWorld();
+    p.set({ preset: 'strict' });
+    const h = harness({ policy: p.source });
+    h.settings.value = { ok: false, error: 'preset: must be relaxed, balanced or strict' };
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'fail-open' }]);
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'rules' }]);
+  });
+
+  it('a policy source that rejects greys the tab and the call is decided without a policy', async () => {
+    const failing = { ...noManagedPolicy, getState: () => Promise.reject(new Error('policy gone')) };
+    const h = harness({ policy: failing });
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'relaxed' } };
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'rules', detail: 'managed policy: Error: policy gone' }]);
   });
 });
 

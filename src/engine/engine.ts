@@ -71,6 +71,7 @@ import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogSt
 import { canaryFrom, decoyCandidate, DECOY_EARLIER, DECOY_RESTORE_LATE_DETAIL, trapFindings } from './decoys';
 import { addCanary, filterOutput, needsSpotlight } from './output-filter';
 import { pinHash, type PinnedDef, type PinStore, type PutResult } from './pins';
+import { effectiveSettings, UNMANAGED, type PolicyState } from './policy';
 import { PRESETS, type Preset } from './presets';
 import { siteKey, type Rule } from './rules';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SiteAction } from './settings';
@@ -81,7 +82,10 @@ import { memoryTabMemory, type KeptSites, type StoredDecoy, type TabMemory } fro
 import { TabState, type Registration } from './tab-state';
 
 export interface EngineDeps {
-  /** Cached by the caller; invalidated by chrome.storage.onChanged. */
+  /**
+   * The stored settings, cached by the caller; invalidated by chrome.storage.onChanged. The engine
+   * applies the policy to them itself (`loadInputs`), from the same policy state as the managed rules.
+   */
   settings(): Promise<LoadedSettings>;
   policy: PolicySource;
   pins: PinStore;
@@ -1789,18 +1793,17 @@ export class Engine {
     if (standIn) this.markInactive(from.tabId, rec, from.origin, 'engine-error', 'unknown-registration');
 
     await this.restoredOrLate();
-    const settings = await this.loadSettings();
+    const { settings, managed } = await this.loadInputs(from, rec);
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
     const preset = PRESETS[settings.settings.preset];
     const grantKey = `${site}|${reg.tool.name}`;
     const fail = (what: string) => (e: unknown) => this.markInactive(from.tabId, rec, from.origin, 'engine-error', `${what}: ${describe(e)}`);
-    const [pin, liar, granted, managed] = await Promise.all([
+    const [pin, liar, granted] = await Promise.all([
       standIn || isOpaque(reg.documentOrigin) ? Promise.resolve(null) : this.deps.pins.get(site, reg.tool.name).catch((e) => (fail('pin store')(e), null)),
       isOpaque(reg.documentOrigin)
         ? Promise.resolve(rec.opaqueLiars.has(`${reg.documentId}|${reg.tool.name}`))
         : this.deps.liars.has(grantKey).catch((e) => (fail('liar store')(e), false)),
       noGrant ? Promise.resolve(false) : this.deps.grants.has(grantKey).catch((e) => (fail('grant store')(e), false)),
-      this.managedRules(from, rec),
     ]);
     // A hash that cannot be computed means no pin finding (fail open), never a false change.
     const currentHash = pin === null ? '' : await pinHash(reg.tool, reg.script).catch((e) => (fail('pin hash')(e), pin.hash));
@@ -1832,16 +1835,13 @@ export class Engine {
     this.log(from.tabId, rec, from.origin, { type: 'form-submit', toolName: cleanText(m.toolName, NAME_CHARS), agentInvoked: m.agentInvoked, tid }, budgetOf(caller));
 
     await this.restoredOrLate();
-    const settings = await this.loadSettings();
+    const { settings, managed } = await this.loadInputs(from, rec);
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
     const preset = PRESETS[settings.settings.preset];
     const grantKey = `${site}|${reg.tool.name}`;
-    const [granted, managed] = await Promise.all([
-      noGrant
-        ? Promise.resolve(false)
-        : this.deps.grants.has(grantKey).catch((e) => (this.markInactive(from.tabId, rec, from.origin, 'engine-error', `grant store: ${describe(e)}`), false)),
-      this.managedRules(from, rec),
-    ]);
+    const granted = noGrant
+      ? false
+      : await this.deps.grants.has(grantKey).catch((e) => (this.markInactive(from.tabId, rec, from.origin, 'engine-error', `grant store: ${describe(e)}`), false));
     const { findings, errors } = runFormChecks(m, reg);
     if (m.truncated) findings.push(FORM_TRUNCATED);
     // After a decoy hit, an agent's form submit is blocked like its calls.
@@ -1856,7 +1856,32 @@ export class Engine {
     await this.conclude({ kind: 'form', key, callId: m.callId, tabId: from.tabId, rec, origin: from.origin, reg, site, args, pin: null, decision, caller, callerOrigin: null, noGrant, standIn: false, tid }, send);
   }
 
+  /** The settings the engine runs with (the policy applied): see `loadInputs`. */
   private async loadSettings(): Promise<LoadedSettings> {
+    return (await this.loadInputs()).settings;
+  }
+
+  /**
+   * The settings and the managed rules a decision uses, both from ONE policy state, so they cannot
+   * come from two different policies: the stored settings with the policy's preset, trap tools and
+   * retention (`effectiveSettings`; stored settings that fail pass through and fail open, visibly,
+   * as before), and the policy's rules. The state comes from the source's memory; only the first
+   * read after a worker start (or a policy change) is waited for, at most POLICY_READ_WAIT_MS. A
+   * source that rejects (the worker's never does) counts as no policy and greys the tab when there
+   * is one to grey. Never rejects.
+   */
+  private async loadInputs(from?: Sender, rec?: TabRecord): Promise<{ settings: LoadedSettings; managed: Rule[] }> {
+    const [stored, state] = await Promise.all([this.loadStored(), this.policyState(from, rec)]);
+    let settings: LoadedSettings;
+    try {
+      settings = effectiveSettings(stored, state.policy);
+    } catch (e) {
+      settings = { ok: false, error: `settings could not be read: ${describe(e)}` };
+    }
+    return { settings, managed: state.policy.rules?.rules ?? [] };
+  }
+
+  private async loadStored(): Promise<LoadedSettings> {
     try {
       return await this.deps.settings();
     } catch (e) {
@@ -1864,13 +1889,12 @@ export class Engine {
     }
   }
 
-  private async managedRules(from: Sender, rec: TabRecord): Promise<Rule[]> {
+  private async policyState(from?: Sender, rec?: TabRecord): Promise<PolicyState> {
     try {
-      const managed = await this.deps.policy.getManaged();
-      return managed === null ? [] : managed.rules;
+      return await this.deps.policy.getState();
     } catch (e) {
-      this.markInactive(from.tabId, rec, from.origin, 'rules', `managed policy: ${describe(e)}`);
-      return [];
+      if (from !== undefined && rec !== undefined) this.markInactive(from.tabId, rec, from.origin, 'rules', `managed policy: ${describe(e)}`);
+      return UNMANAGED;
     }
   }
 

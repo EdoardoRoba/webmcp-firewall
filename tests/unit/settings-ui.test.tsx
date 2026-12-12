@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED, LOCKED_TEXT, type Locks } from '../../src/shared/locks';
 import type { PageResponses, SettingsGetAnswer, SettingsView as View } from '../../src/shared/page-api';
@@ -16,7 +17,7 @@ const DECOYS_NOTE =
 const FORGET_HELP = 'The next time the site registers this tool, the firewall remembers that version as the new normal. A change made before then is not reported.';
 
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 4, ...over });
-const viewOf = (over: Partial<Settings> = {}, locks: Partial<Locks> = {}): View => ({ settings: settings(over), locks: { ...ALL_UNLOCKED, ...locks }, managedRules: [] });
+const viewOf = (over: Partial<Settings> = {}, locks: Partial<Locks> = {}): View => ({ settings: settings(over), locks: { ...ALL_UNLOCKED, ...locks }, managedRules: [], policy: UNMANAGED });
 
 type Grants = PageResponses['grants-list'];
 type Pins = PageResponses['pins-list'];
@@ -135,7 +136,7 @@ describe('Settings: decoy switch', () => {
 
   it('through the shell in Simple mode: the section shows without the switch', async () => {
     const api = apiWith();
-    api.settingsGet = vi.fn<FirewallApi['settingsGet']>(() => Promise.resolve({ ok: true, settings: settings(), locks: ALL_UNLOCKED, managedRules: [] } as SettingsGetAnswer));
+    api.settingsGet = vi.fn<FirewallApi['settingsGet']>(() => Promise.resolve({ ok: true, settings: settings(), locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED } as SettingsGetAnswer));
     await act(async () => {
       render(<Dashboard api={api} initial={{ section: 'settings', scanTab: null }} download={vi.fn()} />, root);
     });

@@ -9,6 +9,7 @@
 import { LOG_RETENTION_DAYS_DEFAULT, STORAGE_KEYS } from '../shared/constants';
 import { ALL_UNLOCKED, lockedFields, lockedPatchFields, type Locks } from '../shared/locks';
 import type { PresetName } from '../shared/types';
+import { UNMANAGED, type PolicyState } from './policy-state';
 import { PRESETS } from './presets';
 import { isSiteKey, legacySiteKey, plainSiteKey, validateRuleSet, type Rule, type RuleSet } from './rules';
 
@@ -331,15 +332,24 @@ export function settingsWriter(area: chrome.storage.StorageArea, policy: PolicyS
   };
 }
 
-/** Where managed (enterprise) rules and policy locks come from. Milestone 3 implements it over `chrome.storage.managed`. */
+/**
+ * Where the organization's policy comes from: `managedPolicySource` (policy.ts) over
+ * `chrome.storage.managed`. `getLocks` and `getManaged` are `locksFrom` and the managed rules of
+ * one `getState()`; a consumer that needs more than one of them (a decision, `settings-get`) reads
+ * `getState()` once and derives the rest from that one state, so they cannot come from two
+ * different policies.
+ */
 export interface PolicySource {
   getManaged(): Promise<{ rules: Rule[] } | null>;
   getLocks(): Promise<Locks>;
+  /** Never rejects (test fakes may, and consumers handle it). */
+  getState(): Promise<PolicyState>;
 }
 
 export const noManagedPolicy: PolicySource = {
   getManaged: async () => null,
   getLocks: async () => ALL_UNLOCKED,
+  getState: async () => UNMANAGED,
 };
 
 /** A set of string keys in one storage entry. Store failures reject. */

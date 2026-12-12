@@ -18,7 +18,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { LogFilter } from '../../engine/log';
 import type { SettingsPatch, WriteResult } from '../../engine/settings';
-import { LOCKED_TEXT } from '../../shared/locks';
+import { LOCKABLE_FIELDS, LOCKED_TEXT } from '../../shared/locks';
 import type { SettingsGetAnswer, SettingsView } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
 import type { download as saveFile } from '../shared/download';
@@ -147,9 +147,21 @@ type Notice = 'conflict' | 'locked' | 'policy' | 'write-failed' | 'write-invalid
 const NO_ANSWER: WriteResult = { ok: false, error: 'storage', errors: ['The firewall did not answer.'] };
 const NOT_READY: WriteResult = { ok: false, error: 'storage', errors: ['The settings are not loaded.'] };
 
-/** A write's settings merged into the state as it is now (a refresh may have landed meanwhile). */
+/**
+ * The settings fields a policy sets over the stored ones, locked while it does (the protection
+ * level, trap tools, log retention): the view shows the policy's value, a write answers the stored one.
+ */
+const POLICY_SET_FIELDS = LOCKABLE_FIELDS.filter((k) => k !== 'userRules' && k !== 'siteActions');
+
+/**
+ * A write's settings merged into the state as it is now (a refresh may have landed meanwhile). A
+ * write answers the stored settings: a field the policy sets keeps the value shown, the policy's.
+ */
 export function withWritten(state: State, settings: SettingsView['settings']): State {
-  return state.kind === 'ready' ? { kind: 'ready', view: { ...state.view, settings } } : state;
+  if (state.kind !== 'ready') return state;
+  const merged: Record<string, unknown> = { ...settings };
+  for (const k of POLICY_SET_FIELDS) if (state.view.locks[k] === true) merged[k] = state.view.settings[k];
+  return { kind: 'ready', view: { ...state.view, settings: merged as unknown as SettingsView['settings'] } };
 }
 
 async function ask<T>(f: () => Promise<T | undefined>): Promise<T | undefined> {
@@ -162,7 +174,7 @@ async function ask<T>(f: () => Promise<T | undefined>): Promise<T | undefined> {
 
 function stateOf(a: SettingsGetAnswer | undefined): State {
   if (typeof a !== 'object' || a === null) return { kind: 'not-responding' };
-  if (a.ok === true) return { kind: 'ready', view: { settings: a.settings, locks: a.locks, managedRules: a.managedRules } };
+  if (a.ok === true) return { kind: 'ready', view: { settings: a.settings, locks: a.locks, managedRules: a.managedRules, policy: a.policy } };
   if (a.error === 'invalid') return { kind: 'invalid', answer: a };
   if (a.error === 'policy') return { kind: 'policy' };
   return { kind: 'not-responding' };

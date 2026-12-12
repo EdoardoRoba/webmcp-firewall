@@ -2,6 +2,7 @@ import { render } from 'preact';
 import { useState } from 'preact/hooks';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import type { LogEvent, LogFilter, LogPage, LogPageQuery } from '../../src/engine/log';
 import { RULESET_LIMITS, type Rule, type RuleSet } from '../../src/engine/rules';
 import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type WriteResult } from '../../src/engine/settings';
@@ -17,7 +18,7 @@ import { fakeApi } from '../helpers/fake-api';
 
 const ruleSet = (rules: Rule[]): RuleSet => ({ format: 'webmcp-firewall.rules', version: 1, rules });
 const settings = (rules: Rule[] = [], over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), advanced: true, rev: 7, userRules: ruleSet(rules), ...over });
-const viewOf = (rules: Rule[] = [], locks: Locks = ALL_UNLOCKED): SettingsView => ({ settings: settings(rules), locks, managedRules: [] });
+const viewOf = (rules: Rule[] = [], locks: Locks = ALL_UNLOCKED): SettingsView => ({ settings: settings(rules), locks, managedRules: [], policy: UNMANAGED });
 
 const mine: Rule = { site: 'shop.test', tool: 'get_*', action: 'allow' };
 const a: Rule = { site: 'bank.test', tool: 'transfer', when: { amount: { gt: 500 } }, action: 'block' };
@@ -430,7 +431,7 @@ describe('log export', () => {
 
   it('the shell passes the filter the Log section shows', async () => {
     const api = logApi(rows(2));
-    api.settingsGet.mockImplementation(() => Promise.resolve({ ok: true, settings: settings(), locks: ALL_UNLOCKED, managedRules: [] } satisfies SettingsGetAnswer));
+    api.settingsGet.mockImplementation(() => Promise.resolve({ ok: true, settings: settings(), locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED } satisfies SettingsGetAnswer));
     const dl = vi.fn();
     await act(async () => {
       render(<Dashboard api={api} initial={{ section: 'log', scanTab: null }} download={dl} />, root);

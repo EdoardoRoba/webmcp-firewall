@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import { DEFAULT_SETTINGS, type Settings, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED } from '../../src/shared/locks';
 import type { SettingsGetAnswer } from '../../src/shared/page-api';
@@ -17,7 +18,7 @@ const READ_ONLY = 'This section is part of Advanced mode. You can look at it her
 const NO_SETTINGS_NAV = ['log', 'import-export'];
 
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 7, ...over });
-const ok = (over: Partial<Settings> = {}): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks: ALL_UNLOCKED, managedRules: [] });
+const ok = (over: Partial<Settings> = {}): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
 const invalid = (over: Partial<Extract<SettingsGetAnswer, { error: 'invalid' }>> = {}): SettingsGetAnswer => ({
   ok: false,
   error: 'invalid',
@@ -25,7 +26,7 @@ const invalid = (over: Partial<Extract<SettingsGetAnswer, { error: 'invalid' }>>
   rev: 3,
   raw: { preset: 'nope', rev: 3, note: '<img src=x onerror=alert(1)>' },
   locks: ALL_UNLOCKED,
-  managedRules: [],
+  managedRules: [], policy: UNMANAGED,
   ...over,
 });
 
@@ -285,11 +286,19 @@ describe('Dashboard', () => {
 
   it('a successful write merges into the current state, keeping a newer refresh\'s locks and managed rules', () => {
     const locked = { ...ALL_UNLOCKED, decoys: true };
-    const current: State = { kind: 'ready', view: { settings: settings({ rev: 7 }), locks: locked, managedRules: [] } };
+    const current: State = { kind: 'ready', view: { settings: settings({ rev: 7 }), locks: locked, managedRules: [], policy: UNMANAGED } };
     const written = settings({ advanced: true, rev: 8 });
-    expect(withWritten(current, written)).toEqual({ kind: 'ready', view: { settings: written, locks: locked, managedRules: [] } });
+    expect(withWritten(current, written)).toEqual({ kind: 'ready', view: { settings: written, locks: locked, managedRules: [], policy: UNMANAGED } });
     // Not ready by now (a refresh failed meanwhile): the write does not resurrect an old view.
     expect(withWritten({ kind: 'not-responding' }, written)).toEqual({ kind: 'not-responding' });
+  });
+
+  it('a write keeps the values the policy sets in the view (a write answers the stored settings)', () => {
+    const locks = { ...ALL_UNLOCKED, preset: true, logRetentionDays: true };
+    const policy = { ...UNMANAGED, managed: true, policy: { preset: 'strict' as const, logRetentionDays: 365 } };
+    const current: State = { kind: 'ready', view: { settings: settings({ preset: 'strict', logRetentionDays: 365, rev: 7 }), locks, managedRules: [], policy } };
+    const written = settings({ preset: 'balanced', logRetentionDays: 30, decoys: true, rev: 8 });
+    expect(withWritten(current, written)).toEqual({ kind: 'ready', view: { settings: { ...written, preset: 'strict', logRetentionDays: 365 }, locks, managedRules: [], policy } });
   });
 
   it('a nav link updates the hash without a navigation or a write', async () => {

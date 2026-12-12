@@ -6,6 +6,7 @@ import { LOG_PAGE_MAX, memoryLogStore, MAX_SCAN_SITES, memoryScanStore, type Log
 import type { ScanReport } from '../../src/engine/scan';
 import { failOpenSummary, fromExtensionPage, handlePageRequest, pageMessageListener, type ExtensionSelf, type PageApiDeps } from '../../src/engine/page-api';
 import { storagePinStore } from '../../src/engine/pins';
+import { managedPolicySource, UNMANAGED, type PolicyState } from '../../src/engine/policy';
 import { DEFAULT_SETTINGS, loadSettings, settingsWriter, storedKeySet, type LoadedSettings, type PolicySource, type Settings } from '../../src/engine/settings';
 import { STORAGE_KEYS } from '../../src/shared/constants';
 import { ALL_UNLOCKED, type Locks } from '../../src/shared/locks';
@@ -94,8 +95,9 @@ function world() {
   const pins = storagePinStore(local.area);
   const grants = storedKeySet(session.area, STORAGE_KEYS.grants);
   const killSwitch = dnrKillSwitch(fakeDnr(), local.area);
-  const policyState: { locks: Locks; managed: { rules: [] } | null } = { locks: ALL_UNLOCKED, managed: null };
-  const policy: PolicySource = { getManaged: async () => policyState.managed, getLocks: async () => policyState.locks };
+  // The locks the writer and the kill-switch handlers see; `state` is what settings-get reads (one state).
+  const policyState: { locks: Locks; managed: { rules: [] } | null; state: PolicyState } = { locks: ALL_UNLOCKED, managed: null, state: UNMANAGED };
+  const policy: PolicySource = { getManaged: async () => policyState.managed, getLocks: async () => policyState.locks, getState: async () => policyState.state };
   const writer = settingsWriter(local.area, policy);
   let cache: Promise<LoadedSettings> | null = null;
   const settings = (): Promise<LoadedSettings> => (cache ??= loadSettings(local.area));
@@ -300,7 +302,7 @@ function spyDeps(answer: () => unknown) {
     approvals: { get: spy('approvals.get'), answer: spy('approvals.answer') },
     settings: spy('settings'),
     writer: { write: spy('writer.write'), reset: spy('writer.reset'), read: spy('writer.read') },
-    policy: { getManaged: spy('policy.getManaged'), getLocks: spy('policy.getLocks') },
+    policy: { getManaged: spy('policy.getManaged'), getLocks: spy('policy.getLocks'), getState: spy('policy.getState') },
     pins: { get: spy('pins.get'), snapshot: spy('pins.snapshot'), put: spy('pins.put'), list: spy('pins.list'), remove: spy('pins.remove'), sites: spy('pins.sites'), removeAll: spy('pins.removeAll') },
     killSwitch: { isOn: spy('killSwitch.isOn'), set: spy('killSwitch.set'), list: spy('killSwitch.list') },
     grants: { has: spy('grants.has'), add: spy('grants.add'), list: spy('grants.list'), remove: spy('grants.remove') },
@@ -473,7 +475,43 @@ describe('settings', () => {
   it('settings-get answers the settings, the locks and the managed rules', async () => {
     const w = world();
     w.local.data.set(STORAGE_KEYS.settings, { preset: 'strict', rev: 3 });
-    expect(await w.ask({ kind: 'settings-get' })).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'strict', rev: 3 }, locks: ALL_UNLOCKED, managedRules: [] });
+    expect(await w.ask({ kind: 'settings-get' })).toEqual({ ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'strict', rev: 3 }, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
+  });
+
+  it('settings-get answers effective settings and the policy, all from one policy state', async () => {
+    const w = world();
+    w.local.data.set(STORAGE_KEYS.settings, { preset: 'balanced', decoys: false, logRetentionDays: 30, rev: 3 });
+    const managed = fakeStorageArea({ readOnly: true });
+    const rules = { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: 'transfer_*', action: 'block' }] };
+    managed.data.set('preset', 'strict');
+    managed.data.set('decoys', true);
+    managed.data.set('rules', JSON.stringify(rules));
+    const source = managedPolicySource({ read: () => managed.area.get(null), session: fakeStorageArea().area, now: () => 7 });
+    const getState = vi.spyOn(source, 'getState');
+    const getLocks = vi.spyOn(source, 'getLocks');
+    const getManaged = vi.spyOn(source, 'getManaged');
+    const r = await w.ask({ kind: 'settings-get' }, { ...w.deps, policy: source });
+    expect(r).toEqual({
+      ok: true,
+      settings: { ...DEFAULT_SETTINGS, preset: 'strict', decoys: true, logRetentionDays: 30, rev: 3 },
+      locks: { ...ALL_UNLOCKED, preset: true, decoys: true },
+      managedRules: rules.rules,
+      policy: { managed: true, policy: { preset: 'strict', decoys: true, rules }, issues: [], readAt: 7, readError: null },
+    });
+    expect(getState).toHaveBeenCalledTimes(1);
+    expect(getLocks).not.toHaveBeenCalled();
+    expect(getManaged).not.toHaveBeenCalled();
+    // The stored settings are unchanged: the policy is applied in the answer only.
+    expect(w.local.data.get(STORAGE_KEYS.settings)).toMatchObject({ preset: 'balanced', decoys: false });
+  });
+
+  it('the invalid answer carries the policy (invalid stored settings still fail open under it)', async () => {
+    const w = world();
+    w.local.data.set(STORAGE_KEYS.settings, { preset: 'paranoid', rev: 2 });
+    const state: PolicyState = { managed: true, policy: { preset: 'strict', killSwitchSites: ['example.test'] }, issues: [{ field: 'decoys', error: 'must be true or false', kept: 'unset' }], readAt: 5, readError: null };
+    w.policyState.state = state;
+    const r = await w.ask({ kind: 'settings-get' });
+    expect(r).toMatchObject({ ok: false, error: 'invalid', rev: 2, locks: { ...ALL_UNLOCKED, preset: true, killSwitchHosts: ['example.test'] }, managedRules: [], policy: state });
   });
 
   it('settings-get says the stored settings are invalid and returns them raw, as data, for export', async () => {
@@ -481,7 +519,7 @@ describe('settings', () => {
     const raw = { preset: 'paranoid', userRules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: '*', tool: 'x', action: 'block' }] }, rev: 6 };
     w.local.data.set(STORAGE_KEYS.settings, raw);
     const r = await w.ask({ kind: 'settings-get' });
-    expect(r).toMatchObject({ ok: false, error: 'invalid', rev: 6, raw, locks: ALL_UNLOCKED, managedRules: [] });
+    expect(r).toMatchObject({ ok: false, error: 'invalid', rev: 6, raw, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
     if (!r.ok && r.error === 'invalid') expect(r.errors[0]).toContain('preset');
     // The page can repair the bad field with a write based on the raw rev.
     expect(await w.ask({ kind: 'settings-write', baseRev: 6, patch: { preset: 'balanced' } })).toMatchObject({ ok: true, settings: { rev: 7 } });
@@ -500,12 +538,12 @@ describe('settings', () => {
     w.local.failWith = new Error('gone');
     expect(await w.ask({ kind: 'settings-get' })).toEqual({ ok: false, error: 'storage' });
     const p = world();
-    expect(await p.ask({ kind: 'settings-get' }, { ...p.deps, policy: { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')) } })).toEqual({ ok: false, error: 'policy' });
+    expect(await p.ask({ kind: 'settings-get' }, { ...p.deps, policy: { getManaged: async () => null, getLocks: async () => ALL_UNLOCKED, getState: () => Promise.reject(new Error('x')) } })).toEqual({ ok: false, error: 'policy' });
   });
 
   it('settings-write and kill-switch-host report a policy that cannot be read as policy', async () => {
     const w = world();
-    const policy: PolicySource = { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')) };
+    const policy: PolicySource = { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')), getState: async () => UNMANAGED };
     const d = { ...w.deps, writer: settingsWriter(w.local.area, policy), policy };
     expect(await w.ask({ kind: 'settings-write', baseRev: 0, patch: { decoys: true } }, d)).toMatchObject({ ok: false, error: 'policy' });
     expect(await w.ask({ kind: 'kill-switch-host', host: 'a.test', on: false }, d)).toEqual({ ok: false, error: 'policy' });
@@ -541,7 +579,7 @@ describe('kill switch', () => {
     const w = world();
     w.tabs.set(7, 'https://a.test');
     await w.deps.killSwitch.set('a.test', true);
-    await w.ask({ kind: 'kill-switch', tabId: 7, on: false }, { ...w.deps, policy: { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')) } });
+    await w.ask({ kind: 'kill-switch', tabId: 7, on: false }, { ...w.deps, policy: { getManaged: async () => null, getLocks: () => Promise.reject(new Error('x')), getState: async () => UNMANAGED } });
     expect(await w.deps.killSwitch.isOn('a.test')).toBe(true);
   });
 

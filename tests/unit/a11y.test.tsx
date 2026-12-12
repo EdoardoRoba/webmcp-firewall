@@ -15,6 +15,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { render, type ComponentChildren } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNMANAGED } from '../../src/engine/policy-state';
 import type { ApprovalRequest } from '../../src/engine/approvals';
 import type { LogEvent, LogPage, LogPageQuery } from '../../src/engine/log';
 import type { ScanReport, ScanTool } from '../../src/engine/scan';
@@ -133,7 +134,7 @@ async function type(el: HTMLElement | null, value: string) {
 
 const T0 = Date.UTC(2026, 11, 12, 10, 30);
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 7, ...over });
-const ok = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks, managedRules: [] });
+const ok = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks, managedRules: [], policy: UNMANAGED });
 const advanced = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED) => ok({ advanced: true, ...over }, locks);
 const LOCKED: Locks = { preset: true, userRules: true, siteActions: true, decoys: true, logRetentionDays: true, killSwitchHosts: ['locked.test'] };
 const site = (s: string, over: Partial<SiteSummary> = {}): SiteSummary => ({ site: s, host: s.replace(/:\d+$/, ''), killSwitch: false, killSwitchVia: null, killSwitchLocked: false, action: null, pins: 2, lastSeen: 5, ...over });
@@ -307,14 +308,14 @@ const SCREENS: Screen[] = [
     simple: true,
     advancedParts: LOG_WITHOUT_SETTINGS,
     regions: { 'settings-invalid': 'alert' },
-    setup: () => dashboard(dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: { preset: 9 }, locks: ALL_UNLOCKED, managedRules: [] })).then(() => undefined),
+    setup: () => dashboard(dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: { preset: 9 }, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED })).then(() => undefined),
   },
   {
     name: 'shell: settings invalid, nothing to back up, reset confirmation open', shows: ['reset-confirmation', 'backup-unavailable'],
     simple: true,
     advancedParts: LOG_WITHOUT_SETTINGS,
     setup: async () => {
-      await dashboard(dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: null, rawOmitted: 'not-json', locks: ALL_UNLOCKED, managedRules: [] }));
+      await dashboard(dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: null, rawOmitted: 'not-json', locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED }));
       await click(byId('settings-reset'));
     },
   },
@@ -324,7 +325,7 @@ const SCREENS: Screen[] = [
     advancedParts: LOG_WITHOUT_SETTINGS,
     regions: { 'write-locked': 'status' },
     setup: async () => {
-      const api = dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: {}, locks: ALL_UNLOCKED, managedRules: [] });
+      const api = dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: {}, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
       api.settingsReset.mockImplementation(() => Promise.resolve({ ok: false, error: 'locked' }));
       await dashboard(api);
       await click(byId('settings-reset'));
@@ -337,7 +338,7 @@ const SCREENS: Screen[] = [
     advancedParts: LOG_WITHOUT_SETTINGS,
     regions: { 'reset-error': 'alert' },
     setup: async () => {
-      const api = dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: {}, locks: ALL_UNLOCKED, managedRules: [] });
+      const api = dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: {}, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED });
       api.settingsReset.mockImplementation(() => Promise.resolve(undefined));
       await dashboard(api);
       await click(byId('settings-reset'));
@@ -493,7 +494,7 @@ const SCREENS: Screen[] = [
     advancedParts: LOG_WITHOUT_SETTINGS,
     regions: { 'backup-error': 'alert' },
     setup: async () => {
-      await dashboard(dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: { preset: 9 }, locks: ALL_UNLOCKED, managedRules: [] }), null, null, () => {
+      await dashboard(dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: { preset: 9 }, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED }), null, null, () => {
         throw new Error('blocked');
       });
       await click(byId('settings-backup'));
@@ -1216,7 +1217,7 @@ describe('one vocabulary', () => {
 
 describe('focus contracts (9)', () => {
   it('reset confirmation: to Cancel when it opens, back to Reset settings when it closes', async () => {
-    await dashboard(dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: {}, locks: ALL_UNLOCKED, managedRules: [] }));
+    await dashboard(dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: {}, locks: ALL_UNLOCKED, managedRules: [], policy: UNMANAGED }));
     await click(byId('settings-reset'));
     expect(document.activeElement).toBe(byId('settings-reset-cancel'));
     await click(byId('settings-reset-cancel'));
