@@ -323,12 +323,12 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
       )}
       {result === 'policy' && <PolicyError />}
       {result === 'backup-failed' && (
-        <p class="notice" role="alert" data-testid="backup-error">
+        <p class="alert" role="alert" data-testid="backup-error">
           {BACKUP_ERROR}
         </p>
       )}
       {result === 'reset-failed' && (
-        <p class="notice" role="alert" data-testid="reset-error">
+        <p class="alert" role="alert" data-testid="reset-error">
           {RESET_ERROR}
         </p>
       )}

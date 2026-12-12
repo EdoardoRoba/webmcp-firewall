@@ -150,7 +150,7 @@ const PAIRS: PairSpec[] = [
   ['a link on a card or table head', '--accent', '--surface', 'text'],
   ['a link in a code box', '--accent', '--inset', 'text'],
   ['a link in an info callout', '--accent', '--info-bg', 'text'],
-  ['primary buttons', '--on-accent', '--accent', 'text'],
+  ['primary buttons, Deny, selected text', '--on-accent', '--accent', 'text'],
   ['primary buttons under the pointer', '--on-accent', '--accent-hover', 'text'],
   ['alerts and warnings', '--danger', '--bg', 'text'],
   ['a warning on a card or in a text box', '--danger', '--surface', 'text'],
@@ -203,6 +203,11 @@ const PAIRS: PairSpec[] = [
   // Found in ui.css (Task 3a).
   ["the Deny button's heavier border", '--fg', '--bg', 'graphic'],
   ['native checkboxes and radios (accent-color)', '--accent', '--bg', 'graphic'],
+  // Task 3b (from the 3a review): disabled and locked controls drawn from the tokens.
+  ['a placeholder in a disabled field', '--placeholder', '--disabled-bg', 'text'],
+  ['an invalid border or a warning on a disabled field', '--danger', '--disabled-bg', 'text'],
+  ["a disabled control's border", '--line', '--disabled-bg', 'graphic'],
+  ['a disabled checkbox or radio in a locked part', '--disabled-fg', '--locked-bg', 'graphic'],
   // Decorative (1.3:1), only --line-subtle.
   ['dividers, card outlines', '--line-subtle', '--bg', 'decorative'],
   ['dividers on a card', '--line-subtle', '--surface', 'decorative'],

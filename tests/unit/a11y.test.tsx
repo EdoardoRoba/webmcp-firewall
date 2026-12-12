@@ -18,6 +18,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { UNMANAGED, type PolicyState } from '../../src/engine/policy-state';
 import { BEING_READ, BEING_READ_KEPT, BROKEN, EMPTY_KILL_LIST, EMPTY_UNCONFIRMED, KILL_NOT_APPLIED, MANAGED, ONCE_MANAGED, ONLY_FIELD_BROKEN, OVERRIDE_OFF, policyState, READ_FAILED } from '../helpers/policy-states';
 import { POLICY_READ_TEXT } from '../../src/engine/policy';
+import { parseCss, rulesOf } from '../helpers/css';
 import type { ApprovalRequest } from '../../src/engine/approvals';
 import type { LogEvent, LogPage, LogPageQuery } from '../../src/engine/log';
 import type { ScanReport, ScanTool } from '../../src/engine/scan';
@@ -1623,6 +1624,47 @@ describe('the stylesheet', () => {
     // The other is the 1 px of a visually hidden table head (narrow card layout), not a layout width.
     expect(fixed).toEqual(['main.popup width: 340px', 'table.stack thead width: 1px']);
     expect(css).toMatch(/main\.dashboard\s*\{[^}]*max-width:\s*960px/);
+  });
+
+  const rules = rulesOf(parseCss(css).blocks);
+  const value = (r: (typeof rules)[number], prop: string): string | undefined => r.decls.find(([p]) => p === prop)?.[1];
+
+  it('filled components also have a border, so they keep their shape when the system replaces colours (forced colours)', () => {
+    const FILLS = ['--accent', '--accent-hover', '--danger', '--danger-hover', '--danger-bg', '--info-bg', '--grey', '--grey-bg', '--locked-bg'];
+    const filled = rules.filter((r) => !r.selector.includes('::') && FILLS.some((f) => (value(r, 'background') ?? value(r, 'background-color') ?? '').includes(`var(${f})`)));
+    // Buttons (primary, danger, Deny and their hovers), callouts, the third-party badge, the ! mark, a checked checkbox, the locked box.
+    expect(filled.length).toBeGreaterThanOrEqual(12);
+    for (const r of filled) expect(r.decls.some(([p]) => p === 'border' || p.startsWith('border-') && !p.endsWith('radius')), r.selector).toBe(true);
+    // The marks of checkboxes and radios are borders, not fills (a fill is replaced in forced colours).
+    for (const r of rules.filter((x) => /input\[type='(?:checkbox|radio)'\][^,]*::before/.test(x.selector))) expect(value(r, 'background'), r.selector).toBeUndefined();
+    // The forced-colours block names no colour: the system draws them (the colour guard bans system colours).
+    const forced = rules.filter((r) => r.within.some((w) => /forced-colors:\s*active/.test(w)));
+    expect(forced.length).toBeGreaterThan(0);
+    for (const r of forced) for (const [p] of r.decls) expect(p, r.selector).not.toMatch(/color|background|outline|fill|stroke/);
+  });
+
+  it('an empty live region draws nothing, and stays in the accessibility tree (preflight P7)', () => {
+    const empty = rules.filter((r) => /(^|,\s*)\.notice:empty\b/.test(r.selector) && /\.alert:empty\b/.test(r.selector) && r.within.length === 0);
+    expect(empty).toHaveLength(1);
+    expect(Object.fromEntries(empty[0]!.decls)).toEqual({ margin: '0', padding: '0', border: '0', background: 'transparent' });
+    expect(css).not.toMatch(/:empty[^{]*\{[^}]*display:\s*none/);
+  });
+
+  it('an error read out as an alert looks like one: no .notice with role="alert" (preflight P7)', () => {
+    const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(`${dir}/${e.name}`) : e.name.endsWith('.tsx') ? [`${dir}/${e.name}`] : []));
+    for (const f of files('src/ui')) expect(readFileSync(f, 'utf8'), f).not.toMatch(/class="notice"[^>]*role="alert"|role="alert"[^>]*class="notice"/);
+  });
+
+  it('reduced motion: every rule that moves is stopped under prefers-reduced-motion: reduce (11)', () => {
+    const moving = rules.filter((r) => r.within.length === 0 && r.decls.some(([p, v]) => /^(transition|animation)/.test(p) && v !== 'none'));
+    expect(moving.map((r) => r.selector)).toEqual(['button']);
+    const still = rules.filter((r) => r.within.some((w) => /prefers-reduced-motion:\s*reduce/.test(w)));
+    for (const r of moving) expect(still.find((x) => x.selector === r.selector && value(x, 'transition') === 'none'), r.selector).toBeDefined();
+  });
+
+  it('controls are at least 24 px tall: buttons 36, fields 32, link-style buttons and nav links 24', () => {
+    const min = (sel: string): string | undefined => value(rules.find((r) => r.selector.split(',').map((x) => x.trim()).includes(sel))!, 'min-height');
+    expect([min('button'), min("input:not([type='checkbox']):not([type='radio'])"), min('button.link')]).toEqual(['36px', '32px', '24px']);
   });
 });
 

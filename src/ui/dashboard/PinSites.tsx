@@ -209,7 +209,7 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
                       {T.forgetSite}
                     </button>
                     {rowError === s.site && (
-                      <p class="notice" role="alert" data-testid="pin-site-error">
+                      <p class="alert" role="alert" data-testid="pin-site-error">
                         {T.forgetSiteFailed}
                       </p>
                     )}

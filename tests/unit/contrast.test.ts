@@ -1,59 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { NAMED_COLOURS } from '../helpers/css-colours';
+import { declarations, parseCss, rulesOf, stripComments, type CssBlock } from '../helpers/css';
 import { contrastRatio, minimumFor, THEMES, UI_COLOURS, UI_PAIRS, UI_THEMES, type PairKind, type Theme, type UiVar } from '../../src/ui/shared/contrast';
 
 const CSS = readFileSync('src/ui/shared/ui.css', 'utf8');
-const stripComments = (css: string): string => css.replace(/\/\*[\s\S]*?\*\//g, '');
 const NO_COMMENTS = stripComments(CSS);
-
-/** A block of a stylesheet: its prelude (selector or at-rule), its own declarations, and the blocks inside it. */
-export interface CssBlock {
-  prelude: string;
-  decls: string;
-  children: CssBlock[];
-}
-
-/**
- * Reads a comment-free stylesheet into nested blocks by counting braces (so a `:root` inside
- * `@media (prefers-color-scheme: dark) { … }` is read as inside it, however it is indented).
- * `topLevel` is any text outside every block, such as an `@import …;` statement.
- */
-export function parseCss(src: string): { blocks: CssBlock[]; topLevel: string; errors: string[] } {
-  const top: CssBlock = { prelude: '', decls: '', children: [] };
-  const stack: CssBlock[] = [top];
-  const errors: string[] = [];
-  let buf = '';
-  let quote: string | null = null;
-  for (let i = 0; i < src.length; i++) {
-    const c = src[i]!;
-    if (quote !== null) {
-      buf += c;
-      if (c === '\\') buf += src[++i] ?? '';
-      else if (c === quote) quote = null;
-      continue;
-    }
-    if (c === '"' || c === "'") {
-      quote = c;
-      buf += c;
-    } else if (c === '{') {
-      // Declarations before a nested block belong to the parent; the text after the last `;` is the prelude.
-      const cut = buf.lastIndexOf(';');
-      const parent = stack.at(-1)!;
-      parent.decls += buf.slice(0, cut + 1);
-      const block: CssBlock = { prelude: buf.slice(cut + 1).trim(), decls: '', children: [] };
-      parent.children.push(block);
-      stack.push(block);
-      buf = '';
-    } else if (c === '}') {
-      if (stack.length === 1) errors.push('unbalanced braces: a } with no {');
-      else stack.pop()!.decls += buf;
-      buf = '';
-    } else buf += c;
-  }
-  if (stack.length > 1) errors.push('unbalanced braces: a { that is never closed');
-  return { blocks: top.children, topLevel: top.decls + buf, errors };
-}
 
 const COLOUR_TOKEN = new RegExp(`#[0-9a-f]+\\b|\\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\\(|\\b(?:${NAMED_COLOURS.join('|')})\\b`, 'gi');
 const hasColour = (v: string): boolean => (v.match(COLOUR_TOKEN) ?? []).length > 0;
@@ -83,14 +35,6 @@ const BANNED_ANYWHERE: [RegExp, string][] = [
   // `!important` gets past the exact-value rules (`color: transparent !important`); ui.css needs none.
   [/!\s*important/i, '!important'],
 ];
-
-/** Declarations `[property, value]` of a block body. */
-const declarations = (body: string): [string, string][] =>
-  body
-    .split(';')
-    .map((d) => d.split(/:(.*)/s).map((x) => x.trim()))
-    .filter((d) => d.length >= 2 && d[0] !== '' && d[1] !== '')
-    .map((d) => [d[0]!.toLowerCase(), d[1]!]);
 
 /** An opacity below 1, in any unit. */
 function belowOne(v: string): boolean {
@@ -215,6 +159,32 @@ export function colourGuard(css: string): string[] {
   return [...new Set(out)];
 }
 
+/**
+ * Rules that set both a text colour and a background (each a token) whose pair is not in UI_PAIRS.
+ * A rule that sets only a background under `:hover` takes its text colour from the rule of the same
+ * selector without the hover (`button.danger:hover:not(:disabled)` from `button.danger`).
+ */
+export function rulePairProblems(css: string): string[] {
+  const rules = rulesOf(parseCss(stripComments(css)).blocks).filter((r) => r.selector !== ':root');
+  const tokenOf = (v: string | undefined): string | undefined => /^var\((--[\w-]+)\)/.exec(v?.trim() ?? '')?.[1];
+  const colourOf = new Map<string, string>();
+  for (const r of rules) {
+    const c = tokenOf(r.decls.find(([p]) => p === 'color')?.[1]);
+    if (c !== undefined) for (const sel of r.selector.split(',')) colourOf.set(sel.trim(), c);
+  }
+  const listed = new Set(Object.values(UI_PAIRS).map((p) => `${p.fg} on ${p.bg}`));
+  const out: string[] = [];
+  for (const r of rules) {
+    const bg = tokenOf(r.decls.find(([p]) => p === 'background' || p === 'background-color')?.[1]);
+    if (bg === undefined) continue;
+    for (const sel of r.selector.split(',').map((x) => x.trim())) {
+      const fg = tokenOf(r.decls.find(([p]) => p === 'color')?.[1]) ?? (sel.includes(':hover') ? colourOf.get(sel.replace(/:hover(?::not\(:disabled\))?/, '')) : undefined);
+      if (fg !== undefined && !listed.has(`${fg} on ${bg}`)) out.push(`${sel}: ${fg} on ${bg} is not in UI_PAIRS`);
+    }
+  }
+  return out;
+}
+
 /** The two :root blocks as the guard accepts them, for the self-tests. */
 const OK_LIGHT = ':root {\n  color-scheme: light dark;\n  --fg: #000000;\n  --bg: #ffffff;\n  --danger: #b3261e;\n  --space-1: 4px;\n}\n';
 const OK_DARK = '@media (prefers-color-scheme: dark) {\n  :root {\n    --fg: #ffffff;\n    --bg: #000000;\n    --danger: #f2958c;\n  }\n}\n';
@@ -277,11 +247,20 @@ describe('UI colours, light and dark', () => {
       }
     }
     expect(failing).toEqual([]);
-    // The plan's 54 pairs, the 15 the components use (preflight P25), and 2 found in ui.css.
-    expect(Object.keys(UI_PAIRS)).toHaveLength(71);
+    // The plan's 54 pairs, the 15 the components use (preflight P25), 2 found in ui.css (3a), and
+    // 4 for disabled and locked controls (3b, from the 3a review).
+    expect(Object.keys(UI_PAIRS)).toHaveLength(75);
     // UI_COLOURS is every pair in both themes, with the values of that theme.
-    expect(Object.keys(UI_COLOURS)).toHaveLength(71 * 2);
+    expect(Object.keys(UI_COLOURS)).toHaveLength(75 * 2);
     for (const theme of THEMES) for (const [key, p] of Object.entries(UI_PAIRS)) expect(UI_COLOURS[`${theme} ${key}`]).toEqual({ fg: UI_THEMES[theme][p.fg], bg: UI_THEMES[theme][p.bg], kind: p.kind });
+  });
+
+  it('every rule that sets a text colour and a background uses a checked pair (a hover rule takes its text colour from its base rule)', () => {
+    expect(rulePairProblems(NO_COMMENTS)).toEqual([]);
+    // The check itself: an unlisted pair is reported, in a rule and through a hover rule's base.
+    expect(rulePairProblems('a { color: var(--ok); background: var(--danger-bg); }')).toEqual(['a: --ok on --danger-bg is not in UI_PAIRS']);
+    expect(rulePairProblems('b.x { color: var(--ok); background: var(--ok-bg); }\nb.x:hover:not(:disabled) { background: var(--grey-bg); }')).toEqual(['b.x:hover:not(:disabled): --ok on --grey-bg is not in UI_PAIRS']);
+    expect(rulePairProblems('a { color: var(--fg); background: var(--surface); }')).toEqual([]);
   });
 
   it('every colour variable is in some pair; decorative only for --line-subtle; keys name their variables', () => {

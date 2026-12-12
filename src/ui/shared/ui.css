@@ -5,7 +5,7 @@
 :root {
   color-scheme: light dark;
   accent-color: var(--accent);
-  font: 14px/1.4 var(--font-sans);
+  font: var(--text-md) var(--font-sans);
   --bg: #ffffff;
   --surface: #f5f7fa;
   --inset: #eceff3;
@@ -33,7 +33,7 @@
   --disabled-bg: #f1f3f5;
   /* Type: system fonts only, nothing is loaded. Sizes as size/line-height, for the font shorthand. */
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --text-xs: 12px/16px;
   --text-sm: 13px/18px;
   --text-md: 14px/20px;
@@ -89,8 +89,12 @@ body {
   color: var(--fg);
   background: var(--bg);
 }
+::selection {
+  color: var(--on-accent);
+  background: var(--accent);
+}
 main {
-  padding: 12px 16px;
+  padding: var(--space-3) var(--space-4);
   max-width: 100%;
   box-sizing: border-box;
 }
@@ -101,18 +105,28 @@ main.popup {
 main.popup button {
   display: block;
   width: 100%;
-  margin: 8px 0 0;
+  margin: var(--space-2) 0 0;
 }
 main.popup .buttons button {
   margin: 0;
 }
+/* Type: one scale (tokens above), weights 400, 600 for labels and buttons, 700 for headings. */
 h1 {
-  font-size: 16px;
-  margin: 0 0 8px;
+  font: 700 var(--text-lg) var(--font-sans);
+  margin: 0 0 var(--space-2);
 }
 h2 {
-  font-size: 14px;
-  margin: 12px 0 4px;
+  font: 700 var(--text-md) var(--font-sans);
+  margin: var(--space-3) 0 var(--space-1);
+}
+h3,
+h4 {
+  font: 600 var(--text-md) var(--font-sans);
+  margin: var(--space-3) 0 var(--space-1);
+}
+a {
+  color: var(--accent);
+  text-underline-offset: 2px;
 }
 /* Page-provided text: never breaks the layout. */
 .value,
@@ -122,19 +136,25 @@ pre {
   word-break: break-word;
   white-space: pre-wrap;
 }
+/* Code and page-written arguments: the system's monospace font, in a box of its own. */
+code {
+  font-family: var(--font-mono);
+}
 pre {
   max-height: 200px;
   overflow: auto;
   margin: 0;
-  padding: 6px;
+  padding: var(--space-2);
+  color: var(--fg);
   background: var(--inset);
-  border-radius: 4px;
-  font-size: 12px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-md);
+  font: var(--text-sm) var(--font-mono);
 }
 .facts {
   display: grid;
   grid-template-columns: max-content 1fr;
-  gap: 4px 8px;
+  gap: var(--space-1) var(--space-2);
   margin: 0;
 }
 .facts dt {
@@ -149,22 +169,93 @@ pre {
   overflow: auto;
   margin: 0;
 }
+/* Badges: a short label in a pill. The third-party badge is filled, and says so in words. */
 .badge {
   display: inline-block;
-  padding: 0 6px;
-  border-radius: 8px;
+  padding: 2px var(--space-2);
+  color: var(--fg);
   background: var(--inset);
-  font-size: 12px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-pill);
+  font: 600 var(--text-xs) var(--font-sans);
 }
-.warn,
+.badge.third-party {
+  color: var(--on-danger);
+  background: var(--danger);
+  border-color: var(--danger);
+  font-weight: 700;
+}
+/* An inline warning: text, never only a colour (it always has words). */
+.warn {
+  color: var(--danger);
+  font-weight: 600;
+}
+/* Callouts: a tinted box with a border and a heavier bar on the left, and always words.
+   .alert: something is wrong or was blocked. .notice: information. .grey-box: an inactive or
+   partial state. .locked (below): set by the organization. */
+.alert,
+.notice,
+.grey-box {
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  color: var(--fg);
+  border: 1px solid;
+  border-left-width: 4px;
+  border-radius: var(--radius-md);
+}
 .alert {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+}
+.alert strong:first-of-type {
   color: var(--danger);
 }
-.alert {
-  border: 1px solid currentColor;
-  border-radius: 4px;
-  padding: 6px 8px;
-  margin: 8px 0;
+.notice {
+  background: var(--info-bg);
+  border-color: var(--accent);
+}
+.grey-box {
+  background: var(--grey-bg);
+  border-color: var(--grey);
+}
+.alert > :first-child,
+.notice > :first-child,
+.grey-box > :first-child {
+  margin-top: 0;
+}
+.alert > :last-child,
+.notice > :last-child,
+.grey-box > :last-child {
+  margin-bottom: 0;
+}
+/* A live region is in the page before it has anything to say (so screen readers hear it when it
+   does): empty, it draws nothing. Not display: none, which would take it out of the accessibility tree. */
+.notice:empty,
+.alert:empty {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+/* A note inside a sentence or a list, and the locked note (its .locked box is the callout): text only. */
+span.notice,
+.locked > .notice {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+li.alert {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--danger);
+  font-weight: 600;
+}
+.explain {
+  font: var(--text-xs) var(--font-sans);
+  color: var(--muted);
 }
 .diff .del {
   color: var(--danger);
@@ -175,44 +266,57 @@ pre {
 .buttons {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 12px;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
 }
+/* Buttons. Secondary by default; .primary filled with the accent; .danger outlined in red for an
+   action that removes or resets; .danger.strong filled red for its confirmation. Each has a border,
+   so it keeps its shape where the system replaces colours (forced colours). */
 button {
-  font: inherit;
-  padding: 6px 10px;
+  box-sizing: border-box;
+  min-height: 36px;
+  padding: var(--space-2) 14px;
+  font: 600 var(--text-md) var(--font-sans);
   text-align: left;
   color: var(--fg);
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 4px;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition: background-color 120ms, border-color 120ms;
 }
 button:hover:not(:disabled) {
   background: var(--inset);
 }
-/* Text fields and selects keep the browser's own borders (color-scheme picks the light or dark ones);
-   checkboxes and radios take --accent through accent-color. */
-input,
-select,
-textarea {
-  font: inherit;
-  color: var(--fg);
+button.primary {
+  color: var(--on-accent);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+button.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+button.danger {
+  color: var(--danger);
   background: var(--bg);
+  border-color: var(--danger);
 }
-/* Disabled controls are exempt from contrast rules but stay legible (over 4:1, contrast.ts). */
-button:disabled,
-input:disabled,
-select:disabled,
-textarea:disabled {
-  color: var(--disabled-fg);
-  background: var(--disabled-bg);
+button.danger:hover:not(:disabled) {
+  background: var(--danger-bg);
+  border-color: var(--danger);
 }
-::placeholder {
-  color: var(--placeholder);
-  opacity: 1;
+button.danger.strong {
+  color: var(--on-danger);
+  background: var(--danger);
+  border-color: var(--danger);
 }
-/* Approval answers: centred labels; Deny, the safe default, is set apart by weight and a heavier
-   border, never by colour alone. */
+button.danger.strong:hover:not(:disabled) {
+  background: var(--danger-hover);
+  border-color: var(--danger-hover);
+}
+/* Approval answers: centred labels; Deny, the safe default, is the filled primary button and bold,
+   set apart by weight and fill, never by colour alone. */
 .answers {
   max-width: 420px;
   margin-left: auto;
@@ -223,16 +327,132 @@ textarea:disabled {
 }
 .answers button.deny {
   font-weight: 700;
-  border-width: 2px;
-  border-color: var(--fg);
+  color: var(--on-accent);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.answers button.deny:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 button .sub {
   display: block;
-  font-size: 12px;
+  font: var(--text-xs) var(--font-sans);
   color: var(--muted);
+}
+/* Form controls: a token border of their own (the browser's inset border nearly vanishes on the
+   dark page), labels above fields (V1, V5). */
+input:not([type='checkbox']):not([type='radio']),
+select,
+textarea {
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 6px var(--space-2);
+  font: var(--text-md) var(--font-sans);
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+textarea {
+  font-family: var(--font-mono);
+}
+/* An invalid field: a heavier red border beside its error text (the base rule above is more specific than a bare attribute). */
+input:not([type='checkbox']):not([type='radio'])[aria-invalid='true'],
+select[aria-invalid='true'],
+textarea[aria-invalid='true'] {
+  border: 2px solid var(--danger);
+}
+::placeholder {
+  color: var(--placeholder);
+  opacity: 1;
+}
+/* Checkboxes and radios drawn from the tokens, so their checked, disabled and locked states keep a
+   checked contrast in both themes (Chrome's own disabled ones nearly vanish on the dark tint). The
+   mark is a border, not a fill, so it stays when the system replaces colours. */
+input[type='checkbox'],
+input[type='radio'] {
+  appearance: none;
+  box-sizing: border-box;
+  display: inline-grid;
+  place-content: center;
+  flex: none;
+  width: 1.25em;
+  height: 1.25em;
+  margin: 0 2px;
+  vertical-align: -0.25em;
+  background: var(--bg);
+  border: 2px solid var(--line);
+  cursor: pointer;
+}
+input[type='radio'] {
+  border-radius: 50%;
+}
+input[type='checkbox'] {
+  border-radius: var(--radius-sm);
+}
+input[type='radio']::before {
+  content: '';
+  width: 0.5em;
+  height: 0.5em;
+  border: 0 solid var(--accent);
+  border-radius: 50%;
+  box-sizing: border-box;
+}
+input[type='radio']:checked {
+  border-color: var(--accent);
+}
+input[type='radio']:checked::before {
+  border-width: 0.25em;
+}
+input[type='checkbox']::before {
+  content: '';
+  box-sizing: border-box;
+  width: 0.375em;
+  height: 0.7em;
+  margin-top: -0.12em;
+  border: solid transparent;
+  border-width: 0 0.14em 0.14em 0;
+  transform: rotate(45deg);
+}
+input[type='checkbox']:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+input[type='checkbox']:checked::before {
+  border-color: var(--on-accent);
+}
+/* Disabled controls are exempt from contrast rules but stay legible (over 4:1, contrast.ts). */
+button:disabled,
+button.primary:disabled,
+button.danger:disabled,
+button.danger.strong:disabled,
+.answers button.deny:disabled,
+input:not([type='checkbox']):not([type='radio']):disabled,
+select:disabled,
+textarea:disabled {
+  color: var(--disabled-fg);
+  background: var(--disabled-bg);
+  border-color: var(--line);
+  cursor: not-allowed;
 }
 button:disabled .sub {
   color: var(--disabled-fg);
+}
+input[type='checkbox']:disabled,
+input[type='radio']:disabled {
+  background: var(--disabled-bg);
+  border-color: var(--disabled-fg);
+  cursor: not-allowed;
+}
+input[type='radio']:disabled::before {
+  border-color: var(--disabled-fg);
+}
+input[type='checkbox']:disabled:checked {
+  background: var(--disabled-fg);
+}
+input[type='checkbox']:disabled:checked::before {
+  border-color: var(--disabled-bg);
 }
 .status.grey {
   color: var(--grey);
@@ -242,31 +462,30 @@ button:disabled .sub {
   min-width: 1em;
   text-align: center;
   font-weight: 700;
-  background: var(--grey);
   color: var(--on-grey);
-  border-radius: 3px;
-}
-.explain,
-.notice {
-  font-size: 12px;
+  background: var(--grey);
+  border: 1px solid var(--grey);
+  border-radius: var(--radius-sm);
 }
 footer {
-  margin-top: 12px;
-  font-size: 12px;
+  margin-top: var(--space-3);
+  font: var(--text-xs) var(--font-sans);
   color: var(--muted);
-}
-.badge.third-party {
-  background: var(--danger);
-  color: var(--on-danger);
-  font-weight: 700;
 }
 /* Page-written text in a box of its own, so it cannot pass for the page's own sections. */
 .boxed {
-  border: 1px solid var(--line);
+  color: var(--fg);
   background: var(--surface);
-  border-radius: 4px;
-  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-2);
   white-space: pre-wrap;
+}
+/* An icon (Icon.tsx): sized by its own width and height attributes, coloured by the text around it. */
+.icon {
+  display: inline-block;
+  flex: none;
+  vertical-align: -0.2em;
 }
 /* Visible focus on every control. */
 :focus-visible {
@@ -277,8 +496,8 @@ footer {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin: 8px 0;
+  gap: var(--space-2);
+  margin: var(--space-2) 0;
 }
 .row p {
   margin: 0;
@@ -286,31 +505,49 @@ footer {
 main.dashboard {
   max-width: 960px;
   margin: 0 auto;
-  padding: 16px 24px;
+  padding: var(--space-4) var(--space-5);
 }
-main.dashboard h1 {
-  font-size: 20px;
+main.dashboard h1,
+main.approval h1 {
+  font: 700 var(--text-xl) var(--font-sans);
 }
 main.dashboard h2 {
-  font-size: 16px;
+  font: 700 var(--text-lg) var(--font-sans);
+}
+/* Groups of controls: the same border, radius and legend everywhere (the Protection level too). */
+fieldset {
+  min-width: 0;
+  margin: var(--space-2) 0 var(--space-3);
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+legend {
+  padding: 0 var(--space-1);
+  font: 600 var(--text-sm) var(--font-sans);
 }
 fieldset.mode {
   display: flex;
-  gap: 16px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  margin: 8px 0 12px;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+fieldset.mode label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 24px;
 }
 main.dashboard nav ul {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 16px;
+  gap: var(--space-1) var(--space-4);
   list-style: none;
-  margin: 0 0 12px;
-  padding: 0 0 8px;
-  border-bottom: 1px solid var(--line);
+  margin: 0 0 var(--space-3);
+  padding: 0 0 var(--space-2);
+  border-bottom: 1px solid var(--line-subtle);
 }
 main.dashboard nav a {
+  display: inline-block;
   color: inherit;
   text-decoration: none;
   padding: 2px 0;
@@ -321,31 +558,50 @@ main.dashboard nav a[aria-current='page'] {
   text-decoration: underline;
   text-underline-offset: 4px;
 }
-/* A control locked by policy: disabled, greyed by a tint and the note, never by fading its text (Locked.tsx). */
+/* A control locked by policy: disabled, greyed by a tint, a border and the note, never by fading its text (Locked.tsx). */
 .locked {
+  color: var(--fg);
   background: var(--locked-bg);
-  border-radius: 4px;
-  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  margin: var(--space-2) 0;
 }
 .locked fieldset {
   border: 0;
   margin: 0;
   padding: 0;
 }
+.locked > .notice {
+  margin-top: var(--space-2);
+  font-weight: 600;
+}
 /* The same control unlocked: its wrapper takes no room, so the layout is the control's own. */
 .lockable {
   display: contents;
 }
-table.sites {
+/* Tables: a quiet outline, head cells on the card tint, rows divided by a decorative line. */
+table.sites,
+table.log {
   border-collapse: collapse;
   width: 100%;
+  font: var(--text-sm) var(--font-sans);
+  border: 1px solid var(--line-subtle);
 }
 table.sites th,
-table.sites td {
+table.sites td,
+table.log th,
+table.log td {
   text-align: left;
   vertical-align: top;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--line);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--line-subtle);
+}
+table.sites th[scope='col'],
+table.log th[scope='col'] {
+  color: var(--fg);
+  background: var(--surface);
+  font-weight: 600;
 }
 table.sites th[scope='row'] {
   font-weight: 400;
@@ -353,19 +609,16 @@ table.sites th[scope='row'] {
 }
 /* The Advanced log: page-written cells wrap and never widen the table. */
 table.log {
-  border-collapse: collapse;
-  width: 100%;
   table-layout: fixed;
-  font-size: 12px;
 }
 table.log th,
 table.log td,
 table.scan caption {
-  text-align: left;
-  vertical-align: top;
-  padding: 4px 6px;
-  border-bottom: 1px solid var(--line);
   overflow-wrap: anywhere;
+}
+table.scan caption {
+  text-align: left;
+  padding: var(--space-2) 0;
 }
 table.log th[scope='row'] {
   font-weight: 400;
@@ -374,19 +627,20 @@ form.log-filters {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
-  gap: 8px 16px;
-  margin: 8px 0;
+  gap: var(--space-2) var(--space-4);
+  margin: var(--space-2) 0;
 }
 form.log-filters label {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  font: 600 var(--text-sm) var(--font-sans);
 }
 section.trace {
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 8px 12px;
-  margin: 8px 0;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-lg);
+  padding: var(--space-2) var(--space-3);
+  margin: var(--space-2) 0;
 }
 /* Lists inside table cells: no indent or bullets, so narrow cells keep their words whole (V3). */
 ul.plain {
@@ -395,24 +649,24 @@ ul.plain {
   padding: 0;
 }
 ul.plain li + li {
-  margin-top: 4px;
+  margin-top: var(--space-1);
 }
 /* Protection levels: one per line, the description under the name (V4). */
 label.choice {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
+  gap: var(--space-2);
   margin: 6px 0;
 }
 label.choice input {
-  margin-top: 3px;
+  margin-top: 1px;
 }
 .name {
   display: block;
 }
 label.choice .sub {
   display: block;
-  font-size: 12px;
+  font: var(--text-xs) var(--font-sans);
   color: var(--muted);
 }
 /* Forms: each label above its field (V1, V5). */
@@ -420,21 +674,22 @@ form.fields {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
-  gap: 8px 16px;
-  margin: 8px 0;
+  gap: var(--space-2) var(--space-4);
+  margin: var(--space-2) 0;
 }
 form.fields label {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  font: 600 var(--text-sm) var(--font-sans);
 }
 form.rule-editor {
   flex-direction: column;
   align-items: stretch;
   max-width: 36em;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 8px 12px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3);
 }
 form.rule-editor h4 {
   margin: 0;
@@ -465,20 +720,28 @@ table.log tbody tr:has(+ tr.warning-row) > * {
   border-bottom: 0;
 }
 tr.warning-row p.alert {
-  margin: 0 0 4px;
+  margin: 0 0 var(--space-1);
 }
 table.log td.actions button {
-  margin: 0 0 4px;
+  margin: 0 0 var(--space-1);
 }
-/* Log times open the entry: they look like links, and stay buttons (V5). */
+/* Buttons inside a table row: smaller, so a column of actions keeps each label on one line (still 32 px tall). */
+table.sites button:not(.link),
+table.log button:not(.link) {
+  min-height: 32px;
+  padding: var(--space-1) 10px;
+  font-size: 13px;
+}
+/* Log times open the entry: they look like links, and stay buttons (V5), 24 px tall at least. */
 button.link {
+  min-height: 24px;
   padding: 0;
   border: 0;
   background: none;
   color: var(--accent);
+  font: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;
-  font-size: inherit;
 }
 button.link:hover:not(:disabled) {
   background: none;
@@ -501,6 +764,9 @@ button.link:hover:not(:disabled) {
     display: block;
     width: auto;
   }
+  table.stack {
+    border: 0;
+  }
   table.stack thead {
     position: absolute;
     width: 1px;
@@ -510,11 +776,23 @@ button.link:hover:not(:disabled) {
     white-space: nowrap;
   }
   table.stack tr {
-    border-bottom: 1px solid var(--line);
-    padding: 6px 0;
+    margin: 0 0 var(--space-2);
+    padding: var(--space-3);
+    border: 1px solid var(--line-subtle);
+    border-radius: var(--radius-lg);
   }
   table.stack tr:has(+ tr.warning-row) {
+    margin-bottom: 0;
+    padding-bottom: var(--space-1);
     border-bottom: 0;
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+  table.stack tr.warning-row {
+    padding-top: 0;
+    border-top: 0;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
   }
   table.stack th,
   table.stack td {
@@ -532,21 +810,21 @@ button.link:hover:not(:disabled) {
     clip-path: inset(50%);
   }
   dd {
-    margin-left: 12px;
+    margin-left: var(--space-3);
   }
   table.stack .cell-label {
     display: inline;
     font-weight: 600;
   }
   main.dashboard {
-    padding: 12px;
+    padding: var(--space-3);
   }
   /* The Policy section's fields stack like the table cards: each name above its value (PolicyView.tsx). */
   dl.policy-facts {
     display: block;
   }
   dl.policy-facts > div {
-    border-bottom: 1px solid var(--line);
+    border-bottom: 1px solid var(--line-subtle);
     padding: 6px 0;
   }
 }
@@ -572,4 +850,20 @@ dt {
 dl.policy-facts ul {
   margin: 0;
   padding-left: 1.2em;
+}
+/* Forced colours (Windows contrast themes): the system draws every colour, so shape carries the
+   rest. Every filled component already has a border; the filled primary and Deny get a heavier
+   one, so they stay set apart when their fill is gone. No colour is named here. */
+@media (forced-colors: active) {
+  button.primary,
+  button.danger.strong,
+  .answers button.deny {
+    border-width: 3px;
+  }
+}
+/* Motion: only the buttons' colour change moves; nothing does when the system asks for less. */
+@media (prefers-reduced-motion: reduce) {
+  button {
+    transition: none;
+  }
 }

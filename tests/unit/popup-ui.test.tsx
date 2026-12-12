@@ -337,6 +337,16 @@ describe('Popup: the kill switch the organization sets (M3 task 5)', () => {
     expect(byId('kill-switch-locked')).toBeNull();
   });
 
+  it('the kill-switch error region is in the page before any error: an empty .notice, which ui.css draws as nothing (preflight P7)', async () => {
+    await mount(fakeApi());
+    const region = byId('kill-switch-error')!;
+    expect(region.className).toBe('notice');
+    expect(region.getAttribute('role')).toBe('status');
+    // Nothing in it: no element and no text (Preact may leave a zero-length text node, which Chrome's
+    // :empty ignores and jsdom does not; e2e/design.spec.ts checks the drawn box in Chrome).
+    expect([region.children.length, region.textContent]).toEqual([0, '']);
+  });
+
   it.each([
     ['locked', { ok: false, error: 'locked' }, LOCKED_TEXT],
     ['no-page', { ok: false, error: 'no-page' }, KILL_SWITCH_NO_PAGE],

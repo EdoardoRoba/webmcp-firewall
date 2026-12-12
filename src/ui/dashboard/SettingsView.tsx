@@ -355,7 +355,7 @@ function ActionList<I>(props: {
                       {props.button}
                     </button>
                     {rowError === s.key && (
-                      <p class="notice" role="alert" data-testid="row-error">
+                      <p class="alert" role="alert" data-testid="row-error">
                         {props.failedAction}
                       </p>
                     )}
