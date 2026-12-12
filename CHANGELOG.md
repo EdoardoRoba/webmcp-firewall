@@ -43,7 +43,7 @@ Milestone 4: store readiness and visual design.
   recorded; the grey reason for the share of remembered tool versions kept for other websites'
   scripts is shorter; the scan no longer says the firewall does not check a tool's claim that it
   only reads data (it watches whether such a tool writes or sends data).
-- "Forget all for this site" in Settings is a red button again, and is disabled for a site with
+- "Forget all for this site" in Settings is a red button, and is disabled for a site with
   nothing remembered.
 
 ### Fixed
