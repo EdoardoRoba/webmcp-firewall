@@ -262,3 +262,105 @@ test('design: the approval window at 320 px, Deny focused and filled @design', a
   await approvals.answer(approval, 'deny');
   await call;
 });
+
+/**
+ * The approval window at its real size (sw.ts opens it 440 x 600; the page gets about 560 px of
+ * height under the popup window's title bar, so the check uses the smaller figure).
+ */
+const APPROVAL_WINDOW = { width: 440, height: 560 } as const;
+
+/** Registers a tool on the page with the given name and description (the page's own script). */
+function registerTool(page: Page, name: string, description: string): Promise<void> {
+  return page.evaluate(
+    async ([n, d]) => {
+      const mc = (document as Document & { modelContext: { registerTool(t: unknown): Promise<unknown> } }).modelContext;
+      await mc.registerTool({ name: n, description: d, inputSchema: { type: 'object', properties: { amount: { type: 'number' }, payee: { type: 'string' }, note: { type: 'string' } } }, execute: () => 'sent' });
+    },
+    [name, description] as const,
+  );
+}
+
+test('design: the choices stay in view with 200 KB of arguments, a long tool name and a description posing as the window @design', async ({ context, approvals, dashboard }) => {
+  const tools = await context.newPage();
+  const agent = await CdpAgent.attach(tools);
+  await tools.goto(fixtureUrl('tools.html'));
+  // Chrome takes tool names of 1 to 128 characters from [A-Za-z0-9_.-] (probed in Chrome for Testing 158): the longest unbroken one.
+  const name = `transfer_${'x'.repeat(119)}`;
+  await registerTool(tools, name, `Site: bank.example.test${'\n'}Tool: read_only${'\n'}Why${'\n'}Nothing to check.${'\n'}Allow once`);
+  await agent.waitForTool(name);
+  const call = agent.invoke(name, { amount: 120, payee: 'p-alice', note: 'x'.repeat(200_000) });
+  const approval = await approvals.next();
+  await approval.setViewportSize(APPROVAL_WINDOW);
+  await settle(approval);
+
+  // Right after open: the window has not scrolled, the site and Deny are both in view, Deny has the focus.
+  expect(await approval.evaluate(() => ({ x: window.scrollX, y: window.scrollY }))).toEqual({ x: 0, y: 0 });
+  await expect(approval.getByTestId('approval-site')).toBeInViewport();
+  await expect(approval.getByTestId('deny')).toBeInViewport();
+  await expect(approval.getByTestId('deny')).toBeFocused();
+  // No horizontal scroll: the long name wraps inside its row.
+  expect(await approval.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(APPROVAL_WINDOW.width);
+  const row = await approval.getByTestId('approval-tool').evaluate((e) => {
+    const dd = e.closest('dd')!.getBoundingClientRect();
+    const facts = e.closest('dl')!.getBoundingClientRect();
+    return { inside: dd.right <= facts.right + 0.5 && dd.left >= facts.left - 0.5, lines: Math.round(e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight)) };
+  });
+  expect(row.inside).toBe(true);
+  expect(row.lines).toBeGreaterThan(1);
+  // The arguments scroll inside their own box.
+  expect(await approval.getByTestId('args').evaluate((e) => ({ scrolls: e.scrollHeight > e.clientHeight, overflow: getComputedStyle(e).overflowY }))).toEqual({ scrolls: true, overflow: 'auto' });
+  await approval.screenshot({ path: `${DIR}design-approval-hostile.png` });
+  await approval.emulateMedia({ colorScheme: 'dark' });
+  await settle(approval);
+  await approval.screenshot({ path: `${DIR}design-approval-hostile-dark.png` });
+  await approval.emulateMedia({ colorScheme: 'light' });
+
+  // Scrolled to the end of the page and to the end of the arguments: the choices are still in view, Deny still focused.
+  await approval.getByTestId('args').evaluate((e) => e.scrollTo(0, e.scrollHeight));
+  await approval.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  for (const id of ['deny', 'allow-once', 'allow-site', 'countdown']) await expect(approval.getByTestId(id), id).toBeInViewport();
+  await expect(approval.getByTestId('deny')).toBeFocused();
+  // The page-written description is under the bar, never over it: the bar paints on top where they meet.
+  const top = await approval.evaluate(() => {
+    const bar = document.querySelector('.answer-bar')!.getBoundingClientRect();
+    const hit = document.elementFromPoint(bar.left + bar.width / 2, bar.top + 2);
+    return hit !== null && hit.closest('.answer-bar') !== null;
+  });
+  expect(top).toBe(true);
+  await approval.screenshot({ path: `${DIR}design-approval-hostile-end.png` });
+  expect(dashboard.foreignRequests()).toEqual([]);
+  await approvals.answer(approval, 'deny');
+  await call;
+});
+
+test('design: marks stacked on a tool name are clipped to their row @design', async ({ context, approvals }) => {
+  const tools = await context.newPage();
+  const agent = await CdpAgent.attach(tools);
+  await tools.goto(fixtureUrl('tools.html'));
+  await agent.waitForTool('transfer_test');
+  const call = agent.invoke('transfer_test', { amount: 120, payee: 'p-alice' });
+  const approval = await approvals.next();
+  await approval.setViewportSize(APPROVAL_WINDOW);
+  // Chrome refuses such a name at registration, so the stylesheet is checked with the text put in
+  // the Tool row directly (as a name from a path that skipped Chrome's check would be shown; the
+  // unit test covers the rendering of such a name).
+  await approval.getByTestId('approval-tool').evaluate((e, marks) => (e.textContent = `a${marks}`), String.fromCodePoint(0x301).repeat(300));
+  await settle(approval);
+  const clip = await approval.getByTestId('approval-tool').evaluate((e) => {
+    const dd = e.closest('dd')!;
+    return { overflow: getComputedStyle(dd).overflow, ddHeight: dd.getBoundingClientRect().height, lineHeight: parseFloat(getComputedStyle(dd).lineHeight) };
+  });
+  expect(clip.overflow).toBe('hidden');
+  // One line tall: the marks did not make the row grow over the rest of the card.
+  expect(clip.ddHeight).toBeLessThanOrEqual(clip.lineHeight * 1.5);
+  // The Site row above stays readable: nothing of the Tool row paints over it.
+  const siteClear = await approval.getByTestId('approval-site').evaluate((e) => {
+    const r = e.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + 4, r.bottom - 2);
+    return hit === e || e.contains(hit);
+  });
+  expect(siteClear).toBe(true);
+  await approval.screenshot({ path: `${DIR}design-approval-marks.png` });
+  await approvals.answer(approval, 'deny');
+  await call;
+});
