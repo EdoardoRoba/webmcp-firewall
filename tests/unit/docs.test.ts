@@ -261,10 +261,37 @@ function cleanProblems(text: string): string[] {
   return out;
 }
 
+type Version = { version: string; note: string };
+const versionsOf = (changelog: string): Version[] => [...changelog.matchAll(/^## (\S+) \((.+)\)$/gm)].map((m) => ({ version: m[1]!, note: m[2]! }));
+/** The milestones, last in the file, each with its note (they were never published). */
+const MILESTONES = ['0.3.0', '0.2.0', '0.1.0'];
+
+/**
+ * What is wrong with the CHANGELOG's version headings (final wave A5: no hard-coded list of releases):
+ * the first is package.json's version, `not yet released` or a date; the last three are the
+ * milestones with their note; any heading between is a release, dated `YYYY-MM-DD`.
+ */
+function versionProblems(changelog: string, pkgVersion: string): string[] {
+  const out: string[] = [];
+  const vs = versionsOf(changelog);
+  if (vs.length < MILESTONES.length + 1) return [`${vs.length} version headings, fewer than ${MILESTONES.length + 1}`];
+  if (vs[0]!.version !== pkgVersion) out.push(`first heading ${vs[0]!.version} is not package.json's ${pkgVersion}`);
+  if (!/^(not yet released|\d{4}-\d{2}-\d{2})$/.test(vs[0]!.note)) out.push(`first heading's note "${vs[0]!.note}"`);
+  const tail = vs.slice(-MILESTONES.length);
+  tail.forEach((v, i) => {
+    if (v.version !== MILESTONES[i]) out.push(`heading ${v.version} where ${MILESTONES[i]} belongs`);
+    if (v.note !== `development milestone ${MILESTONES.length - i}, never published`) out.push(`${v.version}'s note "${v.note}"`);
+  });
+  for (const v of vs.slice(1, -MILESTONES.length)) if (!/^\d{4}-\d{2}-\d{2}$/.test(v.note)) out.push(`${v.version} is not dated: "${v.note}"`);
+  // Every `## ` heading is a version heading.
+  if ((changelog.match(/^## /gm) ?? []).length !== vs.length) out.push('a `## ` heading that is not a version heading');
+  return out;
+}
+
 describe('CHANGELOG.md', () => {
   const changelog = readFileSync(join(ROOT, 'CHANGELOG.md'), 'utf8');
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string };
-  const versions = [...changelog.matchAll(/^## (\S+) \((.+)\)$/gm)].map((m) => ({ version: m[1]!, note: m[2]! }));
+  const versions = versionsOf(changelog);
 
   it("the CHANGELOG's first version is package.json's", () => {
     expect(versions[0]!.version).toBe(pkg.version);
@@ -272,11 +299,18 @@ describe('CHANGELOG.md', () => {
     expect(versions[0]!.note).toMatch(/^(not yet released|\d{4}-\d{2}-\d{2})$/);
   });
 
-  it('lists the milestones newest first, the earlier ones as never published', () => {
-    expect(versions.map((v) => v.version)).toEqual(['0.4.0', '0.3.0', '0.2.0', '0.1.0']);
-    for (const v of versions.slice(1)) expect(v.note, v.version).toMatch(/^development milestone \d, never published$/);
-    // Every `## ` heading is a version heading.
-    expect(changelog.match(/^## /gm)!.length).toBe(versions.length);
+  it('ends with the milestones as never published; any release between the first and them is dated', () => {
+    expect(versionProblems(changelog, pkg.version)).toEqual([]);
+  });
+
+  it('the heading rule, probed: a later release on top of a dated one passes; an undated one between, a lost milestone or another version fails', () => {
+    const ms = '## 0.3.0 (development milestone 3, never published)\n\n## 0.2.0 (development milestone 2, never published)\n\n## 0.1.0 (development milestone 1, never published)\n';
+    expect(versionProblems(`# Changelog\n\n## 0.4.1 (not yet released)\n\n## 0.4.0 (2027-01-15)\n\n${ms}`, '0.4.1')).toEqual([]);
+    expect(versionProblems(`## 0.4.1 (2027-02-01)\n\n## 0.4.0 (2027-01-15)\n\n${ms}`, '0.4.1')).toEqual([]);
+    expect(versionProblems(`## 0.4.1 (not yet released)\n\n## 0.4.0 (not yet released)\n\n${ms}`, '0.4.1')).toEqual(['0.4.0 is not dated: "not yet released"']);
+    expect(versionProblems(`## 0.4.1 (not yet released)\n\n${ms}`, '0.4.2')).toEqual(["first heading 0.4.1 is not package.json's 0.4.2"]);
+    expect(versionProblems(`## 0.4.0 (soon)\n\n${ms.replace('0.2.0 (development milestone 2', '0.2.0 (development milestone 9')}`, '0.4.0')).toEqual(['first heading\'s note "soon"', '0.2.0\'s note "development milestone 9, never published"']);
+    expect(versionProblems(`## 0.4.0 (not yet released)\n\n## Notes\n\n${ms}`, '0.4.0')).toEqual(['a `## ` heading that is not a version heading']);
   });
 
   it('makes no claim about the store', () => {
