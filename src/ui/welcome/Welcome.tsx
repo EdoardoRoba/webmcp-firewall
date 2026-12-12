@@ -161,7 +161,10 @@ export function Welcome({ api, openDashboard, subscribePolicy }: WelcomeProps): 
       <section class="panel" aria-labelledby="welcome-level-title" data-testid="welcome-level-section">
         <h2 id="welcome-level-title">{WELCOME_TEXT.levelTitle}</h2>
         <Level read={read} />
-        {greyDenied(policy) && (
+        {/* Only with a level in force ('known'): not while loading, not when nothing could be read or a
+            managed policy is still being read ('unknown'), and not with unusable settings ('invalid',
+            where the engine lets calls through unchecked and the notice would be false). */}
+        {level.kind === 'known' && greyDenied(policy) && (
           <p class="notice" data-testid="grey-deny-level">
             {GREY_DENY_NOTICE}
           </p>

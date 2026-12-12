@@ -187,6 +187,20 @@ describe('Welcome', () => {
     expect(byId('grey-deny-level')!.textContent).toBe(GREY_DENY_NOTICE);
     expect(byId('welcome-level-section')!.contains(byId('grey-deny-level'))).toBe(true);
     render(null, root);
+    // Fix round 2, N1: the notice says calls are blocked, which holds only while a level is in force.
+    // Unusable settings (the engine lets calls through unchecked), a managed policy still being read,
+    // and no answer at all: no notice, even under greyCaseAction deny.
+    const deny = policyState({ greyCaseAction: 'deny' });
+    for (const get of [
+      () => Promise.resolve({ ok: false, error: 'invalid', errors: ['x'], rev: 1, locks: ALL_UNLOCKED, managedRules: [], policy: deny } as SettingsGetAnswer),
+      () => Promise.resolve(answer({}, ALL_UNLOCKED, { ...BEING_READ, policy: { greyCaseAction: 'deny' } })),
+      () => Promise.resolve(undefined),
+      () => new Promise<SettingsGetAnswer>(() => undefined),
+    ]) {
+      await mount(get);
+      expect(byId('grey-deny-level')).toBeNull();
+      render(null, root);
+    }
     for (const policy of [UNMANAGED, MANAGED_ASK]) {
       await mount(() => Promise.resolve(answer({}, ALL_UNLOCKED, policy)));
       expect(byId('grey-deny-level')).toBeNull();
