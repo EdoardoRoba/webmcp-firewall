@@ -19,9 +19,10 @@ import { idbLogStore, idbScanStore, type LogEvent } from './log';
 import { pageMessageListener } from './page-api';
 import type { ScanReport } from './scan';
 import { storagePinStore } from './pins';
-import { managedPolicySource, retentionPruner } from './policy';
-import { loadSettings, settingsWriter, storedKeySet, type LoadedSettings, type Settings } from './settings';
+import { managedPolicySource } from './policy';
+import { loadSettings, settingsWriter, storedKeySet } from './settings';
 import { storedTabMemory } from './tab-memory';
+import { workerSettings } from './worker-settings';
 
 const ignore = (): void => undefined;
 
@@ -35,31 +36,16 @@ const ignore = (): void => undefined;
  */
 const policy = managedPolicySource({ read: () => chrome.storage.managed.get(null), session: chrome.storage.session, now: () => Date.now() });
 
-let settingsCache: Promise<LoadedSettings> | null = null;
-/** Prunes the log with the effective retention (the policy's over the person's), whenever it changes. */
-const retention = retentionPruner((now, days) => log.prune(now, days), () => Date.now());
-/** The stored settings: cached on success or on invalid settings; a storage read error is retried on the next call. */
-function settings(): Promise<LoadedSettings> {
-  if (settingsCache !== null) return settingsCache;
-  const loading = loadSettings(chrome.storage.local);
-  settingsCache = loading;
-  loading.then((r) => {
-    if (!r.ok && r.transient === true && settingsCache === loading) settingsCache = null;
-  }, ignore);
-  return loading;
-}
+/**
+ * The stored settings, cached until they change, and log pruning with the effective retention
+ * (the policy's over the person's): see worker-settings.ts.
+ */
+const stored = workerSettings({ load: () => loadSettings(chrome.storage.local), policy, prune: (now, days) => log.prune(now, days), now: () => Date.now() });
+const settings = stored.settings;
 /** A page wrote settings: the next call decides with them (set before the page is answered). */
-function settingsWritten(s: Settings): void {
-  const written: LoadedSettings = { ok: true, settings: structuredClone(s) };
-  settingsCache = Promise.resolve(written);
-  // With the effective retention: a write of the person's own value never prunes below the policy's.
-  policy
-    .getState()
-    .then((state) => retention.apply(written, state))
-    .catch(ignore);
-}
+const settingsWritten = stored.written;
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName === 'local' && Object.hasOwn(changes, STORAGE_KEYS.settings)) settingsCache = null;
+  if (areaName === 'local' && Object.hasOwn(changes, STORAGE_KEYS.settings)) stored.changed();
 });
 
 // ---- badge and icon -----------------------------------------------------------------------------
@@ -166,11 +152,9 @@ engineRef = engine;
 // Migrate the pins at start (a failure is retried by the next pin operation).
 pins.migrate().catch(ignore);
 
-// Pruned at start with the effective retention (the person's, or the default when the settings
-// cannot be read, unless the policy sets one); not at all while the policy is unread or unreadable.
-Promise.all([settings(), policy.getState()])
-  .then(([stored, state]) => retention.apply(stored, state))
-  .catch(ignore);
+// Pruned at start with the effective retention, only once the policy is confirmed (not one Chrome
+// may not have handed over yet) and readable; otherwise later, when 3b's sync calls it again.
+stored.startPrune().catch(ignore);
 
 /** Test hooks (Task 15's e2e fixtures read them with `worker.evaluate`); absent from the production bundle. */
 const testHooks: { stallMs: number } | null = __TEST_HOOKS__ ? { stallMs: 0 } : null;

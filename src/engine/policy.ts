@@ -31,11 +31,11 @@ import { JSON_MAX_DEPTH, scanJsonText } from '../shared/json-scan';
 import { ALL_UNLOCKED, type Locks } from '../shared/locks';
 import type { PresetName } from '../shared/types';
 import { isHost, plainHost } from './killswitch';
-import { UNMANAGED, type PolicyState } from './policy-state';
+import { UNMANAGED, type LastValidFrom, type PolicyState } from './policy-state';
 import type { RuleSet } from './rules';
 import { checkSettingsField, type LoadedSettings, type PolicySource, type Settings } from './settings';
 
-export { UNMANAGED, type PolicyState };
+export { UNMANAGED, type LastValidFrom, type PolicyState };
 
 export type GreyCaseAction = 'ask' | 'deny';
 
@@ -337,12 +337,17 @@ export const POLICY_READ_TEXT = Object.freeze({
   readFailed: 'the policy could not be read',
   notReadYet: 'the policy has not been read yet',
   lastValidUnreadable: 'the last valid policy could not be read',
+  notSaved: 'the last valid policy could not be saved for this browser session',
+  /** Why session storage counts as unreadable when its read has not answered in time. */
+  timedOut: 'timed out',
 });
 
 /** The policy source the worker uses; `invalidate` is called when the managed area changes. */
 export interface ManagedPolicySource extends PolicySource {
   /** The next `getState` reads the managed area again. Reads already under way answer their own callers only. */
   invalidate(): void;
+  /** The policy Chrome hands over is the delivered one (an `onChanged` event, or a second read): every later state is `confirmed`. */
+  confirm(): void;
 }
 
 export interface PolicySourceDeps {
@@ -409,9 +414,9 @@ function deepFreeze<T>(x: T): T {
   return x;
 }
 
-function stateOf(policy: ManagedPolicy, issues: PolicyIssue[], readAt: number | null, readError: string | null): PolicyState {
+function stateOf(policy: ManagedPolicy, issues: PolicyIssue[], readAt: number | null, readError: string | null, lastValidFrom: LastValidFrom, confirmed: boolean): PolicyState {
   const managed = POLICY_FIELDS.some((f) => Object.hasOwn(policy, f));
-  return deepFreeze({ managed, policy, issues: issues.slice(0, L.maxIssues), readAt, readError: readError === null ? null : cut(readError) });
+  return deepFreeze({ managed, policy, issues: issues.slice(0, L.maxIssues), readAt, readError: readError === null ? null : cut(readError), lastValidFrom, confirmed });
 }
 
 const wholeError = (error: string): { policy: ManagedPolicy; errors: PolicyError[] } => ({ policy: {}, errors: [{ field: 'policy', error }] });
@@ -421,62 +426,107 @@ const ignore = (): void => undefined;
  * The organization's policy, read from the managed area and kept as the effective `PolicyState`.
  *
  * `getState` answers one cached state per generation; `invalidate` starts a new generation (the
- * next call reads again). A read that failed is not kept: the next call reads again, and answers
- * the failed state while that read is out. A caller waits for a read that has not answered at most
- * `POLICY_READ_WAIT_MS` (once per read: later callers do not wait again); past it, it gets the last
- * valid policy this worker knows (none: unmanaged) with `readError: POLICY_READ_TEXT.notReadYet`.
+ * next call reads again). A state that is not a complete read is not kept: a failed managed read,
+ * or one whose last valid policy could not be read from session storage, is read again by the next
+ * call, which answers the earlier state while that read is out (at most one read in flight). A
+ * caller waits for a read that has not answered at most `POLICY_READ_WAIT_MS` (once per read);
+ * past it, every call until the read settles gets a state computed then: the last valid policy
+ * this worker knows at that moment (none: unmanaged), one `policy` issue and
+ * `readError: POLICY_READ_TEXT.notReadYet`.
  *
  * The last valid policy (spec §8: "the last valid value for this browser session") is the
  * effective policy of the latest successful read. It is kept in memory and in
  * `chrome.storage.session` (key `STORAGE_KEYS.policyLastValid`), which survives worker restarts,
  * is cleared when the browser restarts, and stays at its default access level, so content scripts
- * cannot read it (no code changes its access level). Every session read and write
- * goes through one serial chain, and the write stores the in-memory copy as it is when the write
- * runs, so an older value can never land after a newer one. Only a read of the current generation
- * changes the last valid policy: a slow read that started before an `invalidate` answers its own
- * callers and changes nothing.
+ * cannot read it (no code changes its access level).
+ * - Reading it back: one `get` at a time, bounded by `POLICY_READ_WAIT_MS` (a get that has not
+ *   answered by then counts as unreadable for that read; when it lands later it is used, unless
+ *   this worker has set a newer value meanwhile). A managed read whose every field is present and
+ *   valid applies at once and never waits for it. Nothing else waits behind a get.
+ * - Writing it: writes run one at a time on their own chain and store the in-memory copy as it is
+ *   when the write runs, so an older value can never land after a newer one. A write that fails,
+ *   or has not finished within `POLICY_READ_WAIT_MS`, is reported (a `policy` issue,
+ *   `POLICY_READ_TEXT.notSaved`) until a later write succeeds.
+ * - Only a read of the current generation changes it: a slow read that started before an
+ *   `invalidate` answers its own callers and changes nothing.
  *
  * Failures never loosen what the last valid policy set:
  * - the managed area cannot be read: every field keeps its last valid value (`kept: 'last-valid'`,
  *   error `the policy could not be read`), `readError` says why, `readAt` stays the previous one;
  * - a field fails its check: it keeps its last valid value, or is unset and reported;
  * - session storage cannot be read: the in-memory copy counts; with none, the last valid policy is
- *   unknown, not empty: a broken field is then unset, the failure is reported (a `policy` issue)
- *   and nothing is written back, so a later read can still find the stored value.
+ *   unknown, not empty: a broken field is then unset, the failure is reported (a `policy` issue),
+ *   nothing is written back, and the next call tries again.
  * A field the administrator removed is not set (never broken) and its last valid value goes.
- * Never rejects, never throws.
+ *
+ * `lastValidFrom` and `confirmed` (see `PolicyState`) let a consumer tell a policy that is really
+ * empty from one Chrome has not delivered yet; `confirm()` marks it delivered (3b: from
+ * `chrome.storage.onChanged`, or a later second read). Never rejects, never throws.
  */
 export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource {
-  const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const KEY = STORAGE_KEYS.policyLastValid;
-  let generation = 0;
-  /** The last valid policy; `known` false until session storage was read or a read of this worker set it. */
-  let last: { known: boolean; policy: ManagedPolicy | null } = { known: false, policy: null };
-  let lastReadAt: number | null = null;
-
-  let chain: Promise<unknown> = Promise.resolve();
-  const serial = <T>(op: () => Promise<T>): Promise<T> => {
-    const next = chain.then(op);
-    chain = next.then(ignore, ignore);
-    return next;
-  };
-
-  type LastValid = { known: true; policy: ManagedPolicy | null } | { known: false; error: string };
-  const lastValid = async (): Promise<LastValid> => {
-    if (last.known) return { known: true, policy: last.policy };
+  const wait = (ms: number): Promise<void> => {
     try {
-      const got = (await serial(() => deps.session.get(KEY))) as Record<string, unknown> | undefined;
-      const stored = parseStoredPolicy(got?.[KEY]);
-      // A read of this worker that set the last valid policy meanwhile is newer than the stored copy.
-      if (!last.known) last = { known: true, policy: stored };
-      return { known: true, policy: last.policy };
-    } catch (e) {
-      return last.known ? { known: true, policy: last.policy } : { known: false, error: describeError(e) };
+      return deps.wait !== undefined ? deps.wait(ms) : new Promise<void>((resolve) => setTimeout(resolve, ms));
+    } catch {
+      return Promise.resolve();
     }
   };
+  const KEY = STORAGE_KEYS.policyLastValid;
+  let generation = 0;
+  /** The last valid policy; `known` false until session storage answered or a read of this worker set it. */
+  let last: { known: false } | { known: true; policy: ManagedPolicy | null; from: LastValidFrom } = { known: false };
+  let lastReadAt: number | null = null;
+  let confirmedByCaller = false;
+  /** The latest write of the last valid policy failed or has not finished in time. */
+  let notSaved = false;
+
+  // ---- session storage: reads (bounded, one at a time) and writes (one chain) ----
+
+  type LastValid = { known: true; policy: ManagedPolicy | null; from: LastValidFrom } | { known: false; error: string };
+  let pendingGet: Promise<void> | null = null;
+  let getError = '';
+  const sessionGet = (): Promise<void> => {
+    if (pendingGet !== null) return pendingGet;
+    const run = (async () => {
+      try {
+        const got = (await deps.session.get(KEY)) as Record<string, unknown> | undefined;
+        const present = typeof got === 'object' && got !== null && Object.hasOwn(got, KEY);
+        const stored = present ? parseStoredPolicy(got[KEY]) : null;
+        // A read of this worker that set the last valid policy meanwhile is newer than the stored copy.
+        if (!last.known) last = { known: true, policy: stored, from: stored !== null ? 'session' : 'none' };
+      } catch (e) {
+        getError = describeError(e);
+      }
+    })();
+    const p = run.finally(() => {
+      pendingGet = null;
+    });
+    pendingGet = p;
+    return p;
+  };
+  const lastValid = async (): Promise<LastValid> => {
+    if (!last.known) {
+      getError = POLICY_READ_TEXT.timedOut;
+      await Promise.race([sessionGet(), wait(POLICY_READ_WAIT_MS)]);
+    }
+    return last.known ? { known: true, policy: last.policy, from: last.from } : { known: false, error: getError };
+  };
+
+  let writes: Promise<unknown> = Promise.resolve();
   const persist = (): void => {
-    serial(async () => {
-      await deps.session.set({ [KEY]: last.policy ?? {} });
+    writes = writes.then(async () => {
+      let done = false;
+      void wait(POLICY_READ_WAIT_MS).then(() => {
+        if (!done) notSaved = true;
+      });
+      try {
+        await deps.session.set({ [KEY]: last.known ? (last.policy ?? {}) : {} });
+        notSaved = false;
+      } catch {
+        notSaved = true;
+      } finally {
+        done = true;
+      }
     }).catch(ignore);
   };
 
@@ -488,74 +538,108 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
     }
   };
 
-  /** The state while the managed area has not answered: the last valid policy known now. */
+  const fromNow = (): LastValidFrom => (last.known ? last.from : 'none');
+  const make = (policy: ManagedPolicy, issues: PolicyIssue[], readAt: number | null, readError: string | null, from: LastValidFrom, delivered: boolean): PolicyState =>
+    stateOf(policy, issues, readAt, readError, from, delivered || from !== 'none');
+
+  /** The state while the managed area has not answered: the last valid policy known now, one issue. */
   const notReadYet = (): PolicyState => {
-    const fb = withFallback(wholeError(POLICY_READ_TEXT.notReadYet), last.known ? last.policy : null);
-    return stateOf(fb.policy, fb.issues, lastReadAt, POLICY_READ_TEXT.notReadYet);
+    const policy = last.known && last.policy !== null ? structuredClone(last.policy) : {};
+    const kept = Object.keys(policy).length > 0 ? 'last-valid' : 'unset';
+    return make(policy, [{ field: 'policy', error: POLICY_READ_TEXT.notReadYet, kept }], lastReadAt, POLICY_READ_TEXT.notReadYet, fromNow(), false);
   };
 
-  async function load(gen: number): Promise<PolicyState> {
-    const [lv, read] = await Promise.all([lastValid(), readManaged()]);
-    const known = lv.known ? lv.policy : null;
-    const fb = withFallback(read.ok ? parsePolicy(read.raw) : wholeError(POLICY_READ_TEXT.readFailed), known);
+  /** `complete` false: a state the next call reads again (the managed read failed, or the last valid policy was needed and unreadable). */
+  async function load(gen: number): Promise<{ state: PolicyState; complete: boolean }> {
+    const reading = readManaged();
+    // Started together: the session read is not waited for when the managed value needs no fallback.
+    const lvAsked = last.known ? null : lastValid();
+    const read = await reading;
+    const parsed = read.ok ? parsePolicy(read.raw) : null;
+    const delivered = parsed !== null && (Object.keys(parsed.policy).length > 0 || parsed.errors.some((e) => e.field !== 'policy'));
+    const needsLastValid = parsed === null || parsed.errors.length > 0 || !delivered;
+    let lv: LastValid;
+    if (needsLastValid && lvAsked !== null) lv = await lvAsked;
+    else if (last.known) lv = { known: true, policy: last.policy, from: last.from };
+    // Every field present and valid: the fallback is not needed, so the session read is not waited for.
+    else lv = { known: false, error: POLICY_READ_TEXT.timedOut };
+    const from: LastValidFrom = lv.known ? lv.from : 'none';
+    const fb = withFallback(parsed ?? wholeError(POLICY_READ_TEXT.readFailed), lv.known ? lv.policy : null);
     const issues = fb.issues;
     // Without a known last valid policy a broken field may have lost a value: say so, and keep what is stored.
-    const lastValidLost = !lv.known && issues.length > 0;
-    if (lastValidLost) issues.push({ field: 'policy', error: cut(`${POLICY_READ_TEXT.lastValidUnreadable}: ${lv.error}`), kept: 'unset' });
+    const lostBecause = !lv.known && issues.length > 0 ? lv.error : null;
+    const lastValidLost = lostBecause !== null;
+    if (lastValidLost) issues.push({ field: 'policy', error: cut(`${POLICY_READ_TEXT.lastValidUnreadable}: ${lostBecause}`), kept: 'unset' });
     let readAt = lastReadAt;
     if (read.ok) {
       readAt = deps.now();
       if (gen === generation) {
         lastReadAt = readAt;
         if (!lastValidLost) {
-          last = { known: true, policy: structuredClone(fb.policy) };
+          last = { known: true, policy: structuredClone(fb.policy), from: 'this-worker' };
           persist();
         }
       }
     }
-    return stateOf(fb.policy, issues, readAt, read.ok ? null : `${POLICY_READ_TEXT.readFailed}: ${read.error}`);
+    const state = make(fb.policy, issues, readAt, read.ok ? null : `${POLICY_READ_TEXT.readFailed}: ${read.error}`, from, delivered);
+    return { state, complete: read.ok && !lastValidLost };
   }
 
   interface Entry {
     gen: number;
-    settled: PolicyState | null;
+    settled: { state: PolicyState; complete: boolean } | null;
+    /** The wait for this read has passed: callers get `notReadYet()` computed per call. */
+    late: boolean;
     answer: Promise<PolicyState>;
   }
   let current: Entry | null = null;
 
-  /** A read for `gen`. Its callers wait for it at most POLICY_READ_WAIT_MS, or not at all when `meanwhile` (the failed state being retried) is given. */
+  /** A read for `gen`. Its callers wait for it at most POLICY_READ_WAIT_MS, or not at all when `meanwhile` (the incomplete state being read again) is given. */
   const start = (gen: number, meanwhile: PolicyState | null): Entry => {
-    const entry: Entry = { gen, settled: null, answer: Promise.resolve(UNMANAGED) };
+    const entry: Entry = { gen, settled: null, late: false, answer: Promise.resolve(UNMANAGED) };
     const loading = load(gen).then(
-      (s) => s,
-      (e: unknown) => {
-        const fb = withFallback(wholeError(POLICY_READ_TEXT.readFailed), last.known ? last.policy : null);
-        return stateOf(fb.policy, fb.issues, lastReadAt, `${POLICY_READ_TEXT.readFailed}: ${describeError(e)}`);
-      },
+      (r) => r,
+      (e: unknown) => ({ state: make(notReadYet().policy, [], lastReadAt, `${POLICY_READ_TEXT.readFailed}: ${describeError(e)}`, fromNow(), false), complete: false }),
     );
-    void loading.then((s) => {
-      entry.settled = s;
+    void loading.then((r) => {
+      entry.settled = r;
     });
     if (meanwhile !== null) entry.answer = Promise.resolve(meanwhile);
     else {
-      let timer: Promise<PolicyState>;
-      try {
-        timer = wait(POLICY_READ_WAIT_MS).then(notReadYet, notReadYet);
-      } catch {
-        timer = Promise.resolve(notReadYet());
-      }
-      entry.answer = Promise.race([loading, timer]);
+      const timer = wait(POLICY_READ_WAIT_MS).then(
+        () => {
+          entry.late = true;
+          return notReadYet();
+        },
+        notReadYet,
+      );
+      entry.answer = Promise.race([loading.then((r) => r.state), timer]);
     }
     return entry;
   };
 
-  const getState = (): Promise<PolicyState> => {
+  /** What a state says now: `confirm()` and a failed save of the last valid policy apply to the cached state too. */
+  let shown: { base: PolicyState; notSaved: boolean; confirmed: boolean; state: PolicyState } | null = null;
+  const now = (base: PolicyState): PolicyState => {
+    const addConfirmed = confirmedByCaller && !base.confirmed;
+    if (!notSaved && !addConfirmed) return base;
+    if (shown !== null && shown.base === base && shown.notSaved === notSaved && shown.confirmed === confirmedByCaller) return shown.state;
+    const issues = notSaved ? [...base.issues, { field: 'policy' as const, error: POLICY_READ_TEXT.notSaved, kept: 'unset' as const }] : [...base.issues];
+    const state = stateOf(structuredClone(base.policy), issues, base.readAt, base.readError, base.lastValidFrom, base.confirmed || confirmedByCaller);
+    shown = { base, notSaved, confirmed: confirmedByCaller, state };
+    return state;
+  };
+
+  const getState = async (): Promise<PolicyState> => {
     try {
       if (current === null || current.gen !== generation) current = start(generation, null);
-      else if (current.settled !== null && current.settled.readError !== null) current = start(generation, current.settled);
-      return current.settled !== null ? Promise.resolve(current.settled) : current.answer.catch(notReadYet);
+      else if (current.settled !== null && !current.settled.complete) current = start(generation, current.settled.state);
+      const entry = current;
+      if (entry.settled !== null) return now(entry.settled.state);
+      if (entry.late) return now(notReadYet());
+      return now(await entry.answer);
     } catch {
-      return Promise.resolve(UNMANAGED);
+      return UNMANAGED;
     }
   };
 
@@ -568,6 +652,9 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
     },
     invalidate() {
       generation++;
+    },
+    confirm() {
+      confirmedByCaller = true;
     },
   };
 }
@@ -587,18 +674,25 @@ export function effectiveRetention(stored: LoadedSettings, state: PolicyState): 
   return stored.ok ? stored.settings.logRetentionDays : LOG_RETENTION_DAYS_DEFAULT;
 }
 
-/** Prunes the log when the effective retention differs from the one it last pruned with (the first known one always prunes). Never throws. */
-export function retentionPruner(prune: (now: number, days: number) => Promise<unknown>, now: () => number): { apply(stored: LoadedSettings, state: PolicyState): void } {
+/**
+ * Prunes the log when the effective retention differs from the one it last pruned with (the first
+ * known one always prunes). `apply` answers whether the retention was known (the log is now pruned
+ * with it), false when nothing could be pruned. Never throws.
+ */
+export function retentionPruner(prune: (now: number, days: number) => Promise<unknown>, now: () => number): { apply(stored: LoadedSettings, state: PolicyState): boolean } {
   let pruned: number | null = null;
   return {
     apply(stored, state) {
       try {
         const days = effectiveRetention(stored, state);
-        if (days === null || days === pruned) return;
+        if (days === null) return false;
+        if (days === pruned) return true;
         pruned = days;
         prune(now(), days).catch(ignore);
+        return true;
       } catch {
         // the log is pruned at the next change
+        return false;
       }
     },
   };

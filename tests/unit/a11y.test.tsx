@@ -768,7 +768,7 @@ const SCREENS: Screen[] = [
   { name: 'popup: failed open with the kill switch on', shows: ['kill-switch-status'], simple: true, setup: () => popup({ failOpen: { reason: 'timeout' }, killSwitch: true }) },
   { name: 'popup: approvals capped', simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail: 'approvals-capped' }) },
   ...['timeout', 'channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error', 'something-new'].map((reason): Screen => ({ name: `popup: inactive (${reason})`, simple: true, setup: () => popup({ status: 'inactive', reason }) })),
-  ...['pins-full', 'liar store full'].map((detail): Screen => ({ name: `popup: some checks off (${detail})`, simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail, failOpen: null }) })),
+  ...['pins-full', 'liar store full', 'policy-not-read'].map((detail): Screen => ({ name: `popup: some checks off (${detail})`, simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail, failOpen: null }) })),
   ...['stale-frame', 'unknown-registration', 'replay-truncated', 'relay-stopped', 'queue-truncated', 'decoy-restore-late', 'calls-evicted', 'form-raced:pay', 'form-respondwith:pay', 'other detail'].map(
     (detail): Screen => ({ name: `popup: inactive detail (${detail})`, simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail }) }),
   ),

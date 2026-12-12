@@ -25,7 +25,23 @@ export interface PolicyState {
    * administrator set: a consumer must not undo an earlier effect of the policy because of it.
    */
   readError: string | null;
+  /**
+   * Whether a last valid policy existed before this read: `none` (session storage held none, the
+   * first worker of this browser session, or it could not be read), `session` (an earlier worker of
+   * this browser session kept one), `this-worker` (an earlier read of this worker).
+   */
+  lastValidFrom: LastValidFrom;
+  /**
+   * The policy is known to be the one Chrome delivers, not one it has not handed over yet (at
+   * browser start a cloud policy can arrive after the first read, which then reads as empty): the
+   * read returned at least one field, or a last valid policy existed (`lastValidFrom`), or the
+   * source was told so (`confirm()`). Destructive effects of an absent field (pruning the log,
+   * removing the policy's kill-switch rule) wait for it.
+   */
+  confirmed: boolean;
 }
+
+export type LastValidFrom = 'none' | 'session' | 'this-worker';
 
 /** No managed policy: nothing set, nothing wrong, never read. */
 export const UNMANAGED: PolicyState = Object.freeze({
@@ -34,4 +50,6 @@ export const UNMANAGED: PolicyState = Object.freeze({
   issues: Object.freeze([]) as unknown as PolicyIssue[],
   readAt: null,
   readError: null,
+  lastValidFrom: 'none',
+  confirmed: false,
 });

@@ -57,7 +57,7 @@
  * so a grey it caused clears on the current top document's next live message (A3). Any other
  * inactive report keeps the tab grey until the next top navigation.
  */
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, STALE_FRAME_DETAIL } from '../shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL } from '../shared/constants';
 import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
@@ -71,7 +71,7 @@ import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogSt
 import { canaryFrom, decoyCandidate, DECOY_EARLIER, DECOY_RESTORE_LATE_DETAIL, trapFindings } from './decoys';
 import { addCanary, filterOutput, needsSpotlight } from './output-filter';
 import { pinHash, type PinnedDef, type PinStore, type PutResult } from './pins';
-import { effectiveSettings, UNMANAGED, type PolicyState } from './policy';
+import { effectiveSettings, POLICY_READ_TEXT, UNMANAGED, type PolicyState } from './policy';
 import { PRESETS, type Preset } from './presets';
 import { siteKey, type Rule } from './rules';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SiteAction } from './settings';
@@ -255,7 +255,7 @@ export const MORE_UNWRAPPED = '(more)';
 export const DENIED_REASON = 'denied by the person using this browser';
 export const OPAQUE_PREFIX = 'opaque:';
 // The engine-error details that do not fail open live in shared/constants (the popup reads them too).
-export { APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, STALE_FRAME_DETAIL };
+export { APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL };
 
 /**
  * The never-throttled slot of a `firewall_inactive` row (its first per tab and top document, its
@@ -473,7 +473,7 @@ const PINS_FULL_DETAILS: Record<Exclude<PutResult, 'stored'>, string> = {
 };
 
 /** Partial greys, most serious first: each refuses more of the site's own tools than the next. */
-const PARTIAL_ORDER: readonly string[] = [PINS_STORE_FULL_DETAIL, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, LIAR_STORE_FULL_DETAIL];
+const PARTIAL_ORDER: readonly string[] = [PINS_STORE_FULL_DETAIL, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, LIAR_STORE_FULL_DETAIL, POLICY_NOT_READ_DETAIL];
 const partialRank = (d: string | undefined): number => {
   const i = d === undefined ? -1 : PARTIAL_ORDER.indexOf(d);
   return i === -1 ? PARTIAL_ORDER.length : i;
@@ -1888,6 +1888,11 @@ export class Engine {
    */
   private async loadInputs(from?: Sender, rec?: TabRecord): Promise<{ settings: LoadedSettings; managed: Rule[] }> {
     const [stored, state] = await Promise.all([this.loadStored(), this.policyState(from, rec)]);
+    // Decided before the policy was read and with no last valid one: the person's settings apply
+    // (fail open, visibly: spec §3). Greyed as some checks off, once per tab; the decision is unchanged.
+    if (from !== undefined && rec !== undefined && state.readError === POLICY_READ_TEXT.notReadYet && state.lastValidFrom === 'none' && !rec.partials.has(POLICY_NOT_READ_DETAIL)) {
+      this.markInactive(from.tabId, rec, from.origin, 'engine-error', POLICY_NOT_READ_DETAIL);
+    }
     let settings: LoadedSettings;
     try {
       settings = effectiveSettings(stored, state.policy);

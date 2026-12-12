@@ -269,6 +269,10 @@ export const test = base.extend<Launched>({
   bfcache: [false, { option: true }],
   launched: async ({ bfcache }, use) => {
     const launched = await launchWithExtension(EXT_DIR, { bfcache });
+    // Chrome answers the first chrome.storage.managed read of a browser start after about 2 s here
+    // (later reads at once). A call decided before that is greyed "Some checks are off"
+    // (policy-not-read, a true grey): tests about other things start once the policy is read.
+    await launched.worker.evaluate(() => chrome.storage.managed.get(null).then(() => undefined));
     await use(launched);
     await launched.context.close();
   },

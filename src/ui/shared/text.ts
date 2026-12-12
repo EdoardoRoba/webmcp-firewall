@@ -97,6 +97,7 @@ const DETAILS: Record<string, string> = {
   'queue-truncated': 'The firewall lost some reports from this page while it was out of contact. Tool calls there may not have been fully checked.',
   'decoy-restore-late': 'The firewall restarted and was slow to restore that a trap tool had been used on this page. Tool calls made in that moment may not have been blocked for it.',
   'calls-evicted': 'Too many tool calls were running on this page at once, so the firewall lost track of some of them. Their results and side effects were not checked.',
+  'policy-not-read': "Your organization's settings had not been read yet when this page's tools were used. Your own settings applied to them; other checks still ran.",
   'liar store full': "The firewall's list of tools that changed data while saying they only read it is full. A tool that did so on this page is not remembered, so its later calls are not treated as suspect.",
   'pins-full':
     "The firewall remembers at most 200 tool versions (1 MB) per site, and this site has reached that. Some of its tools are not remembered, so a later change to them is not noticed. Other checks still run. You can forget this site's versions in Settings.",

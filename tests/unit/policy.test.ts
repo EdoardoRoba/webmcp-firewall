@@ -520,6 +520,10 @@ function source(o: { session?: FakeStorageArea } = {}) {
     reader,
     reads: () => reads,
     waits,
+    /** Every wait started so far ends (the read's wait bound, the session read's, a write's). */
+    releaseWaits() {
+      for (const w of waits.splice(0)) w.go();
+    },
     /** The administrator's policy (what Chrome hands over): replaces the managed area's content. */
     setManaged(p: Record<string, unknown>) {
       managed.data.clear();
@@ -542,6 +546,33 @@ function source(o: { session?: FakeStorageArea } = {}) {
 
 const issueFields = (s: PolicyState) => s.issues.map((i) => `${i.field}:${i.kept}`);
 
+/** A session area whose reads wait until the test answers them (`hang`), over a fake area. */
+function heldSession(fake: FakeStorageArea = fakeStorageArea()) {
+  const gets: { go: () => void; fail: (e: Error) => void }[] = [];
+  let hang = true;
+  const area = {
+    ...fake.area,
+    get: (keys?: unknown) => {
+      if (!hang) return fake.area.get(keys as string);
+      return new Promise((resolve, reject) => {
+        gets.push({ go: () => void fake.area.get(keys as string).then(resolve, reject), fail: reject });
+      });
+    },
+    set: (items: Record<string, unknown>) => fake.area.set(items),
+  } as unknown as chrome.storage.StorageArea;
+  return {
+    fake,
+    area,
+    gets,
+    answerNow() {
+      hang = false;
+    },
+  };
+}
+
+/** A fresh, complete read: no issue, nothing wrong. */
+const READ_OK = { issues: [], readError: null };
+
 describe('managedPolicySource', () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -557,7 +588,7 @@ describe('managedPolicySource', () => {
     const b = await s.src.getState();
     expect(s.reads()).toBe(1);
     expect(b).toBe(a);
-    expect(a).toEqual({ managed: true, policy: { preset: 'strict' }, issues: [], readAt: 1000, readError: null });
+    expect(a).toEqual({ managed: true, policy: { preset: 'strict' }, ...READ_OK, readAt: 1000, lastValidFrom: 'none', confirmed: true });
     s.src.invalidate();
     s.later(5);
     expect((await s.src.getState()).readAt).toBe(1005);
@@ -566,9 +597,10 @@ describe('managedPolicySource', () => {
 
   it('no policy reads as unmanaged, with the time it was read', async () => {
     const s = source();
-    expect(await s.src.getState()).toEqual({ ...UNMANAGED, readAt: 1000 });
+    // The first worker of the browser session reads nothing: not confirmed (Chrome may hand the policy over later).
+    expect(await s.src.getState()).toEqual({ ...UNMANAGED, readAt: 1000, lastValidFrom: 'none', confirmed: false });
     expect(UNMANAGED).toBe(UNMANAGED_STATE);
-    expect(UNMANAGED).toEqual({ managed: false, policy: {}, issues: [], readAt: null, readError: null });
+    expect(UNMANAGED).toEqual({ managed: false, policy: {}, issues: [], readAt: null, readError: null, lastValidFrom: 'none', confirmed: false });
   });
 
   it('a broken field after a valid one keeps the valid value', async () => {
@@ -636,7 +668,7 @@ describe('managedPolicySource', () => {
     s.managed.failWith = null;
     expect(await s.src.getState()).toBe(failed);
     await flush();
-    expect(await s.src.getState()).toEqual({ managed: true, policy: { preset: 'strict' }, issues: [], readAt: 1000, readError: null });
+    expect(await s.src.getState()).toMatchObject({ managed: true, policy: { preset: 'strict' }, ...READ_OK, readAt: 1000 });
     expect(s.reads()).toBe(2);
   });
 
@@ -719,7 +751,12 @@ describe('managedPolicySource', () => {
     s.src.invalidate();
     const st = await s.src.getState();
     expect(st.policy).toEqual({ preset: 'strict' });
-    expect(issueFields(st)).toEqual(['preset:last-valid']);
+    expect(issueFields(st)[0]).toBe('preset:last-valid');
+    // The same broken storage cannot save the last valid policy: said, not swallowed.
+    await flush();
+    const after = await s.src.getState();
+    expect(issueFields(after)).toEqual(['preset:last-valid', 'policy:unset']);
+    expect(after.issues[1]!.error).toBe(POLICY_READ_TEXT.notSaved);
   });
 
   it('a failed session read with no in-memory copy is no "none": the field is unset, the failure reported, and nothing written back', async () => {
@@ -749,7 +786,10 @@ describe('managedPolicySource', () => {
     session.failWith = new Error('session gone');
     const s = source({ session });
     s.setManaged({ preset: 'strict' });
-    expect(await s.src.getState()).toMatchObject({ policy: { preset: 'strict' }, issues: [], readError: null });
+    expect(await s.src.getState()).toMatchObject({ policy: { preset: 'strict' }, readError: null });
+    await flush();
+    // The policy applies; only the save of it failed, and that is said.
+    expect((await s.src.getState()).issues).toEqual([{ field: 'policy', error: POLICY_READ_TEXT.notSaved, kept: 'unset' }]);
     s.setManaged({ preset: 'turbo' });
     s.src.invalidate();
     expect((await s.src.getState()).policy).toEqual({ preset: 'strict' });
@@ -807,19 +847,22 @@ describe('managedPolicySource', () => {
     const held = s.hold();
     const first = s.src.getState();
     await flush();
-    expect(s.waits.map((w) => w.ms)).toEqual([POLICY_READ_WAIT_MS]);
-    s.waits[0]!.go();
+    expect(s.waits.length).toBeGreaterThan(0);
+    expect(s.waits.every((w) => w.ms === POLICY_READ_WAIT_MS)).toBe(true);
+    s.releaseWaits();
     const st = await first;
     expect(st.policy).toEqual({ preset: 'strict' });
     expect(st.readError).toBe(POLICY_READ_TEXT.notReadYet);
     expect(st.readAt).toBeNull();
-    expect(st.issues.every((i) => i.error === POLICY_READ_TEXT.notReadYet)).toBe(true);
+    expect(st.lastValidFrom).toBe('session');
+    // One whole-policy issue, not one per field.
+    expect(st.issues).toEqual([{ field: 'policy', error: POLICY_READ_TEXT.notReadYet, kept: 'last-valid' }]);
     // Later calls do not wait again while the read is still out.
     expect((await s.src.getState()).readError).toBe(POLICY_READ_TEXT.notReadYet);
-    expect(s.waits).toHaveLength(1);
+    expect(s.waits).toHaveLength(0);
     held[0]!.release({ preset: 'relaxed' });
     await flush();
-    expect(await s.src.getState()).toEqual({ managed: true, policy: { preset: 'relaxed' }, issues: [], readAt: 1000, readError: null });
+    expect(await s.src.getState()).toEqual({ managed: true, policy: { preset: 'relaxed' }, ...READ_OK, readAt: 1000, lastValidFrom: 'session', confirmed: true });
   });
 
   it('past the wait with nothing known, the state is unmanaged and says it is not read yet', async () => {
@@ -827,11 +870,158 @@ describe('managedPolicySource', () => {
     s.hold();
     const first = s.src.getState();
     await flush();
-    s.waits[0]!.go();
+    s.releaseWaits();
     const st = await first;
     expect(st.managed).toBe(false);
     expect(st.policy).toEqual({});
     expect(st.readError).toBe(POLICY_READ_TEXT.notReadYet);
+    expect(st.issues).toEqual([{ field: 'policy', error: POLICY_READ_TEXT.notReadYet, kept: 'unset' }]);
+    expect(st.lastValidFrom).toBe('none');
+    expect(st.confirmed).toBe(false);
+  });
+
+  it('past the wait, each call sees a last valid policy that arrived after the wait (not a snapshot)', async () => {
+    const hs = heldSession();
+    hs.fake.data.set(KEY, { preset: 'strict' });
+    const s = source({ session: hs.fake });
+    // Swap in the held session area for this source.
+    const src = managedPolicySource({ read: () => new Promise(() => undefined), session: hs.area, now: () => 1, wait: (ms) => new Promise<void>((go) => s.waits.push({ ms, go })) });
+    const first = src.getState();
+    await flush();
+    s.releaseWaits();
+    expect((await first).policy).toEqual({});
+    hs.gets[0]!.go();
+    await flush();
+    const later = await src.getState();
+    expect(later.policy).toEqual({ preset: 'strict' });
+    expect(later).toMatchObject({ readError: POLICY_READ_TEXT.notReadYet, lastValidFrom: 'session', confirmed: true });
+  });
+
+  it('a hung session read does not stop a valid managed policy from applying at once', async () => {
+    const hs = heldSession();
+    const waits: (() => void)[] = [];
+    const managed = { preset: 'strict' } as Record<string, unknown>;
+    const src = managedPolicySource({ read: async () => ({ ...managed }), session: hs.area, now: () => 1, wait: () => new Promise<void>((go) => waits.push(go)) });
+    expect(await src.getState()).toMatchObject({ managed: true, policy: { preset: 'strict' }, ...READ_OK });
+    // The last valid copy is written although the session read never answered.
+    await flush();
+    expect(hs.fake.data.get(KEY)).toEqual({ preset: 'strict' });
+    // A broken field next: the in-memory copy (this worker) answers, without waiting on the session.
+    managed.preset = 'turbo';
+    src.invalidate();
+    const st = await src.getState();
+    expect(st.policy).toEqual({ preset: 'strict' });
+    expect(st.lastValidFrom).toBe('this-worker');
+    expect(issueFields(st)).toEqual(['preset:last-valid']);
+    expect(hs.gets).toHaveLength(1);
+  });
+
+  it('a hung session read with a broken field is bounded, reported, and its late answer counts on the next call', async () => {
+    const hs = heldSession();
+    hs.fake.data.set(KEY, { preset: 'strict' });
+    const waits: (() => void)[] = [];
+    const src = managedPolicySource({ read: async () => ({ preset: 'turbo', decoys: true }), session: hs.area, now: () => 1, wait: () => new Promise<void>((go) => waits.push(go)) });
+    const first = src.getState();
+    await flush();
+    for (const go of waits.splice(0)) go();
+    // The caller's own bound ends first: not read yet, nothing known.
+    expect(await first).toMatchObject({ readError: POLICY_READ_TEXT.notReadYet, policy: {} });
+    await flush();
+    const st = await src.getState();
+    expect(st.policy).toEqual({ decoys: true });
+    expect(issueFields(st)).toEqual(['preset:unset', 'policy:unset']);
+    expect(st.issues[1]!.error).toBe(`${POLICY_READ_TEXT.lastValidUnreadable}: ${POLICY_READ_TEXT.timedOut}`);
+    // Nothing looser was written over the stored copy.
+    expect(hs.fake.data.get(KEY)).toEqual({ preset: 'strict' });
+    // Not kept: that call already started a read again, which waits on the same session read (one at a time).
+    expect(hs.gets).toHaveLength(1);
+    hs.gets[0]!.go();
+    await flush();
+    const again = await src.getState();
+    expect(again.policy).toEqual({ preset: 'strict', decoys: true });
+    expect(issueFields(again)).toEqual(['preset:last-valid']);
+    expect(again.lastValidFrom).toBe('session');
+  });
+
+  it('a session read that failed once is tried again without an invalidate', async () => {
+    const session = fakeStorageArea();
+    session.data.set(KEY, { preset: 'strict' });
+    session.failWith = new Error('hiccup');
+    const s = source({ session });
+    s.setManaged({ preset: 'turbo' });
+    const st = await s.src.getState();
+    expect(issueFields(st)).toEqual(['preset:unset', 'policy:unset']);
+    session.failWith = null;
+    expect(await s.src.getState()).toBe(st);
+    await flush();
+    const again = await s.src.getState();
+    expect(again.policy).toEqual({ preset: 'strict' });
+    expect(issueFields(again)).toEqual(['preset:last-valid']);
+    expect(s.reads()).toBe(2);
+  });
+
+  it('a failed save of the last valid policy is reported until a later save succeeds', async () => {
+    const session = fakeStorageArea();
+    const s = source({ session });
+    await s.src.getState();
+    s.setManaged({ preset: 'strict' });
+    const realSet = session.area.set.bind(session.area);
+    let failSet = true;
+    (session.area as { set: unknown }).set = (items: Record<string, unknown>) => (failSet ? Promise.reject(new Error('quota')) : realSet(items));
+    s.src.invalidate();
+    await s.src.getState();
+    await flush();
+    const st = await s.src.getState();
+    expect(st.issues).toEqual([{ field: 'policy', error: POLICY_READ_TEXT.notSaved, kept: 'unset' }]);
+    expect(Object.isFrozen(st)).toBe(true);
+    failSet = false;
+    s.src.invalidate();
+    await s.src.getState();
+    await flush();
+    expect((await s.src.getState()).issues).toEqual([]);
+    expect(session.data.get(KEY)).toEqual({ preset: 'strict' });
+  });
+
+  it('a save that has not finished in time is reported too', async () => {
+    const session = fakeStorageArea();
+    (session.area as { set: unknown }).set = () => new Promise(() => undefined);
+    const s = source({ session });
+    s.setManaged({ preset: 'strict' });
+    await s.src.getState();
+    await flush();
+    expect((await s.src.getState()).issues).toEqual([]);
+    s.releaseWaits();
+    await flush();
+    expect((await s.src.getState()).issues).toEqual([{ field: 'policy', error: POLICY_READ_TEXT.notSaved, kept: 'unset' }]);
+  });
+
+  it('lastValidFrom and confirmed tell a delivered policy from one that may not be delivered yet', async () => {
+    const session = fakeStorageArea();
+    const first = source({ session });
+    // First worker of the browser session, empty managed area: not confirmed.
+    expect(await first.src.getState()).toMatchObject({ lastValidFrom: 'none', confirmed: false, managed: false });
+    // A later read of the same worker: an earlier read set a last valid policy (empty): confirmed.
+    first.src.invalidate();
+    expect(await first.src.getState()).toMatchObject({ lastValidFrom: 'this-worker', confirmed: true });
+    await flush();
+    // A restarted worker in the same browser session finds the saved copy.
+    const second = source({ session });
+    expect(await second.src.getState()).toMatchObject({ lastValidFrom: 'session', confirmed: true });
+    // A read that returned a field is confirmed on its own, even a broken one.
+    const third = source();
+    third.setManaged({ preset: 'turbo' });
+    expect(await third.src.getState()).toMatchObject({ lastValidFrom: 'none', confirmed: true });
+  });
+
+  it('confirm() makes every later state confirmed, the cached one included', async () => {
+    const s = source();
+    const st = await s.src.getState();
+    expect(st.confirmed).toBe(false);
+    s.src.confirm();
+    const now = await s.src.getState();
+    expect(now).toEqual({ ...st, confirmed: true });
+    expect(Object.isFrozen(now)).toBe(true);
+    expect(s.reads()).toBe(1);
   });
 
   it('getLocks and getManaged come from the state', async () => {
@@ -850,7 +1040,7 @@ describe('managedPolicySource', () => {
     expect(Object.isFrozen(st) && Object.isFrozen(st.policy) && Object.isFrozen(st.policy.killSwitchSites) && Object.isFrozen(st.issues)).toBe(true);
   });
 
-  it('the managed area is read only through `read`; nothing writes it', async () => {
+  it('test helper self-check: the read-only fake managed area refuses writes', async () => {
     const s = source();
     s.setManaged({ preset: 'strict' });
     await s.src.getState();

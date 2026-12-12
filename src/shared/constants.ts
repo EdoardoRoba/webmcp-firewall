@@ -55,11 +55,17 @@ export const PINS_THIRD_PARTY_FULL_DETAIL = 'pins-full-third-party';
 export const PINS_DOMAIN_FULL_DETAIL = 'pins-full-domain';
 export const PINS_STORE_FULL_DETAIL = 'pins-full-store';
 /**
+ * `firewall_inactive` detail (engine-error) when a call or form was decided before the
+ * organization's policy had been read, with no last valid policy known (engine/policy.ts
+ * `managedPolicySource`): the person's own settings applied. Logged once per tab.
+ */
+export const POLICY_NOT_READ_DETAIL = 'policy-not-read';
+/**
  * engine-error details where only some checks are off on the page: every other check still runs,
  * so the tab is greyed but not failing open (the popup says "Some checks are off on this page"),
  * and a scan still runs (its report says which checks are off).
  */
-export const PARTIAL_CHECK_DETAILS: ReadonlySet<string> = new Set([PINS_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, PINS_DOMAIN_FULL_DETAIL, PINS_STORE_FULL_DETAIL, LIAR_STORE_FULL_DETAIL]);
+export const PARTIAL_CHECK_DETAILS: ReadonlySet<string> = new Set([PINS_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, PINS_DOMAIN_FULL_DETAIL, PINS_STORE_FULL_DETAIL, LIAR_STORE_FULL_DETAIL, POLICY_NOT_READ_DETAIL]);
 /**
  * engine-error details that grey the tab without failing open: calls are still blocked (approval
  * caps), the grey heals itself (stale frame), or only some checks are off (PARTIAL_CHECK_DETAILS).

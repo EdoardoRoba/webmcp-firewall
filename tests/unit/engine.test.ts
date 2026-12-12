@@ -27,6 +27,7 @@ import {
   PINS_FULL_DETAIL,
   PINS_STORE_FULL_DETAIL,
   PINS_THIRD_PARTY_FULL_DETAIL,
+  POLICY_NOT_READ_DETAIL,
   type EngineDeps,
   type Sender,
 } from '../../src/engine/engine';
@@ -659,6 +660,60 @@ describe('Engine: the organization policy (milestone 3)', () => {
     await flush();
     expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'fail-open' }]);
     expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'rules' }]);
+  });
+
+  it('a call decided before the policy was read, with no last valid one, greys the tab as some checks off (once), and is decided as before', async () => {
+    const managed = fakeStorageArea({ readOnly: true });
+    managed.data.set('preset', 'strict');
+    const reads: ((v: unknown) => void)[] = [];
+    const waits: (() => void)[] = [];
+    const source = managedPolicySource({
+      read: () => new Promise((resolve) => reads.push(resolve)),
+      session: fakeStorageArea().area,
+      now: () => Date.now(),
+      wait: () => new Promise<void>((go) => waits.push(go)),
+    });
+    const h = harness({ policy: source });
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'relaxed' } };
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    await flush();
+    for (const go of waits.splice(0)) go();
+    await flush();
+    for (const id of ['c1', 'c2']) {
+      void h.send(call(id, 'r', TRANSFER_ARGS));
+      await flush();
+      for (const go of waits.splice(0)) go();
+      await flush();
+    }
+    // The person's own level decided (fail open to the person's settings, not to nothing).
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'engine-error', detail: POLICY_NOT_READ_DETAIL }]);
+    const status = await h.engine.status(TOP.tabId);
+    expect(status).toMatchObject({ status: 'inactive', detail: POLICY_NOT_READ_DETAIL, failOpen: null });
+    // Once read, the policy decides and nothing more is greyed.
+    for (const r of reads.splice(0)) r({ preset: 'strict' });
+    await flush();
+    void h.send(call('c3', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c3')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect(await h.events('firewall_inactive')).toHaveLength(1);
+  });
+
+  it('a call decided before the policy was read but with a last valid one is not greyed', async () => {
+    const session = fakeStorageArea();
+    session.data.set(STORAGE_KEYS.policyLastValid, { preset: 'strict' });
+    const waits: (() => void)[] = [];
+    const source = managedPolicySource({ read: () => new Promise(() => undefined), session: session.area, now: () => Date.now(), wait: () => new Promise<void>((go) => waits.push(go)) });
+    const h = harness({ policy: source });
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, preset: 'relaxed' } };
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    for (const go of waits.splice(0)) go();
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect(await h.events('firewall_inactive')).toEqual([]);
   });
 
   it('a policy source that rejects greys the tab and the call is decided without a policy', async () => {

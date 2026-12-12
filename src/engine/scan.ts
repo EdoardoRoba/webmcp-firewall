@@ -99,6 +99,7 @@ const CHECKS_OFF_NOTES: Readonly<Record<string, string>> = Object.freeze({
     "Some checks are off on this page: the share of remembered tool versions for other websites' scripts on this site is full, so some tools they added have no first-seen version saved to compare with.",
   'pins-full-domain': 'Some checks are off on this page: the share of remembered tool versions for this site and its subdomains is full, so some tools have no first-seen version saved to compare with.',
   'pins-full-store': 'Some checks are off on this page: the remembered tool versions are full for every site, so some tools have no first-seen version saved to compare with.',
+  'policy-not-read': "Some checks are off on this page: your organization's settings had not been read yet when its tools were used, so your own settings applied to them.",
   'liar store full': "Some checks are off on this page: the firewall's list of tools that changed data while saying they only read it is full, so such a tool may not be marked here.",
 });
 

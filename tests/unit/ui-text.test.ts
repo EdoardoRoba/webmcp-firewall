@@ -46,7 +46,7 @@ describe('inactiveText', () => {
   it('the engine and the UI use one not-fail-open set, which holds the partial details', () => {
     expect(ENGINE_NOT_FAIL_OPEN).toBe(NOT_FAIL_OPEN_DETAILS);
     for (const d of PARTIAL_CHECK_DETAILS) expect(NOT_FAIL_OPEN_DETAILS.has(d)).toBe(true);
-    expect([...PARTIAL_CHECK_DETAILS].sort()).toEqual(['liar store full', 'pins-full', 'pins-full-domain', 'pins-full-store', 'pins-full-third-party']);
+    expect([...PARTIAL_CHECK_DETAILS].sort()).toEqual(['liar store full', 'pins-full', 'pins-full-domain', 'pins-full-store', 'pins-full-third-party', 'policy-not-read']);
   });
 
   it.each(['channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error'])('explains %s', (reason) => {
