@@ -9,9 +9,9 @@ import { expect, it } from 'vitest';
 const ROOT = join(__dirname, '..', '..');
 const DIRS = ['src', 'tests', 'e2e', 'scripts', 'assets', 'docs'];
 const SOURCE = /\.(ts|tsx|js|mjs|cjs|json|html|css|md|svg|txt|yml)$/;
-/** Files outside DIRS: the root's Markdown and the workflows (a dot folder, skipped by the walk). */
+/** Files outside DIRS: the root's Markdown and text files (THIRD_PARTY_NOTICES.txt) and the workflows (a dot folder, skipped by the walk). */
 const EXTRA_DIRS: [dir: string, names: RegExp][] = [
-  ['.', /\.md$/],
+  ['.', /\.(md|txt)$/],
   ['.github/workflows', /\.yml$/],
 ];
 /** U+200B-200F, U+202A-202E, U+2066-2069, U+FEFF. */
@@ -55,6 +55,8 @@ it('no source file holds a raw bidi or invisible character', () => {
   expect(paths.length).toBeGreaterThan(50);
   // The docs, the root README and the workflows are read too (preflight P37).
   for (const name of ['README.md', join('docs', 'policy.md'), join('.github', 'workflows', 'ci.yml')]) expect(paths).toContain(join(ROOT, name));
+  // Root text files too: Task 8 adds THIRD_PARTY_NOTICES.txt there.
+  expect(EXTRA_DIRS[0]![1].test('THIRD_PARTY_NOTICES.txt')).toBe(true);
   expect(hiddenCharacters(paths)).toEqual([]);
 });
 

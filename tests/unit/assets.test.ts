@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { remoteAssetProblems } from '../../scripts/remote-assets-check';
+import { NAMED_COLOURS } from '../helpers/css-colours';
 import { manifest } from '../../src/manifest';
 
 /** Files under `dir` (any depth) whose name matches `re`. */
@@ -12,6 +13,24 @@ function filesUnder(dir: string, re: RegExp): string[] {
     const p = join(dir, e.name);
     return e.isDirectory() ? filesUnder(p, re) : re.test(e.name) ? [p] : [];
   });
+}
+
+/**
+ * What TSX must never hold: a `style` prop (styles live in ui.css, where the guard checks them), a
+ * remote `src`/`href`/`srcSet`, or a colour literal in a string (a quoted `#hex`, `rgb(`/`hsl(`, or
+ * a quoted colour name). UI text such as "Rule #12" or "a red flag" is not a colour literal.
+ */
+const COLOUR_PROPS = 'fill|stroke|color|stop-?color|flood-?color|lighting-?color|accent-?color|caret-?color|background(?:-?color)?|border(?:-?\\w+)?-?color|outline-?color|text-?decoration-?color';
+
+export function tsxProblems(code: string): string[] {
+  const out: string[] = [];
+  if (/\bstyle\s*=/.test(code)) out.push('a style prop');
+  if (/\b(?:src|href|srcSet|srcset)\s*=\s*\{?\s*[`'"]\s*(?:https?:|\/\/)/i.test(code)) out.push('a remote src or href');
+  if (/[`'"]\s*#[0-9a-f]{3,8}\b/i.test(code)) out.push('a hex colour');
+  if (/\b(?:rgba?|hsla?)\(/i.test(code)) out.push('an rgb() or hsl() colour');
+  // Colour names only as a colour property's value: `class="field"` names a class, not the system colour.
+  if (new RegExp(`\\b(?:${COLOUR_PROPS})\\s*[=:]\\s*\\{?\\s*[\`'"]\\s*(?:${NAMED_COLOURS.join('|')})\\s*[\`'"]`, 'i').test(code)) out.push('a colour name');
+  return out;
 }
 
 const PAGES = filesUnder('src/ui', /^index\.html$/);
@@ -32,10 +51,6 @@ describe('nothing is loaded from outside the extension', () => {
       // Form controls and scrollbars follow the theme before the stylesheet loads, too.
       expect(html, page).toMatch(/<meta name="color-scheme" content="light dark" \/>/);
     }
-    for (const file of TSX) {
-      const code = readFileSync(file, 'utf8');
-      expect(code, file).not.toMatch(/\b(?:src|href)\s*=\s*\{?\s*[`'"]\s*(?:https?:|\/\/)/i);
-    }
   });
 
   it('no CSS or HTML file in src/ references a remote URL, @import, url(), or a web font', () => {
@@ -54,10 +69,22 @@ describe('nothing is loaded from outside the extension', () => {
       'assets/f.css': 'a { background: url(x.png); }',
       'assets/g.css': '@font-face { font-family: X; src: local(X); }',
       'assets/h.css': 'a { font-family: X; } /* https://fonts.example.invalid/x.woff2 */',
+      // Fix round 1 (M4).
+      'i.svg': '<svg xmlns="http://www.w3.org/2000/svg"><image href="//img.example.invalid/x.png" /></svg>',
+      'j.html': '<img src=//img.example.invalid/x.png>',
+      'k.html': '<link rel="preload" as="image" imagesrcset="x.png 1x, //img.example.invalid/y.png 2x" />',
+      'l.html': '<meta http-equiv="refresh" content="0; url=x.html" />',
+      'm.html': '<a href="&#104;ttps&#58;&#x2F;&#x2F;example.invalid/">x</a>',
+      'n.html': '<img src="&sol;&sol;img.example.invalid/x.png" />',
+      'assets/o.css': 'a { background: u\\72l(x.png); }',
+      'assets/p.css': '@\\69mport "x.css";',
+      'q.svg': '<svg xmlns="http://www.w3.org/2000/svg"><style>@import "x.css";</style></svg>',
     };
     for (const [name, text] of Object.entries(bad)) writeFileSync(join(dir, name), text);
     writeFileSync(join(dir, 'ok.html'), '<link rel="stylesheet" crossorigin href="./assets/ok.css" /><script type="module" src="./assets/ok.js"></script>');
     writeFileSync(join(dir, 'assets', 'ok.css'), 'a { color: var(--fg); }');
+    // An SVG's own namespace declarations are names, not loads.
+    writeFileSync(join(dir, 'ok.svg'), '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24"><path d="M0 0h24" /></svg>');
     // Scripts are not read: the bundles hold namespace URIs (http://www.w3.org/2000/svg) as data.
     writeFileSync(join(dir, 'assets', 'ok.js'), 'const ns = "http://www.w3.org/2000/svg";');
     const found = remoteAssetProblems(dir);
@@ -65,19 +92,38 @@ describe('nothing is loaded from outside the extension', () => {
     expect(found.filter((f) => f.startsWith('ok.') || f.startsWith('assets/ok.'))).toEqual([]);
   });
 
-  it('no colour literal in TSX: every colour is a token of ui.css', () => {
+  it('no style prop, remote src or colour literal in TSX: every colour is a token of ui.css', () => {
     expect(TSX.length).toBeGreaterThan(10);
-    for (const file of TSX) {
-      const code = readFileSync(file, 'utf8');
-      expect(code, file).not.toMatch(/#[0-9a-f]{3,8}\b/i);
-      expect(code, file).not.toMatch(/\b(?:rgba?|hsla?)\(/i);
-    }
+    for (const file of TSX) expect(tsxProblems(readFileSync(file, 'utf8')), file).toEqual([]);
+  });
+
+  it('the TSX check finds each way around it, and leaves UI text alone', () => {
+    const bad: [string, string][] = [
+      ['<p style={{ margin: 0 }} />', 'a style prop'],
+      ['<p style="margin: 0" />', 'a style prop'],
+      ['<img src="https://img.example.invalid/x.png" />', 'a remote src or href'],
+      ['<img srcSet={`//img.example.invalid/x.png 2x`} />', 'a remote src or href'],
+      ['<a href={"http://example.invalid/"}>x</a>', 'a remote src or href'],
+      ['const c = "#b3261e";', 'a hex colour'],
+      ["<path fill='#fff' />", 'a hex colour'],
+      ['const c = `rgb(1, 2, 3)`;', 'an rgb() or hsl() colour'],
+      ["const s = { color: 'red' };", 'a colour name'],
+      ['<path stroke={"White"} />', 'a colour name'],
+      ['<path fill="CanvasText" />', 'a colour name'],
+    ];
+    for (const [code, what] of bad) expect(tsxProblems(code), code).toContain(what);
+    for (const code of ['<p>Rule #12 was moved.</p>', '<p>{`Rule #${n}`}</p>', '<p>a red flag, a white list</p>', 'const label = "Red team";', '<a href="#log">Log</a>', '<div class="field" />', "const tone = 'grey';"]) expect(tsxProblems(code), code).toEqual([]);
   });
 });
 
 describe('manifest: permissions, host permissions and CSP unchanged', () => {
   it('exactly the current lists, and no CSP, web-accessible resources or external messaging', () => {
     const m = manifest('0.1.0');
+    // The exact top-level keys. Tasks 4 and 8 extend this list on purpose (`icons`; `version_name`;
+    // `action.default_icon` sits inside `action`); nothing else may appear.
+    expect(Object.keys(m).sort()).toEqual(
+      ['action', 'background', 'content_scripts', 'description', 'host_permissions', 'manifest_version', 'minimum_chrome_version', 'name', 'options_page', 'permissions', 'storage', 'version'].sort(),
+    );
     expect(m.permissions).toEqual(['storage', 'unlimitedStorage', 'declarativeNetRequest']);
     expect(m.host_permissions).toEqual(['<all_urls>']);
     expect(m.optional_permissions).toBeUndefined();
