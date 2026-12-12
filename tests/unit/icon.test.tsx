@@ -74,4 +74,11 @@ describe('Icon', () => {
     expect(svg.hasAttribute('aria-hidden')).toBe(false);
     expect(svg.getAttribute('focusable')).toBe('false');
   });
+
+  it('an empty label is no label: the icon stays hidden, never an image with no name (fix M11)', () => {
+    const svg = svgOf(<Icon name="lock" label="" />);
+    expect(svg.getAttribute('aria-hidden')).toBe('true');
+    expect(svg.hasAttribute('role')).toBe(false);
+    expect(svg.hasAttribute('aria-label')).toBe(false);
+  });
 });

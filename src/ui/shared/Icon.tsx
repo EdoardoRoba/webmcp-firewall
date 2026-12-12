@@ -6,7 +6,7 @@
  *
  * Hidden from screen readers by default: an icon sits beside words that already say the state
  * (colour and shape are never the only signal). Give `label` only where the icon stands alone; it
- * is then an image with that name. `label` is a fixed UI string, never page text.
+ * is then an image with that name; an empty `label` counts as none. `label` is a fixed UI string, never page text.
  *
  *   shield  the extension, protection on
  *   check   allowed, active, done
@@ -52,7 +52,7 @@ const SHAPES: Readonly<Record<IconName, () => JSX.Element>> = Object.freeze({
 });
 
 export function Icon({ name, size = 16, label }: { name: IconName; size?: 16 | 20 | 24; label?: string }): JSX.Element {
-  const a11y = label === undefined ? { 'aria-hidden': 'true' as const } : { role: 'img' as const, 'aria-label': label };
+  const a11y = label === undefined || label === '' ? { 'aria-hidden': 'true' as const } : { role: 'img' as const, 'aria-label': label };
   return (
     <svg
       viewBox="0 0 24 24"
