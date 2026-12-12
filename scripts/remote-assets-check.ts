@@ -47,20 +47,29 @@ export function remoteAssetProblems(dir: string): string[] {
     for (const entry of readdirSync(d, { withFileTypes: true })) {
       const path = join(d, entry.name);
       if (entry.isDirectory()) walk(path);
-      else if (entry.isFile() && /\.(?:css|html|svg)$/.test(entry.name)) {
-        const name = relative(dir, path).split(sep).join('/');
-        const markup = !entry.name.endsWith('.css');
-        let text = readFileSync(path, 'utf8');
-        // Decoded, then without tab, newline and carriage return: the URL parser drops them (`ht&#9;tps:`).
-        if (markup) text = decodeCharacterReferences(text).replace(/[\t\n\r]/g, '');
-        if (entry.name.endsWith('.svg')) text = text.replace(/\sxmlns(?::[\w-]+)?\s*=\s*(["'])[^"']*\1/g, '');
-        for (const [re, what] of BANNED) if (re.test(text)) found.push(`${name}: ${what}`);
-        if (!markup && CSS_BACKSLASH.test(text)) found.push(`${name}: a backslash (a CSS escape)`);
-        if (markup && (REMOTE_ATTRIBUTE.test(text) || REMOTE_CANDIDATE.test(text))) found.push(`${name}: a remote src or href`);
-        if (markup && META_REFRESH.test(text)) found.push(`${name}: a refresh to another address`);
-      }
+      else if (entry.isFile()) found.push(...remoteTextProblems(relative(dir, path).split(sep).join('/'), () => readFileSync(path, 'utf8')));
     }
   };
   walk(dir);
+  return found;
+}
+
+/**
+ * The same check for one file: `name` is its relative path (forward slashes), `text` gives its
+ * UTF-8 text. Only CSS, HTML and SVG files are read; any other name gives no problem.
+ * Also used on the entries of the store zip (scripts/package-check.ts).
+ */
+export function remoteTextProblems(name: string, text: () => string): string[] {
+  if (!/\.(?:css|html|svg)$/.test(name)) return [];
+  const found: string[] = [];
+  const markup = !name.endsWith('.css');
+  let t = text();
+  // Decoded, then without tab, newline and carriage return: the URL parser drops them (`ht&#9;tps:`).
+  if (markup) t = decodeCharacterReferences(t).replace(/[\t\n\r]/g, '');
+  if (name.endsWith('.svg')) t = t.replace(/\sxmlns(?::[\w-]+)?\s*=\s*(["'])[^"']*\1/g, '');
+  for (const [re, what] of BANNED) if (re.test(t)) found.push(`${name}: ${what}`);
+  if (!markup && CSS_BACKSLASH.test(t)) found.push(`${name}: a backslash (a CSS escape)`);
+  if (markup && (REMOTE_ATTRIBUTE.test(t) || REMOTE_CANDIDATE.test(t))) found.push(`${name}: a remote src or href`);
+  if (markup && META_REFRESH.test(t)) found.push(`${name}: a refresh to another address`);
   return found;
 }

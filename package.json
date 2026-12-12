@@ -18,6 +18,7 @@
     "browser:install": "tsx scripts/install-browser.ts",
     "icons": "tsx scripts/icons.ts",
     "notices": "tsx scripts/notices.ts",
+    "package": "npm run build && tsx scripts/package.ts",
     "prepare": "git config core.hooksPath .githooks || true"
   },
   "dependencies": {
