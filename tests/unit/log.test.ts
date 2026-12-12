@@ -6,6 +6,7 @@ import {
   LOG_FIELD_HEAD_CHARS,
   LOG_FIELD_MAX_BYTES,
   LOG_TRIM_SLACK,
+  LogTrimError,
   MAX_SCAN_SITES,
   MAX_SCANS_PER_SITE,
   memoryLogStore,
@@ -637,6 +638,18 @@ describe('idbLogStore trims are bounded (Task 6 fix round 1)', () => {
     });
     return () => n;
   }
+
+  it('a trim that fails after the record committed rejects with LogTrimError, which carries the seq (E7)', async () => {
+    const store = idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, 50, 10, 20, 20);
+    const count = vi.spyOn(IDBObjectStore.prototype, 'count').mockImplementation(() => {
+      throw new Error('count failed');
+    });
+    const err = await store.append(call(NOW)).catch((e: unknown) => e);
+    count.mockRestore();
+    expect(err).toBeInstanceOf(LogTrimError);
+    expect((err as LogTrimError).seq).toBeGreaterThan(0);
+    expect((await store.query({})).map((e) => e.seq)).toEqual([(err as LogTrimError).seq]);
+  });
 
   it('one trim at a time: appends finishing while a trim runs do not queue more', async () => {
     const store = idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, 50, 10, 20, 20);

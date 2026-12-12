@@ -14,13 +14,14 @@ import { STORAGE_KEYS } from '../shared/constants';
 /** The organization's one kill-switch rule. The person's ids never take it (see `dnrKillSwitch`). */
 export const POLICY_KILL_SWITCH_RULE_ID = 1_000_000;
 /**
- * The person's switches at most. `modifyHeaders` rules count against Chrome's limit of unsafe
+ * The person's switches at most, counted as installed dynamic rules other than the organization's
+ * (a host stored in two forms, or a rule no stored entry names, takes room too). `modifyHeaders` rules count against Chrome's limit of unsafe
  * dynamic rules (`MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES`, 5,000): this cap leaves room for the
  * organization's rule, so a long history of the person's switches can never keep it out.
  */
 export const MAX_PERSON_KILL_SWITCHES = 4_990;
 
-/** `set(host, true)` for a new host when the person already has MAX_PERSON_KILL_SWITCHES switches on. */
+/** `set(host, true)` for a new host when the person's rules already number MAX_PERSON_KILL_SWITCHES. */
 export class KillSwitchFullError extends Error {
   constructor() {
     super(`at most ${MAX_PERSON_KILL_SWITCHES} kill switches`);
@@ -90,7 +91,7 @@ export interface KillSwitch {
    * update call, after every await (task-5-contract.md); otherwise the hosts already installed stay
    * (`kept`) and only the new ones are added. Runs in turn with the person's changes. Never rejects.
    */
-  setPolicyHosts(hosts: readonly string[], mayShrink?: () => boolean): Promise<PolicyApplyResult>;
+  setPolicyHosts(hosts: readonly string[], mayShrink: () => boolean): Promise<PolicyApplyResult>;
   /** The last `setPolicyHosts` of this worker did not install what it meant to (false before any). */
   policyApplyFailed(): boolean;
 }
@@ -198,7 +199,7 @@ export function dnrKillSwitch(dnr: typeof chrome.declarativeNetRequest, area: ch
     hosts,
     policyHosts,
     policyApplyFailed: () => applyFailed,
-    setPolicyHosts(wanted, mayShrink = () => true) {
+    setPolicyHosts(wanted, mayShrink) {
       const want = plainHosts(wanted);
       return serial(async (): Promise<PolicyApplyResult> => {
         let current: string[];
@@ -252,8 +253,11 @@ export function dnrKillSwitch(dnr: typeof chrome.declarativeNetRequest, area: ch
         if (on) {
           let id = Object.hasOwn(ids, h) ? ids[h] : undefined;
           if (id === undefined) {
-            if (forms.length === 0 && new Set(Object.keys(ids).map(plainHost)).size >= MAX_PERSON_KILL_SWITCHES) throw new KillSwitchFullError();
-            const taken = (await dnr.getDynamicRules()).map((r) => r.id).concat(Object.values(ids));
+            const installed = await dnr.getDynamicRules();
+            // E5: Chrome caps rules, not hosts, so the cap counts every rule but the organization's
+            // (a host stored in two forms has two, a rule no entry names still takes room).
+            if (forms.length === 0 && installed.filter((r) => r.id !== POLICY_KILL_SWITCH_RULE_ID).length >= MAX_PERSON_KILL_SWITCHES) throw new KillSwitchFullError();
+            const taken = installed.map((r) => r.id).concat(Object.values(ids));
             id = Math.max(0, ...taken) + 1;
             if (id === POLICY_KILL_SWITCH_RULE_ID) id++;
           }

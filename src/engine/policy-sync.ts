@@ -27,7 +27,8 @@
  *      worker of a browser session writes one row when a policy is in force, and one when a profile
  *      that had a policy finds none (removed while the browser was closed), once that is confirmed.
  *      A browser that has never had a policy (`!everManaged && !managed`) never gets a row. A row the
- *      log refuses is tried again by the next sync (nothing is stored for it);
+ *      log refuses is tried again by the next sync (nothing is stored for it); one the log stored
+ *      before its trim failed (`LogTrimError`) counts as written;
  *   4. the `policy-changed` broadcast to open extension pages (no policy content), after an event or
  *      when the fingerprint changed.
  * - Confirmation (`PolicyState.confirmed`; at browser start Chrome may answer `{}` before a cloud
@@ -36,10 +37,11 @@
  *   or written, a worker counts from its own start (so it confirms only after its own 60 s) and
  *   every sync tries again; the prune after a person's settings write stays ungated. A worker that starts
  *   POLICY_CONFIRM_AFTER_MS or more after it confirms on its first readable state (a policy that
- *   arrived later would have fired `onChanged`, which wakes the worker). An earlier worker arms a
- *   timer for the rest of that time; when it fires, a second read that agrees with the last
- *   readable one (same fingerprint) confirms, and one that does not re-arms the timer (at most
- *   MAX_RECHECKS times). The manifest has no `alarms` permission (none is added), so a worker that
+ *   arrived later would have fired `onChanged`, which wakes the worker); every sync checks the time
+ *   again (`late()`), so any sync that late confirms on a readable state. An earlier worker arms a
+ *   timer for the rest of that time; when it fires, the policy is read again: a readable state then
+ *   confirms (the sync runs late enough, or its read agrees with the last readable one, the same
+ *   fingerprint), and a read that does not confirm re-arms the timer (at most MAX_RECHECKS times). The manifest has no `alarms` permission (none is added), so a worker that
  *   Chrome stops before its timer fires confirms at its next start instead. In a browser with no
  *   policy this costs one more managed read and two small session entries per browser session, and
  *   shows nothing.
@@ -47,7 +49,7 @@
  * Never throws, never rejects.
  */
 import { STORAGE_KEYS } from '../shared/constants';
-import type { LogStore } from './log';
+import { LogTrimError, type LogStore } from './log';
 import type { KillSwitch } from './killswitch';
 import {
   KILL_SWITCH_NOT_APPLIED_ISSUE,
@@ -275,9 +277,10 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
       // A row that could not be written is tried again by the next sync (nothing is stored for it).
       const summary = policySummary(state);
       if (applied === false) summary.issues = [...summary.issues.slice(0, POLICY_LIMITS.maxIssues - 1), KILL_SWITCH_NOT_APPLIED_ISSUE];
+      // A row stored before the log's trim failed is logged: retrying it would write it twice (E7).
       logged = await deps.log.append({ t: deps.now(), tabId: null, origin: null, person: true, type: 'policy', ...summary }).then(
         () => true,
-        () => false,
+        (e: unknown) => e instanceof LogTrimError,
       );
     }
     if (changed && logged) {
@@ -317,7 +320,10 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
     return running;
   }
 
-  /** The timer: a second read that agrees with the last readable one confirms; otherwise try again later. */
+  /**
+   * The timer: reads the policy again; its sync confirms a readable state (late enough by then, or
+   * agreeing with the last readable read); otherwise try again later.
+   */
   async function recheck(): Promise<void> {
     try {
       if (await confirmedNow()) return;

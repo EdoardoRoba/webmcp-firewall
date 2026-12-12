@@ -606,8 +606,8 @@ const SCREENS: Screen[] = [
       answer = advanced({}, { ...ALL_UNLOCKED, userRules: true });
       refuse(api, 'conflict');
       await click(byId('nav-overview'));
+      // The drop is said where the person is (a later move to another section clears it).
       await click(byId('preset-strict'));
-      await click(byId('nav-rules'));
     },
   },
   {

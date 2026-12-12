@@ -768,8 +768,56 @@ describe('rules in the dashboard', () => {
     await click(byId('mode-simple'));
     expect(byId('rules-unsaved')).toBeNull();
     expect(all('rules-lock-dropped')).toHaveLength(1);
-    expect(byId('rules-lock-dropped')!.textContent).toBe(RULES_TEXT.lockDropped);
+    expect(byId('rules-lock-dropped')!.querySelector('p')!.textContent).toBe(RULES_TEXT.lockDropped);
     expect(unloadPrevented()).toBe(false);
+  });
+
+  it('rules lock notice can be dismissed and clears on navigation', async () => {
+    const { db, api } = store(settings([cap, reads]));
+    await mountDashboard(api);
+    await click(inRow(0, 'rule-delete'));
+    db.locks = { ...ALL_UNLOCKED, userRules: true };
+    db.settings = { ...db.settings, rev: 8 };
+    await click(byId('mode-simple'));
+    expect(all('rules-lock-dropped')).toHaveLength(1);
+    await click(byId('rules-lock-dropped-dismiss'));
+    expect(byId('rules-lock-dropped')).toBeNull();
+    // Still locked, settings read again: the dismissed notice stays gone.
+    db.settings = { ...db.settings, rev: 9 };
+    await click(byId('mode-simple'));
+    expect(byId('rules-lock-dropped')).toBeNull();
+
+    // A second drop, then a move to another section: the notice is about the drop, and goes.
+    db.locks = ALL_UNLOCKED;
+    db.settings = { ...db.settings, rev: 10 };
+    await click(byId('mode-simple'));
+    await click(inRow(0, 'rule-delete'));
+    db.locks = { ...ALL_UNLOCKED, userRules: true };
+    db.settings = { ...db.settings, rev: 11 };
+    await click(byId('mode-simple'));
+    expect(all('rules-lock-dropped')).toHaveLength(1);
+    await click(byId('nav-overview'));
+    expect(byId('rules-lock-dropped')).toBeNull();
+    db.settings = { ...db.settings, rev: 12 };
+    await click(byId('mode-simple'));
+    expect(byId('rules-lock-dropped')).toBeNull();
+  });
+
+  it('after the notice is dismissed, a second lock without drafts says nothing', async () => {
+    const { db, api } = store(settings([cap, reads]));
+    await mountDashboard(api);
+    await click(inRow(0, 'rule-delete'));
+    db.locks = { ...ALL_UNLOCKED, userRules: true };
+    db.settings = { ...db.settings, rev: 8 };
+    await click(byId('mode-simple'));
+    await click(byId('rules-lock-dropped-dismiss'));
+    db.locks = ALL_UNLOCKED;
+    db.settings = { ...db.settings, rev: 9 };
+    await click(byId('mode-simple'));
+    db.locks = { ...ALL_UNLOCKED, userRules: true };
+    db.settings = { ...db.settings, rev: 10 };
+    await click(byId('mode-simple'));
+    expect(byId('rules-lock-dropped')).toBeNull();
   });
 
   it('rules locked, unlocked, then locked again with no drafts: the drop notice is not repeated', async () => {

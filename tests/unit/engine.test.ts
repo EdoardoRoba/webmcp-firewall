@@ -868,7 +868,62 @@ describe('Engine: the organization policy (milestone 3)', () => {
       p.source.invalidate();
       await h.send(call('c2', 'r', TRANSFER_ARGS));
       await flush();
-      expect(h.verdicts('c2')).toEqual([{ outcome: 'block', reason: `${GREY_DENY_REASON}; ${USER_OVERRIDE_NOTE}`, decidedBy: 'policy' }]);
+      // E3: the caller gets the base reason; the log row says the grant was set aside.
+      expect(h.verdicts('c2')).toEqual([{ outcome: 'block', reason: GREY_DENY_REASON, decidedBy: 'policy' }]);
+      expect((await h.events('verdict')).at(-1)).toMatchObject({ outcome: 'block', decidedBy: 'policy', reason: `${GREY_DENY_REASON}; ${USER_OVERRIDE_NOTE}` });
+    });
+
+    it('under the lock a failed read of the session grants does not grey the tab, in the call and the form path (E4)', async () => {
+      const gone = () => Promise.reject(new Error('gone'));
+      const p = policyWorld();
+      p.set({ disableUserOverride: true, preset: 'strict' });
+      const h = harness({ policy: p.source, grants: { has: gone, add: gone, list: gone, remove: gone } });
+      await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+      void h.send(call('c1', 'r', TRANSFER_ARGS));
+      void h.send(form());
+      await flush();
+      expect(h.verdicts('c1')).toMatchObject([{ outcome: 'ask' }]);
+      expect(h.verdicts('f1')).toMatchObject([{ outcome: 'ask' }]);
+      expect((await h.engine.status(7)).status).not.toBe('inactive');
+      expect(await h.events('firewall_inactive')).toEqual([]);
+      // Without the lock the grant could answer the call: its failed read still greys.
+      p.set({ preset: 'strict' });
+      p.source.invalidate();
+      void h.send(call('c2', 'r', TRANSFER_ARGS));
+      await flush();
+      expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'engine-error', detail: expect.stringContaining('grant store') });
+    });
+
+    it('the set-aside note is not sent to the caller, in any verdict; the log row has it', async () => {
+      const p = policyWorld();
+      p.set({ disableUserOverride: true, greyCaseAction: 'deny', preset: 'strict' });
+      const h = harness({ policy: p.source });
+      withAllowRule(h);
+      await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+      await h.send(call('c1', 'r', TRANSFER_ARGS));
+      await h.send(form());
+      await flush();
+      expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: GREY_DENY_REASON, decidedBy: 'policy' }]);
+      expect(h.verdicts('f1')).toEqual([{ outcome: 'block', reason: GREY_DENY_REASON, decidedBy: 'policy' }]);
+      const rows = await h.events('verdict');
+      expect(rows.map((e) => e.type === 'verdict' && e.reason)).toEqual([`${GREY_DENY_REASON}; ${USER_OVERRIDE_NOTE}`, `${GREY_DENY_REASON}; ${USER_OVERRIDE_NOTE}`]);
+    });
+
+    it('recheck path: a policy block that set the person\'s rule aside reaches the caller without the note; the row has it', async () => {
+      const p = policyWorld();
+      const h = harness({ policy: p.source });
+      await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+      void h.send(call('c1', 'r', TRANSFER_ARGS));
+      await flush();
+      expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+      // While the window is open: the person adds an allow rule, the organization locks and denies.
+      withAllowRule(h);
+      p.set({ disableUserOverride: true, greyCaseAction: 'deny' });
+      p.source.invalidate();
+      h.approvals.answer('a-1', 'allow-once');
+      await flush();
+      expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'block', reason: `${POLICY_CHANGED_REASON}: ${GREY_DENY_REASON}`, decidedBy: 'policy' });
+      expect((await h.events('verdict')).at(-1)).toMatchObject({ outcome: 'block', reason: `${POLICY_CHANGED_REASON}: ${GREY_DENY_REASON}; ${USER_OVERRIDE_NOTE}` });
     });
 
     it('recheck path: the lock arriving while a window is open stores no grant; the allow is applied once and the row says why (review M1)', async () => {
@@ -1455,7 +1510,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     const SHOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-shop', origin: 'https://shop.example.test' };
     await h.send(register(TOOLS.get_balance), SHOP);
     await h.deps.killSwitch.set('shop.example.test', true);
-    await h.deps.killSwitch.setPolicyHosts(['example.test']);
+    await h.deps.killSwitch.setPolicyHosts(['example.test'], () => true);
     expect(await h.engine.setKillSwitch(7, false, undefined, ['example.test'])).toEqual({ ok: false, error: 'locked' });
     expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, killSwitchBy: 'both', killSwitchLocked: true, killSwitchVia: null });
   });
@@ -1464,10 +1519,10 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     const h = harness();
     await h.send(register(TOOLS.get_balance));
     expect(await h.engine.status(7, { locked: ['localhost'] })).toMatchObject({ status: 'active', killSwitch: false, killSwitchBy: null, killSwitchLocked: true });
-    await h.deps.killSwitch.setPolicyHosts(['localhost']);
+    await h.deps.killSwitch.setPolicyHosts(['localhost'], () => true);
     expect(await h.engine.status(7)).toMatchObject({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'organization', killSwitchLocked: true });
     expect(h.badges.at(-1)).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
-    await h.deps.killSwitch.setPolicyHosts([]);
+    await h.deps.killSwitch.setPolicyHosts([], () => true);
     expect(await h.engine.status(7)).toMatchObject({ status: 'active', killSwitch: false, killSwitchBy: null, killSwitchLocked: false });
   });
 

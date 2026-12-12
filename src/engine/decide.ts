@@ -48,8 +48,20 @@ export interface DecisionInput {
 export interface Decision {
   outcome: Outcome;
   decidedBy: DecidedBy;
+  /** What the caller is told. Never says that the person's own choices were set aside (E3). */
   reason: string;
   findings: Finding[];
+  /**
+   * Under `userOverride: false`: the person's rule, site allow or grant would have made the call
+   * looser and was not used. For the log only (`loggedReason`): a page told so could map the
+   * person's allow choices tool by tool. Absent otherwise.
+   */
+  setAside?: true;
+}
+
+/** A decision's reason as the log keeps it: with USER_OVERRIDE_NOTE when the person's choices were set aside. */
+export function loggedReason(d: { reason: string; setAside?: true }): string {
+  return d.setAside === true ? `${d.reason}; ${USER_OVERRIDE_NOTE}` : d.reason;
 }
 
 /** The order reasons are listed in when several findings give the winning outcome. */
@@ -171,13 +183,13 @@ function decideUnsafe(i: DecisionInput): Decision {
   let setAside = false;
   // disableUserOverride: the person's choices only make a call stricter. The decision without them
   // decides unless the one with them is strictly stricter (then it says it was theirs). When their
-  // rule, site allow or grant would have made the call looser, the reason says it was not used.
+  // rule, site allow or grant would have made the call looser, the decision says it was not used.
   if (!i.userOverride) {
     const without = layered(i, unread, false);
     if (RANK[own.outcome] <= RANK[without.outcome]) result = without;
     setAside = RANK[granted ? 'allow' : own.outcome] < RANK[result.outcome];
   }
-  const noted = (d: Decision): Decision => (setAside ? { ...d, reason: `${d.reason}; ${USER_OVERRIDE_NOTE}` } : d);
+  const noted = (d: Decision): Decision => (setAside ? { ...d, setAside: true } : d);
   // greyCaseAction 'deny': nobody is asked, and an earlier "allow on this site" does not answer.
   if (result.outcome === 'ask' && i.greyCaseAction === 'deny') return noted({ outcome: 'block', decidedBy: 'policy', reason: GREY_DENY_REASON, findings });
   if (!i.userOverride) return noted(result);

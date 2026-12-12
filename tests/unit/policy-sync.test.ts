@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LogEvent } from '../../src/engine/log';
+import { LogTrimError, type LogEvent } from '../../src/engine/log';
 import { KILL_SWITCH_NOT_APPLIED_ISSUE, managedPolicySource, POLICY_FIELDS, POLICY_READ_TEXT, UNMANAGED, type ManagedPolicySource, type PolicyState } from '../../src/engine/policy';
 import { dnrKillSwitch, policyKillSwitchRule, POLICY_KILL_SWITCH_RULE_ID } from '../../src/engine/killswitch';
 import { MAX_NOT_READ_RESYNCS, POLICY_CONFIRM_AFTER_MS, POLICY_RESYNC_MS, policySync, storageChangeListener } from '../../src/engine/policy-sync';
@@ -93,7 +93,7 @@ function setManaged(b: Browser, p: Record<string, unknown>): void {
 }
 
 /** One worker: the real policy source and settings cache over the browser's areas, a fake log, timers the test fires. */
-function worker(b: Browser, o: { failRead?: () => boolean; failAppend?: () => boolean; failSessionSet?: () => boolean } = {}) {
+function worker(b: Browser, o: { failRead?: () => boolean; failAppend?: () => boolean; failTrim?: () => boolean; failSessionSet?: () => boolean } = {}) {
   let reads = 0;
   /** While `held`, managed reads wait; `release(value)` answers them (default: the area as it is then). */
   const gate: { held: boolean; pending: ((v?: unknown) => void)[] } = { held: false, pending: [] };
@@ -129,7 +129,10 @@ function worker(b: Browser, o: { failRead?: () => boolean; failAppend?: () => bo
     log: {
       append: async (e: LogEvent) => {
         if (o.failAppend?.() === true) throw new Error('log full');
-        return rows.push(e);
+        const seq = rows.push(e);
+        // The row is stored; the trim after it failed.
+        if (o.failTrim?.() === true) throw new LogTrimError(seq, new Error('trim failed'));
+        return seq;
       },
     },
     session,
@@ -523,6 +526,20 @@ describe('policySync: fix round 1', () => {
     await w.sync.managedChanged();
     await flush();
     expect(w.policyRows()).toEqual([policyRow(true, ['preset'])]);
+    await w.sync.managedChanged();
+    await flush();
+    expect(w.policyRows()).toHaveLength(1);
+  });
+});
+
+describe('policySync: a row stored before the log failed (E7)', () => {
+  it('an append that stored the row but failed to trim counts as logged: the next sync writes no second row', async () => {
+    const b = browser({ preset: 'strict' });
+    const w = worker(b, { failTrim: () => true });
+    await w.sync.start();
+    await flush();
+    expect(w.policyRows()).toEqual([policyRow(true, ['preset'])]);
+    expect(b.session.data.has(STORAGE_KEYS.policyLogged)).toBe(true);
     await w.sync.managedChanged();
     await flush();
     expect(w.policyRows()).toHaveLength(1);

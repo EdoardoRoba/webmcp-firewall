@@ -66,7 +66,7 @@ import type { CallerKind, DecidedBy, Finding, InactiveReason, Outcome, ToolSnaps
 import { approvalArgs, type ApprovalManager, type Choice } from './approvals';
 import { badgeFor, type TabStatus } from './badge';
 import { formRegistration, runCallChecks, runFormChecks } from './checks';
-import { decide, type Decision, type DecisionInput } from './decide';
+import { decide, loggedReason, type Decision, type DecisionInput } from './decide';
 import { coveringHost, KillSwitchFullError, plainHost, type KillSwitch } from './killswitch';
 import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogStore } from './log';
 import { canaryFrom, decoyCandidate, DECOY_EARLIER, DECOY_RESTORE_LATE_DETAIL, trapFindings } from './decoys';
@@ -2010,7 +2010,9 @@ export class Engine {
       isOpaque(reg.documentOrigin)
         ? Promise.resolve(rec.opaqueLiars.has(`${reg.documentId}|${reg.tool.name}`))
         : this.deps.liars.has(grantKey).catch((e) => (fail('liar store')(e), false)),
-      scope.grantReadable ? this.deps.grants.has(grantKey).catch((e) => (fail('grant store')(e), false)) : Promise.resolve(false),
+      // Under the lock a grant cannot answer the call (it is read only for the log's note), so a
+      // failed read does not grey the tab (E4).
+      scope.grantReadable ? this.deps.grants.has(grantKey).catch((e) => (scope.noGrantByPolicy ? undefined : fail('grant store')(e), false)) : Promise.resolve(false),
     ]);
     // A hash that cannot be computed means no pin finding (fail open), never a false change.
     const currentHash = pin === null ? '' : await pinHash(reg.tool, reg.script).catch((e) => (fail('pin hash')(e), pin.hash));
@@ -2045,7 +2047,7 @@ export class Engine {
     if (!settings.ok) return this.failOpenOnSettings(key, m.callId, from, rec, settings.error, send, reg.tool.name, caller, tid);
     const scope = decisionScope({ reg, document: from, standIn: false, inputs, settings: settings.settings });
     const granted = scope.grantReadable
-      ? await this.deps.grants.has(scope.grantKey).catch((e) => (this.markInactive(from.tabId, rec, from.origin, 'engine-error', `grant store: ${describe(e)}`), false))
+      ? await this.deps.grants.has(scope.grantKey).catch((e) => (scope.noGrantByPolicy ? undefined : this.markInactive(from.tabId, rec, from.origin, 'engine-error', `grant store: ${describe(e)}`), false))
       : false;
     const { findings, errors } = runFormChecks(m, reg);
     if (m.truncated) findings.push(FORM_TRUNCATED);
@@ -2181,12 +2183,15 @@ export class Engine {
       return;
     }
     let outcome: Outcome = decision.outcome;
+    // The caller's reason, and the row's (E3: with the set-aside note while it is the decision's own).
     let reason = decision.reason;
+    let logged = loggedReason(decision);
     // Checked in this order, synchronously, before any window opens: the per-tab rate (fix round 5,
     // survives navigation), the per-navigation caps (fix round 4), the pending cap.
     if (outcome === 'ask' && this.recentApprovals(p.tabId).length >= APPROVAL_WINDOWS_PER_TAB_PER_MINUTE) {
       outcome = 'block';
       reason = APPROVALS_RATE_REASON;
+      logged = reason;
       // Always grey (a navigation within the minute gave a fresh record); log once a minute.
       const now = this.deps.now();
       const last = this.approvalRateLogged.get(p.tabId);
@@ -2200,6 +2205,7 @@ export class Engine {
       const cancelled = rec.approvalsCancelled >= MAX_CANCELLED_APPROVALS_PER_TAB;
       outcome = 'block';
       reason = cancelled ? APPROVALS_CANCELLED_REASON : APPROVALS_CAPPED_REASON;
+      logged = reason;
       if (!rec.approvalsCapped) {
         rec.approvalsCapped = true;
         this.markInactive(p.tabId, rec, p.origin, 'engine-error', cancelled ? APPROVALS_CANCELLED_DETAIL : APPROVALS_CAPPED_DETAIL);
@@ -2208,10 +2214,11 @@ export class Engine {
     if (outcome === 'ask' && this.pendingFor(p.tabId) >= MAX_PENDING_PER_TAB) {
       outcome = 'block';
       reason = TOO_MANY_PENDING;
+      logged = reason;
     }
     if (outcome !== 'ask') {
       const verdict: FinalVerdict = outcome === 'allow' ? { outcome, decidedBy: decision.decidedBy } : { outcome, reason, decidedBy: decision.decidedBy };
-      this.finalise(p, verdict);
+      this.finalise(p, verdict, logged);
       send({ kind: 'verdict', callId: p.callId, verdict });
       for (const j of this.detach(p.key)) j({ kind: 'verdict', callId: p.callId, verdict });
       return;
@@ -2244,7 +2251,7 @@ export class Engine {
     if (this.restoreSettled) void this.memory.setTimes(p.tabId, [...times]);
     else this.timesUnsaved.add(p.tabId);
     this.log(p.tabId, rec, p.origin, { type: 'approval-requested', approvalId, callId: p.callId, tool: cleanText(p.reg.tool.name, NAME_CHARS), tid: p.tid }, 'always');
-    this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason, ...pinnedFor(decision.findings, p.pin), tid: p.tid }, p.reg.tool.name, p.caller);
+    this.logDecision(p.tabId, rec, p.origin, { type: 'verdict', callId: p.callId, outcome: 'ask', findings: decision.findings, decidedBy: decision.decidedBy, reason: logged, ...pinnedFor(decision.findings, p.pin), tid: p.tid }, p.reg.tool.name, p.caller);
     const w: Waiting = { approvalId, tid: p.tid, final: Promise.resolve(null as unknown as FinalVerdict), cancelled: false };
     // An allow is checked against the policy in force when it lands (it may have changed meanwhile).
     w.final = choice.then(async (c) => this.personDecided(p, w, c, (c === 'allow-once' || c === 'allow-site') && !w.cancelled ? await this.policyRecheck(p) : null));
@@ -2377,8 +2384,10 @@ export class Engine {
         choice === 'timeout' ? 'always' : 'person',
       );
       let verdict: FinalVerdict;
+      let logged: string | undefined;
       if ((choice === 'allow-once' || choice === 'allow-site') && policyBlock !== null) {
         verdict = { outcome: 'block', reason: `${POLICY_CHANGED_REASON}: ${policyBlock.reason}`, decidedBy: policyBlock.decidedBy };
+        logged = `${POLICY_CHANGED_REASON}: ${loggedReason(policyBlock)}`;
         w.note = 'policy-blocked';
       } else if (choice === 'allow-once' || choice === 'allow-site') {
         verdict = { outcome: 'allow', decidedBy: 'person' };
@@ -2388,7 +2397,7 @@ export class Engine {
       } else if (choice === 'deny') verdict = { outcome: 'block', reason: DENIED_REASON, decidedBy: 'person' };
       else verdict = timeout;
       if (notRemembered && verdict.outcome === 'allow') w.note = 'not-remembered';
-      this.finalise(p, verdict);
+      this.finalise(p, verdict, logged);
       return verdict;
     } catch (e) {
       this.markInactive(p.tabId, p.rec, p.origin, 'engine-error', `approval: ${describe(e)}`);
@@ -2396,8 +2405,11 @@ export class Engine {
     }
   }
 
-  /** Counts, logs and tracks a final verdict. */
-  private finalise(p: Pending, verdict: FinalVerdict): void {
+  /**
+   * Counts, logs and tracks a final verdict. `logged`: the row's reason for a block when it is not
+   * the verdict's (E3: the set-aside note goes to the log only); an allow's row has the decision's.
+   */
+  private finalise(p: Pending, verdict: FinalVerdict, logged?: string): void {
     const counts = p.rec.state.counts;
     if (verdict.outcome === 'allow') {
       counts.allowed++;
@@ -2417,7 +2429,7 @@ export class Engine {
         outcome: verdict.outcome,
         findings: p.decision.findings,
         decidedBy: verdict.decidedBy,
-        reason: verdict.outcome === 'block' ? verdict.reason : p.decision.reason,
+        reason: verdict.outcome === 'block' ? (logged ?? verdict.reason) : loggedReason(p.decision),
         ...pinnedFor(p.decision.findings, p.pin),
         tid: p.tid,
       },

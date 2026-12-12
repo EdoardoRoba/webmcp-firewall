@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { decide, type Decision, type DecisionInput } from '../../src/engine/decide';
+import { decide, loggedReason, type Decision, type DecisionInput } from '../../src/engine/decide';
 import { policyFor } from '../../src/engine/engine';
 import { UNMANAGED } from '../../src/engine/policy-state';
 import { GREY_DENY_REASON, USER_OVERRIDE_NOTE } from '../../src/shared/constants';
@@ -27,12 +27,15 @@ function stricter(i: TableInput): Decision {
 const denied = (d: Decision, caller: TableInput['caller']): Decision =>
   caller !== 'page-first-party' && d.outcome === 'ask' ? { outcome: 'block', decidedBy: 'policy', reason: GREY_DENY_REASON, findings: d.findings } : d;
 
-/** Under the lock: the stricter decision (then deny, if set); the note when the person's own decision (grants included) was looser. */
+/**
+ * Under the lock: the stricter decision (then deny, if set); flagged `setAside` when the person's own
+ * decision (grants included) was looser. E3: the reason stays the base one; the note is the log's.
+ */
 function locked(i: TableInput, deny: boolean): Decision {
   const base = stricter(i);
   const d = deny ? denied(base, i.caller) : base;
   const aside = RANK[run(i, NO_POLICY).outcome] < RANK[base.outcome];
-  return aside ? { ...d, reason: `${d.reason}; ${USER_OVERRIDE_NOTE}` } : d;
+  return aside ? { ...d, setAside: true } : d;
 }
 
 describe('decision table (milestone 3, Task 4)', () => {
@@ -159,7 +162,11 @@ describe('decision table: written-out rows for the lock', () => {
     ],
   ];
 
-  const row = (d: Decision): Row => [d.outcome, d.decidedBy, d.reason];
+  // The reason as the Log row keeps it (E3: the caller's reason never carries the note).
+  const row = (d: Decision): Row => {
+    expect(d.reason).not.toContain(USER_OVERRIDE_NOTE);
+    return [d.outcome, d.decidedBy, loggedReason(d)];
+  };
   for (const [name, p, lock, unread, deny, unreadDeny] of cases) {
     it(name, () => {
       expect(row(decide(base({ ...p, findings: [CONSEQ] })))).toEqual(lock);

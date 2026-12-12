@@ -97,6 +97,7 @@ export const SHELL_TEXT = Object.freeze({
   unsavedRulesSimple: 'Unsaved rule changes: switch to Advanced to see and save them.',
   unsavedRulesKept: 'Unsaved rule changes are kept here until settings can be read again.',
   cancel: 'Cancel',
+  dismiss: 'Dismiss',
 });
 
 /** The names of the settings a reset keeps because a lock holds them. */
@@ -203,6 +204,13 @@ async function ask<T>(f: () => Promise<T | undefined>): Promise<T | undefined> {
   } catch {
     return undefined;
   }
+}
+
+/** The settings revision a state shows: null without settings, or when the stored one is unreadable. */
+function revOf(s: State): number | null {
+  if (s.kind === 'ready') return s.view.settings.rev;
+  if (s.kind === 'invalid') return s.answer.rev;
+  return null;
 }
 
 function stateOf(a: SettingsGetAnswer | undefined): State {
@@ -371,8 +379,28 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
     return () => window.removeEventListener('beforeunload', guard);
   }, [unsavedRules]);
 
+  // Settings reads can answer out of order (a live refresh, Try again, a refresh after a refused
+  // write). An answer is shown only if no later request's answer has been shown, and, when both
+  // revisions are numbers, only if its revision is not older than the one shown (a write's answer
+  // included). An equal revision is shown: a policy change does not change it.
+  const reads = useRef<{ sent: number; applied: number; rev: number | null }>({ sent: 0, applied: 0, rev: null });
+  const readSettings = async (): Promise<{ seq: number; next: State }> => {
+    const seq = ++reads.current.sent;
+    return { seq, next: stateOf(await ask(() => api.settingsGet())) };
+  };
+  /** Whether the answer of request `seq` may be shown; if so, it is now the one shown. */
+  const take = (seq: number, next: State): boolean => {
+    const r = reads.current;
+    const rev = revOf(next);
+    if (seq < r.applied || (rev !== null && r.rev !== null && rev < r.rev)) return false;
+    r.applied = seq;
+    r.rev = rev;
+    return true;
+  };
+
   const refresh = async (): Promise<void> => {
-    setState(stateOf(await ask(() => api.settingsGet())));
+    const { seq, next } = await readSettings();
+    if (take(seq, next)) setState(next);
   };
 
   const load = async (): Promise<void> => {
@@ -389,13 +417,15 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
   const reload = async (): Promise<void> => {
     if (viewRef.current === null) return load();
     setReloading(true);
-    const next = stateOf(await ask(() => api.settingsGet()));
+    const { seq, next } = await readSettings();
     setReloading(false);
     if (next.kind === 'ready' || next.kind === 'invalid') {
+      if (!take(seq, next)) return;
       setNotice(null);
       setState(next);
       return;
     }
+    if (seq < reads.current.applied) return;
     setNotice(next.kind === 'policy' ? 'policy' : 'not-responding');
   };
 
@@ -416,9 +446,9 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
       }
       do {
         policyReading.current = 'reading';
-        const next = stateOf(await ask(() => api.settingsGet()));
+        const { seq, next } = await readSettings();
         if (!live) return;
-        if (next.kind === 'ready' || next.kind === 'invalid') setState(next);
+        if ((next.kind === 'ready' || next.kind === 'invalid') && take(seq, next)) setState(next);
       } while ((policyReading.current as string) === 'again');
       policyReading.current = 'idle';
     };
@@ -444,6 +474,7 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
     }
     if (r.ok) {
       setNotice(null);
+      reads.current.rev = typeof r.settings.rev === 'number' ? r.settings.rev : null;
       setState((current) => withWritten(current, r.settings));
       return r;
     }
@@ -469,8 +500,9 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
   const go = (s: Section): void => {
     setSection(s);
     setFromUrl(false);
-    // M3: a notice is about the section it was raised in.
+    // M3: a notice is about the section it was raised in (the rules-lock one too).
     setNotice(null);
+    setRulesLockDropped(false);
     // A reload stays on the shown section; replaceState neither navigates nor adds history.
     try {
       history.replaceState(null, '', `#${s}`);
@@ -580,9 +612,12 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
       )}
       {view !== null && !advanced && <PolicySimple policy={policy} />}
       {rulesLockDropped && rulesLocked && (
-        <p class="alert" role="alert" data-testid="rules-lock-dropped">
-          {RULES_TEXT.lockDropped}
-        </p>
+        <div class="alert" role="alert" data-testid="rules-lock-dropped">
+          <p>{RULES_TEXT.lockDropped}</p>
+          <button type="button" data-testid="rules-lock-dropped-dismiss" onClick={() => setRulesLockDropped(false)}>
+            {SHELL_TEXT.dismiss}
+          </button>
+        </div>
       )}
       {state.kind !== 'loading' && showSection && <SectionView section={shown} {...props} />}
       <Footer />

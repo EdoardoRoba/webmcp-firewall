@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decide, FINDING_ORDER, type DecisionInput } from '../../src/engine/decide';
+import { decide, FINDING_ORDER, loggedReason, type DecisionInput } from '../../src/engine/decide';
 import { PRESETS } from '../../src/engine/presets';
 import type { Rule } from '../../src/engine/rules';
 import type { Registration } from '../../src/engine/tab-state';
@@ -415,7 +415,10 @@ describe('decide: the organization policy (milestone 3, Task 4)', () => {
   });
 
   it('allow rule cannot loosen under disableUserOverride', () => {
-    expect(locked({ userRules: [{ site: '*', tool: '*', action: 'allow' }], findings: [CONSEQ] })).toMatchObject({ outcome: 'ask', decidedBy: 'preset', reason: `${CONSEQ.reason}; ${USER_OVERRIDE_NOTE}` });
+    // E3: the note is a flag for the log, never part of the reason the caller gets.
+    expect(locked({ userRules: [{ site: '*', tool: '*', action: 'allow' }], findings: [CONSEQ] })).toEqual({ outcome: 'ask', decidedBy: 'preset', reason: CONSEQ.reason, findings: [CONSEQ], setAside: true });
+    expect(loggedReason(locked({ userRules: [{ site: '*', tool: '*', action: 'allow' }], findings: [CONSEQ] }))).toBe(`${CONSEQ.reason}; ${USER_OVERRIDE_NOTE}`);
+    expect(loggedReason({ reason: 'r' })).toBe('r');
     expect(locked({ userRules: [{ site: '*', tool: '*', action: 'allow' }], findings: [TAINT] })).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
   });
 

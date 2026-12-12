@@ -203,7 +203,7 @@ describe('dnrKillSwitch: the organization\'s kill-switch sites (M3 task 5)', () 
   it('policy hosts are one rule', async () => {
     const d = fakeDnr();
     const ks = dnrKillSwitch(d.dnr, fakeStorageArea().area);
-    expect(await ks.setPolicyHosts(['b.example.test', 'A.example.test.'])).toEqual({ ok: true, applied: ['a.example.test', 'b.example.test'], kept: [] });
+    expect(await ks.setPolicyHosts(['b.example.test', 'A.example.test.'], () => true)).toEqual({ ok: true, applied: ['a.example.test', 'b.example.test'], kept: [] });
     expect(d.rules()).toEqual([policyKillSwitchRule(['a.example.test', 'b.example.test'])]);
     expect(d.rules()[0]).toMatchObject({ id: 1_000_000, condition: { requestDomains: ['a.example.test', 'b.example.test'], resourceTypes: ['main_frame', 'sub_frame'] } });
     expect(d.rules()[0]!.action).toEqual(killSwitchRule('x', 1).action);
@@ -213,21 +213,21 @@ describe('dnrKillSwitch: the organization\'s kill-switch sites (M3 task 5)', () 
   it('empty policy hosts remove the rule', async () => {
     const d = fakeDnr();
     const ks = dnrKillSwitch(d.dnr, fakeStorageArea().area);
-    await ks.setPolicyHosts(['a.test']);
-    expect(await ks.setPolicyHosts([])).toEqual({ ok: true, applied: [], kept: [] });
+    await ks.setPolicyHosts(['a.test'], () => true);
+    expect(await ks.setPolicyHosts([], () => true)).toEqual({ ok: true, applied: [], kept: [] });
     expect(d.rules()).toEqual([]);
     expect(await ks.isOn('a.test')).toBe(false);
     // Nothing installed and nothing wanted: no update call at all.
     const n = d.calls.length;
-    expect(await ks.setPolicyHosts([])).toEqual({ ok: true, applied: [], kept: [] });
+    expect(await ks.setPolicyHosts([], () => true)).toEqual({ ok: true, applied: [], kept: [] });
     expect(d.calls).toHaveLength(n);
   });
 
   it('replacing the hosts is ONE update call: remove and add together', async () => {
     const d = fakeDnr();
     const ks = dnrKillSwitch(d.dnr, fakeStorageArea().area);
-    await ks.setPolicyHosts(['a.test']);
-    await ks.setPolicyHosts(['b.test']);
+    await ks.setPolicyHosts(['a.test'], () => true);
+    await ks.setPolicyHosts(['b.test'], () => true);
     expect(d.calls.at(-1)).toEqual({ removeRuleIds: [POLICY_KILL_SWITCH_RULE_ID], addRules: [policyKillSwitchRule(['b.test'])] });
     expect(d.rules()).toEqual([policyKillSwitchRule(['b.test'])]);
   });
@@ -235,7 +235,7 @@ describe('dnrKillSwitch: the organization\'s kill-switch sites (M3 task 5)', () 
   it('isOn and list include policy hosts and their subdomains', async () => {
     const d = fakeDnr();
     const ks = dnrKillSwitch(d.dnr, fakeStorageArea().area);
-    await ks.setPolicyHosts(['example.test']);
+    await ks.setPolicyHosts(['example.test'], () => true);
     await ks.set('person.test', true);
     expect(await ks.isOn('a.example.test')).toBe(true);
     expect(await ks.isOn('example.test')).toBe(true);
@@ -255,7 +255,7 @@ describe('dnrKillSwitch: the organization\'s kill-switch sites (M3 task 5)', () 
     const d = fakeDnr();
     const s = fakeStorageArea();
     const ks = dnrKillSwitch(d.dnr, s.area);
-    await ks.setPolicyHosts(['example.test']);
+    await ks.setPolicyHosts(['example.test'], () => true);
     await ks.set('example.test', true);
     expect(await ks.hosts()).toEqual({ person: ['example.test'], policy: ['example.test'] });
     expect(await ks.set('example.test', false)).toBe(true);
@@ -270,7 +270,7 @@ describe('dnrKillSwitch: the organization\'s kill-switch sites (M3 task 5)', () 
     // Over the organization's rule: max(taken) + 1.
     const d = fakeDnr();
     const ks = dnrKillSwitch(d.dnr, fakeStorageArea().area);
-    await ks.setPolicyHosts(['org.test']);
+    await ks.setPolicyHosts(['org.test'], () => true);
     await ks.set('a.test', true);
     expect(d.rules().map((r) => r.id).sort((x, y) => x - y)).toEqual([POLICY_KILL_SWITCH_RULE_ID, POLICY_KILL_SWITCH_RULE_ID + 1]);
     // The person's ids can climb (each new id is max + 1): the organization's id is skipped.
@@ -281,7 +281,7 @@ describe('dnrKillSwitch: the organization\'s kill-switch sites (M3 task 5)', () 
     await ks2.set('next.test', true);
     expect((s.data.get(STORAGE_KEYS.killSwitch) as Record<string, number>)['next.test']).toBe(POLICY_KILL_SWITCH_RULE_ID + 1);
     // ...and the organization's rule still goes in after it.
-    expect((await ks2.setPolicyHosts(['org.test'])).ok).toBe(true);
+    expect((await ks2.setPolicyHosts(['org.test'], () => true)).ok).toBe(true);
     expect(climbed.rules().map((r) => r.id).sort((x, y) => x - y)).toEqual([POLICY_KILL_SWITCH_RULE_ID - 1, POLICY_KILL_SWITCH_RULE_ID, POLICY_KILL_SWITCH_RULE_ID + 1]);
   });
 
@@ -300,20 +300,59 @@ describe('dnrKillSwitch: the organization\'s kill-switch sites (M3 task 5)', () 
   });
 
   it("the person's switches are capped so the organization's rule always fits", async () => {
-    const d = fakeDnr();
-    const s = fakeStorageArea();
+    const rules: Rule[] = [];
     const many: Record<string, number> = {};
-    for (let i = 1; i <= MAX_PERSON_KILL_SWITCHES; i++) many[`h${i}.test`] = i;
+    for (let i = 1; i <= MAX_PERSON_KILL_SWITCHES; i++) {
+      many[`h${i}.test`] = i;
+      rules.push(killSwitchRule(`h${i}.test`, i));
+    }
+    const d = fakeDnr(rules);
+    const s = fakeStorageArea();
     s.data.set(STORAGE_KEYS.killSwitch, many);
     const ks = dnrKillSwitch(d.dnr, s.area);
     await expect(ks.set('one-more.test', true)).rejects.toBeInstanceOf(KillSwitchFullError);
     expect(Object.keys(s.data.get(STORAGE_KEYS.killSwitch) as object)).toHaveLength(MAX_PERSON_KILL_SWITCHES);
     // A host already on, and a turn-off, still work; the organization's rule goes in.
     await expect(ks.set('h1.test', true)).resolves.toBe(false);
-    expect((await ks.setPolicyHosts(['org.test'])).ok).toBe(true);
+    expect((await ks.setPolicyHosts(['org.test'], () => true)).ok).toBe(true);
     await expect(ks.set('h2.test', false)).resolves.toBe(true);
     await expect(ks.set('one-more.test', true)).resolves.toBe(true);
     expect(MAX_PERSON_KILL_SWITCHES + 1).toBeLessThanOrEqual(5000);
+  });
+
+  it("the cap counts the person's rules, not hosts: dotted and plain duplicates and orphan rules count, the organization's rule does not (E5)", async () => {
+    const rules: Rule[] = [policyKillSwitchRule(['org.test'])];
+    const stored: Record<string, number> = {};
+    const plain = MAX_PERSON_KILL_SWITCHES - 3;
+    for (let i = 1; i <= plain; i++) {
+      stored[`h${i}.test`] = i;
+      rules.push(killSwitchRule(`h${i}.test`, i));
+    }
+    // One host stored in both forms (two rules), and one rule no stored entry names.
+    stored['dup.test.'] = plain + 1;
+    stored['dup.test'] = plain + 2;
+    rules.push(killSwitchRule('dup.test.', plain + 1), killSwitchRule('dup.test', plain + 2), killSwitchRule('orphan.test', plain + 3));
+    const d = fakeDnr(rules);
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.killSwitch, stored);
+    const ks = dnrKillSwitch(d.dnr, s.area);
+    // MAX_PERSON_KILL_SWITCHES - 2 hosts, MAX_PERSON_KILL_SWITCHES rules of the person's.
+    expect((await ks.hosts()).person).toHaveLength(MAX_PERSON_KILL_SWITCHES - 2);
+    await expect(ks.set('one-more.test', true)).rejects.toBeInstanceOf(KillSwitchFullError);
+    expect(d.rules()).toHaveLength(MAX_PERSON_KILL_SWITCHES + 1);
+    // Turning the duplicated host on again folds its two rules into one: then a new host fits.
+    await expect(ks.set('dup.test', true)).resolves.toBe(false);
+    await expect(ks.set('one-more.test', true)).resolves.toBe(true);
+    expect(d.rules().length).toBeLessThanOrEqual(5000);
+  });
+
+  it('mayShrink is required: a caller that leaves it out never shrinks the rule (E6)', async () => {
+    const d = fakeDnr();
+    const ks = dnrKillSwitch(d.dnr, fakeStorageArea().area);
+    await ks.setPolicyHosts(['a.test', 'b.test'], () => true);
+    // @ts-expect-error mayShrink has no default: leaving it out does not compile
+    const r = await ks.setPolicyHosts(['b.test']);
+    expect(r).toEqual({ ok: true, applied: ['a.test', 'b.test'], kept: ['a.test'] });
   });
 
   it('a shrink waits for mayShrink; adding hosts does not', async () => {
@@ -366,14 +405,14 @@ describe('dnrKillSwitch: the organization\'s kill-switch sites (M3 task 5)', () 
     const d = fakeDnr([], { refuse: (h) => h === 'refused.test' });
     const ks = dnrKillSwitch(d.dnr, fakeStorageArea().area);
     expect(ks.policyApplyFailed()).toBe(false);
-    await ks.setPolicyHosts(['a.test']);
-    expect(await ks.setPolicyHosts(['a.test', 'refused.test'])).toEqual({ ok: false, applied: ['a.test'], kept: [] });
+    await ks.setPolicyHosts(['a.test'], () => true);
+    expect(await ks.setPolicyHosts(['a.test', 'refused.test'], () => true)).toEqual({ ok: false, applied: ['a.test'], kept: [] });
     expect(ks.policyApplyFailed()).toBe(true);
     // Chrome changed nothing: the earlier rule is still installed, and only it counts as off.
     expect(d.rules()).toEqual([policyKillSwitchRule(['a.test'])]);
     expect(await ks.isOn('a.test')).toBe(true);
     expect(await ks.isOn('refused.test')).toBe(false);
-    expect(await ks.setPolicyHosts(['a.test', 'b.test'])).toEqual({ ok: true, applied: ['a.test', 'b.test'], kept: [] });
+    expect(await ks.setPolicyHosts(['a.test', 'b.test'], () => true)).toEqual({ ok: true, applied: ['a.test', 'b.test'], kept: [] });
     expect(ks.policyApplyFailed()).toBe(false);
   });
 
@@ -382,20 +421,20 @@ describe('dnrKillSwitch: the organization\'s kill-switch sites (M3 task 5)', () 
     const ks = dnrKillSwitch(d.dnr, fakeStorageArea().area);
     const get = d.dnr.getDynamicRules.bind(d.dnr);
     d.dnr.getDynamicRules = (() => Promise.reject(new Error('gone'))) as typeof d.dnr.getDynamicRules;
-    expect(await ks.setPolicyHosts(['a.test'])).toEqual({ ok: false, applied: null, kept: [] });
+    expect(await ks.setPolicyHosts(['a.test'], () => true)).toEqual({ ok: false, applied: null, kept: [] });
     expect(ks.policyApplyFailed()).toBe(true);
     d.dnr.getDynamicRules = get;
     const update = d.dnr.updateDynamicRules.bind(d.dnr);
     // Chrome holds a different list than the one sent.
     d.dnr.updateDynamicRules = (async () => update({ removeRuleIds: [POLICY_KILL_SWITCH_RULE_ID], addRules: [policyKillSwitchRule(['other.test'])] })) as typeof d.dnr.updateDynamicRules;
-    expect(await ks.setPolicyHosts(['a.test'])).toEqual({ ok: false, applied: ['other.test'], kept: [] });
+    expect(await ks.setPolicyHosts(['a.test'], () => true)).toEqual({ ok: false, applied: ['other.test'], kept: [] });
     expect(ks.policyApplyFailed()).toBe(true);
   });
 
   it("the organization's rule and the person's changes run one at a time", async () => {
     const d = fakeDnr();
     const ks = dnrKillSwitch(d.dnr, fakeStorageArea().area);
-    await Promise.all([ks.set('a.test', true), ks.setPolicyHosts(['org.test']), ks.set('b.test', true)]);
+    await Promise.all([ks.set('a.test', true), ks.setPolicyHosts(['org.test'], () => true), ks.set('b.test', true)]);
     expect(d.rules().map((r) => r.id).sort((x, y) => x - y)).toEqual([1, POLICY_KILL_SWITCH_RULE_ID, POLICY_KILL_SWITCH_RULE_ID + 1]);
     expect(await ks.hosts()).toEqual({ person: ['a.test', 'b.test'], policy: ['org.test'] });
   });

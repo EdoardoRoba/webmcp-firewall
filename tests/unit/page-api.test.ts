@@ -614,7 +614,7 @@ describe("kill switch: the organization's sites (M3 task 5)", () => {
   it("a parent host can be turned back on when only a subdomain is the organization's; the organization's rule stays", async () => {
     const w = world();
     await w.deps.killSwitch.set('example.test', true);
-    await w.deps.killSwitch.setPolicyHosts(['a.example.test']);
+    await w.deps.killSwitch.setPolicyHosts(['a.example.test'], () => true);
     lockTo(w, ['a.example.test']);
     expect(await w.ask({ kind: 'kill-switch-host', host: 'example.test', on: false })).toEqual({ ok: true });
     expect(await w.deps.killSwitch.hosts()).toEqual({ person: [], policy: ['a.example.test'] });
@@ -625,7 +625,7 @@ describe("kill switch: the organization's sites (M3 task 5)", () => {
   it('the installed rule locks a host even when the policy read no longer names it (P7)', async () => {
     const w = world();
     await w.deps.killSwitch.set('kept.test', true);
-    await w.deps.killSwitch.setPolicyHosts(['kept.test']);
+    await w.deps.killSwitch.setPolicyHosts(['kept.test'], () => true);
     // The locks (from a late or failed read) say nothing: the installed rule still counts.
     expect(await w.ask({ kind: 'kill-switch-host', host: 'kept.test', on: false })).toEqual({ ok: false, error: 'locked' });
     w.tabs.set(7, 'https://www.kept.test');
@@ -682,7 +682,7 @@ describe("kill switch: the organization's sites (M3 task 5)", () => {
     lockTo(w, ['example.test']);
     expect(await w.ask({ kind: 'status', tabId: 7 })).toMatchObject({ killSwitch: false, killSwitchLocked: true, killSwitchBy: null });
     // Installed: off by the organization, through the parent host.
-    await w.deps.killSwitch.setPolicyHosts(['example.test']);
+    await w.deps.killSwitch.setPolicyHosts(['example.test'], () => true);
     expect(await w.ask({ kind: 'status', tabId: 7 })).toMatchObject({ status: 'kill-switch', killSwitch: true, killSwitchVia: 'example.test', killSwitchLocked: true, killSwitchBy: 'organization' });
     // The person's own switch too: both.
     await w.deps.killSwitch.set('a.example.test', true);
@@ -695,7 +695,7 @@ describe("kill switch: the organization's sites (M3 task 5)", () => {
   it('status for a tab that has sent nothing yet uses the host setKillSwitch would use', async () => {
     const w = world();
     w.tabs.set(9, 'https://www.org.test');
-    await w.deps.killSwitch.setPolicyHosts(['org.test']);
+    await w.deps.killSwitch.setPolicyHosts(['org.test'], () => true);
     expect(await w.ask({ kind: 'status', tabId: 9 })).toMatchObject({ status: 'idle', killSwitch: true, killSwitchBy: 'organization', killSwitchVia: 'org.test', killSwitchLocked: true });
     expect(await w.ask({ kind: 'kill-switch', tabId: 9, on: false })).toEqual({ ok: false, error: 'locked' });
   });
@@ -718,7 +718,7 @@ describe("kill switch: the organization's sites (M3 task 5)", () => {
     const w = world();
     await w.deps.killSwitch.set('mine.test', true);
     await w.deps.killSwitch.set('both.test', true);
-    await w.deps.killSwitch.setPolicyHosts(['both.test', 'org.test']);
+    await w.deps.killSwitch.setPolicyHosts(['both.test', 'org.test'], () => true);
     const r = await w.ask({ kind: 'sites-list' });
     const by = (site: string) => (r.ok ? r.items.find((i) => i.site === site) : undefined);
     expect(by('mine.test')).toMatchObject({ killSwitch: true, killSwitchBy: 'person', killSwitchLocked: false });
@@ -728,7 +728,7 @@ describe("kill switch: the organization's sites (M3 task 5)", () => {
 
   it('settings-get shows the installed hosts the state does not name (P7), locked, and an apply failure as an issue', async () => {
     const w = world();
-    await w.deps.killSwitch.setPolicyHosts(['kept.test']);
+    await w.deps.killSwitch.setPolicyHosts(['kept.test'], () => true);
     // A browser start: the read has not confirmed the empty policy, the rule from before stays.
     w.policyState.state = { ...UNMANAGED, readAt: 1 };
     const got = await w.ask({ kind: 'settings-get' });
@@ -742,7 +742,7 @@ describe("kill switch: the organization's sites (M3 task 5)", () => {
 
   it("settings reset and writes never touch the organization's rule", async () => {
     const w = world();
-    await w.deps.killSwitch.setPolicyHosts(['org.test']);
+    await w.deps.killSwitch.setPolicyHosts(['org.test'], () => true);
     await w.deps.killSwitch.set('mine.test', true);
     expect(await w.ask({ kind: 'settings-write', baseRev: 0, patch: { siteActions: [{ site: 'org.test', action: 'allow' }] } })).toMatchObject({ ok: true });
     expect(await w.ask({ kind: 'settings-reset' })).toMatchObject({ ok: true });

@@ -438,11 +438,28 @@ function cleanTraceArgs(tid: unknown, tabId: unknown): { tid: string; tabId: num
   return { tid, tabId };
 }
 
+/**
+ * `append` stored the event (its `seq` is given) but the trim after it failed. Distinct from a
+ * failed write, so a caller that retries a refused row (the policy sync) does not write it twice.
+ */
+export class LogTrimError extends Error {
+  constructor(
+    readonly seq: number,
+    cause: unknown,
+  ) {
+    super('the log could not be trimmed', { cause });
+    this.name = 'LogTrimError';
+  }
+}
+
 /** Oldest first: by time, then by seq. */
 const oldestFirst = (a: LogEvent, b: LogEvent): number => a.t - b.t || (a.seq ?? 0) - (b.seq ?? 0);
 
 export interface LogStore {
-  /** Stores a copy of the event (any `seq` it carries is ignored) and returns its new `seq`. */
+  /**
+   * Stores a copy of the event (any `seq` it carries is ignored) and returns its new `seq`. Rejects
+   * with `LogTrimError` when the event was stored but the trim that followed failed.
+   */
   append(e: LogEvent): Promise<number>;
   query(q: LogQuery): Promise<LogEvent[]>;
   /** Deletes events older than `retentionDays` before `now`; returns how many. */
@@ -770,7 +787,13 @@ export function idbLogStore(
         if (keep) appendedSince.kept++;
         if (person) appendedSince.person++;
       }
-      if (over()) await trimOnce();
+      if (over()) {
+        try {
+          await trimOnce();
+        } catch (err) {
+          throw new LogTrimError(seq as number, err);
+        }
+      }
       return seq as number;
     },
     async query(q) {

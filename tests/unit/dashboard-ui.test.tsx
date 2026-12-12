@@ -688,6 +688,61 @@ describe('the organization policy in the shell (Task 6)', () => {
     expect(byId('policy-notice')).not.toBeNull();
   });
 
+  /** settingsGet answering `answers` in turn; a 'wait' answers when the test releases it, in any order. */
+  function scripted(...answers: (SettingsGetAnswer | undefined | 'wait')[]) {
+    const waiting: ((a: SettingsGetAnswer | undefined) => void)[] = [];
+    let i = 0;
+    const settingsGet = vi.fn<FirewallApi['settingsGet']>(() => {
+      const a = answers[Math.min(i++, answers.length - 1)];
+      return a === 'wait' ? new Promise((r) => waiting.push(r)) : Promise.resolve(a);
+    });
+    const release = async (n: number, a: SettingsGetAnswer | undefined) => {
+      await act(async () => waiting[n]!(a));
+      await flush();
+    };
+    return { settingsGet, release };
+  }
+
+  it('an older answer does not replace a newer revision', async () => {
+    const b = bus();
+    const { settingsGet, release } = scripted(ok({ rev: 2 }), 'wait');
+    const settingsWrite = vi.fn<FirewallApi['settingsWrite']>(() => Promise.resolve({ ok: true, settings: settings({ advanced: true, rev: 3 }) } satisfies WriteResult));
+    await mountWith(fakeApi({ settingsGet, settingsWrite }), b);
+    await b.fire(); // a live refresh starts before the write
+    await click(byId('mode-advanced'));
+    expect(settingsWrite).toHaveBeenCalledWith(2, { advanced: true });
+    await release(0, ok({ rev: 2 })); // and answers after it, with the older revision
+    expect((byId('mode-advanced') as HTMLInputElement).checked).toBe(true);
+    await click(byId('mode-simple'));
+    expect(settingsWrite).toHaveBeenLastCalledWith(3, { advanced: false });
+  });
+
+  it('an answer of a later request is not replaced by an earlier request\'s; an unreadable revision is still judged by request order', async () => {
+    const b = bus();
+    const { settingsGet, release } = scripted(ok(), 'wait', ok({ advanced: true, rev: 9 }), 'wait');
+    const settingsWrite = vi.fn<FirewallApi['settingsWrite']>(() => Promise.resolve({ ok: false, error: 'conflict' } satisfies WriteResult));
+    await mountWith(fakeApi({ settingsGet, settingsWrite }), b);
+    await b.fire(); // request 2 waits
+    await click(byId('mode-advanced')); // conflict: request 3 answers rev 9 at once
+    expect((byId('mode-advanced') as HTMLInputElement).checked).toBe(true);
+    await release(0, invalid({ rev: null })); // request 2 answers last, with no readable revision
+    expect(byId('settings-invalid')).toBeNull();
+    expect((byId('mode-advanced') as HTMLInputElement).checked).toBe(true);
+    // The newest request's answer is shown, whatever its revision says.
+    await b.fire();
+    await release(1, invalid({ rev: null }));
+    expect(byId('settings-invalid')).not.toBeNull();
+  });
+
+  it('an answer with the same revision is shown (a policy change does not change the revision)', async () => {
+    const b = bus();
+    const { settingsGet, release } = scripted(ok({ preset: 'relaxed' }), 'wait');
+    await mountWith(fakeApi({ settingsGet }), b);
+    await b.fire();
+    await release(0, managed({ preset: 'strict' }));
+    expect(byId('locked-note')!.textContent).toBe('Set by your organization');
+  });
+
   it('the subscription ends with the page', async () => {
     const b = bus();
     await mountWith(fakeApi({ settingsGet: getter(ok()) }), b);
