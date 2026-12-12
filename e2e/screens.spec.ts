@@ -39,6 +39,8 @@ async function shot(page: Page, name: string, width?: number): Promise<void> {
 
 /** A 320 px shot of the whole page. */
 const narrowShot = (page: Page, name: string): Promise<void> => shot(page, name, NARROW.width);
+/** A 400 px shot: the stacked cards (under 480 px) at a common phone width. */
+const cardShot = (page: Page, name: string): Promise<void> => shot(page, name, 400);
 
 async function toolsPage(context: BrowserContext, path = 'tools.html'): Promise<{ page: Page; agent: CdpAgent }> {
   const page = await context.newPage();
@@ -128,6 +130,7 @@ test('screens: dashboard in Simple mode @screens', async ({ context, dashboard }
   await expect(dash.getByTestId('site-row').first()).toBeVisible();
   await shot(dash, 'simple-sites');
   await narrowShot(dash, 'simple-sites-320');
+  await cardShot(dash, 'simple-sites-400');
   await section(dash, 'settings');
   await expect(dash.getByTestId('pin-row').first()).toBeVisible();
   await shot(dash, 'simple-settings');
@@ -158,6 +161,7 @@ test('screens: dashboard in Advanced mode @screens', async ({ context, engine, a
   await expect(dash.getByTestId('rule-warning')).toBeVisible();
   await shot(dash, 'advanced-rules-warning');
   await narrowShot(dash, 'advanced-rules-warning-320');
+  await cardShot(dash, 'advanced-rules-warning-400');
   await dash.getByTestId('rules-discard').click();
 
   await section(dash, 'log');
@@ -169,10 +173,12 @@ test('screens: dashboard in Advanced mode @screens', async ({ context, engine, a
   await dash.getByTestId('trace-close').click();
   await expect(dash.getByTestId('trace')).toHaveCount(0);
   await narrowShot(dash, 'advanced-log-320');
+  await cardShot(dash, 'advanced-log-400');
 
   await section(dash, 'settings');
   await expect(dash.getByTestId('pin-row').first()).toBeVisible();
   await shot(dash, 'advanced-settings');
+  await cardShot(dash, 'advanced-settings-400');
 
   await section(dash, 'import-export');
   await shot(dash, 'advanced-import-export');
@@ -182,4 +188,5 @@ test('screens: dashboard in Advanced mode @screens', async ({ context, engine, a
   await expect(scan.getByTestId('scan-report')).toBeVisible();
   await shot(scan, 'advanced-scan-report');
   await narrowShot(scan, 'advanced-scan-report-320');
+  await cardShot(scan, 'advanced-scan-report-400');
 });

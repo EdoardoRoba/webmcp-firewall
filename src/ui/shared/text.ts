@@ -92,7 +92,7 @@ const REASONS: Record<string, string> = {
 
 const DETAILS: Record<string, string> = {
   'stale-frame': 'A frame on this page is out of date with the firewall; it reconnects on its own.',
-  'stale-top': 'An earlier page in this tab sent the firewall a late message, which it ignored. Tool calls on this page are still checked; this clears on its own.',
+  'stale-top': 'An earlier page in this tab sent the firewall a late message, which it ignored. Tool calls on this page are still checked. This clears when the page next uses its tools, or when you reload it.',
   'unknown-registration': 'A tool was called that the firewall never saw registered.',
   'replay-truncated': 'Some tool registrations were lost when the firewall restarted; their calls are checked as unknown tools.',
   'relay-stopped': 'The firewall lost contact with part of this page for a while. Tool calls there in that time ran without its checks, and may still.',

@@ -32,6 +32,7 @@ import { SCAN_INCOMPLETE, scanJson, scanMarkdown, scanPartyText } from '../share
 import { cut, findingText, inactiveText, PARTIAL_HEADLINE, shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { READ_ONLY_NOTE } from './shell-text';
+import { StackCell } from '../shared/StackCell';
 
 /** Every page-written cell (and the `data-tool` name) is cut to this many characters. */
 export const SCAN_CELL_CHARS = 300;
@@ -78,7 +79,7 @@ export const SCAN_TEXT = Object.freeze({
   showing: (n: number) => `Showing ${plural(n, 'tool', 'tools')}.`,
   toolsCaption: (n: number) => `Tools (${n.toLocaleString('en-US')})`,
   noTools: 'No tools were registered on this page when it was scanned.',
-  columns: ['Tool', 'Description', 'From', 'Owner script', 'What it declares', 'Findings', 'Since first seen'] as readonly string[],
+  columns: ['Tool', 'Description', 'From', 'Owner script', 'What it declares', 'Findings', 'Since first seen'] as const,
   subframe: 'in a frame inside the page',
   unknownScript: 'Not known',
   flags: {
@@ -94,7 +95,7 @@ export const SCAN_TEXT = Object.freeze({
   pin: {
     same: 'Unchanged since first seen',
     changed: 'Changed since first seen',
-    new: 'Not pinned: no first-seen version is saved to compare with',
+    new: 'Not remembered: no first-seen version is saved to compare with',
   } as Readonly<Record<ScanTool['pin'], string>>,
   pinUncompared: "Could not be compared: the tool's input description could not be read",
   unknownPin: 'Not known',
@@ -219,13 +220,13 @@ function ToolRow({ t, site }: { t: unknown; site: unknown }) {
           </>
         )}
       </th>
-      <td data-label={T.columns[1]}>{shown(str(t.description), SCAN_CELL_CHARS)}</td>
-      <td data-label={T.columns[2]}>
+      <StackCell label={T.columns[1]}>{shown(str(t.description), SCAN_CELL_CHARS)}</StackCell>
+      <StackCell label={T.columns[2]}>
         {party}
         {t.frame === 'subframe' && <div class="explain">{T.subframe}</div>}
-      </td>
-      <td data-label={T.columns[3]}>{t.ownerScript === null || t.ownerScript === undefined ? T.unknownScript : cell(t.ownerScript)}</td>
-      <td data-label={T.columns[4]}>
+      </StackCell>
+      <StackCell label={T.columns[3]}>{t.ownerScript === null || t.ownerScript === undefined ? T.unknownScript : cell(t.ownerScript)}</StackCell>
+      <StackCell label={T.columns[4]}>
         {flags.length === 0 ? (
           T.noFlags
         ) : (
@@ -235,8 +236,8 @@ function ToolRow({ t, site }: { t: unknown; site: unknown }) {
             ))}
           </ul>
         )}
-      </td>
-      <td data-label={T.columns[5]}>
+      </StackCell>
+      <StackCell label={T.columns[5]}>
         {findings.length === 0 ? (
           T.noFindings
         ) : (
@@ -248,8 +249,8 @@ function ToolRow({ t, site }: { t: unknown; site: unknown }) {
             ))}
           </ul>
         )}
-      </td>
-      <td data-label={T.columns[6]}>{pin}</td>
+      </StackCell>
+      <StackCell label={T.columns[6]}>{pin}</StackCell>
     </tr>
   );
 }

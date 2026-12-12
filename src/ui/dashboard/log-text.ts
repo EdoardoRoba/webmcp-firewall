@@ -27,7 +27,7 @@ export const TYPE_LABELS: Record<LogEvent['type'], string> = Object.freeze({
   approval: 'Approval',
   'verdict-compact': 'Decision (short form)',
   'form-submit': 'Form submitted',
-  firewall_inactive: 'Firewall inactive',
+  firewall_inactive: 'Firewall not fully checking',
   'kill-switch': 'Kill switch',
   'unwrapped-tool': 'Unwrapped tool',
   'unwrapped-tool-resolved': 'Unwrapped tool explained',
@@ -35,7 +35,7 @@ export const TYPE_LABELS: Record<LogEvent['type'], string> = Object.freeze({
   'tool-lied': 'Tool lied',
   'decoy-hit': 'Trap tool used',
   'pins-reset': 'Remembered versions forgotten',
-  'grants-revoke': 'Grant revoked',
+  'grants-revoke': 'Session allowance removed',
   'settings-write': 'Settings saved',
   'settings-reset': 'Settings reset',
   'pins-migrated': 'Remembered tool versions moved',
@@ -47,21 +47,21 @@ export const OUTCOME_LABELS: Record<Outcome, string> = Object.freeze({ allow: 'A
 /** Deciders the Decision row names next to its outcome (the trace names every decider). */
 export const DECIDED_BY_LABELS: Partial<Record<DecidedBy, string>> = Object.freeze({ policy: 'Your organization', 'managed-rule': "Your organization's rule" });
 
-/** An approval row whose "Allow on this site" was applied once because of the organization's policy. */
+/** An approval row whose "Allow this tool on this site" was applied once because of the organization's policy. */
 export const NOT_REMEMBERED_TEXT = "not remembered for the site: your organization's policy does not allow it";
 
 export const CHOICE_LABELS: Record<string, string> = Object.freeze({
   deny: 'Denied',
   'allow-once': 'Allowed once',
-  'allow-site': 'Allowed on this site',
+  'allow-site': 'Allowed this tool on this site',
   timeout: 'No answer in 2 minutes',
   cancelled: 'Cancelled by the page',
 });
 
 const CALLER_SHORT: Record<CallerKind, string> = Object.freeze({
   external: 'Outside caller',
-  'page-first-party': 'Site script',
-  'page-third-party': 'Third-party script',
+  'page-first-party': "The site's own script",
+  'page-third-party': "Another website's script",
 });
 
 const own = <T extends object>(table: T, key: unknown): key is keyof T => typeof key === 'string' && Object.hasOwn(table, key);
@@ -162,7 +162,7 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
   switch (e.type) {
     case 'registration': {
       const t = e.tool as { name?: unknown } | null | undefined;
-      return { tool: fieldText(typeof t === 'object' && t !== null ? t.name : undefined), outcome: e.thirdParty === true ? 'Third-party script' : e.thirdParty === false ? 'Site script' : '' };
+      return { tool: fieldText(typeof t === 'object' && t !== null ? t.name : undefined), outcome: e.thirdParty === true ? CALLER_SHORT['page-third-party'] : e.thirdParty === false ? CALLER_SHORT['page-first-party'] : '' };
     }
     case 'unregistration':
     case 'unwrapped-tool':

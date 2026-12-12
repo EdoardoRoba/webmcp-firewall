@@ -86,7 +86,7 @@ export const CALLER_TEXT: Record<string, string> = {
 const callerText = (c: unknown): string => (typeof c === 'string' && Object.hasOwn(CALLER_TEXT, c) ? CALLER_TEXT[c]! : 'unknown');
 
 /**
- * Pinned vs current description, shown only with a pin finding (so the definitions differ). A
+ * Remembered vs current version, shown only with a pin finding (so the definitions differ). A
  * first-seen description stored cut (`fullBytes`: its full size) is compared with the same head of
  * the current one, and the notes say only part was compared. When the first-seen definition was
  * stored only in part (`storedCut`) and the compared parts are the same, the change is in a part

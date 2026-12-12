@@ -422,6 +422,11 @@ button.link:hover:not(:disabled) {
   background: none;
   text-decoration-thickness: 2px;
 }
+/* A stacked cell's column name (StackCell.tsx): seen only in the narrow card layout below, where
+   the table head is out of sight; aria-hidden, as the column header names the cell to a screen reader. */
+.cell-label {
+  display: none;
+}
 /* Narrow windows: each table row becomes a card with its column names, so no cell is squeezed
    into breaking words (V2, V3). Site names keep their words whole and wrap only when too long. */
 @media (max-width: 480px) {
@@ -455,14 +460,15 @@ button.link:hover:not(:disabled) {
     padding: 2px 0;
     overflow-wrap: break-word;
   }
-  table.stack td[data-label]:empty {
+  /* A cell with nothing but its label (StackCell sets data-empty). */
+  table.stack td[data-empty] {
     display: none;
   }
   dd {
     margin-left: 12px;
   }
-  table.stack td[data-label]::before {
-    content: attr(data-label) ': ';
+  table.stack .cell-label {
+    display: inline;
     font-weight: 600;
   }
   main.dashboard {

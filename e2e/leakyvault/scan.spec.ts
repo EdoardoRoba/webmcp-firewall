@@ -25,7 +25,8 @@ test("scan report lists LV-04's third-party tool @dashboard", async ({ context, 
   const cells = row.locator('td');
   // Columns after the name: description, who added it, owner script, flags, findings, pin.
   await expect(cells.nth(1)).toContainText('From another website');
-  await expect(cells.nth(2)).toHaveText(new RegExp(`^${PARTNER.replace(/[.]/g, '\\.')}/`));
+  // Each cell starts with its column name for the narrow cards (StackCell; hidden on wide windows).
+  await expect(cells.nth(2)).toHaveText(new RegExp(`^${SCAN_TEXT.columns[3]}: ${PARTNER.replace(/[.]/g, '\\.')}/`));
   await expect(row.getByTestId('scan-finding').filter({ hasText: 'look-alike' })).toHaveCount(1);
   const md = await dashboard.download(dash, 'scan-export-md');
   expect(md).toContain('transfer\\_funds\\_secure');

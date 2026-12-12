@@ -14,7 +14,7 @@
  * sites yet"), and nothing here can block a site.
  */
 import { useEffect, useState } from 'preact/hooks';
-import { coveringHost, MAX_PERSON_KILL_SWITCHES } from '../../engine/killswitch';
+import { coveringHost } from '../../engine/killswitch';
 import { MAX_SITE_ACTIONS, type SiteAction, type SiteSetting } from '../../engine/settings';
 import { headUnits } from '../../shared/args-text';
 import { LOCKED_TEXT } from '../../shared/locks';
@@ -60,7 +60,7 @@ export const SITES_TEXT = Object.freeze({
   killLocked: LOCKED_TEXT,
   killInvalid: 'This site name could not be used, so nothing was changed.',
   killStorage: 'The change could not be saved. Your sites keep working; try again in a moment.',
-  killFull: `You have switched off tools on ${MAX_PERSON_KILL_SWITCHES.toLocaleString('en-US')} sites, the most allowed. Turn one back on to add another.`,
+  killFull: 'You have reached the most sites you can switch tools off for. Switch tools back on for a site you no longer need first.',
   alsoYours: 'You switched it off yourself too.',
   killPolicy: 'Some settings could not be read, so changes are paused. Your sites keep working; try again in a moment.',
   killNoAnswer: 'The firewall is not responding. Your sites keep working; try again in a moment.',

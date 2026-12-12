@@ -29,6 +29,7 @@ import { LOG_FAILED, OUTCOME_LABELS, rowSummary, TYPE_LABELS, UNKNOWN_TYPE, UNSH
 import { READ_ONLY_NOTE } from './shell-text';
 import { policyShown } from '../shared/policy';
 import { EntryDetails, isTraced, Trace } from './Trace';
+import { StackCell } from '../shared/StackCell';
 
 export { rowSummary } from './log-text';
 
@@ -65,7 +66,7 @@ export const LOG_TEXT = Object.freeze({
   badTab: 'A tab is a whole number of 0 or more, so this was left out.',
   badDate: 'This date could not be read, so it was left out.',
   filterInvalid: 'That filter could not be used.',
-  columns: ['Time', 'Site', 'Type', 'Tool', 'Outcome'] as readonly string[],
+  columns: ['Time', 'Site', 'Type', 'Tool', 'Outcome'] as const,
 });
 
 export const showing = (n: number): string => `Showing ${n.toLocaleString('en-US')} ${n === 1 ? 'entry' : 'entries'}.`;
@@ -397,16 +398,16 @@ export function LogView({ api, view, readOnly, setLogFilter, policy }: SectionPr
                         {s.time}
                       </button>
                     </td>
-                    <td class="value" data-label={LOG_TEXT.columns[1]}>
+                    <StackCell label={LOG_TEXT.columns[1]} class="value">
                       {s.site}
-                    </td>
-                    <td data-label={LOG_TEXT.columns[2]}>{s.type}</td>
-                    <td class="value" data-label={LOG_TEXT.columns[3]}>
+                    </StackCell>
+                    <StackCell label={LOG_TEXT.columns[2]}>{s.type}</StackCell>
+                    <StackCell label={LOG_TEXT.columns[3]} class="value">
                       {s.tool}
-                    </td>
-                    <td class="value" data-label={LOG_TEXT.columns[4]}>
+                    </StackCell>
+                    <StackCell label={LOG_TEXT.columns[4]} class="value">
                       {s.outcome}
-                    </td>
+                    </StackCell>
                   </tr>
                 );
               })}

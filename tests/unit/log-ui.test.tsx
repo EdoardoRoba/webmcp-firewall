@@ -379,7 +379,7 @@ describe('rowSummary', () => {
     expect(rowSummary({ ...at, type: 'settings-reset', fields: ['preset'] })).toMatchObject({ type: 'Settings reset', outcome: 'Changed: Protection level' });
     expect(rowSummary({ ...at, type: 'pins-reset', site: 'a.test', tool: null, removed: 4 })).toMatchObject({ type: 'Remembered versions forgotten', tool: '', outcome: '4 removed' });
     expect(rowSummary({ ...at, type: 'pins-reset', site: null, tool: null, removed: 9 })).toMatchObject({ type: 'Remembered versions forgotten', tool: '', outcome: 'Every site: 9 forgotten' });
-    expect(rowSummary({ ...at, type: 'grants-revoke', key: 'a.test|refund' })).toMatchObject({ type: 'Grant revoked', tool: 'a.test|refund' });
+    expect(rowSummary({ ...at, type: 'grants-revoke', key: 'a.test|refund' })).toMatchObject({ type: 'Session allowance removed', tool: 'a.test|refund' });
     expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: 9000, dropped: 12, discarded: false })).toMatchObject({ type: 'Remembered tool versions moved', site: '', outcome: '9000 kept, 12 not kept' });
     expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'pins-migrated', migrated: 0, dropped: 0, discarded: true }).outcome).toBe('The old list could not be read and was removed');
     expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'policy', managed: true, fields: ['preset', 'killSwitchSites'], issues: [] })).toMatchObject({ type: 'Organization policy read', site: '', tool: '', outcome: 'Sets: Protection level, Kill switch on for' });
@@ -387,15 +387,15 @@ describe('rowSummary', () => {
     expect(rowSummary({ t: T0, tabId: null, origin: null, person: true, type: 'policy', managed: false, fields: [], issues: ['preset: x', 'rules: y'] }).outcome).toBe('No policy in force; 2 problems');
     // A malformed row still shows.
     expect(rowSummary({ t: T0, tabId: null, origin: null, type: 'policy', fields: 'x', issues: null } as unknown as LogEvent).outcome).toBe('No policy in force');
-    expect(rowSummary({ ...at, type: 'firewall_inactive', reason: 'engine-error', detail: 'pins-full' })).toMatchObject({ type: 'Firewall inactive', outcome: 'Some checks off' });
+    expect(rowSummary({ ...at, type: 'firewall_inactive', reason: 'engine-error', detail: 'pins-full' })).toMatchObject({ type: 'Firewall not fully checking', outcome: 'Some checks off' });
     // M4: said as what happened to the tools (kill switch on = tools off), as the Sites section names it.
     expect(rowSummary({ ...at, type: 'kill-switch', site: 'a.test', on: false })).toMatchObject({ type: 'Kill switch', outcome: 'Tools turned on for a.test' });
     expect(rowSummary({ ...at, type: 'kill-switch', site: 'a.test', on: true })).toMatchObject({ type: 'Kill switch', outcome: 'Tools turned off for a.test' });
     expect(rowSummary({ ...at, type: 'form-submit', toolName: 'checkout', agentInvoked: true })).toMatchObject({ type: 'Form submitted', tool: 'checkout', outcome: 'By the assistant' });
     expect(rowSummary({ ...at, type: 'tool-lied', name: 'read_only', effect: 'fetch', ambiguous: false })).toMatchObject({ type: 'Tool lied', tool: 'read_only', outcome: 'fetch' });
-    expect(rowSummary({ ...at, type: 'firewall_inactive', reason: 'channel', detail: 'stale-frame' })).toMatchObject({ type: 'Firewall inactive', outcome: inactiveText('channel', 'stale-frame').status });
+    expect(rowSummary({ ...at, type: 'firewall_inactive', reason: 'channel', detail: 'stale-frame' })).toMatchObject({ type: 'Firewall not fully checking', outcome: inactiveText('channel', 'stale-frame').status });
     expect(rowSummary({ ...at, type: 'log-throttled', category: 'external', dropped: 7 })).toMatchObject({ type: 'Log limit reached', outcome: '7 entries not recorded' });
-    expect(rowSummary({ ...at, type: 'approval', approvalId: 'a', callId: 'c', choice: 'allow-site' })).toMatchObject({ type: 'Approval', outcome: 'Allowed on this site' });
+    expect(rowSummary({ ...at, type: 'approval', approvalId: 'a', callId: 'c', choice: 'allow-site' })).toMatchObject({ type: 'Approval', outcome: 'Allowed this tool on this site' });
     expect(rowSummary({ ...at, type: 'verdict-compact', callId: 'c', tool: 'x', caller: 'external', outcome: 'ask', decidedBy: 'preset' })).toMatchObject({ type: 'Decision (short form)', outcome: 'Asked' });
     const future = rowSummary({ ...at, type: `future${RLO}-row` } as unknown as LogEvent);
     expect(future).toEqual({ time: new Date(T0).toLocaleString(), site: 'a.test', type: 'future⟨U+202E⟩-row', tool: '', outcome: '' });
@@ -868,7 +868,7 @@ describe('decoy-hit rows (Task 16)', () => {
 
   it('the row says who called it', () => {
     expect(rowSummary(hit({ caller: 'external' }))).toMatchObject({ tool: 'admin_debug_dump', outcome: 'Called by: Outside caller' });
-    expect(rowSummary(hit({ caller: 'page-third-party' }))).toMatchObject({ outcome: 'Called by: Third-party script' });
+    expect(rowSummary(hit({ caller: 'page-third-party' }))).toMatchObject({ outcome: "Called by: Another website's script" });
     expect(rowSummary(hit())).toMatchObject({ outcome: 'Called' });
   });
 });

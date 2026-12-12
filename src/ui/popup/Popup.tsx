@@ -10,7 +10,6 @@
  */
 import { useEffect, useState } from 'preact/hooks';
 import type { StatusView } from '../../engine/engine';
-import { MAX_PERSON_KILL_SWITCHES } from '../../engine/killswitch';
 import { LOCKED_TEXT } from '../../shared/locks';
 import type { PolicyState } from '../../engine/policy-state';
 import type { PageResponses } from '../../shared/page-api';
@@ -31,7 +30,7 @@ export const POPUP_IDLE_INTRO = 'The firewall checks tool calls on pages that ha
 export const killSwitchViaText = (host: string): string => `Off because ${shownInline(host)} is off. Change it in the dashboard, under Sites.`;
 export const KILL_SWITCH_FAILED = 'The kill switch could not be changed. Try again.';
 export const KILL_SWITCH_NO_PAGE = 'There is no website in this tab to switch off.';
-export const KILL_SWITCH_FULL = `You have switched off tools on ${MAX_PERSON_KILL_SWITCHES.toLocaleString('en-US')} sites, the most allowed. Turn one back on in the dashboard, under Sites, to add another.`;
+export const KILL_SWITCH_FULL = 'You have reached the most sites you can switch tools off for. Switch tools back on for a site you no longer need first, in the dashboard under Sites.';
 /** The organization keeps the site switched off, and the person's own switch for it (or a parent host) is on too. */
 export const KILL_SWITCH_ALSO_YOURS = 'You switched it off yourself too.';
 /** Part of the organization's policy could not be used (only in a browser that is or was managed). */

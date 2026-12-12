@@ -37,6 +37,7 @@ import { conditionsSummary, defaultPortNote, draftOf, moveRule, RULE_EDIT_TEXT, 
 import { shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { NOT_USED_TEXT, READ_ONLY_NOTE, USER_OVERRIDE_OFF } from './shell-text';
+import { StackCell } from '../shared/StackCell';
 
 const MAX_RULES = RULESET_LIMITS.maxRules;
 const MAX_CHARS = RULESET_LIMITS.maxStringChars;
@@ -67,7 +68,7 @@ export const RULES_TEXT = Object.freeze({
   managedTitle: 'Rules set by your organization',
   managedNote: 'They are checked before yours and cannot be changed here.',
   yours: 'Your rules',
-  columns: Object.freeze(['#', 'Site', 'Tool', 'Conditions', 'Action', 'Note', 'Change']) as readonly string[],
+  columns: Object.freeze(['#', 'Site', 'Tool', 'Conditions', 'Action', 'Note', 'Change'] as const),
   empty: 'No rules yet.',
   edit: 'Edit',
   delete: 'Delete',
@@ -193,24 +194,24 @@ function RuleCells({ t, n }: { t: RowText; n: number }) {
   return (
     <>
       <th scope="row">{n}</th>
-      <td class="value" data-label={RULES_TEXT.columns[1]}>
+      <StackCell label={RULES_TEXT.columns[1]} class="value">
         {t.site}
         {t.portNote !== null && (
           <p class="notice" data-testid="rule-port-note">
             {t.portNote}
           </p>
         )}
-      </td>
-      <td class="value" data-label={RULES_TEXT.columns[2]}>
+      </StackCell>
+      <StackCell label={RULES_TEXT.columns[2]} class="value">
         {t.tool}
-      </td>
-      <td class="value" data-label={RULES_TEXT.columns[3]}>
+      </StackCell>
+      <StackCell label={RULES_TEXT.columns[3]} class="value">
         {t.conditions}
-      </td>
-      <td data-label={RULES_TEXT.columns[4]}>{t.action}</td>
-      <td class="value" data-label={RULES_TEXT.columns[5]}>
+      </StackCell>
+      <StackCell label={RULES_TEXT.columns[4]}>{t.action}</StackCell>
+      <StackCell label={RULES_TEXT.columns[5]} class="value">
         {t.note}
-      </td>
+      </StackCell>
     </>
   );
 }
@@ -571,7 +572,7 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
                 <Head />
                 {working.map((r, i) => (
                   <RuleBody key={i} t={rowTextOf(r)} n={i + 1} testid="rule-row" notUsed={overrideOff && isObj(r) && r.action === 'allow'} managed={managedOnce}>
-                    <td class="actions" data-label={RULES_TEXT.columns[6]}>
+                    <StackCell label={RULES_TEXT.columns[6]} class="actions">
                       <button type="button" data-testid="rule-edit" aria-label={`${RULES_TEXT.edit} rule ${i + 1}`} disabled={rowsLocked} onClick={() => startEdit(r)}>
                         {RULES_TEXT.edit}
                       </button>{' '}
@@ -603,7 +604,7 @@ export function Rules({ view, write, readOnly, rulesDraft, policy }: Omit<Sectio
                       >
                         {RULES_TEXT.down}
                       </button>
-                    </td>
+                    </StackCell>
                   </RuleBody>
                 ))}
               </table>

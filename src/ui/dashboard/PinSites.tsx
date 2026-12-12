@@ -13,6 +13,7 @@ import type { PinSiteSummary } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
 import { LIST_FAILED } from '../shared/plain';
 import { shownInline } from '../shared/text';
+import { StackCell } from '../shared/StackCell';
 
 /** Rows rendered at most. */
 export const MAX_SITE_ROWS = 200;
@@ -188,8 +189,8 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
                   <th scope="row" id={nameId}>
                     {shownInline(s.site, CELL_CHARS)}
                   </th>
-                  <td data-label={T.count}>{s.count.toLocaleString('en-US')}</td>
-                  <td data-label={T.size}>{sizeText(s.bytes)}</td>
+                  <StackCell label={T.count}>{s.count.toLocaleString('en-US')}</StackCell>
+                  <StackCell label={T.size}>{sizeText(s.bytes)}</StackCell>
                   <td>
                     <button
                       type="button"

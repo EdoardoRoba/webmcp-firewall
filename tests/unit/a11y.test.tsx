@@ -215,6 +215,7 @@ function dashboardApi(answer: SettingsGetAnswer | (() => Promise<SettingsGetAnsw
   api.sitesList.mockImplementation(() => Promise.resolve({ ok: true, items: [site('shop.test'), site('app.bank.test', { killSwitch: true, killSwitchVia: 'bank.test' }), site('locked.test', { killSwitchLocked: true })] }));
   api.grantsList.mockImplementation(() => Promise.resolve({ ok: true, items: ['shop.test|transfer', 'bank.test|get_balance'] }));
   api.pinsList.mockImplementation(() => Promise.resolve({ ok: true, items: [{ site: 'shop.test', tool: 'transfer', ownerOrigin: null, pinnedAt: 1 }, { site: 'bank.test', tool: 'get_balance', ownerOrigin: null, pinnedAt: 2 }] }));
+  api.pinsSites.mockImplementation(() => Promise.resolve({ ok: true, items: [{ site: 'shop.test', count: 3, bytes: 2048, lastPinnedAt: 1 }] }));
   api.scanSites.mockImplementation(() => Promise.resolve({ ok: true, items: ['localhost:5180', 'shop.test'] }));
   api.scanHistory.mockImplementation(() => Promise.resolve({ ok: true, items: [{ t: T0, report: scanReport() }, { t: T0 - 60_000, report: scanReport({ at: T0 - 60_000, truncated: false, notes: [] }) }] }));
   api.scanNow.mockImplementation(() => Promise.resolve({ ok: true, report: scanReport(), stored: true }));
@@ -1061,6 +1062,53 @@ function structureProblems(): string[] {
   return out;
 }
 
+/**
+ * A cell that names itself, so it needs no stacked-card label: a full-width row (`colSpan`), an
+ * empty placeholder cell, or a cell whose controls carry their own label (a labelled checkbox or
+ * select, a button whose text is the column's name, the Log's time button).
+ */
+const selfNamed = (td: HTMLTableCellElement): boolean => td.colSpan > 1 || td.childNodes.length === 0 || td.querySelector('button, input, select') !== null;
+
+/** The text a screen reader reads in an element: aria-hidden subtrees left out. */
+function readText(el: Element): string {
+  const clone = el.cloneNode(true) as Element;
+  for (const h of clone.querySelectorAll('[aria-hidden="true"]')) h.remove();
+  return textOf(clone);
+}
+
+/**
+ * 8b: every value cell of a table that stacks into cards (`table.stack`) carries its column name
+ * as a real element (StackCell), not as CSS `::before` content: the first child, `.cell-label`,
+ * `aria-hidden` (the column header names the cell to a screen reader, so the name is read once in
+ * either layout), its text the header of its own column. The header itself is present and scoped.
+ */
+function stackProblems(): string[] {
+  const out: string[] = [];
+  for (const table of root.querySelectorAll<HTMLTableElement>('table.stack')) {
+    const heads = [...table.querySelectorAll<HTMLTableCellElement>('thead th')];
+    for (const tr of table.querySelectorAll<HTMLTableRowElement>('tbody tr')) {
+      for (const td of tr.querySelectorAll<HTMLTableCellElement>(':scope > td')) {
+        if (td.hasAttribute('data-label')) out.push(`data-label on ${describeEl(td)}`);
+        const labels = td.querySelectorAll('.cell-label');
+        if (labels.length === 0) {
+          if (!selfNamed(td)) out.push(`unlabelled stacked cell: "${textOf(td).slice(0, 40)}"`);
+          continue;
+        }
+        const label = labels[0]!;
+        const head = heads[td.cellIndex];
+        if (labels.length > 1) out.push(`${labels.length} labels in one cell: "${textOf(td).slice(0, 40)}"`);
+        if (td.firstElementChild !== label || td.firstChild !== label) out.push(`the label is not the cell's first child: "${textOf(td).slice(0, 40)}"`);
+        if (label.getAttribute('aria-hidden') !== 'true') out.push(`label read out twice (not aria-hidden): "${textOf(label)}"`);
+        if (head === undefined || head.getAttribute('scope') !== 'col') out.push(`no column header for the label "${textOf(label)}"`);
+        else if (textOf(label) !== `${textOf(head)}:`) out.push(`label "${textOf(label)}" under the column "${textOf(head)}"`);
+        if (head !== undefined && readText(td).startsWith(`${textOf(head)}:`)) out.push(`the column name is read in the cell too: "${readText(td).slice(0, 40)}"`);
+        if (td.hasAttribute('data-empty') && readText(td) !== '') out.push(`a cell with a value is marked data-empty (hidden on narrow windows): "${readText(td).slice(0, 40)}"`);
+      }
+    }
+  }
+  return out;
+}
+
 /** 10: colour is never the only signal: every coloured state carries text (or a named mark). */
 function colourOnly(): string[] {
   const out: string[] = [];
@@ -1160,6 +1208,11 @@ describe.each(SCREENS)('$name', (screen) => {
     expect(structureProblems()).toEqual([]);
   });
 
+  it('stacked tables label each value cell once, with an element (8b)', async () => {
+    await screen.setup();
+    expect(stackProblems()).toEqual([]);
+  });
+
   it('colour is never the only signal (10)', async () => {
     await screen.setup();
     expect(colourOnly()).toEqual([]);
@@ -1204,6 +1257,45 @@ describe('the checks catch what they look for', () => {
     expect(plain.some((p) => p.startsWith('31 words') || /^\d+ words/.test(p))).toBe(true);
     expect(plain.filter((p) => p.startsWith('jargon'))).toHaveLength(2);
     expect(plain.some((p) => p.startsWith('"agent"'))).toBe(true);
+  });
+
+  it('the stacked-cell walker reports a CSS-only label, a read-out label, a wrong column and a hidden value', async () => {
+    await mount(
+      <main>
+        <h1>A</h1>
+        <table class="stack">
+          <thead>
+            <tr>
+              <th scope="col">Site</th>
+              <th scope="col">Tool</th>
+              <th scope="col">Size</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-label="Site">a.test</td>
+              <td>
+                <span class="cell-label">Tool: </span>pay
+              </td>
+              <td data-empty="">
+                <span class="cell-label" aria-hidden="true">
+                  Tool:{' '}
+                </span>
+                2 KB
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </main>,
+    );
+    expect(stackProblems()).toEqual([
+      'data-label on <td>',
+      'unlabelled stacked cell: "a.test"',
+      'label read out twice (not aria-hidden): "Tool:"',
+      'the column name is read in the cell too: "Tool: pay"',
+      'label "Tool:" under the column "Size"',
+      'a cell with a value is marked data-empty (hidden on narrow windows): "2 KB"',
+    ]);
   });
 
   it('the sentence count keeps "e.g." and "i.e." inside a sentence, and reads aria-label names', async () => {
@@ -1355,6 +1447,48 @@ describe('one vocabulary', () => {
     expect(shown).toEqual([]);
   });
 
+  it('the old wording forms are gone from every user-facing string, not only from the places Task 8 changed', () => {
+    // The wording table's banned forms (global constraints: "Protection level" not preset,
+    // "Remembered tool versions" not pins, "Session allowance" not grant) and the exact old strings
+    // replaced in milestone 3. Names the person never reads are not text: a string with no space
+    // that only holds identifier characters (a test id, a log type, a key), and attribute values
+    // that hold ids (id, data-testid, aria-labelledby, aria-describedby, for).
+    const BANNED: readonly RegExp[] = [
+      /\bpresets?\b/i,
+      /\bpin(s|ned)?\b/i,
+      /\bgrants?\b/i,
+      /Firewall inactive/,
+      /Grant revoked/,
+      /Site script/,
+      /Third-party script/,
+      /Pinned vs current/,
+      /allowed on this site\)/,
+      /\bAllow(ed)? on this site\b/,
+      /Not pinned/,
+      /clears on its own/,
+      /switched off tools on \d/,
+      /Decoy tools/i,
+      /\u2014/,
+    ];
+    const identifier = (text: string): boolean => /^['"`][\w$.{}-]*['"`]$/.test(text);
+    const idAttribute = (before: string): boolean => /(?:\bid|data-testid|aria-labelledby|aria-describedby|\bfor)=\{?$/.test(before);
+    /**
+     * Matches of the string scanner that are code, not text (each checked by hand):
+     * - Approval.tsx: the scanner reads code between the `>` of an arrow (`=>`) and a later `<` as
+     *   JSX text; it holds `pinned` as a variable name.
+     */
+    const ALLOWED = new Set(['approval/Approval.tsx: f.kind === \'pin-changed-first-party\'']);
+    const allowed = (x: { file: string; text: string }): boolean => [...ALLOWED].some((a) => `${x.file}: ${x.text.trim()}`.startsWith(a));
+    // Self-tests: shown text is caught, a test id is not.
+    expect(identifier("'pin-sites-row'")).toBe(true);
+    expect(identifier("'Not pinned: no first-seen version'")).toBe(false);
+    expect(idAttribute('aria-labelledby={')).toBe(true);
+    const hits = strings.filter((x) => BANNED.some((b) => b.test(x.text)) && !identifier(x.text) && !idAttribute(x.before) && !allowed(x));
+    expect(hits.map((x) => `${x.file}: ${x.text}`)).toEqual([]);
+    // Each allowlist entry still matches something (a stale entry is removed, not kept).
+    for (const a of ALLOWED) expect(strings.some((x) => `${x.file}: ${x.text.trim()}`.startsWith(a)), a).toBe(true);
+  });
+
   it('the switch, the Simple line and the alert use the name', async () => {
     await dashboard(dashboardApi(advanced()), 'settings');
     expect(textOf(byId('decoys-switch')!.closest('label'))).toBe('Trap tools (decoys)');
@@ -1469,6 +1603,56 @@ describe('the stylesheet', () => {
     // The other is the 1 px of a visually hidden table head (narrow card layout), not a layout width.
     expect(fixed).toEqual(['main.popup width: 340px', 'table.stack thead width: 1px']);
     expect(css).toMatch(/main\.dashboard\s*\{[^}]*max-width:\s*960px/);
+  });
+});
+
+describe('stacked tables label cells with elements (Task 8)', () => {
+  /** Screens of SCREENS, by name: together they show every table that stacks into cards. */
+  const screens = ['Advanced: Log', 'Advanced: Rules, list, editor open with errors, organization rules', 'Advanced: Scan, a report with a cut notice and history', 'Simple: Settings, trap tools on', 'Simple: Sites'];
+  /** The row of each stacking table, with the value cells it labels (Sites: every cell is a labelled control). */
+  const ROWS: Record<string, number> = { 'log-row': 4, 'fail-open-site': 3, 'rule-row': 6, 'managed-rule-row': 5, 'scan-tool': 6, 'grant-row': 1, 'pin-row': 1, 'pin-site-row': 2, 'site-row': 0 };
+
+  it('Sites, Log, the fail-open list, Rules (yours and the organization\'s), Scan, Settings (allowances, versions, sites with versions): each cell labelled once, aria-hidden', async () => {
+    const seen = new Map<string, number[]>();
+    for (const name of screens) {
+      const s = SCREENS.find((x) => x.name === name);
+      expect(s, name).toBeDefined();
+      await s!.setup();
+      expect(stackProblems(), name).toEqual([]);
+      for (const testid of Object.keys(ROWS)) {
+        for (const row of all(testid)) {
+          if (row.closest('table.stack') === null) continue;
+          const tr = row.tagName === 'TR' ? row : row.querySelector('tr')!;
+          seen.set(testid, [...(seen.get(testid) ?? []), tr.querySelectorAll(':scope > td > .cell-label[aria-hidden="true"]').length]);
+        }
+      }
+      render(null, root);
+    }
+    for (const [testid, n] of Object.entries(ROWS)) {
+      expect(seen.get(testid), testid).toBeDefined();
+      expect(new Set(seen.get(testid)), testid).toEqual(new Set([n]));
+    }
+  });
+
+  it('a log row reads each value once: the column header names it, the label is out of the accessibility tree', async () => {
+    await dashboard(dashboardApi(advanced()), 'log');
+    const row = all('log-row')[1]!;
+    const tool = row.querySelectorAll('td')[3]!;
+    expect(textOf(tool.querySelector('.cell-label'))).toBe('Tool:');
+    expect(readText(tool)).toBe('get_balance');
+    const head = row.closest('table')!.querySelectorAll('thead th')[3]!;
+    expect([textOf(head), head.getAttribute('scope')]).toEqual(['Tool', 'col']);
+  });
+
+  it('ui.css: no ::before label from attr(data-label); the label is hidden on wide windows and shown inline, bold, in the cards', () => {
+    const css = readFileSync('src/ui/shared/ui.css', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(css).not.toMatch(/attr\(data-label\)/);
+    expect(css).not.toMatch(/data-label/);
+    const narrow = [...css.matchAll(/@media \(max-width: 480px\) \{([\s\S]*?)\n\}/g)].map((m) => m[1]).join('\n');
+    const wide = css.replace(/@media[^{]*\{[\s\S]*?\n\}/g, '');
+    expect(wide).toMatch(/(^|\n)\.cell-label\s*\{\s*display:\s*none;\s*\}/);
+    expect(narrow).toMatch(/table\.stack \.cell-label\s*\{\s*display:\s*inline;\s*font-weight:\s*600;\s*\}/);
+    expect(narrow).toMatch(/table\.stack td\[data-empty\]\s*\{\s*display:\s*none;\s*\}/);
   });
 });
 

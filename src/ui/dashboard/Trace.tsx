@@ -40,7 +40,7 @@ export const TRACE_TEXT = Object.freeze({
   caller: 'Called by',
   args: 'Arguments',
   description: 'Description',
-  diff: 'Pinned vs current description',
+  diff: 'Remembered vs current version',
   why: 'Why',
   verdict: 'Verdict',
   decidedBy: 'Decided by',
@@ -70,7 +70,7 @@ export const TRACE_TEXT = Object.freeze({
     preset: 'Protection level',
     'user-rule': 'Rule (yours)',
     'managed-rule': "Rule (your organization's)",
-    'session-grant': 'Earlier answer (allowed on this site)',
+    'session-grant': 'Your earlier answer (Allow this tool on this site)',
     person: 'Person',
     timeout: 'No answer in 2 minutes',
     'first-party': 'First party (logged only)',
@@ -79,7 +79,7 @@ export const TRACE_TEXT = Object.freeze({
     decoy: 'Trap tool (one was used on this page)',
     policy: 'Your organization (calls that need approval are blocked)',
   } satisfies Record<DecidedBy, string>) as Readonly<Record<DecidedBy, string>>,
-  choices: Object.freeze({ deny: 'Deny', 'allow-once': 'Allow once', 'allow-site': 'Allow on this site', timeout: 'no answer', cancelled: 'cancelled by the page' }) as Readonly<Record<string, string>>,
+  choices: Object.freeze({ deny: 'Deny', 'allow-once': 'Allow once', 'allow-site': 'Allow this tool on this site', timeout: 'no answer', cancelled: 'cancelled by the page' }) as Readonly<Record<string, string>>,
   /** The approval caps' reasons, read as what they are. */
   capReasons: Object.freeze({
     [APPROVALS_RATE_REASON]: 'approval limit: too many approval requests from this tab in a minute',

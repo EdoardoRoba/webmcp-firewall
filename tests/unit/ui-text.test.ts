@@ -3,6 +3,11 @@ import { lineDiff } from '../../src/ui/shared/diff';
 import { ARG_HEAD_CHARS, ARG_MAX_NODES, ARG_STRING_CHARS, ARG_TAIL_CHARS, ARGS_MAX_CHARS, argsText, cut, findingText, inactiveText, NOT_CHECKING, PARTIAL_HEADLINE, PARTIAL_STATUS, visible, visibleInline } from '../../src/ui/shared/text';
 import { NOT_FAIL_OPEN_DETAILS as ENGINE_NOT_FAIL_OPEN } from '../../src/engine/engine';
 import { NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS } from '../../src/shared/constants';
+import { CHOICE_LABELS, rowSummary, TYPE_LABELS } from '../../src/ui/dashboard/log-text';
+import { SCAN_TEXT } from '../../src/ui/dashboard/ScanView';
+import { SITES_TEXT } from '../../src/ui/dashboard/Sites';
+import { TRACE_TEXT } from '../../src/ui/dashboard/Trace';
+import { KILL_SWITCH_FULL } from '../../src/ui/popup/Popup';
 
 describe('inactiveText', () => {
   it('keeps the brief\'s status line for a timeout', () => {
@@ -58,12 +63,13 @@ describe('inactiveText', () => {
   it('stale-top: headline and explain say an earlier page sent a late message, not that checking stopped', () => {
     const t = inactiveText('engine-error', 'stale-top');
     expect(t.headline).toBe('An earlier page in this tab is still sending messages');
-    expect(t.explain).toBe('An earlier page in this tab sent the firewall a late message, which it ignored. Tool calls on this page are still checked; this clears on its own.');
+    expect(t.explain).toBe('An earlier page in this tab sent the firewall a late message, which it ignored. Tool calls on this page are still checked. This clears when the page next uses its tools, or when you reload it.');
+    expect(t.explain).not.toContain('on its own');
     expect(t.blocking).toBe(false);
     // A fail-open cause never gets the self-healing wording.
     const failing = inactiveText('engine-error', 'stale-top', { failOpen: true });
     expect(failing.headline).toBe(NOT_CHECKING);
-    expect(failing.explain).not.toContain('clears on its own');
+    expect(failing.explain).not.toContain('This clears when');
   });
 
   it('explains engine-error stale-frame', () => {
@@ -347,5 +353,39 @@ describe('relay-stopped detail', () => {
       expect(t).toBe('The firewall lost some reports from this page while it was out of contact. Tool calls there may not have been fully checked.');
       expect(t).toContain('may not have been fully checked');
     }
+  });
+});
+
+describe('old wording forms are gone (Task 8)', () => {
+  const at = { t: 0, tabId: 1, origin: 'https://a.test' };
+
+  it('each new string is in its table', () => {
+    expect(TYPE_LABELS.firewall_inactive).toBe('Firewall not fully checking');
+    expect(TYPE_LABELS['grants-revoke']).toBe('Session allowance removed');
+    expect(CHOICE_LABELS['allow-site']).toBe('Allowed this tool on this site');
+    expect(TRACE_TEXT.diff).toBe('Remembered vs current version');
+    expect(TRACE_TEXT.decidedByWords['session-grant']).toBe('Your earlier answer (Allow this tool on this site)');
+    expect(TRACE_TEXT.choices['allow-site']).toBe('Allow this tool on this site');
+    expect(SCAN_TEXT.pin.new).toBe('Not remembered: no first-seen version is saved to compare with');
+  });
+
+  it("a script's caller and a registration's owner read the same in the log", () => {
+    const reg = (thirdParty: boolean) => rowSummary({ ...at, type: 'registration', tool: { name: 'x' }, thirdParty } as never).outcome;
+    expect(reg(false)).toBe("The site's own script");
+    expect(reg(true)).toBe("Another website's script");
+    expect(rowSummary({ ...at, type: 'call', tool: 'x', caller: 'page-first-party' } as never).outcome).toBe("The site's own script");
+    expect(rowSummary({ ...at, type: 'call', tool: 'x', caller: 'page-third-party' } as never).outcome).toBe("Another website's script");
+  });
+
+  it('none of the old strings is in an exported text table', () => {
+    const OLD = ['Firewall inactive', 'Grant revoked', 'Site script', 'Third-party script', 'Pinned vs current description', 'Earlier answer (allowed on this site)', 'Allow on this site', 'Not pinned: no first-seen version is saved to compare with'];
+    const texts = JSON.stringify([TYPE_LABELS, CHOICE_LABELS, TRACE_TEXT, SCAN_TEXT, SITES_TEXT, { KILL_SWITCH_FULL }]);
+    for (const old of OLD) expect(texts, old).not.toContain(old);
+  });
+
+  it('the kill-switch "full" message names no number (the cap counts rules, not sites)', () => {
+    expect(SITES_TEXT.killFull).toBe('You have reached the most sites you can switch tools off for. Switch tools back on for a site you no longer need first.');
+    expect(KILL_SWITCH_FULL).toBe('You have reached the most sites you can switch tools off for. Switch tools back on for a site you no longer need first, in the dashboard under Sites.');
+    for (const t of [SITES_TEXT.killFull, KILL_SWITCH_FULL]) expect(t).not.toMatch(/\d/);
   });
 });

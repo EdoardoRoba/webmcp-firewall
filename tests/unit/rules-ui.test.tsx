@@ -395,7 +395,7 @@ describe('fix round 1', () => {
     await fillRule({ note: 'B2' });
     await click(byId('rule-save'));
     expect(byId('rules-stale')!.textContent).toBe(RULES_TEXT.stale);
-    expect(all('rule-row').map((r) => r.querySelector('td')!.textContent)).toEqual(['a.test', 'b.test']);
+    expect(all('rule-row').map((r) => r.querySelector('td')!.textContent)).toEqual(['Site: a.test', 'Site: b.test']);
     expect(rowText(1)).toContain('B2');
     await click(byId('rules-apply'));
     expect(write).not.toHaveBeenCalled();

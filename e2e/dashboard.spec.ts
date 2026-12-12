@@ -468,3 +468,45 @@ test('the dashboard is usable by keyboard @dashboard', async ({ context, dashboa
   expect(first.testid).toBe('site-tools-on');
   expect(first.visible).toBe(true);
 });
+
+/**
+ * Task 8: the stacked-card labels are real elements. In Chrome's own accessibility tree (CDP), at
+ * 400 px (cards) and 1280 px (a table): the Log's Tool cell is still a table cell under a column
+ * header, so the header names it; its label span is ignored (aria-hidden) in both layouts, so the
+ * name is read once; and the label is seen only in the cards.
+ */
+test('Log cells: the column name is seen only on narrow windows and read once, from the header @dashboard', async ({ context, dashboard }) => {
+  const { agent } = await toolsPage(context);
+  await agent.waitForTool('echo_tool');
+  await agent.invoke('echo_tool', { x: 'a' });
+  const dash = await dashboard.open();
+  await advanced(dash);
+  await go(dash, 'log', 'Log');
+  await expect(dash.getByTestId('log-row').filter({ hasText: 'echo_tool' }).first()).toBeVisible();
+  const cdp = await context.newCDPSession(dash);
+  /** Chrome's accessibility node for the first element matching `selector`. */
+  const ax = async (selector: string): Promise<{ role: string; ignored: boolean }> => {
+    const { root } = (await cdp.send('DOM.getDocument', { depth: 0 })) as { root: { nodeId: number } };
+    const { nodeId } = (await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector })) as { nodeId: number };
+    const { nodes } = (await cdp.send('Accessibility.getPartialAXTree', { nodeId, fetchRelatives: false })) as { nodes: { role?: { value?: string }; ignored: boolean }[] };
+    return { role: nodes[0]?.role?.value ?? '', ignored: nodes[0]?.ignored === true };
+  };
+  // The first row whose Tool cell holds echo_tool (rows without a tool hide that cell in the cards).
+  const n = await dash.evaluate(() => [...document.querySelectorAll('table.stack tbody tr')].findIndex((tr) => tr.querySelector('td:nth-child(4)')?.textContent?.includes('echo_tool') === true) + 1);
+  expect(n).toBeGreaterThan(0);
+  const cell = `table.stack tbody tr:nth-child(${n}) td:nth-child(4)`;
+  for (const width of [400, 1280]) {
+    await dash.setViewportSize({ width, height: 900 });
+    const label = dash.locator(`${cell} .cell-label`).first();
+    if (width === 400) {
+      await expect(label).toBeVisible();
+      await expect(label).toHaveText('Tool:');
+    } else {
+      await expect(label).toBeHidden();
+    }
+    expect(await ax(cell), `cell at ${width}px`).toEqual({ role: 'cell', ignored: false });
+    expect(await ax('table.stack thead th:nth-child(4)'), `header at ${width}px`).toEqual({ role: 'columnheader', ignored: false });
+    expect((await ax(`${cell} .cell-label`)).ignored, `label at ${width}px`).toBe(true);
+  }
+  await cdp.detach();
+});

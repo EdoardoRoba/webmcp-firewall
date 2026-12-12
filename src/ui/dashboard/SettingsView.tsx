@@ -26,6 +26,7 @@ import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { PinSites } from './PinSites';
 import { DRAFT_LOCKED, NOT_USED_TEXT } from './shell-text';
+import { StackCell } from '../shared/StackCell';
 
 /** Rows rendered per list at most. */
 export const MAX_ROWS_SHOWN = 200;
@@ -331,7 +332,7 @@ function ActionList<I>(props: {
                   <th scope="row" id={nameId} tabIndex={-1} data-row-name="">
                     {shownInline(s.site, CELL_CHARS)}
                   </th>
-                  <td data-label={T.tool}>{shownInline(s.tool, CELL_CHARS)}</td>
+                  <StackCell label={T.tool}>{shownInline(s.tool, CELL_CHARS)}</StackCell>
                   <td>
                     <button
                       type="button"
