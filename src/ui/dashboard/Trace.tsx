@@ -156,7 +156,11 @@ export function traceView(items: readonly unknown[], clicked: Row, capped = fals
   if (pinned !== undefined) {
     // Compared on the full stored values (before any cut), so a change padded past the cut is still told.
     const before = descriptionOf(pinned);
-    diff = descriptionDiff(rawText(before), rawText(current), { differ: !sameStored(before, current), alreadyCut: isCut(before) || isCut(current), bothCut: isCut(before) && isCut(current), beforeCut: isCut(before), afterCut: isCut(current) });
+    // A pin stored only in part (`storedCut`): the pinned row exists only with a pin finding, so the
+    // definitions differ even where the stored copies are the same; the change is in a part not stored.
+    const storedCut = (pinned as Rec).storedCut === true;
+    const d = descriptionDiff(rawText(before), rawText(current), { differ: storedCut || !sameStored(before, current), alreadyCut: isCut(before) || isCut(current), bothCut: isCut(before) && isCut(current), beforeCut: isCut(before), afterCut: isCut(current) });
+    diff = storedCut && d.hidden && (sameStored(before, current) || rawText(before) === rawText(current)) ? { ...d, storedSame: true } : d;
   }
 
   let why: string[] = [TRACE_TEXT.noFindings];

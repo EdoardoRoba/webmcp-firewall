@@ -101,7 +101,7 @@ const DETAILS: Record<string, string> = {
   'pins-full':
     "The firewall remembers at most 200 tool versions (1 MB) per site, and this site has reached that. Some of its tools are not remembered, so a later change to them is not noticed. Other checks still run. You can forget this site's versions in Settings.",
   'pins-full-third-party':
-    "Tools added by other websites' scripts on this site may use at most a quarter of its remembered tool versions (50 versions or 256 KB per site, 250 or 1 MB for a site and its subdomains), so that they cannot use up the site's own share. That is reached: some tools added by other websites' scripts on this site are not remembered, so a later change to them is not noticed. The site's own tools are still remembered. Other checks still run.",
+    "Tools added by other websites' scripts on this site may use at most a quarter of its remembered tool versions (50 versions or 256 KB per site, 250 or 1 MB for a site and its subdomains), so that ordinary widgets from other websites leave room for the site's own tools. That is reached: some tools added by other websites' scripts on this site are not remembered, so a later change to them is not noticed. The site's own tools are still remembered. Other checks still run.",
   'pins-full-domain':
     'The firewall remembers at most 1,000 tool versions (4 MB), on at most 100 sites, for a site and its subdomains together, and that is reached. Some tools on this page are not remembered, so a later change to them is not noticed. Other checks still run. You can forget versions in Settings.',
   'pins-full-store':

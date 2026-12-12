@@ -336,3 +336,34 @@ describe('Settings: sites with remembered tool versions', () => {
     expect(sizeText(262_144)).toBe('256 KB');
   });
 });
+
+describe('Settings: finding a site and forgetting a long-named tool', () => {
+  it('the filter asks the worker for matching sites and narrows the shown rows', async () => {
+    const items = [
+      { site: 'aaa-0.evil.test', count: 1, bytes: 10, lastPinnedAt: 1 },
+      { site: 'my-bank.test', count: 4, bytes: 900, lastPinnedAt: 2 },
+    ];
+    const api = apiWith();
+    api.pinsSites = vi.fn<FirewallApi['pinsSites']>((match) => Promise.resolve({ ok: true, items: items.filter((s) => match === undefined || s.site.includes(match)) }));
+    await mount(api);
+    expect(all('pin-site-row')).toHaveLength(2);
+    await type(byId('pin-sites-filter'), 'BANK');
+    expect(api.pinsSites).toHaveBeenLastCalledWith('BANK');
+    // The fake filters case-sensitively, the shown rows are narrowed again case ignored.
+    expect(all('pin-site-row')).toHaveLength(0);
+    expect(byId('pin-sites-empty')!.textContent).toBe(PIN_SITES_TEXT.noMatch);
+    await type(byId('pin-sites-filter'), 'bank');
+    expect(all('pin-site-row').map((r) => r.querySelector('th')!.textContent)).toEqual(['my-bank.test']);
+    await type(byId('pin-sites-filter'), '');
+    expect(api.pinsSites).toHaveBeenLastCalledWith(undefined);
+    expect(all('pin-site-row')).toHaveLength(2);
+  });
+
+  it('Forget on a tool listed under a hashed key forgets that key', async () => {
+    const key = `sha256:${'0'.repeat(64)}`;
+    const api = apiWith({ ok: true, items: [] }, { ok: true, items: [{ site: 'shop.test', tool: 'n'.repeat(128), key, ownerOrigin: null, pinnedAt: 1 }] });
+    await mount(api);
+    await click(all('pin-row')[0]!.querySelector('[data-testid="pin-reset"]'));
+    expect(api.pinsReset).toHaveBeenCalledWith('shop.test', key);
+  });
+});

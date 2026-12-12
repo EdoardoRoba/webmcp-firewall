@@ -22,12 +22,19 @@ import { markedCanonicalJson } from '../shared/canonical';
 import { STORAGE_KEYS } from '../shared/constants';
 import type { ToolSnapshot } from '../shared/types';
 import { utf8Length } from '../shared/utf8';
+import { headUnits } from '../shared/args-text';
+import { sha256Hex, utf16Bytes } from '../shared/sha256';
 import { LOG_FIELD_HEAD_CHARS } from './log';
 import { plainSiteKey } from './rules';
 import { registrableDomain } from './site';
 
-/** The full UTF-8 size of each part of a definition that was stored cut (description, title: a head; schema, annotations: null). */
+/**
+ * The full UTF-8 size of each part of a pin that was stored cut (name, owner, description, title: a
+ * head; schema, annotations: null).
+ */
 export interface PinCut {
+  name?: number;
+  ownerOrigin?: number;
   description?: number;
   title?: number;
   inputSchema?: number;
@@ -46,10 +53,15 @@ export interface PinnedDef {
   cut?: PinCut;
 }
 
-/** A pin as an extension page lists it: no definition, no hash. `tool` and `ownerOrigin` come from pages. */
+/**
+ * A pin as an extension page lists it: no definition, no hash. `tool` and `ownerOrigin` come from
+ * pages. `key`: the stored key, only when it is not the name itself (a long name, see `pinKey`):
+ * `remove` takes the key.
+ */
 export interface PinView {
   site: string;
   tool: string;
+  key?: string;
   ownerOrigin: string | null;
   pinnedAt: number;
 }
@@ -120,14 +132,18 @@ export interface PinStore {
   /** The pins of `site` (every site when not given), sorted by site then tool, at most `limit`. */
   list(site?: string, limit?: number): Promise<PinView[]>;
   /**
-   * Removes the pin of `tool` on `site`, or every pin of `site` when no tool is named; resolves to how
-   * many were removed. The tool's next registration is pinned again (trust on first use).
+   * Removes the pin stored under `key` on `site` (the tool's name, or a listed PinView's `key`), or
+   * every pin of `site` when none is named; resolves to how many were removed. The tool's next
+   * registration is pinned again (trust on first use).
    */
-  remove(site: string, tool?: string): Promise<number>;
-  /** Removes every pin of every site; resolves to how many were removed. */
+  remove(site: string, key?: string): Promise<number>;
+  /** Removes every pin of every site; resolves to how many stored pins were removed. */
   removeAll(): Promise<number>;
-  /** Per site, how many pins, their size and the latest `pinnedAt`: from the index only, sorted by site, at most `limit`. */
-  sites(limit?: number): Promise<PinSiteSummary[]>;
+  /**
+   * Per site, how many pins, their size and the latest `pinnedAt`: from the index only, sorted by
+   * site, at most `limit`; with `match`, only sites containing it (case ignored), filtered before the limit.
+   */
+  sites(limit?: number, match?: string): Promise<PinSiteSummary[]>;
 }
 
 /** What moving the single-entry store (`pins.v1`) to one entry per site did. */
@@ -217,21 +233,49 @@ function jsonBytes(v: unknown): number {
 
 /** A cut description or title keeps its first this many characters (the log's cut copies keep as many, so they compare). */
 export const PIN_HEAD_CHARS = LOG_FIELD_HEAD_CHARS;
+/** A tool name of at most this many characters is its own key; a stored name is cut to it. */
+export const PIN_NAME_MAX = 128;
+/** A stored owner is cut to this many characters (an opaque owner, a `data:` URL, is kept whole otherwise). */
+export const PIN_OWNER_MAX = 2048;
+/** The key of a tool with a longer name (or a name that starts with this): this and the hash of the full name. */
+export const PIN_HASHED_KEY_PREFIX = 'sha256:';
 
 /**
- * The pin as stored: the owner reduced to its origin (never a script path), `thirdParty` only when
- * true, and the definition cut when the pair (name, pin) is over `perPinBytes`: first the schema,
- * then the annotations, the title and the description, until it fits. The name is never cut (it is
- * the key), so a pin with a name over the cap is stored larger, and counted at its real size.
+ * The key a tool's pin is stored under in its site's entry: the name when it is at most
+ * PIN_NAME_MAX characters and does not start with PIN_HASHED_KEY_PREFIX, else the prefix and the
+ * SHA-256 hex of the name's UTF-16 units (so no two names share a key, lone surrogates included).
+ * The comparison is on the definition hash, which covers the full name.
  */
-function storedPin(tool: string, p: PinnedDef, perPinBytes: number): PinnedDef {
+export function pinKey(name: string): string {
+  return name.length <= PIN_NAME_MAX && !name.startsWith(PIN_HASHED_KEY_PREFIX) ? name : PIN_HASHED_KEY_PREFIX + sha256Hex(utf16Bytes(name));
+}
+
+/**
+ * The pin as stored under `key`: the owner reduced to its origin (never a script path) and cut to
+ * PIN_OWNER_MAX, the name cut to PIN_NAME_MAX, `thirdParty` only when true, and the definition cut
+ * when the pair (key, pin) is still over `perPinBytes`: first the schema, then the annotations, the
+ * title and the description, until it fits. Every cut text is a head that never splits a surrogate
+ * pair (`headUnits`), and its full UTF-8 size is kept in `cut`. So a stored pin is at most about
+ * `perPinBytes` plus the cut name, owner and heads.
+ */
+function storedPin(key: string, p: PinnedDef, perPinBytes: number): PinnedDef {
   const { thirdParty, ...rest } = p;
   delete rest.cut;
-  const base: PinnedDef = { ...rest, ownerOrigin: toOrigin(p.ownerOrigin), ...(thirdParty === true ? { thirdParty: true as const } : {}) };
-  if (pairBytes(tool, base) <= perPinBytes) return base;
-  const t: ToolSnapshot = { ...base.tool };
   const cut: PinCut = {};
-  const fits = (): boolean => pairBytes(tool, { ...base, tool: t, cut }) <= perPinBytes;
+  const t: ToolSnapshot = { ...rest.tool };
+  if (typeof t.name === 'string' && t.name.length > PIN_NAME_MAX) {
+    cut.name = utf8Length(t.name);
+    t.name = headUnits(t.name, PIN_NAME_MAX);
+  }
+  let owner = toOrigin(p.ownerOrigin);
+  if (owner !== null && owner.length > PIN_OWNER_MAX) {
+    cut.ownerOrigin = utf8Length(owner);
+    owner = headUnits(owner, PIN_OWNER_MAX);
+  }
+  const base: PinnedDef = { ...rest, tool: t, ownerOrigin: owner, ...(thirdParty === true ? { thirdParty: true as const } : {}) };
+  const withCut = (): PinnedDef => (Object.keys(cut).length > 0 ? { ...base, tool: t, cut } : { ...base, tool: t });
+  const fits = (): boolean => pairBytes(key, withCut()) <= perPinBytes;
+  if (fits()) return withCut();
   if (t.inputSchema !== null && t.inputSchema !== undefined) {
     cut.inputSchema = jsonBytes(t.inputSchema);
     t.inputSchema = null;
@@ -244,9 +288,9 @@ function storedPin(tool: string, p: PinnedDef, perPinBytes: number): PinnedDef {
     const text = t[field];
     if (fits() || typeof text !== 'string' || text.length <= PIN_HEAD_CHARS) continue;
     cut[field] = utf8Length(text);
-    t[field] = text.slice(0, PIN_HEAD_CHARS);
+    t[field] = headUnits(text, PIN_HEAD_CHARS);
   }
-  return { ...base, tool: t, cut };
+  return withCut();
 }
 
 /** One site's pins, tool -> stored value. A Map, so a tool named `__proto__` is an ordinary key. */
@@ -258,14 +302,19 @@ const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 /** The listed pins of one site's entry, sorted by tool; values that are not pins are left out. */
 function viewsOf(site: string, entry: Entry): PinView[] {
   const out: PinView[] = [];
-  for (const [tool, v] of entry) if (isPinnedDef(v)) out.push({ site, tool, ownerOrigin: v.ownerOrigin, pinnedAt: v.pinnedAt });
+  for (const [key, v] of entry) {
+    if (!isPinnedDef(v)) continue;
+    const hashed = key.startsWith(PIN_HASHED_KEY_PREFIX) && typeof v.tool.name === 'string';
+    out.push({ site, tool: hashed ? v.tool.name : key, ...(hashed ? { key } : {}), ownerOrigin: v.ownerOrigin, pinnedAt: v.pinnedAt });
+  }
   return out.sort((a, b) => byText(a.tool, b.tool));
 }
 
-/** The pin of `tool` in an entry; throws on a malformed pin. */
-function pinIn(entry: Entry | undefined, tool: string): PinnedDef | null {
-  if (entry === undefined || !entry.has(tool)) return null;
-  const p = entry.get(tool);
+/** The pin of the tool named `name` in an entry; throws on a malformed pin. */
+function pinIn(entry: Entry | undefined, name: string): PinnedDef | null {
+  const key = pinKey(name);
+  if (entry === undefined || !entry.has(key)) return null;
+  const p = entry.get(key);
   if (!isPinnedDef(p)) throw new Error(PIN_STORE_CORRUPTED);
   return p;
 }
@@ -413,8 +462,9 @@ class Ledger {
     return Object.fromEntries([...this.bySite].map(([s, c]) => [s, { n: c.n, bytes: c.bytes, last: c.last, tn: c.tn, tb: c.tb }]));
   }
 
-  summaries(limit: number | undefined): PinSiteSummary[] {
-    const sites = [...this.bySite.keys()].sort(byText);
+  summaries(limit: number | undefined, match?: string): PinSiteSummary[] {
+    const m = match === undefined || match === '' ? null : match.toLowerCase();
+    const sites = [...this.bySite.keys()].filter((s) => m === null || s.toLowerCase().includes(m)).sort(byText);
     const max = limit === undefined ? sites.length : Number.isSafeInteger(limit) && limit > 0 ? limit : 0;
     return sites.slice(0, max).map((site) => {
       const c = this.bySite.get(site)!;
@@ -624,9 +674,9 @@ export function storagePinStore(
       if (++steps % MIGRATION_SLICE === 0) await yieldNow();
     };
     const best = new Map<string, { site: string; tool: string; p: PinnedDef; legacy: boolean }>();
-    for (const [key, value] of Object.entries(v1)) {
+    for (const [v1Key, value] of Object.entries(v1)) {
       await pause();
-      const at = splitV1Key(key);
+      const at = splitV1Key(v1Key);
       if (at === null || !isPinnedDef(value)) {
         dropped++;
         continue;
@@ -635,7 +685,8 @@ export function storagePinStore(
       const had = best.get(id);
       // The plain key wins over its dotted twin; the twin is the same pin, not a lost one.
       if (had !== undefined && (!had.legacy || at.legacy)) continue;
-      best.set(id, { site: at.site, tool: at.tool, p: storedPin(at.tool, value, limits.perPinBytes), legacy: at.legacy });
+      const key = pinKey(at.tool);
+      best.set(id, { site: at.site, tool: key, p: storedPin(key, value, limits.perPinBytes), legacy: at.legacy });
     }
     const l = (await loadIndex()).clone();
     const existing = await readEntries([...new Set([...best.values()].map((c) => c.site))]);
@@ -724,15 +775,16 @@ export function storagePinStore(
         const l = await loadIndex();
         const entry = await readEntry(site);
         reconcile(l, site, entry);
-        const value = storedPin(tool, p, limits.perPinBytes);
+        const key = pinKey(tool);
+        const value = storedPin(key, p, limits.perPinBytes);
         const before = l.get(site);
-        const next = countAfterPut(before, entry, tool, value);
+        const next = countAfterPut(before, entry, key, value);
         const answer = l.admit(site, next);
         if (answer !== 'stored') return answer;
         // Reserved before the write, so puts for other sites cannot pass a cap together.
         l.set(site, next);
         const updated = new Map(entry ?? []);
-        updated.set(tool, value);
+        updated.set(key, value);
         try {
           await area.set({ [v2Key(site)]: Object.fromEntries(updated), [STORAGE_KEYS.pinIndex]: l.toIndex() });
         } catch (e) {
@@ -804,8 +856,17 @@ export function storagePinStore(
         await migrate();
         const l = await loadIndex();
         const sites = [...new Set([...l.bySite.keys(), ...(await storedSites())])];
-        const removed = l.pins;
-        for (let i = 0; i < sites.length; i += READ_CHUNK) await area.remove(sites.slice(i, i + READ_CHUNK).map(v2Key));
+        // What was really stored, not the ledger (which may still count a row left behind).
+        let removed = 0;
+        for (let i = 0; i < sites.length; i += READ_CHUNK) {
+          const chunk = sites.slice(i, i + READ_CHUNK).map(v2Key);
+          const got = (await area.get(chunk)) as Record<string, unknown>;
+          for (const k of chunk) {
+            const raw = got[k];
+            if (isMap(raw)) removed += Object.values(raw).filter(isPinnedDef).length;
+          }
+          await area.remove(chunk);
+        }
         l.clear();
         await writeIndex(l);
         return removed;
@@ -813,9 +874,9 @@ export function storagePinStore(
       barrier = run.catch(() => undefined);
       return run;
     },
-    async sites(limit) {
+    async sites(limit, match) {
       await migrate();
-      return (await loadIndex()).summaries(limit);
+      return (await loadIndex()).summaries(limit, match);
     },
   };
 }
@@ -826,22 +887,23 @@ export function memoryPinStore(limits: PinLimits = PIN_LIMITS): PinStore {
   const ledger = new Ledger(limits);
   return {
     async get(site, tool) {
-      const p = entries.get(site)?.get(tool);
+      const p = entries.get(site)?.get(pinKey(tool));
       return p ? structuredClone(p) : null;
     },
     async snapshot(sites) {
       const copy = new Map(sites.map((s) => [s, structuredClone(entries.get(s))] as const));
-      return (site, tool) => copy.get(site)?.get(tool) ?? null;
+      return (site, tool) => copy.get(site)?.get(pinKey(tool)) ?? null;
     },
     async put(site, tool, p) {
-      const value = structuredClone(storedPin(tool, p, limits.perPinBytes));
+      const key = pinKey(tool);
+      const value = structuredClone(storedPin(key, p, limits.perPinBytes));
       const entry = entries.get(site);
-      const next = countAfterPut(ledger.get(site), entry, tool, value);
+      const next = countAfterPut(ledger.get(site), entry, key, value);
       const answer = ledger.admit(site, next);
       if (answer !== 'stored') return answer;
       ledger.set(site, next);
-      if (entry === undefined) entries.set(site, new Map([[tool, value]]));
-      else entry.set(tool, value);
+      if (entry === undefined) entries.set(site, new Map([[key, value]]));
+      else entry.set(key, value);
       return 'stored';
     },
     async list(site, limit) {
@@ -860,13 +922,14 @@ export function memoryPinStore(limits: PinLimits = PIN_LIMITS): PinStore {
       return gone;
     },
     async removeAll() {
-      const removed = ledger.pins;
+      let removed = 0;
+      for (const e of entries.values()) removed += e.size;
       entries.clear();
       ledger.clear();
       return removed;
     },
-    async sites(limit) {
-      return ledger.summaries(limit);
+    async sites(limit, match) {
+      return ledger.summaries(limit, match);
     },
   };
 }

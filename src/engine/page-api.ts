@@ -340,8 +340,8 @@ const HANDLERS: Handlers = {
     if (removed > 0) await personRow(d, { type: 'pins-reset', site: cleanText(r.site, SITE_LOG_CHARS), tool: r.tool === undefined ? null : cleanText(r.tool, NAME_LOG_CHARS), removed });
     return { ok: true, removed };
   },
-  'pins-sites': async (_r, d) => {
-    const items = await d.pins.sites(MAX_SITES_LISTED + 1);
+  'pins-sites': async (r, d) => {
+    const items = await d.pins.sites(MAX_SITES_LISTED + 1, r.match);
     return { ok: true, items: items.slice(0, MAX_SITES_LISTED), ...(items.length > MAX_SITES_LISTED ? { truncated: true as const } : {}) };
   },
   'pins-reset-all': async (_r, d) => {

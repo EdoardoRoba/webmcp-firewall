@@ -50,7 +50,8 @@ export interface TruncatedField {
 }
 
 /** A tool definition as logged: description and schema may be cut (see `capForLog`). */
-export type LoggedTool = Omit<ToolSnapshot, 'description' | 'inputSchema'> & { description: string | TruncatedField; inputSchema: unknown };
+/** `storedCut`: a first-seen definition the pin store kept only in part (pins.ts PinCut). */
+export type LoggedTool = Omit<ToolSnapshot, 'description' | 'inputSchema'> & { description: string | TruncatedField; inputSchema: unknown; storedCut?: true };
 
 /** Fields whose JSON is larger than this many UTF-8 bytes are logged as a TruncatedField. */
 export const LOG_FIELD_MAX_BYTES = 16_384;

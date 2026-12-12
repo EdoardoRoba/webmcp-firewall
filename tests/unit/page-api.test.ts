@@ -942,6 +942,9 @@ describe('carried fixes (Task 8)', () => {
     const sites = await w.ask({ kind: 'pins-sites' });
     expect(sites).toMatchObject({ ok: true, items: [{ site: 'localhost:5180', count: 2 }] });
     expect(sites && 'items' in sites && sites.items[0]!.bytes).toBeGreaterThan(0);
+    expect(await w.ask({ kind: 'pins-sites', match: 'LOCALHOST' })).toMatchObject({ ok: true, items: [{ site: 'localhost:5180' }] });
+    expect(await w.ask({ kind: 'pins-sites', match: 'nothing' })).toEqual({ ok: true, items: [] });
+    expect(isPageRequest({ kind: 'pins-sites', match: 5 })).toBe(false);
     expect(await w.ask({ kind: 'pins-reset-all' })).toEqual({ ok: true, removed: 2 });
     expect(await w.ask({ kind: 'pins-sites' })).toEqual({ ok: true, items: [] });
     await w.ask({ kind: 'pins-reset-all' }, { ...w.deps, pins: { ...w.deps.pins, removeAll: () => Promise.reject(new Error('x')) } });

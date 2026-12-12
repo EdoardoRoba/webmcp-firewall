@@ -166,7 +166,9 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   own script, or with a `blob:` URL. First-party calls are only logged, and a disguised third-party
   registration also escapes the look-alike checks. Page code can also make its call look like it
   came from an outside agent (for example by calling from a timer), so the approval window's
-  "Requested by" line is a hint, not proof.
+  "Requested by" line is a hint, not proof. For the same reason the quarter share of remembered tool
+  versions for other websites' scripts (below) stops ordinary widgets, not a script that hides where
+  it came from: that one counts as the site's own and can fill the site's whole share.
 - **Sandboxed pages and frames.** A document with an opaque origin is treated as its own site: its
   tools always get third-party checks, nothing is pinned or remembered for it, and site rules
   written for its real host do not apply. The kill switch does apply to the page's host.
@@ -205,11 +207,17 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   The limits are:
   - one tool version: 65,536 bytes. A larger definition is stored cut (its input schema first, then
     its annotations, then the first 2,000 characters of its title and description are kept), with a
-    fingerprint of the whole definition, so any later change to it is still noticed. The approval
-    window then compares only the part that was kept and says so.
+    fingerprint of the whole definition, so any later change to it is still noticed. A tool name over
+    128 characters is stored as its first 128 characters, under a key made from a fingerprint of the
+    whole name, and the script's address as its first 2,048 characters. The approval window then
+    compares only the part that was kept and says so, and when the kept parts are the same it says
+    that the change is in a part that was not stored.
   - one site: 200 versions and 1,048,576 bytes. Tools added by other websites' scripts on the site
-    may use at most a quarter of that (50 versions, 262,144 bytes), so they cannot use up the share
-    of the site's own tools.
+    may use at most a quarter of that (50 versions, 262,144 bytes). This stops ordinary widgets from
+    other websites from using up the share of the site's own tools. It does not stop a script that
+    hides where it came from: one that registers through `eval`, a `blob:` URL or an injected inline
+    script counts as the site's own (see "Who called or registered a tool" above), so it can fill the
+    whole share of the site.
   - one website and its subdomains together: 100 sites, 1,000 versions and 4,194,304 bytes, of
     which tools added by other websites' scripts may use 250 versions and 1,048,576 bytes.
   - in all: 2,000 sites, 10,000 versions and 33,554,432 bytes.

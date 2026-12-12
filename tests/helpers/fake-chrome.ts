@@ -7,14 +7,27 @@ export interface FakeStorageArea {
   failWith: Error | null;
 }
 
+const utf8 = (s: string): string => new TextDecoder().decode(new TextEncoder().encode(s));
+/** `v` as the real store gives it back: JSON, with every string (keys too) through UTF-8. */
+function throughUtf8(v: unknown): unknown {
+  const walk = (x: unknown): unknown => {
+    if (typeof x === 'string') return utf8(x);
+    if (Array.isArray(x)) return x.map(walk);
+    if (typeof x === 'object' && x !== null) return Object.fromEntries(Object.entries(x).map(([k, y]) => [utf8(k), walk(y)]));
+    return x;
+  };
+  return walk(JSON.parse(JSON.stringify(v) ?? 'null'));
+}
+
 /** The error a read-only area's `set`, `remove` and `clear` reject with. */
 export const READ_ONLY_ERROR = 'This is a read-only store.';
 
 /**
  * `readOnly`: like `chrome.storage.managed`, the extension can read it but every write rejects;
- * tests fill it through `data`.
+ * tests fill it through `data`. `utf8`: like the real store, values go through JSON in UTF-8, so a
+ * lone surrogate comes back as U+FFFD.
  */
-export function fakeStorageArea(opts: { readOnly?: boolean } = {}): FakeStorageArea {
+export function fakeStorageArea(opts: { readOnly?: boolean; utf8?: boolean } = {}): FakeStorageArea {
   const data = new Map<string, unknown>();
   const fake: FakeStorageArea = { area: null as unknown as chrome.storage.StorageArea, data, failWith: null };
   const check = () => {
@@ -39,7 +52,7 @@ export function fakeStorageArea(opts: { readOnly?: boolean } = {}): FakeStorageA
     },
     async set(items: Record<string, unknown>) {
       writable();
-      for (const [k, v] of Object.entries(items)) data.set(k, structuredClone(v));
+      for (const [k, v] of Object.entries(items)) data.set(k, opts.utf8 === true ? throughUtf8(v) : structuredClone(v));
     },
     async remove(keys: string | string[]) {
       writable();

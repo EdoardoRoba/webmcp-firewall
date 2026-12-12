@@ -44,6 +44,8 @@ export interface ApprovalRequest {
    * is then its first PIN_HEAD_CHARS characters, and this its full UTF-8 size.
    */
   pinnedDescriptionBytes?: number;
+  /** Some part of the first-seen definition was not stored, so a change may be in a part no copy shows. */
+  pinnedCut?: true;
   /** Who started the call (not who registered the tool: see ownerScript and thirdParty). */
   caller: CallerKind;
   /** For a third-party page caller: the origin of its script, if known. */

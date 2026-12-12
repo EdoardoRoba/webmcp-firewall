@@ -13,7 +13,6 @@ import type { ApprovalRequest, Choice } from '../../engine/approvals';
 import type { FirewallApi } from '../shared/api';
 import { descriptionDiff, type DescriptionDiff } from '../shared/diff';
 import { DiffView } from '../shared/DiffView';
-import { utf8Length } from '../../shared/utf8';
 import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible } from '../shared/text';
 
 /** A defensive bound on the worker's rendering, which is already bounded (APPROVAL_ARGS_MAX_BYTES). */
@@ -70,16 +69,21 @@ export const CALLER_TEXT: Record<string, string> = {
 const callerText = (c: unknown): string => (typeof c === 'string' && Object.hasOwn(CALLER_TEXT, c) ? CALLER_TEXT[c]! : 'unknown');
 
 /**
- * Pinned vs current description. A first-seen description stored cut (`fullBytes`: its full size)
- * is compared with the same head of the current one: their stored parts, and whether the full
- * texts can differ (a different head, or a different size). The notes then say only part was compared.
+ * Pinned vs current description, shown only with a pin finding (so the definitions differ). A
+ * first-seen description stored cut (`fullBytes`: its full size) is compared with the same head of
+ * the current one, and the notes say only part was compared. When the first-seen definition was
+ * stored only in part (`storedCut`) and the compared parts are the same, the change is in a part
+ * that was not stored, and the notes say so (never "no change").
  */
-function pinnedDiff(before: string, after: string, fullBytes: unknown): DescriptionDiff {
-  if (typeof fullBytes !== 'number') return descriptionDiff(before, after);
+function pinnedDiff(before: string, after: string, fullBytes: unknown, storedCut: boolean): DescriptionDiff {
+  if (typeof fullBytes !== 'number') {
+    const d = descriptionDiff(before, after, storedCut ? { differ: true } : {});
+    return storedCut && d.hidden ? { ...d, storedSame: true } : d;
+  }
   const head = after.slice(0, before.length);
   const afterCut = head.length < after.length;
-  const differ = head !== before || utf8Length(after) !== fullBytes;
-  return descriptionDiff(before, head, { differ, alreadyCut: true, beforeCut: true, afterCut, bothCut: afterCut });
+  const d = descriptionDiff(before, head, { differ: true, alreadyCut: true, beforeCut: true, afterCut, bothCut: afterCut });
+  return d.hidden && head === before ? { ...d, storedSame: true } : d;
 }
 
 /** Null if the reply is not a usable request (another worker version, a corrupt reply). Never throws. */
@@ -91,7 +95,7 @@ function shownOf(req: ApprovalRequest): Shown | null {
     const ownerScript = typeof req.ownerScript === 'string' ? safeInline(req.ownerScript) : null;
     const pinFinding = findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party');
     const pinned = req.pinned;
-    const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? pinnedDiff(str(pinned.description), str(tool.description), req.pinnedDescriptionBytes) : null;
+    const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? pinnedDiff(str(pinned.description), str(tool.description), req.pinnedDescriptionBytes, req.pinnedCut === true || typeof req.pinnedDescriptionBytes === 'number') : null;
     // Rendered by the worker (shared argsText); shown again through `visible`, and anything else
     // in its place is shown as the sentence, never as data.
     const view = req.argsShown as Partial<ApprovalRequest['argsShown']> | undefined;

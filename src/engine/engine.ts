@@ -472,6 +472,18 @@ const PINS_FULL_DETAILS: Record<Exclude<PutResult, 'stored'>, string> = {
   'store-full': PINS_STORE_FULL_DETAIL,
 };
 
+/** Partial greys, most serious first: each refuses more of the site's own tools than the next. */
+const PARTIAL_ORDER: readonly string[] = [PINS_STORE_FULL_DETAIL, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, LIAR_STORE_FULL_DETAIL];
+const partialRank = (d: string | undefined): number => {
+  const i = d === undefined ? -1 : PARTIAL_ORDER.indexOf(d);
+  return i === -1 ? PARTIAL_ORDER.length : i;
+};
+function mostSeriousPartial(ds: ReadonlySet<string>): string | null {
+  let best: string | null = null;
+  for (const d of ds) if (best === null || partialRank(d) < partialRank(best)) best = d;
+  return best;
+}
+
 /**
  * A stored pin's definition for the log: a part the store cut is a TruncatedField of its full size
  * and its stored head (as the log cuts its own copies, so the trace compares them as cut).
@@ -479,9 +491,11 @@ const PINS_FULL_DETAILS: Record<Exclude<PutResult, 'stored'>, string> = {
 function loggedPin(pin: PinnedDef): LoggedTool {
   const t = loggedTool(pin.tool);
   const c = pin.cut;
-  if (c === undefined) return t;
+  if (c === undefined || Object.keys(c).length === 0) return t;
   return {
     ...t,
+    // Some part was not stored, so a change can lie where no stored copy shows it.
+    storedCut: true as const,
     ...(c.description !== undefined ? { description: { truncated: true as const, bytes: c.description, head: pin.tool.description } } : {}),
     ...(c.inputSchema !== undefined ? { inputSchema: { truncated: true as const, bytes: c.inputSchema, head: '' } } : {}),
   };
@@ -1328,9 +1342,11 @@ export class Engine {
    */
   private healStale(tabId: number, rec: TabRecord): void {
     if (rec.staleFrames.size > 0 || rec.otherInactive) return;
+    // A further stale frame greys and logs again, also when a partial grey took the stale one's place.
+    rec.staleSeen = false;
     if (rec.state.inactive?.reason === 'engine-error' && rec.state.inactive.detail === STALE_FRAME_DETAIL) {
-      rec.state.inactive = null;
-      rec.staleSeen = false; // a further stale frame greys and logs again
+      const worst = mostSeriousPartial(rec.partials);
+      rec.state.inactive = worst === null ? null : { reason: 'engine-error', detail: worst };
       this.badge(tabId);
     }
   }
@@ -1997,6 +2013,7 @@ export class Engine {
       pinned: p.pin?.tool ?? null,
       // The first-seen description was stored cut: its full size, so the window compares it as cut.
       ...(p.pin?.cut?.description !== undefined ? { pinnedDescriptionBytes: p.pin.cut.description } : {}),
+      ...(p.pin?.cut !== undefined && Object.keys(p.pin.cut).length > 0 ? { pinnedCut: true as const } : {}),
       caller: p.caller,
       callerOrigin: p.callerOrigin,
       ...(p.standIn ? { standIn: true } : {}),
@@ -2368,8 +2385,12 @@ export class Engine {
     // the place of a stale-frame grey (the more serious of the two), and stays when that heals.
     if (partial) rec.partials.add(d);
     else if (!(reason === 'engine-error' && d === STALE_FRAME_DETAIL)) rec.otherInactive = true;
-    const staleShown = rec.state.inactive?.reason === 'engine-error' && rec.state.inactive.detail === STALE_FRAME_DETAIL;
-    if (rec.state.inactive === null || (partial && staleShown)) rec.state.inactive = d === undefined ? { reason } : { reason, detail: d };
+    const shown = rec.state.inactive;
+    const staleShown = shown?.reason === 'engine-error' && shown.detail === STALE_FRAME_DETAIL;
+    // Of partial greys the most serious is shown (one that refuses the site's own tools before the
+    // third-party share), so a sentence that is no longer true is never left on screen.
+    const lessSerious = shown?.reason === 'engine-error' && shown.detail !== undefined && PARTIAL_CHECK_DETAILS.has(shown.detail) && partialRank(d) < partialRank(shown.detail);
+    if (shown === null || (partial && (staleShown || lessSerious))) rec.state.inactive = d === undefined ? { reason } : { reason, detail: d };
     const slot = inactiveSlot(reason, d);
     const first = !rec.inactiveLogged.has(slot);
     if (log && (first || rec.inactiveLogs < MAX_INACTIVE_LOGS_PER_TAB)) {

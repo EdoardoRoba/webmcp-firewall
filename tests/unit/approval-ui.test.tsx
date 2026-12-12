@@ -272,6 +272,23 @@ describe('Approval', () => {
     expect(diff).toContain('+ Pays anyone.');
   });
 
+  it('a same-length change past the stored part is said to be in a part that was not stored', async () => {
+    const full = `${'a'.repeat(1999)}${String.fromCodePoint(0x1f600)}${'x'.repeat(5000)}`;
+    const changed = `${full.slice(0, -1)}y`;
+    const pinned = { ...request().tool, description: 'a'.repeat(1999) };
+    const tool = { ...request().tool, description: changed };
+    await mount(fakeApi(request({ tool, pinned, pinnedCut: true, pinnedDescriptionBytes: new TextEncoder().encode(full).length, findings: [{ kind: 'pin-changed-first-party', reason: 'this site changed the definition' }] })));
+    expect(byId('pin-diff')!.textContent).not.toMatch(/^[+-] /m);
+    expect(byId('pin-diff-cut')!.textContent).toContain('The change is in a part that was not stored.');
+  });
+
+  it('a change only in a part not stored (the schema) is said, though the descriptions are the same', async () => {
+    const pinned = { ...request().tool, description: 'Pays.', inputSchema: null };
+    const tool = { ...request().tool, description: 'Pays.' };
+    await mount(fakeApi(request({ tool, pinned, pinnedCut: true, findings: [{ kind: 'pin-changed-first-party', reason: 'this site changed the definition' }] })));
+    expect(text()).toContain('The change is in a part that was not stored.');
+  });
+
   it('a stand-in offers no allow-site and says the tool is unidentified', async () => {
     await mount(fakeApi(request({ standIn: true, tool: { ...request().tool, name: '(unknown tool)' } })));
     expect(byId('allow-site')).toBeNull();

@@ -30,6 +30,8 @@ export const PIN_SITES_TEXT = Object.freeze({
   title: 'Sites with remembered tool versions',
   help: 'How many tool versions the firewall remembers for each site, and the space they take. When a share is full, new tools are not remembered until you forget some here.',
   empty: 'No site has remembered tool versions.',
+  filter: 'Find a site',
+  noMatch: 'No site with remembered tool versions matches.',
   site: 'Site',
   count: 'Versions',
   size: 'Size',
@@ -61,16 +63,23 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
   const [rowError, setRowError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [allResult, setAllResult] = useState<{ ok: true; removed: number } | { ok: false } | null>(null);
+  const [filter, setFilter] = useState('');
   const heading = useRef<HTMLHeadingElement>(null);
   const confirmNo = useRef<HTMLButtonElement>(null);
+  const filterRef = useRef('');
+  /** Only the latest read is shown (a slower earlier answer for another filter is dropped). */
+  const reads = useRef(0);
 
   const load = async (): Promise<void> => {
+    const read = ++reads.current;
+    const match = filterRef.current.trim();
     let r: Awaited<ReturnType<FirewallApi['pinsSites']>>;
     try {
-      r = await api.pinsSites();
+      r = await api.pinsSites(match === '' ? undefined : match);
     } catch {
       r = undefined;
     }
+    if (read !== reads.current) return;
     setList(r?.ok === true && Array.isArray(r.items) ? { kind: 'ready', items: r.items.filter(isSummary), truncated: r.truncated === true } : { kind: 'failed' });
   };
   useEffect(() => {
@@ -117,7 +126,16 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
     setBusy(false);
   };
 
-  const shown = list.kind === 'ready' ? list.items.slice(0, MAX_SITE_ROWS) : [];
+  const onFilter = (value: string): void => {
+    filterRef.current = value;
+    setFilter(value);
+    void load();
+  };
+  // The worker filters on the stored name (so a site past the first listed ones is found); the shown
+  // text is filtered too, the same plain substring with case ignored.
+  const q = filter.trim().toLowerCase();
+  const matches = (s: PinSiteSummary): boolean => q === '' || s.site.toLowerCase().includes(q) || shownInline(s.site, CELL_CHARS).toLowerCase().includes(q);
+  const shown = list.kind === 'ready' ? list.items.filter(matches).slice(0, MAX_SITE_ROWS) : [];
   const cut = list.kind === 'ready' && (list.truncated || list.items.length > MAX_SITE_ROWS);
 
   return (
@@ -129,6 +147,12 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
       <p id="pin-sites-forget-help" class="explain">
         {T.forgetSiteHelp}
       </p>
+      <div class="row">
+        <label>
+          {T.filter}{' '}
+          <input type="search" data-testid="pin-sites-filter" value={filter} maxLength={200} onInput={(e) => onFilter((e.currentTarget as HTMLInputElement).value)} />
+        </label>
+      </div>
       {list.kind === 'loading' && <p class="notice">{T.loading}</p>}
       {list.kind === 'failed' && (
         <div class="row">
@@ -140,7 +164,7 @@ export function PinSites({ api, readOnly, round, onChanged }: { api: FirewallApi
           </button>
         </div>
       )}
-      {list.kind === 'ready' && list.items.length === 0 && <p>{T.empty}</p>}
+      {list.kind === 'ready' && shown.length === 0 && <p data-testid="pin-sites-empty">{q === '' ? T.empty : T.noMatch}</p>}
       {cut && (
         <p class="notice" data-testid="pin-sites-truncated">
           {T.truncated(shown.length)}

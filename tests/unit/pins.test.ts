@@ -3,13 +3,17 @@ import { canonicalJson, MAX_CANONICAL_NODES } from '../../src/shared/canonical';
 import { STORAGE_KEYS } from '../../src/shared/constants';
 import type { ToolSnapshot } from '../../src/shared/types';
 import {
+  PIN_HASHED_KEY_PREFIX,
   PIN_HEAD_CHARS,
   PIN_LIMITS,
+  PIN_NAME_MAX,
+  PIN_OWNER_MAX,
   PIN_MAX_DEPTH,
   PIN_STORE_CORRUPTED,
   memoryPinStore,
   pinDomain,
   pinHash,
+  pinKey,
   storagePinStore,
   toOrigin,
   type MigrationResult,
@@ -432,6 +436,81 @@ describe('pin store caps (both stores)', () => {
       expect(await domain.put('b.example.test', 'x', tp(small()))).toBe('stored');
       expect(await domain.put('c.example.test', 'x', tp(small()))).toBe('third-party-full');
       expect(await domain.put('c.example.test', 'own', small())).toBe('stored');
+    });
+
+    it.each([
+      ['CJK', '漢'],
+      ['astral', String.fromCodePoint(0x1f600)],
+    ])('per-pin cap in %s text: at the cap the pin is stored whole, one byte over it is cut', async (_label, ch) => {
+      const base = small(1, ch.repeat(2500));
+      const p = { ...base, tool: { ...base.tool, inputSchema: null } };
+      const exact = utf8Bytes(JSON.stringify('t')) + 1 + utf8Bytes(JSON.stringify(p));
+      const at = make(LIMITS({ perPinBytes: exact }));
+      await at.put('a.test', 't', p);
+      expect(await at.get('a.test', 't')).toEqual(p);
+      const over = make(LIMITS({ perPinBytes: exact - 1 }));
+      await over.put('a.test', 't', p);
+      const got = (await over.get('a.test', 't'))!;
+      expect(got.cut).toEqual({ description: utf8Bytes(p.tool.description) });
+      expect(got.hash).toBe(p.hash);
+      expect(got.tool.description.length).toBeLessThanOrEqual(PIN_HEAD_CHARS);
+    });
+
+    it('a 200 KB name is keyed by its hash and stored cut, so the pin stays near the per-pin cap', async () => {
+      const store = make();
+      const name = 'n'.repeat(200_000);
+      const base = small();
+      const p = { ...base, tool: { ...base.tool, name } };
+      expect(await store.put('a.test', name, p)).toBe('stored');
+      const got = (await store.get('a.test', name))!;
+      expect(got.hash).toBe(p.hash);
+      expect(got.tool.name).toBe(name.slice(0, PIN_NAME_MAX));
+      expect(got.cut).toEqual({ name: 200_000 });
+      const [site] = await store.sites();
+      expect(site!.bytes).toBeLessThan(1000);
+      const key = pinKey(name);
+      expect(key.startsWith(PIN_HASHED_KEY_PREFIX)).toBe(true);
+      // Listed by its cut name, with the key `remove` takes.
+      expect(await store.list('a.test')).toEqual([{ site: 'a.test', tool: name.slice(0, PIN_NAME_MAX), key, ownerOrigin: OWNER, pinnedAt: 1 }]);
+      expect(await store.remove('a.test', key)).toBe(1);
+      expect(await store.get('a.test', name)).toBeNull();
+    });
+
+    it('two long names that differ only after the cut do not share a pin', async () => {
+      const store = make();
+      const a = `${'n'.repeat(500)}a`;
+      const b = `${'n'.repeat(500)}b`;
+      const base = small();
+      await store.put('a.test', a, { ...base, hash: 'ha', tool: { ...base.tool, name: a } });
+      await store.put('a.test', b, { ...base, hash: 'hb', tool: { ...base.tool, name: b } });
+      expect((await store.get('a.test', a))!.hash).toBe('ha');
+      expect((await store.get('a.test', b))!.hash).toBe('hb');
+      expect((await store.sites())[0]!.count).toBe(2);
+      // A short name that looks like a hashed key is hashed too, so it cannot take a long name's place.
+      const look = pinKey(a);
+      await store.put('a.test', look, { ...base, hash: 'hl', tool: { ...base.tool, name: look } });
+      expect((await store.get('a.test', a))!.hash).toBe('ha');
+      expect((await store.get('a.test', look))!.hash).toBe('hl');
+      const snap = await store.snapshot(['a.test']);
+      expect(snap('a.test', a)?.hash).toBe('ha');
+      expect(snap('a.test', b)?.hash).toBe('hb');
+    });
+
+    it('a data: owner of 300 KB is stored as its first 2,048 characters', async () => {
+      const store = make();
+      const owner = `data:text/javascript,${'x'.repeat(300_000)}`;
+      expect(await store.put('a.test', 't', { ...small(), ownerOrigin: owner })).toBe('stored');
+      const got = (await store.get('a.test', 't'))!;
+      expect(got.ownerOrigin).toBe(owner.slice(0, PIN_OWNER_MAX));
+      expect(got.cut).toEqual({ ownerOrigin: owner.length });
+      expect((await store.sites())[0]!.bytes).toBeLessThan(3000);
+    });
+
+    it('sites(limit, match) filters on the site before the limit, case ignored', async () => {
+      const store = make();
+      for (const s of ['a1.test', 'a2.test', 'zz-Bank.test']) await store.put(s, 't', small());
+      expect((await store.sites(1, 'bank')).map((x) => x.site)).toEqual(['zz-Bank.test']);
+      expect((await store.sites(undefined, '')).length).toBe(3);
     });
 
     it('removeAll forgets every site', async () => {
@@ -923,4 +1002,44 @@ describe('storagePinStore: a large migration does not starve the worker', () => 
     expect(turns).toBeGreaterThan(10);
     expect((await store.sites()).length).toBe(1000);
   }, 60_000);
+});
+
+describe('storagePinStore: stored heads survive the real store', () => {
+  it('a cut description never ends in half of a surrogate pair, so the stored copy reads back unchanged', async () => {
+    const fake = fakeStorageArea({ utf8: true });
+    const store = storagePinStore(fake.area);
+    // The astral character takes units PIN_HEAD_CHARS-1 and PIN_HEAD_CHARS: a plain slice would split it.
+    const description = `${'a'.repeat(PIN_HEAD_CHARS - 1)}${String.fromCodePoint(0x1f600)}${'b'.repeat(70_000)}`;
+    await store.put('a.test', 't', small(1, description));
+    const got = (await storagePinStore(fake.area).get('a.test', 't'))!;
+    expect(got.tool.description).toBe('a'.repeat(PIN_HEAD_CHARS - 1));
+    expect(got.tool.description).not.toContain('�');
+    expect(description.startsWith(got.tool.description)).toBe(true);
+  });
+
+  it('a cut name and owner end on whole characters too', async () => {
+    const fake = fakeStorageArea({ utf8: true });
+    const store = storagePinStore(fake.area);
+    const astral = String.fromCodePoint(0x1f600);
+    const name = `${'n'.repeat(PIN_NAME_MAX - 1)}${astral}tail`;
+    const owner = `data:,${'o'.repeat(PIN_OWNER_MAX - 7)}${astral}tail`;
+    const base = small();
+    await store.put('a.test', name, { ...base, ownerOrigin: owner, tool: { ...base.tool, name } });
+    const got = (await storagePinStore(fake.area).get('a.test', name))!;
+    expect(got.tool.name).toBe('n'.repeat(PIN_NAME_MAX - 1));
+    expect(got.ownerOrigin).toBe(owner.slice(0, PIN_OWNER_MAX - 1));
+  });
+});
+
+describe('storagePinStore: removeAll says what was really removed', () => {
+  it('a row left for a site with no entry is not counted', async () => {
+    const fake = fakeStorageArea();
+    const store = storagePinStore(fake.area);
+    await store.put('a.test', 'x', small());
+    await store.put('b.test', 'x', small());
+    await store.put('b.test', 'y', small());
+    fake.data.delete(v2('b.test'));
+    expect(await store.removeAll()).toBe(1);
+    expect(fake.data.get(INDEX)).toEqual({});
+  });
 });

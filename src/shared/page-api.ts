@@ -38,7 +38,7 @@ export type PageRequest =
   | { kind: 'pins-list'; site?: string }
   | { kind: 'pins-reset'; site: string; tool?: string }
   /** Per site: how many tool versions are remembered and their size (the pin index). */
-  | { kind: 'pins-sites' }
+  | { kind: 'pins-sites'; match?: string }
   /** Forgets every remembered tool version of every site (logged as a person's action). */
   | { kind: 'pins-reset-all' }
   | { kind: 'grants-list' }
@@ -248,7 +248,7 @@ const SHAPES: Record<PageKind, { required: Record<string, Guard>; optional?: Rec
   'sites-list': { required: {} },
   'pins-list': { required: {}, optional: { site: str(MAX_REQUEST_STRING) } },
   'pins-reset': { required: { site: str(MAX_REQUEST_STRING) }, optional: { tool: str(MAX_REQUEST_STRING) } },
-  'pins-sites': { required: {} },
+  'pins-sites': { required: {}, optional: { match: str(MAX_REQUEST_STRING) } },
   'pins-reset-all': { required: {} },
   'grants-list': { required: {} },
   'grants-revoke': { required: { key: str(MAX_REQUEST_STRING) } },

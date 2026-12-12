@@ -383,7 +383,7 @@ export function SettingsView({ api, view, write, readOnly }: Omit<SectionProps, 
             : r;
         }}
         spec={(p) => ({ key: `${p.site}|${p.tool}`, site: p.site, tool: p.tool })}
-        act={async (p) => (await api.pinsReset(p.site, p.tool))?.ok === true}
+        act={async (p) => (await api.pinsReset(p.site, typeof p.key === 'string' ? p.key : p.tool))?.ok === true}
         onActed={() => setSitesRound((r) => r + 1)}
       />
     </section>

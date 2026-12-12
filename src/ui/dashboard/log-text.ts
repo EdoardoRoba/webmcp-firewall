@@ -33,7 +33,7 @@ export const TYPE_LABELS: Record<LogEvent['type'], string> = Object.freeze({
   'log-throttled': 'Log limit reached',
   'tool-lied': 'Tool lied',
   'decoy-hit': 'Trap tool used',
-  'pins-reset': 'Pins reset',
+  'pins-reset': 'Remembered versions forgotten',
   'grants-revoke': 'Grant revoked',
   'settings-write': 'Settings saved',
   'settings-reset': 'Settings reset',
@@ -197,8 +197,8 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
       };
     case 'pins-reset': {
       const n = count(e.removed);
-      const where = e.site === null ? ' from every site' : '';
-      return { tool: fieldText(e.tool), outcome: n === null ? (e.site === null ? 'Forgotten for every site' : '') : `${n} removed${where}` };
+      if (e.site === null) return { tool: '', outcome: n === null ? 'Every site' : `Every site: ${n} forgotten` };
+      return { tool: fieldText(e.tool), outcome: n === null ? '' : `${n} removed` };
     }
     case 'grants-revoke':
       return { tool: fieldText(e.key), outcome: '' };
