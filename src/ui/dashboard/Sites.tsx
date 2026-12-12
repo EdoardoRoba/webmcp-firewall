@@ -1,23 +1,29 @@
 /**
  * Sites (Simple and Advanced): every site the firewall knows, with its tools on or off (the kill
- * switch, per host: every port) and the person's choice for it (site actions, per site key).
+ * switch, per host: every port, and every subdomain) and the person's choice for it (site actions,
+ * per site key).
  *
  * Site names come from the worker's `sites-list` and originally from pages: they are shown as
  * text through `shownInline`, and a write names exactly the `site` / `host` value the list
  * returned, never text typed or read from a page. Site actions are written whole through the
  * shell's `write` (the worker validates them); the select shows what the settings view holds, so a
  * refused write leaves the stored choice on screen. Kill-switch changes go to `killSwitchHost`; the
- * list is read again after each one. Fails open, visibly: a failed read says so (never "No sites
- * yet"), and nothing here can block a site.
+ * list is read again after each one. A row switched off through a parent host (`killSwitchVia`)
+ * shows off and cannot be turned on here. Fails open, visibly: a failed read says so (never "No
+ * sites yet"), and nothing here can block a site.
  */
 import { useEffect, useState } from 'preact/hooks';
-import type { SiteAction, SiteSetting } from '../../engine/settings';
+import { coveringHost } from '../../engine/killswitch';
+import { MAX_SITE_ACTIONS, type SiteAction, type SiteSetting } from '../../engine/settings';
 import { LOCKED_TEXT } from '../../shared/locks';
 import type { PageResponses, SettingsView, SiteSummary } from '../../shared/page-api';
 import { Locked } from '../shared/Locked';
 import { LIST_FAILED } from '../shared/plain';
 import { shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
+
+/** `data-site` holds at most this many characters of the site key. */
+const DATA_SITE_CHARS = 300;
 
 /** Every string Sites shows (checked against the jargon list); functions take a host or a count. */
 export const SITES_TEXT = Object.freeze({
@@ -28,15 +34,24 @@ export const SITES_TEXT = Object.freeze({
   normal: 'Normal',
   allow: "Don't ask me",
   ask: 'Always ask',
-  block: 'Block all tools',
-  actionHelp:
-    "For this site: Normal follows your protection level. Don't ask me lets an assistant use this site's tools without asking you, but it never lets through what the firewall blocks, and you are still asked when the firewall could not read a request in full. Always ask asks you before an assistant uses a tool here, unless the firewall blocks it. Block all tools blocks every assistant request to this site's tools.",
-  killHelp: (host: string) => `Turning this off hides every tool on ${host} from all agents after a reload; it applies to every port of ${host}.`,
+  block: 'Block assistants',
+  normalHelp: 'Follows your protection level.',
+  allowHelp:
+    "An assistant can use this site's tools without asking you, even tools that look like they move money or change accounts. Anything your protection level blocks stays blocked, and you are still asked when the firewall could not read a request in full or does not know the tool.",
+  askHelp:
+    "You are asked before an assistant uses a tool here, unless the firewall blocks it, one of your rules allows it, or you already allowed this site during this visit. The site's own page is not asked about.",
+  blockHelp:
+    "Blocks every request from an assistant or another website to this site's tools, unless one of your own rules allows it. The site's own page can still use its tools; to switch them off completely, turn off Tools on.",
+  killHelp: (host: string) =>
+    `Turning this off switches off every tool on ${host} and its subdomains, for every assistant and for the site itself. It applies to every port of ${host} and takes effect when you reload the page.`,
+  inherited: (parent: string) => `Off because ${parent} is off.`,
   empty: 'No sites yet.',
   loading: 'Loading…',
   failed: LIST_FAILED,
   retry: 'Try again',
   truncated: (n: number) => `Showing the first ${n} sites.`,
+  full: (n: number) => `You have chosen a setting for ${n} sites, the most allowed. Set one back to Normal to add another.`,
+  choiceInvalid: 'That choice could not be saved.',
   saved: 'Saved.',
   killLocked: LOCKED_TEXT,
   killInvalid: 'This site name could not be used, so nothing was changed.',
@@ -48,6 +63,7 @@ export const SITES_TEXT = Object.freeze({
 type ActionChoice = SiteAction | '';
 const CHOICES: readonly ActionChoice[] = ['', 'allow', 'ask', 'block'];
 const CHOICE_TEXT: Record<ActionChoice, string> = { '': SITES_TEXT.normal, allow: SITES_TEXT.allow, ask: SITES_TEXT.ask, block: SITES_TEXT.block };
+const CHOICE_HELP: Record<ActionChoice, string> = { '': SITES_TEXT.normalHelp, allow: SITES_TEXT.allowHelp, ask: SITES_TEXT.askHelp, block: SITES_TEXT.blockHelp };
 const isChoice = (v: string): v is ActionChoice => (CHOICES as readonly string[]).includes(v);
 
 type List = { kind: 'loading' } | { kind: 'failed' } | { kind: 'ready'; items: SiteSummary[]; truncated: boolean };
@@ -74,7 +90,7 @@ export function withSiteAction(current: readonly SiteSetting[], site: string, ac
 export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
   const [list, setList] = useState<List>({ kind: 'loading' });
   const [message, setMessage] = useState('');
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
   const load = async (): Promise<void> => {
     let r: PageResponses['sites-list'] | undefined;
@@ -89,12 +105,15 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
     void load();
   }, []);
 
-  const hostLocked = (s: SiteSummary): boolean => s.killSwitchLocked === true || view.locks.killSwitchHosts.includes(s.host);
+  /** Policy keeps the host (or a parent host) switched off; compared in the plain host form. */
+  const hostLocked = (s: SiteSummary): boolean => s.killSwitchLocked === true || coveringHost(s.host, view.locks.killSwitchHosts) !== null;
+  const inherited = (s: SiteSummary): string | null => (typeof s.killSwitchVia === 'string' && s.killSwitchVia !== '' ? s.killSwitchVia : null);
   const actionOf = (site: string): ActionChoice => view.settings.siteActions.find((a) => a.site === site)?.action ?? '';
 
+  // One change at a time: `busy` covers the change and the list read after it.
   const setTools = async (s: SiteSummary, toolsOn: boolean): Promise<void> => {
-    if (readOnly || busy !== null || hostLocked(s)) return;
-    setBusy(s.site);
+    if (readOnly || busy || hostLocked(s) || inherited(s) !== null) return;
+    setBusy(true);
     let r: KillAnswer;
     try {
       r = await api.killSwitchHost(s.host, !toolsOn);
@@ -104,24 +123,38 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
     setMessage(killMessage(s.host, r));
     // The answer is ok even when nothing changed: the list says what holds now.
     if (r?.ok === true) await load();
-    setBusy(null);
+    setBusy(false);
   };
 
   const setAction = async (s: SiteSummary, value: string): Promise<void> => {
-    if (readOnly || busy !== null || view.locks.siteActions === true || !isChoice(value) || value === actionOf(s.site)) return;
-    setBusy(s.site);
+    if (readOnly || busy || view.locks.siteActions === true || !isChoice(value) || value === actionOf(s.site)) return;
+    const current = view.settings.siteActions;
+    const adding = value !== '' && !current.some((a) => a.site === s.site);
+    setBusy(true);
+    if (adding && current.length >= MAX_SITE_ACTIONS) {
+      setMessage(SITES_TEXT.full(MAX_SITE_ACTIONS));
+      // Re-rendering puts the select back to Normal.
+      setBusy(false);
+      return;
+    }
     setMessage('');
-    await write({ siteActions: withSiteAction(view.settings.siteActions, s.site, value === '' ? null : value) });
+    const r = await write({ siteActions: withSiteAction(current, s.site, value === '' ? null : value) });
+    if (!r.ok && r.error === 'invalid') setMessage(SITES_TEXT.choiceInvalid);
     // Re-rendering puts the select back to the stored choice when the write was refused.
-    setBusy(null);
+    setBusy(false);
   };
 
   return (
     <section aria-labelledby="section-title" data-testid="sites">
       <h2 id="section-title">{SITES_TEXT.title}</h2>
-      <p id="site-action-help" class="explain">
-        {SITES_TEXT.actionHelp}
-      </p>
+      <dl id="site-action-help" class="explain">
+        {CHOICES.map((c) => (
+          <div key={c}>
+            <dt>{CHOICE_TEXT[c]}</dt>
+            <dd>{CHOICE_HELP[c]}</dd>
+          </div>
+        ))}
+      </dl>
       <p role="status" class="notice" data-testid="sites-message">
         {message}
       </p>
@@ -154,36 +187,45 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
           <tbody>
             {list.items.map((s, i) => {
               const host = shownInline(s.host);
-              const disabled = readOnly || busy !== null;
+              const via = inherited(s);
+              const disabled = readOnly || busy;
               return (
-                <tr key={s.site} data-testid="site-row" data-site={s.site}>
-                  <th scope="row">{shownInline(s.site)}</th>
+                <tr key={s.site} data-testid="site-row" data-site={s.site.slice(0, DATA_SITE_CHARS)}>
+                  <th scope="row" id={`site-name-${i}`}>
+                    {shownInline(s.site)}
+                  </th>
                   <td>
                     <Locked locked={hostLocked(s)}>
                       <label>
                         <input
                           type="checkbox"
                           data-testid="site-tools-on"
-                          checked={s.killSwitch !== true}
-                          disabled={disabled}
+                          checked={s.killSwitch !== true && via === null}
+                          disabled={disabled || via !== null}
+                          aria-labelledby={`tools-label-${i} site-name-${i}`}
                           aria-describedby={`kill-help-${i}`}
                           onChange={(e) => void setTools(s, e.currentTarget.checked)}
                         />{' '}
-                        {SITES_TEXT.toolsOn}
+                        <span id={`tools-label-${i}`}>{SITES_TEXT.toolsOn}</span>
                       </label>
                       <p id={`kill-help-${i}`} class="explain">
+                        {via !== null && <span data-testid="site-inherited">{SITES_TEXT.inherited(shownInline(via))}</span>}
+                        {via !== null && ' '}
                         {SITES_TEXT.killHelp(host)}
                       </p>
                     </Locked>
                   </td>
                   <td>
                     <Locked locked={view.locks.siteActions === true}>
-                      <label for={`site-action-${i}`}>{SITES_TEXT.forThisSite}</label>{' '}
+                      <label id={`action-label-${i}`} for={`site-action-${i}`}>
+                        {SITES_TEXT.forThisSite}
+                      </label>{' '}
                       <select
                         id={`site-action-${i}`}
                         data-testid="site-action"
                         value={actionOf(s.site)}
                         disabled={disabled}
+                        aria-labelledby={`action-label-${i} site-name-${i}`}
                         aria-describedby="site-action-help"
                         onChange={(e) => void setAction(s, e.currentTarget.value)}
                       >

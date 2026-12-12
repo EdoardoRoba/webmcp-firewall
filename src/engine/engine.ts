@@ -54,7 +54,7 @@
  * greyed and `firewall_inactive` (engine-error, stale-frame) logged once, and the port is closed
  * (`RECONNECT`), so a live frame's relay reconnects with a fresh epoch and replays.
  */
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON } from '../shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON } from '../shared/constants';
 import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
@@ -235,19 +235,16 @@ const MAX_CANCELLED = 1000;
 /** Inactive reports kept for top documents that are not (yet) the tab's current one. */
 const MAX_STASHED_DOCS = 8;
 
+// The block reasons of the approval caps live in shared/constants (the dashboard reads them too).
+export { TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON };
 export const UNKNOWN_TOOL = '(unknown tool)';
 export const LIST_TRUNCATED = '(list truncated)';
 export const MORE_UNWRAPPED = '(more)';
-export const TOO_MANY_PENDING = 'too many approvals are waiting on this tab';
-export const APPROVALS_CANCELLED_REASON = 'approvals on this page were cancelled repeatedly';
-export const APPROVALS_CAPPED_REASON = 'this page asked for approval too many times';
 /** `firewall_inactive` details (engine-error) when a tab's approval caps are reached. */
 export const APPROVALS_CANCELLED_DETAIL = 'approvals-cancelled';
 export const APPROVALS_CAPPED_DETAIL = 'approvals-capped';
-export const APPROVALS_RATE_REASON = 'too many approval requests from this tab; try again in a minute';
 export const APPROVALS_RATE_DETAIL = 'approvals-rate';
 export const DENIED_REASON = 'denied by the person using this browser';
-export const APPROVAL_FAILED_REASON = 'the firewall could not ask for approval';
 export const OPAQUE_PREFIX = 'opaque:';
 /** engine-error details that grey the tab without failing open: calls are still blocked, or the grey heals itself. */
 export const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, STALE_FRAME_DETAIL]);

@@ -8,6 +8,12 @@ export const APPROVAL_TIMEOUT_MS = 120_000;
 export const BLOCK_PREFIX = 'Blocked by WebMCP Firewall: ';
 /** The single reason text for an unanswered approval (engine timeout and hook cap). */
 export const TIMEOUT_REASON = 'no answer in 2 minutes';
+/** Block reasons when a tab's approval caps are reached (engine.ts), or no approval could be asked. */
+export const TOO_MANY_PENDING = 'too many approvals are waiting on this tab';
+export const APPROVALS_CANCELLED_REASON = 'approvals on this page were cancelled repeatedly';
+export const APPROVALS_CAPPED_REASON = 'this page asked for approval too many times';
+export const APPROVALS_RATE_REASON = 'too many approval requests from this tab; try again in a minute';
+export const APPROVAL_FAILED_REASON = 'the firewall could not ask for approval';
 export const LOG_RETENTION_DAYS_DEFAULT = 30;
 /** The audit log keeps at most this many events; the oldest go first. */
 export const LOG_MAX_EVENTS = 50_000;

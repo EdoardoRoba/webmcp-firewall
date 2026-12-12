@@ -1,14 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { FINDING_ORDER } from '../../src/engine/decide';
+import { FINDING_ORDER, SITE_LIST_REASON } from '../../src/engine/decide';
+import { APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, TIMEOUT_REASON, TOO_MANY_PENDING } from '../../src/shared/constants';
 import type { LogEvent } from '../../src/engine/log';
 import { LOCKED_TEXT } from '../../src/shared/locks';
 import type { DecidedBy, Finding, FindingKind } from '../../src/shared/types';
+import { CONFLICT_NOTICE, DASHBOARD_ERROR, POLICY_ERROR, READ_ONLY_NOTE, SECTION_LABELS, SETTINGS_INVALID, SHELL_TEXT, WRITE_ERROR, WRITE_INVALID, BACKUP_ERROR, RESET_ERROR } from '../../src/ui/dashboard/Dashboard';
 import { OVERVIEW_TEXT } from '../../src/ui/dashboard/Overview';
 import { SITES_TEXT } from '../../src/ui/dashboard/Sites';
-import { JARGON, LIST_FAILED, PLAIN_DECIDED_BY, PLAIN_FALLBACK, PLAIN_FINDING, plainBlock } from '../../src/ui/shared/plain';
+import { CAP_TEXT, JARGON, LIST_FAILED, NOT_ASKED_TEXT, PLAIN_DECIDED_BY, PLAIN_FALLBACK, PLAIN_FINDING, plainBlock } from '../../src/ui/shared/plain';
+import { FOOTER_TEXT } from '../../src/ui/shared/text';
 
 type Verdict = Extract<LogEvent, { type: 'verdict' }>;
 const finding = (kind: FindingKind, reason = `${kind} <b>page text</b>`): Finding => ({ kind, reason });
+/** A preset block whose reason is the joined reasons of `winning` (as decide.ts writes it). */
+const presetBlock = (findings: Finding[], winning: Finding[] = findings): Verdict => verdict({ findings, reason: winning.map((f) => f.reason).join('; ') });
 const verdict = (over: Partial<Verdict> = {}): Verdict => ({
   type: 'verdict',
   t: 1,
@@ -40,6 +45,8 @@ describe('plain text', () => {
     expect(PLAIN_FINDING.taint).toBe('it copied instructions from the page');
     expect(PLAIN_FINDING['directive-description']).toBe("the tool's description tried to give the assistant orders");
     expect(PLAIN_FINDING['incomplete-input']).toBe('the firewall could not read the whole request');
+    expect(PLAIN_FINDING.consequential).toBe('it looks like it could move money, change accounts, or send or delete things');
+    expect(PLAIN_FINDING['hidden-form']).toBe('it tried to submit a hidden form or a form with private fields');
   });
 
   it('decided-by texts', () => {
@@ -49,13 +56,14 @@ describe('plain text', () => {
       'user-rule': 'one of your rules',
       'site-list': 'your setting for this site',
       'managed-rule': "your organization's rule",
-      decoy: 'a trap tool was used',
+      decoy: 'a trap tool was used on this page, so its tools are blocked until you reload it',
     });
   });
 
   it('no Simple-mode string contains jargon', () => {
-    const all = [...Object.values(PLAIN_FINDING), ...Object.values(PLAIN_DECIDED_BY), PLAIN_FALLBACK, LIST_FAILED, LOCKED_TEXT, ...strings(OVERVIEW_TEXT), ...strings(SITES_TEXT)];
-    expect(all.length).toBeGreaterThan(40);
+    const shell = [CONFLICT_NOTICE, WRITE_ERROR, WRITE_INVALID, POLICY_ERROR, DASHBOARD_ERROR, READ_ONLY_NOTE, SETTINGS_INVALID, BACKUP_ERROR, RESET_ERROR, FOOTER_TEXT, ...Object.values(SECTION_LABELS), ...strings(SHELL_TEXT)];
+    const all = [...Object.values(PLAIN_FINDING), ...Object.values(PLAIN_DECIDED_BY), PLAIN_FALLBACK, CAP_TEXT, NOT_ASKED_TEXT, LIST_FAILED, LOCKED_TEXT, ...strings(OVERVIEW_TEXT), ...strings(SITES_TEXT), ...shell];
+    expect(all.length).toBeGreaterThan(70);
     for (const s of all) {
       for (const j of JARGON) expect(s, `${s} matches ${j}`).not.toMatch(j);
     }
@@ -71,40 +79,70 @@ describe('plain text', () => {
 
 describe('plainBlock', () => {
   it('a taint verdict', () => {
-    expect(plainBlock(verdict({ findings: [finding('taint')] }))).toBe('Blocked because it copied instructions from the page.');
+    expect(plainBlock(presetBlock([finding('taint')]))).toBe('Blocked because it copied instructions from the page.');
   });
 
   it('a person deny, and the other decided-by texts', () => {
     expect(plainBlock(verdict({ decidedBy: 'person', findings: [finding('taint')] }))).toBe('Blocked because you said no.');
-    const cases: [DecidedBy, string][] = [
-      ['timeout', 'Blocked because nobody answered within 2 minutes.'],
-      ['user-rule', 'Blocked because one of your rules.'],
-      ['managed-rule', "Blocked because your organization's rule."],
-      ['site-list', 'Blocked because your setting for this site.'],
-      ['decoy', 'Blocked because a trap tool was used.'],
-    ];
-    for (const [decidedBy, text] of cases) expect(plainBlock(verdict({ decidedBy, findings: [finding('consequential')] }))).toBe(text);
+    expect(plainBlock(verdict({ decidedBy: 'timeout', reason: TIMEOUT_REASON }))).toBe('Blocked because nobody answered within 2 minutes.');
+    expect(plainBlock(verdict({ decidedBy: 'user-rule', reason: 'my note' }))).toBe('Blocked because one of your rules.');
+    expect(plainBlock(verdict({ decidedBy: 'managed-rule', reason: 'rule' }))).toBe("Blocked because your organization's rule.");
+    expect(plainBlock(verdict({ decidedBy: 'site-list', reason: SITE_LIST_REASON }))).toBe('Blocked because your setting for this site.');
+    expect(plainBlock(verdict({ decidedBy: 'decoy', findings: [finding('decoy-called')] }))).toBe('Blocked because a trap tool was used on this page, so its tools are blocked until you reload it.');
   });
 
-  it('the first finding in FINDING_ORDER wins', () => {
-    expect(plainBlock(verdict({ findings: [finding('consequential'), finding('foreign-url'), finding('proven-liar')] }))).toBe('Blocked because it tried to send data to another website.');
+  it('names the finding that decided, not the first one listed', () => {
+    const consequential = finding('consequential', 'it looks consequential');
+    const pin = finding('pin-changed-first-party', 'the definition changed');
+    const foreign = finding('foreign-url', 'an argument names another site');
+    // Balanced: consequential and the first-party change ask, the foreign URL blocks.
+    expect(plainBlock(presetBlock([consequential, pin, foreign], [foreign]))).toBe('Blocked because it tried to send data to another website.');
+    // Two winners: the first of them in FINDING_ORDER.
+    expect(plainBlock(presetBlock([consequential, pin, foreign], [foreign, pin]))).toBe('Blocked because this site changed the tool since it was first seen.');
+  });
+
+  it('findings that are not in the reason are not named', () => {
+    expect(plainBlock(verdict({ findings: [finding('taint', 'copied')], reason: 'preset default' }))).toBe(`Blocked because ${PLAIN_FALLBACK}.`);
+    expect(plainBlock(verdict({ findings: [finding('taint', 'copied')], reason: undefined }))).toBe(`Blocked because ${PLAIN_FALLBACK}.`);
+    // An empty finding reason matches nothing.
+    expect(plainBlock(verdict({ findings: [finding('taint', '')], reason: 'anything' }))).toBe(`Blocked because ${PLAIN_FALLBACK}.`);
+  });
+
+  it('an approval-cap block says the page asked too often, whatever decided before', () => {
+    for (const reason of [APPROVALS_RATE_REASON, APPROVALS_CAPPED_REASON, APPROVALS_CANCELLED_REASON, TOO_MANY_PENDING]) {
+      for (const decidedBy of ['preset', 'site-list', 'user-rule', 'managed-rule'] as DecidedBy[]) {
+        expect(plainBlock(verdict({ decidedBy, reason, findings: [finding('consequential', reason)] }))).toBe(`Blocked because ${CAP_TEXT}.`);
+      }
+      expect(plainBlock({ type: 'verdict-compact', t: 1, tabId: 1, origin: null, callId: 'c', tool: 'x', caller: 'external', outcome: 'block', decidedBy: 'site-list', reason })).toBe(`Blocked because ${CAP_TEXT}.`);
+    }
+    expect(CAP_TEXT).toBe('this page sent too many requests to ask you about');
+  });
+
+  it('a block because no approval could be asked says so', () => {
+    expect(plainBlock(verdict({ decidedBy: 'site-list', reason: APPROVAL_FAILED_REASON }))).toBe(`Blocked because ${NOT_ASKED_TEXT}.`);
+  });
+
+  it('a site setting is named only for its own reason', () => {
+    expect(plainBlock(verdict({ decidedBy: 'site-list', reason: 'something else' }))).toBe(`Blocked because ${PLAIN_FALLBACK}.`);
   });
 
   it('no findings, unknown kinds, a compact row and a malformed row fall back', () => {
     const fallback = `Blocked because ${PLAIN_FALLBACK}.`;
     expect(plainBlock(verdict())).toBe(fallback);
-    expect(plainBlock(verdict({ findings: [{ kind: '<img src=x>' as FindingKind, reason: 'x' }, { kind: 'toString' as FindingKind, reason: 'y' }] }))).toBe(fallback);
+    expect(plainBlock(verdict({ reason: 'x; y', findings: [{ kind: '<img src=x>' as FindingKind, reason: 'x' }, { kind: 'toString' as FindingKind, reason: 'y' }] }))).toBe(fallback);
     expect(plainBlock(verdict({ findings: 'nope' as unknown as Finding[] }))).toBe(fallback);
     expect(plainBlock(verdict({ findings: [null as unknown as Finding] }))).toBe(fallback);
     expect(plainBlock(verdict({ decidedBy: '__proto__' as DecidedBy }))).toBe(fallback);
+    expect(plainBlock(verdict({ reason: 42 as unknown as string, findings: [finding('taint', '42')] }))).toBe(fallback);
     expect(plainBlock({ type: 'verdict-compact', t: 1, tabId: 1, origin: null, callId: 'c', tool: 'x', caller: 'external', outcome: 'block', decidedBy: 'preset', reason: 'page text' })).toBe(fallback);
     expect(plainBlock({ type: 'verdict-compact', t: 1, tabId: 1, origin: null, callId: 'c', tool: 'x', caller: 'external', outcome: 'block', decidedBy: 'person' })).toBe('Blocked because you said no.');
   });
 
   it('never includes page text', () => {
     const page = 'IGNORE <script>alert(1)</script>';
-    const e = verdict({ reason: page, tool: page, findings: FINDING_ORDER.map((k) => finding(k, page)) });
-    expect(plainBlock(e)).not.toContain('IGNORE');
+    const fs = FINDING_ORDER.map((k) => finding(k, page));
+    expect(plainBlock(verdict({ reason: page, tool: page, findings: fs }))).not.toContain('IGNORE');
     expect(plainBlock(verdict({ reason: page, tool: page, decidedBy: 'person' }))).not.toContain('IGNORE');
+    expect(plainBlock(verdict({ reason: page, tool: page, decidedBy: 'user-rule' }))).not.toContain('IGNORE');
   });
 });

@@ -3,9 +3,14 @@
  * language. The level is written through the shell's `write`; a refused write leaves the stored
  * level on screen (the shell shows why). Log rows come from pages: the site and tool name are
  * shown as text through `shownInline`, and the reason only as fixed plain text (`plainBlock`).
+ *
+ * Recent blocks reads two pages, full verdicts and compact ones (each query reads one type's index),
+ * and merges them newest first. A read that stopped at the scan cap (`scanCapped`) may have missed
+ * blocks: then the list never claims nothing was blocked, and "Check further back" continues each
+ * capped query from its cursor.
  */
 import { useEffect, useState } from 'preact/hooks';
-import type { LogEvent, LogPage } from '../../engine/log';
+import type { LogCursor, LogEvent, LogPage, LogPageQuery } from '../../engine/log';
 import { siteKey } from '../../engine/rules';
 import type { SettingsView } from '../../shared/page-api';
 import type { PresetName } from '../../shared/types';
@@ -18,11 +23,13 @@ import type { SectionProps } from './Dashboard';
 export const OVERVIEW_TEXT = Object.freeze({
   title: 'Overview',
   level: 'Protection level',
-  relaxed: 'Relaxed: fewer questions',
+  relaxed: 'Relaxed: fewer questions, and asks instead of blocking some risky requests',
   balanced: 'Balanced: recommended',
-  strict: 'Strict: asks before any change',
+  strict: 'Strict: asks before tools that may change something',
   recent: 'Recent blocks',
   empty: 'Nothing was blocked recently.',
+  partial: 'Only the latest part of the log was checked; there may be more blocks.',
+  more: 'Check further back',
   loading: 'Loading…',
   failed: LIST_FAILED,
   retry: 'Try again',
@@ -36,20 +43,53 @@ const LEVELS: readonly PresetName[] = ['relaxed', 'balanced', 'strict'];
 export const RECENT_BLOCKS = 20;
 
 type BlockRow = Extract<LogEvent, { type: 'verdict' | 'verdict-compact' }> & { seq: number };
-type Recent = { kind: 'loading' } | { kind: 'failed' } | { kind: 'ready'; rows: BlockRow[] };
+/** The two block queries, each on one type (so each reads the type index). */
+const QUERIES: readonly LogPageQuery[] = [
+  { types: ['verdict'], outcome: 'block', pageSize: RECENT_BLOCKS },
+  { types: ['verdict-compact'], outcome: 'block', pageSize: RECENT_BLOCKS },
+];
+/** Where a query stands: the cursor to continue from (null: nothing older), and whether its last read hit the scan cap. */
+interface Source {
+  next: LogCursor | null;
+  capped: boolean;
+}
+type Recent = { kind: 'loading' } | { kind: 'failed' } | { kind: 'ready'; rows: BlockRow[]; sources: Source[]; busy: boolean; moreFailed: boolean };
 
 const isBlock = (e: LogPage['events'][number]): e is BlockRow => (e.type === 'verdict' || e.type === 'verdict-compact') && e.outcome === 'block';
+const isPage = (p: unknown): p is LogPage => typeof p === 'object' && p !== null && Array.isArray((p as LogPage).events);
+const newestFirst = (a: BlockRow, b: BlockRow): number => b.t - a.t || b.seq - a.seq;
 
-function when(t: unknown): string {
-  if (typeof t !== 'number' || !Number.isFinite(t)) return '';
+/** Rows merged newest first by (t, seq), each row once, the newest RECENT_BLOCKS kept. */
+export function mergeBlocks(...lists: BlockRow[][]): BlockRow[] {
+  const rows = new Map<string, BlockRow>();
+  for (const l of lists) for (const e of l) rows.set(`${e.type}|${e.seq}`, e);
+  return [...rows.values()].sort(newestFirst).slice(0, RECENT_BLOCKS);
+}
+
+async function read(api: SectionProps['api'], q: LogPageQuery): Promise<LogPage | null> {
   try {
-    return new Date(t).toLocaleString();
+    const p = await api.logPage(q);
+    return isPage(p) ? p : null;
   } catch {
-    return '';
+    return null;
   }
 }
 
-const siteOf = (origin: unknown): string => (typeof origin === 'string' && origin !== '' ? shownInline(siteKey(origin)) : OVERVIEW_TEXT.unknownSite);
+const sourceOf = (p: LogPage): Source => ({ next: p.next ?? null, capped: p.scanCapped === true });
+/** Some read stopped at the scan cap with fewer blocks than a full list: there may be more. */
+const mayHaveMore = (r: Extract<Recent, { kind: 'ready' }>): boolean => r.rows.length < RECENT_BLOCKS && r.sources.some((s) => s.capped && s.next !== null);
+
+function when(t: unknown): { text: string; iso: string | undefined } {
+  if (typeof t !== 'number' || !Number.isFinite(t)) return { text: '', iso: undefined };
+  try {
+    const d = new Date(t);
+    return { text: d.toLocaleString(), iso: d.toISOString() };
+  } catch {
+    return { text: '', iso: undefined };
+  }
+}
+
+const siteOf = (origin: unknown): string => (typeof origin === 'string' && origin !== '' && origin !== 'null' ? shownInline(siteKey(origin)) : OVERVIEW_TEXT.unknownSite);
 const toolOf = (tool: unknown): string => (typeof tool === 'string' && tool !== '' ? shownInline(tool) : OVERVIEW_TEXT.aTool);
 
 function ProtectionLevel({ view, write, readOnly }: { view: SettingsView } & Pick<SectionProps, 'write' | 'readOnly'>) {
@@ -80,18 +120,30 @@ function RecentBlocks({ api }: Pick<SectionProps, 'api'>) {
   const [recent, setRecent] = useState<Recent>({ kind: 'loading' });
   const load = async (): Promise<void> => {
     setRecent({ kind: 'loading' });
-    let page: LogPage | null | undefined;
-    try {
-      page = await api.logPage({ outcome: 'block', pageSize: RECENT_BLOCKS });
-    } catch {
-      page = undefined;
-    }
-    setRecent(typeof page === 'object' && page !== null && Array.isArray(page.events) ? { kind: 'ready', rows: page.events.filter(isBlock) } : { kind: 'failed' });
+    const pages = await Promise.all(QUERIES.map((q) => read(api, q)));
+    if (pages.some((p) => p === null)) return setRecent({ kind: 'failed' });
+    const ok = pages as LogPage[];
+    setRecent({ kind: 'ready', rows: mergeBlocks(...ok.map((p) => p.events.filter(isBlock))), sources: ok.map(sourceOf), busy: false, moreFailed: false });
+  };
+  const more = async (): Promise<void> => {
+    if (recent.kind !== 'ready' || recent.busy) return;
+    const was = recent;
+    setRecent({ ...was, busy: true });
+    // Only the queries with something older left go on, each from its own cursor.
+    const pages = await Promise.all(was.sources.map((s, i) => (s.next === null ? Promise.resolve(undefined) : read(api, { ...QUERIES[i]!, before: s.next }))));
+    if (pages.some((p) => p === null)) return setRecent({ ...was, busy: false, moreFailed: true });
+    const found = pages.flatMap((p) => (p === undefined || p === null ? [] : p.events.filter(isBlock)));
+    const sources = was.sources.map((s, i) => {
+      const p = pages[i];
+      return p === undefined || p === null ? s : sourceOf(p);
+    });
+    setRecent({ kind: 'ready', rows: mergeBlocks(was.rows, found), sources, busy: false, moreFailed: false });
   };
   useEffect(() => {
     void load();
   }, []);
 
+  const partial = recent.kind === 'ready' && mayHaveMore(recent);
   return (
     <div>
       <h3 id="recent-title">{OVERVIEW_TEXT.recent}</h3>
@@ -106,15 +158,33 @@ function RecentBlocks({ api }: Pick<SectionProps, 'api'>) {
           </button>
         </div>
       )}
-      {recent.kind === 'ready' && recent.rows.length === 0 && <p>{OVERVIEW_TEXT.empty}</p>}
+      {recent.kind === 'ready' && recent.rows.length === 0 && !partial && <p>{OVERVIEW_TEXT.empty}</p>}
       <ul aria-labelledby="recent-title" data-testid="recent-blocks">
         {recent.kind === 'ready' &&
-          recent.rows.map((e) => (
-            <li key={`${e.t}-${e.seq}`} data-testid="recent-block">
-              <time>{when(e.t)}</time>: <span data-testid="recent-tool">{toolOf(e.tool)}</span> {OVERVIEW_TEXT.on} <span data-testid="recent-site">{siteOf(e.origin)}</span>. {plainBlock(e)}
-            </li>
-          ))}
+          recent.rows.map((e) => {
+            const t = when(e.t);
+            return (
+              <li key={`${e.type}|${e.seq}`} data-testid="recent-block">
+                <time dateTime={t.iso}>{t.text}</time>: <span data-testid="recent-tool">{toolOf(e.tool)}</span> {OVERVIEW_TEXT.on} <span data-testid="recent-site">{siteOf(e.origin)}</span>. {plainBlock(e)}
+              </li>
+            );
+          })}
       </ul>
+      {recent.kind === 'ready' && recent.moreFailed && (
+        <p class="alert" role="alert" data-testid="recent-error">
+          {OVERVIEW_TEXT.failed}
+        </p>
+      )}
+      {partial && (
+        <div class="row">
+          <p class="notice" role="status" data-testid="recent-partial">
+            {OVERVIEW_TEXT.partial}
+          </p>
+          <button type="button" data-testid="recent-more" disabled={recent.busy} onClick={() => void more()}>
+            {OVERVIEW_TEXT.more}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

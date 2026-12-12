@@ -15,7 +15,10 @@ export function killSwitchRule(host: string, id: number): chrome.declarativeNetR
 }
 
 export interface KillSwitch {
-  /** Whether the host's switch is on (a stored `h.` counts as `h`). */
+  /**
+   * Whether the host's tools are switched off: its own switch or a parent host's is on (the rule's
+   * `requestDomains` also match subdomains; a stored `h.` counts as `h`). See `coveringHost`.
+   */
   isOn(host: string): Promise<boolean>;
   /** Sets the host's switch; resolves whether its on/off state changed (a turn-off that removed nothing is no change). */
   set(host: string, on: boolean): Promise<boolean>;
@@ -29,6 +32,27 @@ type HostIds = Record<string, number>;
 export function plainHost(h: string): string {
   const l = h.toLowerCase();
   return l.length > 1 && l.endsWith('.') ? l.slice(0, -1) : l;
+}
+
+const IPV4 = /^[\d.]+$/;
+
+/**
+ * The switched-off host that covers `host`: the host itself if its switch is on, else its nearest
+ * parent host whose switch is on (the kill-switch rule's `requestDomains` match the host and every
+ * subdomain of it), else null. Hosts compare as `plainHost`. An IP address has no parent hosts.
+ */
+export function coveringHost(host: string, on: Iterable<string>): string | null {
+  const h = plainHost(host);
+  if (h === '') return null;
+  const set = new Set<string>();
+  for (const o of on) set.add(plainHost(o));
+  if (set.has(h)) return h;
+  if (h.startsWith('[') || IPV4.test(h)) return null;
+  for (let i = h.indexOf('.'); i >= 0; i = h.indexOf('.', i + 1)) {
+    const parent = h.slice(i + 1);
+    if (parent !== '' && set.has(parent)) return parent;
+  }
+  return null;
 }
 
 /**
@@ -54,7 +78,7 @@ export function dnrKillSwitch(dnr: typeof chrome.declarativeNetRequest, area: ch
   };
   return {
     async isOn(host) {
-      return formsOf(await read(), plainHost(host)).length > 0;
+      return coveringHost(host, Object.keys(await read())) !== null;
     },
     async list() {
       return [...new Set(Object.keys(await read()).map(plainHost))].sort();

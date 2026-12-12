@@ -737,6 +737,16 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: ['x'], killSwitch: true, logDropped: 0, decoyHit: null, failOpen: null });
   });
 
+  it('status reports the kill switch on for a subdomain of a switched-off host', async () => {
+    const h = harness();
+    const SHOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-shop', origin: 'https://shop.example.test' };
+    await h.send(register(TOOLS.get_balance), SHOP);
+    await h.deps.killSwitch.set('example.test', true);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, status: 'kill-switch' });
+    await h.deps.killSwitch.set('example.test', false);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: false });
+  });
+
   it('a tab with no tools is idle; one with tools is active and counts verdicts', async () => {
     const h = harness();
     expect(await h.engine.status(7)).toMatchObject({ status: 'idle', tools: 0 });

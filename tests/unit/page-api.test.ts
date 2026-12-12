@@ -572,12 +572,36 @@ describe('sites, pins, grants', () => {
     expect(await w.ask({ kind: 'sites-list' })).toEqual({
       ok: true,
       items: [
-        { site: 'a.test', host: 'a.test', killSwitch: true, killSwitchLocked: true, action: null, pins: 0, lastSeen: null },
-        { site: 'b.test:8080', host: 'b.test', killSwitch: true, killSwitchLocked: false, action: null, pins: 1, lastSeen: 3 },
-        { site: 'c.test', host: 'c.test', killSwitch: false, killSwitchLocked: false, action: 'allow', pins: 2, lastSeen: 9 },
-        { site: 'd.test', host: 'd.test', killSwitch: false, killSwitchLocked: false, action: 'block', pins: 0, lastSeen: null },
+        { site: 'a.test', host: 'a.test', killSwitch: true, killSwitchVia: null, killSwitchLocked: true, action: null, pins: 0, lastSeen: null },
+        { site: 'b.test:8080', host: 'b.test', killSwitch: true, killSwitchVia: null, killSwitchLocked: false, action: null, pins: 1, lastSeen: 3 },
+        { site: 'c.test', host: 'c.test', killSwitch: false, killSwitchVia: null, killSwitchLocked: false, action: 'allow', pins: 2, lastSeen: 9 },
+        { site: 'd.test', host: 'd.test', killSwitch: false, killSwitchVia: null, killSwitchLocked: false, action: 'block', pins: 0, lastSeen: null },
       ],
     });
+  });
+
+  it('sites-list: a subdomain of a switched-off host is off too, and says which host', async () => {
+    const w = world();
+    const pin = { hash: 'h', tool: TOOLS.get_balance, ownerOrigin: null, pinnedAt: 1 };
+    await w.deps.pins.put('shop.example.test', 'x', pin);
+    await w.deps.pins.put('a.b.example.test:8443', 'x', pin);
+    await w.deps.pins.put('b.example.test', 'x', pin);
+    await w.deps.pins.put('notexample.test', 'x', pin);
+    await w.deps.pins.put('10.0.0.1', 'x', pin);
+    await w.deps.killSwitch.set('example.test', true);
+    await w.deps.killSwitch.set('b.example.test', true);
+    await w.deps.killSwitch.set('0.0.1', true);
+    w.policyState.locks = { ...ALL_UNLOCKED, killSwitchHosts: ['Example.Test.'] };
+    const r = await w.ask({ kind: 'sites-list' });
+    const by = (site: string) => (r.ok ? r.items.find((i) => i.site === site) : undefined);
+    expect(by('example.test')).toMatchObject({ killSwitch: true, killSwitchVia: null, killSwitchLocked: true });
+    expect(by('shop.example.test')).toMatchObject({ killSwitch: true, killSwitchVia: 'example.test', killSwitchLocked: true });
+    // The nearest switched-off host is named.
+    expect(by('a.b.example.test:8443')).toMatchObject({ host: 'a.b.example.test', killSwitch: true, killSwitchVia: 'b.example.test', killSwitchLocked: true });
+    expect(by('b.example.test')).toMatchObject({ killSwitch: true, killSwitchVia: null, killSwitchLocked: true });
+    expect(by('notexample.test')).toMatchObject({ killSwitch: false, killSwitchVia: null, killSwitchLocked: false });
+    // IP addresses have no parent hosts.
+    expect(by('10.0.0.1')).toMatchObject({ killSwitch: false, killSwitchVia: null });
   });
 
   it('sites-list lists at most MAX_SITES_LISTED sites and says it cut the list', async () => {

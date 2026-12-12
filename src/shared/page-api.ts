@@ -71,8 +71,11 @@ export interface SiteSummary {
   site: string;
   /** The site's host (the kill switch works per host). */
   host: string;
+  /** The host's tools are switched off: its own switch, or a parent host's (the rule covers subdomains). */
   killSwitch: boolean;
-  /** Policy keeps this host's kill switch on: it cannot be turned off. */
+  /** The parent host whose switch turns this one off, or null (off by its own switch, or on). */
+  killSwitchVia: string | null;
+  /** Policy keeps this host's kill switch on (for the host or a parent host): it cannot be turned off. */
   killSwitchLocked: boolean;
   action: SiteAction | null;
   pins: number;

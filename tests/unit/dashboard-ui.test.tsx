@@ -234,7 +234,7 @@ describe('Dashboard', () => {
     const settingsWrite = vi.fn<FirewallApi['settingsWrite']>(() => Promise.resolve({ ok: false, error: 'invalid', errors: ['advanced: must be a boolean'] } satisfies WriteResult));
     await mount(fakeApi({ settingsGet: getter(ok()), settingsWrite }));
     await click(byId('mode-advanced'));
-    expect(byId('write-invalid')!.textContent).toBe('That change was not accepted. Check the highlighted fields.');
+    expect(byId('write-invalid')!.textContent).toBe('That change was not accepted.');
     expect(byId('write-error')).toBeNull();
   });
 

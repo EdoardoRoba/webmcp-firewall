@@ -1,11 +1,12 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LogEvent, LogPage } from '../../src/engine/log';
-import { DEFAULT_SETTINGS, type Settings, type WriteResult } from '../../src/engine/settings';
+import type { LogEvent, LogPage, LogPageQuery } from '../../src/engine/log';
+import { DEFAULT_SETTINGS, MAX_SITE_ACTIONS, type Settings, type SiteSetting, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED, type Locks } from '../../src/shared/locks';
 import type { PageResponses, SettingsGetAnswer, SettingsView, SiteSummary } from '../../src/shared/page-api';
 import { Dashboard, SectionView, type Section, type SectionProps } from '../../src/ui/dashboard/Dashboard';
+import { OVERVIEW_TEXT } from '../../src/ui/dashboard/Overview';
 import { SITES_TEXT } from '../../src/ui/dashboard/Sites';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { LIST_FAILED } from '../../src/ui/shared/plain';
@@ -13,9 +14,21 @@ import { fakeApi } from '../helpers/fake-api';
 
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 7, ...over });
 const ok = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks, managedRules: [] });
-const site = (s: string, over: Partial<SiteSummary> = {}): SiteSummary => ({ site: s, host: s.replace(/:\d+$/, ''), killSwitch: false, killSwitchLocked: false, action: null, pins: 2, lastSeen: 5, ...over });
+const site = (s: string, over: Partial<SiteSummary> = {}): SiteSummary => ({ site: s, host: s.replace(/:\d+$/, ''), killSwitch: false, killSwitchVia: null, killSwitchLocked: false, action: null, pins: 2, lastSeen: 5, ...over });
 const sites = (...items: SiteSummary[]): PageResponses['sites-list'] => ({ ok: true, items });
 const page = (...events: LogEvent[]): LogPage => ({ events: events.map((e, i) => ({ seq: i + 1, ...e })), next: null, scanned: events.length, scanCapped: false });
+const compactBlock = (over: Partial<Extract<LogEvent, { type: 'verdict-compact' }>> = {}): LogEvent => ({ type: 'verdict-compact', t: 2, tabId: 1, origin: null, callId: 'c2', tool: 'refund', caller: 'external', outcome: 'block', decidedBy: 'timeout', tid: 't2', ...over });
+type Answer = LogPage | null | undefined;
+/** logPage answering the full-verdict and the compact query apart: each a list of answers in turn (the last repeats). */
+function logPages(verdicts: Answer[], compacts: Answer[] = [page()]) {
+  const at = { verdict: 0, compact: 0 };
+  return vi.fn<FirewallApi['logPage']>((q: LogPageQuery) => {
+    const key = q.types?.[0] === 'verdict-compact' ? 'compact' : 'verdict';
+    const list = key === 'compact' ? compacts : verdicts;
+    return Promise.resolve(list[Math.min(at[key]++, list.length - 1)]);
+  });
+}
+const logOf = (...events: LogEvent[]) => logPages([page(...events.filter((e) => e.type !== 'verdict-compact'))], [page(...events.filter((e) => e.type === 'verdict-compact'))]);
 const block = (over: Partial<Extract<LogEvent, { type: 'verdict' }>> = {}): LogEvent => ({
   type: 'verdict',
   t: Date.UTC(2026, 11, 12, 10, 30),
@@ -25,7 +38,7 @@ const block = (over: Partial<Extract<LogEvent, { type: 'verdict' }>> = {}): LogE
   outcome: 'block',
   findings: [{ kind: 'taint', reason: 'page says <i>hi</i>' }],
   decidedBy: 'preset',
-  reason: 'page reason',
+  reason: 'page says <i>hi</i>; page reason',
   tool: 'transfer',
   tid: 't1',
   ...over,
@@ -38,10 +51,13 @@ const row = (s: string) => root.querySelector<HTMLElement>(`[data-testid="site-r
 const inRow = <T extends HTMLElement>(s: string, id: string) => row(s)!.querySelector<T>(`[data-testid="${id}"]`)!;
 const text = () => root.textContent ?? '';
 
+/** A few act rounds: a read that an effect starts after one render settles in the next round. */
 async function flush() {
-  await act(async () => {
-    for (let i = 0; i < 10; i++) await Promise.resolve();
-  });
+  for (let round = 0; round < 3; round++) {
+    await act(async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+  }
 }
 
 async function click(el: HTMLElement | null) {
@@ -65,7 +81,7 @@ async function mount(over: Partial<{ [K in keyof FirewallApi]: unknown }> = {}, 
   const api = fakeApi({
     settingsGet: vi.fn<FirewallApi['settingsGet']>(() => Promise.resolve(answer)),
     settingsWrite: vi.fn<FirewallApi['settingsWrite']>((rev, patch) => Promise.resolve({ ok: true, settings: { ...(answer as { settings: Settings }).settings, ...patch, rev: rev + 1 } } as WriteResult)),
-    logPage: vi.fn<FirewallApi['logPage']>(() => Promise.resolve(page())),
+    logPage: logPages([page()]),
     sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites())),
     ...(over as object),
   });
@@ -90,9 +106,9 @@ describe('Overview: protection level', () => {
   it('shows the three levels with the current one checked', async () => {
     await mount();
     expect(root.querySelector('[data-testid="preset"] legend')!.textContent).toBe('Protection level');
-    expect(byId('preset-relaxed')!.closest('label')!.textContent).toContain('Relaxed: fewer questions');
+    expect(byId('preset-relaxed')!.closest('label')!.textContent).toContain('Relaxed: fewer questions, and asks instead of blocking some risky requests');
     expect(byId('preset-balanced')!.closest('label')!.textContent).toContain('Balanced: recommended');
-    expect(byId('preset-strict')!.closest('label')!.textContent).toContain('Strict: asks before any change');
+    expect(byId('preset-strict')!.closest('label')!.textContent).toContain('Strict: asks before tools that may change something');
     expect((byId('preset-balanced') as HTMLInputElement).checked).toBe(true);
   });
 
@@ -128,10 +144,11 @@ describe('Overview: protection level', () => {
 });
 
 describe('Overview: recent blocks', () => {
-  it('recent blocks asks for one page of 20', async () => {
+  it('recent blocks asks for one page of 20 of each kind of block row', async () => {
     const api = await mount();
-    expect(api.logPage).toHaveBeenCalledTimes(1);
-    expect(api.logPage).toHaveBeenCalledWith({ outcome: 'block', pageSize: 20 });
+    expect(api.logPage).toHaveBeenCalledTimes(2);
+    expect(api.logPage).toHaveBeenCalledWith({ types: ['verdict'], outcome: 'block', pageSize: 20 });
+    expect(api.logPage).toHaveBeenCalledWith({ types: ['verdict-compact'], outcome: 'block', pageSize: 20 });
   });
 
   it('an empty list says so', async () => {
@@ -140,70 +157,122 @@ describe('Overview: recent blocks', () => {
     expect(text()).toContain('Recent blocks');
     expect(text()).toContain('Nothing was blocked recently.');
     expect(all('recent-block')).toHaveLength(0);
+    expect(byId('recent-partial')).toBeNull();
   });
 
   it('recent block shows plain text and the tool name as text', async () => {
-    await mount({ logPage: vi.fn<FirewallApi['logPage']>(() => Promise.resolve(page(block({ tool: '<b>x</b>' })))) });
+    await mount({ logPage: logOf(block({ tool: '<b>x</b>' })) });
     const [item] = all('recent-block');
     expect(item).toBeDefined();
     expect(item!.textContent).toContain('Blocked because it copied instructions from the page.');
     expect(item!.querySelector('[data-testid="recent-tool"]')!.textContent).toBe('<b>x</b>');
     expect(item!.querySelector('b')).toBeNull();
     expect(item!.querySelector('[data-testid="recent-site"]')!.textContent).toBe('shop.test');
-    expect(item!.querySelector('time')!.textContent).not.toBe('');
+    const time = item!.querySelector('time')!;
+    expect(time.textContent).not.toBe('');
+    expect(time.getAttribute('datetime')).toBe('2026-12-12T10:30:00.000Z');
     // The page's own reasons are never shown.
     expect(item!.textContent).not.toContain('page says');
     expect(item!.textContent).not.toContain('page reason');
     expect(text()).not.toContain('Nothing was blocked recently.');
   });
 
-  it('a row without a tool name, a compact row, and a row with no site', async () => {
-    const compact: LogEvent = { type: 'verdict-compact', t: 2, tabId: 1, origin: null, callId: 'c2', tool: 'refund', caller: 'external', outcome: 'block', decidedBy: 'timeout', tid: 't2' };
-    await mount({ logPage: vi.fn<FirewallApi['logPage']>(() => Promise.resolve(page(block({ tool: undefined, decidedBy: 'person' }), compact))) });
+  it('a compact block appears; a row without a tool name, and rows with no site or a "null" origin', async () => {
+    await mount({ logPage: logOf(block({ tool: undefined, decidedBy: 'person', origin: 'null' }), compactBlock()) });
     const items = all('recent-block');
     expect(items).toHaveLength(2);
     expect(items[0]!.querySelector('[data-testid="recent-tool"]')!.textContent).toBe('a tool');
+    expect(items[0]!.querySelector('[data-testid="recent-site"]')!.textContent).toBe(OVERVIEW_TEXT.unknownSite);
     expect(items[0]!.textContent).toContain('Blocked because you said no.');
     expect(items[1]!.querySelector('[data-testid="recent-tool"]')!.textContent).toBe('refund');
-    expect(items[1]!.querySelector('[data-testid="recent-site"]')!.textContent).toBe('an unknown site');
+    expect(items[1]!.querySelector('[data-testid="recent-site"]')!.textContent).toBe(OVERVIEW_TEXT.unknownSite);
     expect(items[1]!.textContent).toContain('Blocked because nobody answered within 2 minutes.');
   });
 
+  it('the two lists merge newest first by time, then sequence, and keep 20', async () => {
+    const full = Array.from({ length: 15 }, (_, i) => block({ t: 100 + 2 * i, tool: `full-${i}` }));
+    const compact = Array.from({ length: 15 }, (_, i) => compactBlock({ t: 101 + 2 * i, tool: `compact-${i}` }));
+    // Two rows at the same time: the higher seq first.
+    const verdictPage: LogPage = { ...page(), events: [...full].reverse().map((e, i) => ({ ...e, seq: 1000 - i })) };
+    const compactPage: LogPage = { ...page(), events: [...compact].reverse().map((e, i) => ({ ...e, seq: 2000 - i })) };
+    await mount({ logPage: logPages([verdictPage], [compactPage]) });
+    const tools = all('recent-tool').map((e) => e.textContent);
+    expect(tools).toHaveLength(20);
+    expect(tools.slice(0, 4)).toEqual(['compact-14', 'full-14', 'compact-13', 'full-13']);
+    expect(tools.at(-1)).toBe('full-5');
+    render(null, root);
+    const same = { ...page(), events: [{ ...block({ t: 5, tool: 'low' }), seq: 1 }] };
+    const sameCompact = { ...page(), events: [{ ...compactBlock({ t: 5, tool: 'high' }), seq: 9 }] };
+    await mount({ logPage: logPages([same], [sameCompact]) });
+    expect(all('recent-tool').map((e) => e.textContent)).toEqual(['high', 'low']);
+  });
+
   it('only blocks are listed', async () => {
-    await mount({ logPage: vi.fn<FirewallApi['logPage']>(() => Promise.resolve(page(block({ outcome: 'ask' }), { type: 'kill-switch', t: 1, tabId: null, origin: null, site: 'x.test', on: true }))) });
+    await mount({ logPage: logOf(block({ outcome: 'ask' }), { type: 'kill-switch', t: 1, tabId: null, origin: null, site: 'x.test', on: true }) });
     expect(all('recent-block')).toHaveLength(0);
   });
 
+  it('a capped scan with no events never says nothing was blocked, and Check further back continues', async () => {
+    const capped: LogPage = { events: [], next: { t: 50, seq: 7 }, scanned: 5000, scanCapped: true };
+    const logPage = logPages([capped, page(block({ t: 10, tool: 'older' }))], [page()]);
+    await mount({ logPage });
+    expect(text()).not.toContain('Nothing was blocked recently.');
+    expect(byId('recent-partial')!.textContent).toBe('Only the latest part of the log was checked; there may be more blocks.');
+    await click(byId('recent-more'));
+    expect(logPage).toHaveBeenCalledTimes(3);
+    expect(logPage).toHaveBeenLastCalledWith({ types: ['verdict'], outcome: 'block', pageSize: 20, before: { t: 50, seq: 7 } });
+    expect(all('recent-tool').map((e) => e.textContent)).toEqual(['older']);
+    expect(byId('recent-partial')).toBeNull();
+    expect(byId('recent-more')).toBeNull();
+  });
+
+  it('a capped scan with some rows keeps them and says there may be more', async () => {
+    const capped: LogPage = { events: [{ ...block({ t: 90, tool: 'new' }), seq: 3 }], next: { t: 60, seq: 1 }, scanned: 5000, scanCapped: true };
+    await mount({ logPage: logPages([capped], [page(compactBlock({ t: 95, tool: 'c' }))]) });
+    expect(all('recent-tool').map((e) => e.textContent)).toEqual(['c', 'new']);
+    expect(byId('recent-partial')).not.toBeNull();
+    expect(byId('recent-more')).not.toBeNull();
+  });
+
   it('a hostile tool name renders inert, visible and cut', async () => {
-    const hostile = '‮evil​<img src=x onerror=alert(1)>' + 'A'.repeat(10_000);
-    await mount({ logPage: vi.fn<FirewallApi['logPage']>(() => Promise.resolve(page(block({ tool: hostile, origin: 'https://‮shop.test' })))) });
+    const hostile = '\u202Eevil\u200B<img src=x onerror=alert(1)>' + 'A'.repeat(10_000);
+    await mount({ logPage: logOf(block({ tool: hostile, origin: 'https://\u202Eshop.test' })) });
     const tool = root.querySelector('[data-testid="recent-tool"]')!;
-    expect(tool.textContent).not.toContain('‮');
-    expect(tool.textContent).not.toContain('​');
+    expect(tool.textContent).not.toContain('\u202E');
+    expect(tool.textContent).not.toContain('\u200B');
     expect(tool.textContent).toContain('<img src=x onerror=alert(1)>');
     expect(tool.textContent!.length).toBeLessThan(700);
     expect(root.querySelector('img')).toBeNull();
-    expect(root.querySelector('[data-testid="recent-site"]')!.textContent).not.toContain('‮');
+    expect(root.querySelector('[data-testid="recent-site"]')!.textContent).not.toContain('\u202E');
   });
 
   it('a failed read shows a failure, not an empty list, and Try again reads again', async () => {
-    const logPage = vi.fn<FirewallApi['logPage']>().mockResolvedValueOnce(null).mockResolvedValueOnce(page(block()));
+    const logPage = logPages([null, page(block())]);
     await mount({ logPage });
     expect(text()).toContain(LIST_FAILED);
     expect(text()).not.toContain('Nothing was blocked recently.');
     expect(byId('recent-error')!.getAttribute('role')).toBe('alert');
     await click(byId('recent-retry'));
-    expect(logPage).toHaveBeenCalledTimes(2);
+    expect(logPage).toHaveBeenCalledTimes(4);
     expect(all('recent-block')).toHaveLength(1);
     expect(text()).not.toContain(LIST_FAILED);
   });
 
-  it('a rejected or missing answer is a failure too', async () => {
-    await mount({ logPage: vi.fn<FirewallApi['logPage']>(() => Promise.reject(new Error('gone'))) });
-    expect(text()).toContain(LIST_FAILED);
-    render(null, root);
-    await mount({ logPage: vi.fn<FirewallApi['logPage']>(() => Promise.resolve(undefined)) });
-    expect(text()).toContain(LIST_FAILED);
+  it('either query failing is a failure; so is a rejected or missing answer', async () => {
+    for (const logPage of [logPages([page(block())], [null]), logPages([undefined], [page()]), vi.fn<FirewallApi['logPage']>(() => Promise.reject(new Error('gone')))]) {
+      await mount({ logPage });
+      expect(text()).toContain(LIST_FAILED);
+      expect(all('recent-block')).toHaveLength(0);
+      render(null, root);
+    }
+  });
+
+  it('a failed Check further back keeps the rows and says so', async () => {
+    const capped: LogPage = { events: [{ ...block({ t: 90, tool: 'kept' }), seq: 3 }], next: { t: 60, seq: 1 }, scanned: 5000, scanCapped: true };
+    await mount({ logPage: logPages([capped, null], [page()]) });
+    await click(byId('recent-more'));
+    expect(all('recent-tool').map((e) => e.textContent)).toEqual(['kept']);
+    expect(byId('recent-error')!.textContent).toBe(LIST_FAILED);
   });
 });
 
@@ -218,12 +287,102 @@ describe('Sites', () => {
     expect(inRow<HTMLInputElement>('a.test', 'site-tools-on').checked).toBe(true);
     expect(inRow('a.test', 'site-tools-on').closest('label')!.textContent).toContain('Tools on');
     expect(row('b.test:8080')!.textContent).toContain(SITES_TEXT.killHelp('b.test'));
-    expect(SITES_TEXT.killHelp('b.test')).toBe('Turning this off hides every tool on b.test from all agents after a reload; it applies to every port of b.test.');
+    expect(SITES_TEXT.killHelp('b.test')).toBe(
+      'Turning this off switches off every tool on b.test and its subdomains, for every assistant and for the site itself. It applies to every port of b.test and takes effect when you reload the page.',
+    );
     const select = inRow<HTMLSelectElement>('a.test', 'site-action');
-    expect([...select.options].map((o) => o.textContent)).toEqual(['Normal', "Don't ask me", 'Always ask', 'Block all tools']);
+    expect([...select.options].map((o) => o.textContent)).toEqual(['Normal', "Don't ask me", 'Always ask', 'Block assistants']);
     expect(select.value).toBe('');
     expect(root.querySelector(`label[for="${select.id}"]`)!.textContent).toBe('For this site');
-    expect(document.getElementById(select.getAttribute('aria-describedby')!)!.textContent).toContain("never lets through what the firewall blocks");
+    const help = document.getElementById(select.getAttribute('aria-describedby')!)!.textContent;
+    for (const h of [SITES_TEXT.allowHelp, SITES_TEXT.askHelp, SITES_TEXT.blockHelp]) expect(help).toContain(h);
+    expect(SITES_TEXT.allowHelp).toBe(
+      "An assistant can use this site's tools without asking you, even tools that look like they move money or change accounts. Anything your protection level blocks stays blocked, and you are still asked when the firewall could not read a request in full or does not know the tool.",
+    );
+    expect(SITES_TEXT.askHelp).toBe(
+      'You are asked before an assistant uses a tool here, unless the firewall blocks it, one of your rules allows it, or you already allowed this site during this visit. The site\'s own page is not asked about.',
+    );
+    expect(SITES_TEXT.blockHelp).toBe(
+      "Blocks every request from an assistant or another website to this site's tools, unless one of your own rules allows it. The site's own page can still use its tools; to switch them off completely, turn off Tools on.",
+    );
+  });
+
+  it('the controls of each row are labelled with the site', async () => {
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test'), site('b.test')))) }, 'sites');
+    const name = (el: HTMLElement) => el.getAttribute('aria-labelledby')!.split(' ').map((id) => document.getElementById(id)!.textContent).join(', ');
+    expect(name(inRow('b.test', 'site-tools-on'))).toBe('Tools on, b.test');
+    expect(name(inRow('b.test', 'site-action'))).toBe('For this site, b.test');
+    expect(name(inRow('a.test', 'site-action'))).toBe('For this site, a.test');
+  });
+
+  it('data-site is cut to 300 characters', async () => {
+    const long = 'a'.repeat(400) + '.test';
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site(long)))) }, 'sites');
+    expect(all('site-row')[0]!.getAttribute('data-site')).toBe(long.slice(0, 300));
+  });
+
+  it('a row whose parent host is switched off shows off, disabled, and says why', async () => {
+    const killSwitchHost = vi.fn<FirewallApi['killSwitchHost']>(() => Promise.resolve({ ok: true }));
+    await mount(
+      { sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('example.test', { killSwitch: true }), site('shop.example.test', { killSwitch: true, killSwitchVia: '\u202Eexample.test' })))), killSwitchHost },
+      'sites',
+    );
+    const box = inRow<HTMLInputElement>('shop.example.test', 'site-tools-on');
+    expect(box.checked).toBe(false);
+    expect(box.matches(':disabled')).toBe(true);
+    const why = inRow('shop.example.test', 'site-inherited');
+    expect(why.textContent).not.toContain('\u202E');
+    expect(why.textContent).toMatch(/^Off because .*example\.test is off\.$/);
+    await click(box);
+    expect(killSwitchHost).not.toHaveBeenCalled();
+    expect(inRow<HTMLInputElement>('example.test', 'site-tools-on').matches(':disabled')).toBe(false);
+    expect(SITES_TEXT.inherited('example.test')).toBe('Off because example.test is off.');
+  });
+
+  it('adding a setting past the limit is refused before writing', async () => {
+    const full: SiteSetting[] = Array.from({ length: MAX_SITE_ACTIONS }, (_, i) => ({ site: `s${i}.test`, action: 'ask' }));
+    const api = await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('s0.test'), site('new.test')))) }, 'sites', ok({ siteActions: full }));
+    await choose(inRow('new.test', 'site-action'), 'block');
+    expect(api.settingsWrite).not.toHaveBeenCalled();
+    expect(byId('sites-message')!.textContent).toBe('You have chosen a setting for 500 sites, the most allowed. Set one back to Normal to add another.');
+    expect(SITES_TEXT.full(MAX_SITE_ACTIONS)).toBe('You have chosen a setting for 500 sites, the most allowed. Set one back to Normal to add another.');
+    expect(inRow<HTMLSelectElement>('new.test', 'site-action').value).toBe('');
+    // Changing or removing an existing one still works at the limit.
+    await choose(inRow('s0.test', 'site-action'), 'block');
+    expect(api.settingsWrite).toHaveBeenCalledTimes(1);
+  });
+
+  it('two quick changes send one write; a change while the list is read again sends nothing', async () => {
+    let finish!: (r: WriteResult) => void;
+    const settingsWrite = vi.fn<FirewallApi['settingsWrite']>(() => new Promise((r) => (finish = r)));
+    const killSwitchHost = vi.fn<FirewallApi['killSwitchHost']>(() => new Promise(() => undefined));
+    const api = await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test'), site('b.test')))), settingsWrite, killSwitchHost }, 'sites');
+    await choose(inRow('a.test', 'site-action'), 'block');
+    await choose(inRow('b.test', 'site-action'), 'ask');
+    await click(inRow('b.test', 'site-tools-on'));
+    expect(settingsWrite).toHaveBeenCalledTimes(1);
+    expect(killSwitchHost).not.toHaveBeenCalled();
+    await act(async () => finish({ ok: false, error: 'storage' }));
+    await flush();
+    void api;
+    render(null, root);
+    let listed!: (r: PageResponses['sites-list']) => void;
+    const sitesList = vi.fn<FirewallApi['sitesList']>().mockResolvedValueOnce(sites(site('a.test'))).mockImplementationOnce(() => new Promise((r) => (listed = r)));
+    const api2 = await mount({ sitesList, killSwitchHost: vi.fn<FirewallApi['killSwitchHost']>(() => Promise.resolve({ ok: true })) }, 'sites');
+    await click(inRow('a.test', 'site-tools-on'));
+    expect(sitesList).toHaveBeenCalledTimes(2);
+    await choose(inRow('a.test', 'site-action'), 'block');
+    await click(inRow('a.test', 'site-tools-on'));
+    expect(api2.settingsWrite).not.toHaveBeenCalled();
+    expect(api2.killSwitchHost).toHaveBeenCalledTimes(1);
+    await act(async () => listed(sites(site('a.test', { killSwitch: true }))));
+    await flush();
+    expect(inRow<HTMLInputElement>('a.test', 'site-tools-on').checked).toBe(false);
+  });
+
+  it('lock hosts compare in their plain form', async () => {
+    await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('a.test', { killSwitch: true })))) }, 'sites', ok({}, { ...ALL_UNLOCKED, killSwitchHosts: ['A.Test.'] }));
+    expect(inRow<HTMLInputElement>('a.test', 'site-tools-on').matches(':disabled')).toBe(true);
   });
 
   it('an empty list says so; a failed list says it failed, and Try again reads again', async () => {
@@ -303,7 +462,8 @@ describe('Sites', () => {
     );
     await choose(inRow('a.test', 'site-action'), 'block');
     expect(inRow<HTMLSelectElement>('a.test', 'site-action').value).toBe('ask');
-    expect(byId('write-invalid')).not.toBeNull();
+    expect(byId('write-invalid')!.textContent).toBe('That change was not accepted.');
+    expect(byId('sites-message')!.textContent).toBe('That choice could not be saved.');
   });
 
   it('site actions locked: the note shows, the select is disabled and sends nothing', async () => {
@@ -373,10 +533,10 @@ describe('Sites', () => {
   });
 
   it('a hostile site name renders inert and cut; the write names the site as listed', async () => {
-    const hostile = '‮<img src=x onerror=alert(1)>' + 'a'.repeat(10_000);
+    const hostile = '\u202E<img src=x onerror=alert(1)>' + 'a'.repeat(10_000);
     const api = await mount({ sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites({ ...site('x'), site: hostile, host: hostile }))) }, 'sites');
     const r = all('site-row')[0]!;
-    expect(r.querySelector('th')!.textContent).not.toContain('‮');
+    expect(r.querySelector('th')!.textContent).not.toContain('\u202E');
     expect(r.querySelector('th')!.textContent!.length).toBeLessThan(700);
     expect(root.querySelector('img')).toBeNull();
     await choose(r.querySelector('[data-testid="site-action"]')!, 'block');

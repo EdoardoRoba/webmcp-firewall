@@ -54,11 +54,29 @@ export const CONFLICT_NOTICE = 'Settings changed elsewhere; showing the latest. 
 export const SETTINGS_INVALID = 'The firewall could not read your settings, so it is not checking tool calls right now.';
 export const POLICY_ERROR = 'Some settings could not be read, so changes are paused. Your sites keep working; try again in a moment.';
 export const WRITE_ERROR = 'The change could not be saved. Your sites keep working; try again in a moment.';
-export const WRITE_INVALID = 'That change was not accepted. Check the highlighted fields.';
+export const WRITE_INVALID = 'That change was not accepted.';
 export const BACKUP_ERROR = 'The copy could not be saved. Nothing was changed.';
 export const RESET_ERROR = 'The settings could not be reset. Your sites keep working; try again in a moment.';
 export const READ_ONLY_NOTE = 'This section is part of Advanced mode. You can look at it here but not change anything. Switch to Advanced to use it.';
 export const BACKUP_FILE = 'webmcp-firewall-settings-backup.json';
+/** The shell's other visible strings (checked against the Simple-mode jargon list). */
+export const SHELL_TEXT = Object.freeze({
+  title: 'WebMCP Firewall',
+  loading: 'Loading…',
+  tryAgain: 'Try again',
+  mode: 'Dashboard mode',
+  simple: 'Simple',
+  advanced: 'Advanced',
+  sections: 'Dashboard sections',
+  coming: 'Coming in this milestone',
+  backupHint: 'Save a copy of the old settings if you want to keep them, then reset the settings to the defaults.',
+  backup: 'Save a copy of the old settings',
+  backupUnavailable: 'The old settings cannot be saved as a file.',
+  reset: 'Reset settings',
+  resetConfirm: 'Reset all settings to the defaults? This cannot be undone.',
+  resetYes: 'Yes, reset',
+  cancel: 'Cancel',
+});
 
 export interface DashboardProps {
   api: FirewallApi;
@@ -130,7 +148,7 @@ function NotResponding({ retry }: { retry(): void }) {
     <div class="alert" role="alert" data-testid="dashboard-error">
       <p>{DASHBOARD_ERROR}</p>
       <button type="button" onClick={retry}>
-        Try again
+        {SHELL_TEXT.tryAgain}
       </button>
     </div>
   );
@@ -190,31 +208,31 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
   return (
     <div class="alert" data-testid="settings-invalid">
       <p role="alert">{SETTINGS_INVALID}</p>
-      <p>Save a copy of the old settings if you want to keep them, then reset the settings to the defaults.</p>
+      <p>{SHELL_TEXT.backupHint}</p>
       <div class="row">
         {hasRaw ? (
           <button type="button" data-testid="settings-backup" onClick={backup}>
-            Save a copy of the old settings
+            {SHELL_TEXT.backup}
           </button>
         ) : (
           <p class="notice" data-testid="backup-unavailable">
-            The old settings cannot be saved as a file.
+            {SHELL_TEXT.backupUnavailable}
           </p>
         )}
         {!confirming && (
           <button type="button" ref={resetRef} data-testid="settings-reset" disabled={busy} onClick={() => setConfirming(true)}>
-            Reset settings
+            {SHELL_TEXT.reset}
           </button>
         )}
       </div>
       {confirming && (
         <div class="row" data-testid="reset-confirmation">
-          <p>Reset all settings to the defaults? This cannot be undone.</p>
+          <p>{SHELL_TEXT.resetConfirm}</p>
           <button type="button" data-testid="settings-reset-confirm" disabled={busy} onClick={() => void reset()}>
-            Yes, reset
+            {SHELL_TEXT.resetYes}
           </button>
           <button type="button" ref={cancelRef} data-testid="settings-reset-cancel" disabled={busy} onClick={() => setConfirming(false)}>
-            Cancel
+            {SHELL_TEXT.cancel}
           </button>
         </div>
       )}
@@ -244,7 +262,7 @@ function Placeholder({ section, readOnly }: { section: Section } & Pick<SectionP
           {READ_ONLY_NOTE}
         </p>
       )}
-      <p>Coming in this milestone</p>
+      <p>{SHELL_TEXT.coming}</p>
     </section>
   );
 }
@@ -323,14 +341,14 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
 
   return (
     <main class="dashboard">
-      <h1>WebMCP Firewall</h1>
-      {state.kind === 'loading' && <p class="notice">Loading…</p>}
+      <h1>{SHELL_TEXT.title}</h1>
+      {state.kind === 'loading' && <p class="notice">{SHELL_TEXT.loading}</p>}
       {(state.kind === 'not-responding' || notice === 'not-responding') && <NotResponding retry={retry} />}
       {state.kind === 'policy' && (
         <div data-testid="policy-block">
           <PolicyError />
           <button type="button" onClick={retry}>
-            Try again
+            {SHELL_TEXT.tryAgain}
           </button>
         </div>
       )}
@@ -354,17 +372,17 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
       )}
       {view !== null && (
         <fieldset class="mode" disabled={busy}>
-          <legend>Dashboard mode</legend>
+          <legend>{SHELL_TEXT.mode}</legend>
           <label>
-            <input type="radio" name="mode" data-testid="mode-simple" checked={!advanced} onChange={() => void setMode(false)} /> Simple
+            <input type="radio" name="mode" data-testid="mode-simple" checked={!advanced} onChange={() => void setMode(false)} /> {SHELL_TEXT.simple}
           </label>
           <label>
-            <input type="radio" name="mode" data-testid="mode-advanced" checked={advanced} onChange={() => void setMode(true)} /> Advanced
+            <input type="radio" name="mode" data-testid="mode-advanced" checked={advanced} onChange={() => void setMode(true)} /> {SHELL_TEXT.advanced}
           </label>
         </fieldset>
       )}
       {state.kind !== 'loading' && (
-        <nav aria-label="Dashboard sections">
+        <nav aria-label={SHELL_TEXT.sections}>
           <ul>
             {offered.map((s) => (
               <li key={s}>

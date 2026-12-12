@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dnrKillSwitch, killSwitchRule } from '../../src/engine/killswitch';
+import { dnrKillSwitch, killSwitchRule, coveringHost } from '../../src/engine/killswitch';
 import { STORAGE_KEYS } from '../../src/shared/constants';
 import { fakeStorageArea } from '../helpers/fake-chrome';
 
@@ -36,7 +36,30 @@ describe('killSwitchRule', () => {
   });
 });
 
+describe('coveringHost (the rule\'s requestDomains also match subdomains)', () => {
+  it('the host itself, else the nearest switched-off parent, else null', () => {
+    expect(coveringHost('example.test', ['example.test'])).toBe('example.test');
+    expect(coveringHost('Shop.Example.Test.', ['example.test.'])).toBe('example.test');
+    expect(coveringHost('a.b.example.test', ['example.test', 'b.example.test'])).toBe('b.example.test');
+    expect(coveringHost('notexample.test', ['example.test'])).toBeNull();
+    expect(coveringHost('example.test', ['shop.example.test'])).toBeNull();
+    expect(coveringHost('10.0.0.1', ['0.0.1', '0.1'])).toBeNull();
+    expect(coveringHost('10.0.0.1', ['10.0.0.1'])).toBe('10.0.0.1');
+    expect(coveringHost('[::1]', ['1]'])).toBeNull();
+    expect(coveringHost('', [''])).toBeNull();
+  });
+});
+
 describe('dnrKillSwitch', () => {
+  it('isOn is true for a subdomain of a switched-off host', async () => {
+    const ks = dnrKillSwitch(fakeDnr().dnr, fakeStorageArea().area);
+    await ks.set('example.test', true);
+    expect(await ks.isOn('shop.example.test')).toBe(true);
+    expect(await ks.isOn('example.test')).toBe(true);
+    expect(await ks.isOn('notexample.test')).toBe(false);
+    expect(await ks.isOn('test')).toBe(false);
+  });
+
   it('set(host, true) twice adds one rule', async () => {
     const d = fakeDnr();
     const s = fakeStorageArea();

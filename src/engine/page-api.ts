@@ -13,7 +13,7 @@ import type { Locks } from '../shared/locks';
 import type { InactiveReason } from '../shared/types';
 import type { ApprovalManager } from './approvals';
 import { cleanText, NOT_FAIL_OPEN_DETAILS, sameHost, type Engine } from './engine';
-import { plainHost, type KillSwitch } from './killswitch';
+import { coveringHost, plainHost, type KillSwitch } from './killswitch';
 import { isPlainSiteKey, LOG_PAGE_MAX, type LogCursor, type LogEvent, type LogStore, type ScanStore } from './log';
 import type { PinStore, PinView } from './pins';
 import { buildScanReport, type ScanReport } from './scan';
@@ -170,6 +170,8 @@ async function locksOf(deps: PageApiDeps): Promise<Locks | null> {
 }
 
 const isLocked = (locks: Locks, host: string): boolean => locks.killSwitchHosts.some((l) => sameHost(l, host));
+/** Policy keeps the host's switch on, or a parent host's (which covers it). */
+const isCoveredByLock = (locks: Locks, host: string): boolean => coveringHost(host, locks.killSwitchHosts) !== null;
 
 /** The JSON text's UTF-8 size, without encoding a text that is short enough. */
 function jsonBytes(text: string): number {
@@ -295,7 +297,7 @@ const HANDLERS: Handlers = {
       let e = sites.get(site);
       if (e === undefined) {
         const host = hostOfSite(site);
-        e = { site, host, killSwitch: false, killSwitchLocked: isLocked(locks, host), action: null, pins: 0, lastSeen: null };
+        e = { site, host, killSwitch: false, killSwitchVia: null, killSwitchLocked: isCoveredByLock(locks, host), action: null, pins: 0, lastSeen: null };
         sites.set(site, e);
       }
       return e;
@@ -306,10 +308,14 @@ const HANDLERS: Handlers = {
       e.lastSeen = Math.max(e.lastSeen ?? -Infinity, p.pinnedAt);
     }
     for (const a of actions) entry(a.site).action = a.action;
-    const on = new Set(hosts);
-    for (const e of sites.values()) e.killSwitch = on.has(e.host);
     const covered = new Set([...sites.values()].map((e) => e.host));
-    for (const h of hosts) if (!covered.has(h)) entry(h).killSwitch = true;
+    for (const h of hosts) if (!covered.has(h)) entry(h);
+    // The rule covers subdomains: a row is off by its own host's switch or the nearest parent's.
+    for (const e of sites.values()) {
+      const via = coveringHost(e.host, hosts);
+      e.killSwitch = via !== null;
+      e.killSwitchVia = via !== null && via !== plainHost(e.host) ? via : null;
+    }
     const all = [...sites.values()].sort((a, b) => (a.site < b.site ? -1 : a.site > b.site ? 1 : 0));
     const truncated = all.length > MAX_SITES_LISTED || pins.length >= SITES_PIN_SCAN;
     return { ok: true, items: all.slice(0, MAX_SITES_LISTED), ...(truncated ? { truncated: true as const } : {}) };
