@@ -287,7 +287,9 @@ test('store screenshots from the Fake Shop, production build @store', async ({ c
   const popupHeight = await popup.evaluate(() => document.documentElement.scrollHeight);
   const popupPng = await capture(popup, { width: 360, height: popupHeight });
   await frameShot(frame, await overShop(frame, shopPopupPng, popupPng, { width: 360, height: popupHeight, top: 12 }, SHOP_VIEW_POPUP), shotOf(3).caption, `${OUT_DIR}${shotOf(3).file}`, shotOf(3).dark ?? false);
-  await popup.close();
+  // The popup stays open until the Log shot is taken. Extension pages share one renderer process,
+  // and the locale Playwright sets (en-US) is that process's: closing the popup page dropped it, so
+  // the dashboard then showed the system's time format (24-hour) in shot 4 only (final wave D1).
 
   // 4. Advanced Log with the blocked call's trace open, cut below the filter row (native date fields).
   await dash.getByTestId('mode-advanced').click();
@@ -296,6 +298,8 @@ test('store screenshots from the Fake Shop, production build @store', async ({ c
   const row = dash.getByTestId('log-row').filter({ hasText: 'send_payment_now' }).first();
   await row.getByRole('button').click();
   await expect(dash.getByTestId('trace-decided-by')).toBeVisible();
+  // Every shot shows times in US English (12-hour, AM/PM), as the Overview shot does.
+  await expect(dash.getByTestId('trace-entry').first()).toHaveText(/\d{1,2}:\d{2}:\d{2} [AP]M · /);
   // The trace panel only: the filter row above it has date fields, which Chrome on macOS draws in the system's language.
   await atShotWidth(dash);
   const trace = await box(dash.getByTestId('trace'));
@@ -303,6 +307,7 @@ test('store screenshots from the Fake Shop, production build @store', async ({ c
   const traceTop = Math.max(trace.top - 12, filterBottom.bottom + 2);
   expect(traceTop).toBeLessThanOrEqual(trace.top);
   await frameShot(frame, await band(dash, traceTop, trace.bottom + 12), shotOf(4).caption, `${OUT_DIR}${shotOf(4).file}`, shotOf(4).dark ?? false);
+  await popup.close();
 
   // 5. The scan report for the shop's tab, dark theme.
   const scan = await dashboard.open(`?scan=${tabId}#scan`);
@@ -310,6 +315,7 @@ test('store screenshots from the Fake Shop, production build @store', async ({ c
   await scan.getByTestId('scan-run').click();
   await expect(scan.getByTestId('scan-report')).toBeVisible();
   await expect(scan.getByTestId('scan-tool')).toHaveCount(4);
+  await expect(scan.getByTestId('scan-report')).toContainText(/\d{1,2}:\d{2}:\d{2} [AP]M/);
   // The report card from its heading to the bottom edge of the look-alike's row, cut to the card's
   // width: the site's own send_payment and the other website's send_payment_now (the two read-only
   // tools below are cut at a row edge).
