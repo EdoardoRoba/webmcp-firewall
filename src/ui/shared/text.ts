@@ -75,6 +75,7 @@ export const FAIL_OPEN_PAST = "Tool calls there ran without the firewall's check
 export const NOT_CHECKING = 'Not checking this page';
 /** A stale frame's grey (not failing open): calls are still decided, and the frame reconnects. */
 const STALE_HEADLINE = 'Part of this page is reconnecting to the firewall';
+const STALE_TOP_HEADLINE = 'An earlier page in this tab is still sending messages';
 /** A grey where only some checks are off (PARTIAL_CHECK_DETAILS): calls are still decided by the rest. */
 export const PARTIAL_HEADLINE = 'Some checks are off on this page';
 /** The status line (log, entry details) of such a grey. */
@@ -91,6 +92,7 @@ const REASONS: Record<string, string> = {
 
 const DETAILS: Record<string, string> = {
   'stale-frame': 'A frame on this page is out of date with the firewall; it reconnects on its own.',
+  'stale-top': 'An earlier page in this tab sent the firewall a late message, which it ignored. Tool calls on this page are still checked; this clears on its own.',
   'unknown-registration': 'A tool was called that the firewall never saw registered.',
   'replay-truncated': 'Some tool registrations were lost when the firewall restarted; their calls are checked as unknown tools.',
   'relay-stopped': 'The firewall lost contact with part of this page for a while. Tool calls there in that time ran without its checks, and may still.',
@@ -134,7 +136,8 @@ export function inactiveText(reason: unknown, detail?: unknown, opts: { failOpen
   }
   const partial = opts.failOpen !== true && r === 'engine-error' && PARTIAL_CHECK_DETAILS.has(d);
   const status = partial ? PARTIAL_STATUS : `Inactive: ${shown(r)}`;
-  const headline = partial ? PARTIAL_HEADLINE : opts.failOpen !== true && r === 'engine-error' && d === 'stale-frame' ? STALE_HEADLINE : NOT_CHECKING;
+  const stale = opts.failOpen !== true && r === 'engine-error';
+  const headline = partial ? PARTIAL_HEADLINE : stale && d === 'stale-frame' ? STALE_HEADLINE : stale && d === 'stale-top' ? STALE_TOP_HEADLINE : NOT_CHECKING;
   const base = Object.hasOwn(REASONS, r) ? REASONS[r]! : `The firewall stopped checking this page. ${FAIL_OPEN}`;
   let explain = base;
   if (d !== '') {

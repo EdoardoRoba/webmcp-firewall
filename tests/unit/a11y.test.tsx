@@ -838,7 +838,7 @@ const SCREENS: Screen[] = [
   { name: 'popup: approvals capped', simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail: 'approvals-capped' }) },
   ...['timeout', 'channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error', 'something-new'].map((reason): Screen => ({ name: `popup: inactive (${reason})`, simple: true, setup: () => popup({ status: 'inactive', reason }) })),
   ...['pins-full', 'liar store full', 'policy-not-read'].map((detail): Screen => ({ name: `popup: some checks off (${detail})`, simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail, failOpen: null }) })),
-  ...['stale-frame', 'unknown-registration', 'replay-truncated', 'relay-stopped', 'queue-truncated', 'decoy-restore-late', 'calls-evicted', 'form-raced:pay', 'form-respondwith:pay', 'other detail'].map(
+  ...['stale-frame', 'stale-top', 'unknown-registration', 'replay-truncated', 'relay-stopped', 'queue-truncated', 'decoy-restore-late', 'calls-evicted', 'form-raced:pay', 'form-respondwith:pay', 'other detail'].map(
     (detail): Screen => ({ name: `popup: inactive detail (${detail})`, simple: true, setup: () => popup({ status: 'inactive', reason: 'engine-error', detail }) }),
   ),
 

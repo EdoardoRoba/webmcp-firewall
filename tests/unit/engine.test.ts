@@ -23,6 +23,8 @@ import {
   MAX_UNWRAPPED,
   senderFrom,
   STALE_FRAME_DETAIL,
+  STALE_TOP_DETAIL,
+  NOT_FAIL_OPEN_DETAILS,
   LIAR_STORE_FULL_DETAIL,
   PINS_FULL_DETAIL,
   PINS_STORE_FULL_DETAIL,
@@ -2597,6 +2599,7 @@ describe('Engine: fix round 5 (approval rate across navigations, stale heal keyi
     return { h, top2, healed, late };
   }
   const staleLogs = async (h: Harness) => (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === STALE_FRAME_DETAIL).length;
+  const staleTopLogs = async (h: Harness) => (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === STALE_TOP_DETAIL).length;
 
   it('I1: stale-frame greys without failing open; a later stack-tampered is the fail-open cause', async () => {
     const { h, top2 } = await staleThenHeal();
@@ -2616,6 +2619,25 @@ describe('Engine: fix round 5 (approval rate across navigations, stale heal keyi
     expect((await b.h.engine.status(7)).status).toBe('inactive');
   });
 
+  it('a departed top document\'s late message greys with stale-top and heals', async () => {
+    expect(STALE_TOP_DETAIL).toBe('stale-top');
+    expect(NOT_FAIL_OPEN_DETAILS.has(STALE_TOP_DETAIL)).toBe(true);
+    const h = harness();
+    const a: Sender = { ...TOP, documentLifecycle: 'active' };
+    a.epoch = h.engine.onConnect(a, 'active');
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }), a);
+    const b: Sender = { ...TOP, documentId: 'doc-2', documentLifecycle: 'active' };
+    b.epoch = h.engine.onConnect(b, 'active'); // connect-driven navigation to B
+    await h.send(register(TOOLS.get_balance, { regId: 'p' }), b);
+    expect(await h.send({ kind: 'cancel', callId: 'old' }, a)).toBe(RECONNECT); // A's late message
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'engine-error', detail: STALE_TOP_DETAIL, failOpen: null });
+    const rows = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive');
+    expect(rows.map((e) => e.type === 'firewall_inactive' && e.detail)).toEqual([STALE_TOP_DETAIL]);
+    await h.send(reconcile(['get_balance']), b); // B's next live message
+    expect((await h.engine.status(7)).status).toBe('active');
+    expect(h.badges.at(-1)?.[1].text).not.toBe('!');
+  });
+
   it('A3: a late message from a departed top document greys once; the new page\'s next live message clears it and scan works', async () => {
     const h = harness();
     const top: Sender = { ...TOP, documentLifecycle: 'active' };
@@ -2625,8 +2647,8 @@ describe('Engine: fix round 5 (approval rate across navigations, stale heal keyi
     top2.epoch = h.engine.onConnect(top2, 'active'); // connect-driven navigation
     await h.send(register(TOOLS.get_balance, { regId: 'p' }), top2);
     expect(await h.send({ kind: 'cancel', callId: 'old' }, top)).toBe(RECONNECT); // one late message from the old top
-    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'engine-error', detail: STALE_FRAME_DETAIL });
-    expect(await staleLogs(h)).toBe(1);
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'engine-error', detail: STALE_TOP_DETAIL });
+    expect(await staleTopLogs(h)).toBe(1);
     await h.send(reconcile(['get_balance']), top2);
     await h.send(call('c1', 'p', {}, { name: 'get_balance' }), top2);
     expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
@@ -2635,7 +2657,7 @@ describe('Engine: fix round 5 (approval rate across navigations, stale heal keyi
     const scan = await h.engine.scanInput(7);
     expect(scan.ok).toBe(true);
     // The row stays in the log: the grey was shown and recorded, then cleared.
-    expect(await staleLogs(h)).toBe(1);
+    expect(await staleTopLogs(h)).toBe(1);
   });
 
   it('A3: a departed top document\'s stale message does not clear a stale subframe\'s grey', async () => {

@@ -186,6 +186,15 @@ describe('log viewer', () => {
     expect(parseSite('a.test:8080')).toEqual({ site: 'a.test:8080' });
     expect(parseSite('A.Test')).toEqual({ site: 'a.test' });
     for (const bad of ['a.test/x', 'a.test?q', 'user@a.test', 'a b', 'a.test:99999']) expect(parseSite(bad)).toBeNull();
+    // An explicit default port the person typed is kept (the key of https on 80, http on 443);
+    // in a full URL it is the scheme's default and dropped, as in the origin.
+    expect(parseSite('localhost:80')).toEqual({ site: 'localhost:80' });
+    expect(parseSite('localhost:080')).toEqual({ site: 'localhost:80' });
+    expect(parseSite('[::1]:80')).toEqual({ site: '[::1]:80' });
+    expect(parseSite('localhost:5190')).toEqual({ site: 'localhost:5190' });
+    expect(parseSite('http://localhost:80')).toEqual({ origin: 'http://localhost' });
+    expect(parseSite('example.test:443')).toEqual({ site: 'example.test:443' });
+    expect(parseSite('localhost')).toEqual({ site: 'localhost' });
     expect(parseLocalDate('')).toBeNull();
     expect(parseLocalDate('not a date')).toBeNull();
     expect(parseLocalDate('2026-12-01T08:00')).toBe(new Date(2026, 11, 1, 8, 0).getTime());

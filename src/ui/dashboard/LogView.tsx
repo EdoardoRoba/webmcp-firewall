@@ -115,7 +115,9 @@ export function parseSite(s: string): { origin: string } | { site: string } | nu
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) return null;
     const u = new URL(`http://${v}`);
     if (u.username !== '' || u.password !== '' || u.pathname !== '/' || u.search !== '' || u.hash !== '' || /[/?#@\s]/.test(v)) return null;
-    const site = siteKey(u.origin);
+    // An explicit port that is http's default (80) is kept: `host:80` is the key of https on 80
+    // (M2 ruling on default ports), read through https, which keeps that port.
+    const site = u.port === '' && /:\d+$/.test(v) ? siteKey(new URL(`https://${v}`).origin) : siteKey(u.origin);
     return site !== '' && site.length <= MAX_REQUEST_STRING ? { site } : null;
   } catch {
     return null;

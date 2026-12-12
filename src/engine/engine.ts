@@ -57,7 +57,7 @@
  * so a grey it caused clears on the current top document's next live message (A3). Any other
  * inactive report keeps the tab grey until the next top navigation.
  */
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL } from '../shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL, STALE_TOP_DETAIL } from '../shared/constants';
 import { canonicalJson } from '../shared/canonical';
 import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
@@ -304,7 +304,7 @@ export const DENIED_REASON = 'denied by the person using this browser';
 export const POLICY_CHANGED_REASON = "your organization's policy changed while you were asked and now blocks this call";
 export const OPAQUE_PREFIX = 'opaque:';
 // The engine-error details that do not fail open live in shared/constants (the popup reads them too).
-export { APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL };
+export { APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL, STALE_TOP_DETAIL };
 
 /**
  * The never-throttled slot of a `firewall_inactive` row (its first per tab and top document, its
@@ -646,6 +646,11 @@ export function withinInputLimits(v: unknown): boolean {
     for (const c of values) stack.push([c, depth + 1]);
   }
   return true;
+}
+
+/** The two healable stale greys: a stale subframe's, a departed top document's. */
+function isStaleDetail(d: string | undefined): boolean {
+  return d === STALE_FRAME_DETAIL || d === STALE_TOP_DETAIL;
 }
 
 /**
@@ -1465,7 +1470,7 @@ export class Engine {
       // and replays, which clears its part of the grey; a frame of a page that is gone stays gone.
       if (!rec.staleSeen) {
         rec.staleSeen = true;
-        this.markInactive(from.tabId, rec, from.origin, 'engine-error', STALE_FRAME_DETAIL);
+        this.markInactive(from.tabId, rec, from.origin, 'engine-error', from.frameId === 0 ? STALE_TOP_DETAIL : STALE_FRAME_DETAIL);
       }
       // A3: a departed top document never comes back live, so only subframes wait to heal. The
       // grey from a top document's late message clears on the current top's next live message.
@@ -1518,7 +1523,7 @@ export class Engine {
     if (rec.staleFrames.size > 0 || rec.otherInactive) return;
     // A further stale frame greys and logs again, also when a partial grey took the stale one's place.
     rec.staleSeen = false;
-    if (rec.state.inactive?.reason === 'engine-error' && rec.state.inactive.detail === STALE_FRAME_DETAIL) {
+    if (rec.state.inactive?.reason === 'engine-error' && isStaleDetail(rec.state.inactive.detail)) {
       const worst = mostSeriousPartial(rec.partials);
       rec.state.inactive = worst === null ? null : { reason: 'engine-error', detail: worst };
       this.badge(tabId);
@@ -2658,9 +2663,9 @@ export class Engine {
     // A partial grey neither stops the stale-frame grey from healing nor is hidden by it: it takes
     // the place of a stale-frame grey (the more serious of the two), and stays when that heals.
     if (partial) rec.partials.add(d);
-    else if (!(reason === 'engine-error' && d === STALE_FRAME_DETAIL)) rec.otherInactive = true;
+    else if (!(reason === 'engine-error' && isStaleDetail(d))) rec.otherInactive = true;
     const shown = rec.state.inactive;
-    const staleShown = shown?.reason === 'engine-error' && shown.detail === STALE_FRAME_DETAIL;
+    const staleShown = shown?.reason === 'engine-error' && isStaleDetail(shown.detail);
     // Of partial greys the most serious is shown (one that refuses the site's own tools before the
     // third-party share), so a sentence that is no longer true is never left on screen.
     const lessSerious = shown?.reason === 'engine-error' && shown.detail !== undefined && PARTIAL_CHECK_DETAILS.has(shown.detail) && partialRank(d) < partialRank(shown.detail);

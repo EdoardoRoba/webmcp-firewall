@@ -55,6 +55,17 @@ describe('inactiveText', () => {
     expect(t.explain.length).toBeGreaterThan(10);
   });
 
+  it('stale-top: headline and explain say an earlier page sent a late message, not that checking stopped', () => {
+    const t = inactiveText('engine-error', 'stale-top');
+    expect(t.headline).toBe('An earlier page in this tab is still sending messages');
+    expect(t.explain).toBe('An earlier page in this tab sent the firewall a late message, which it ignored. Tool calls on this page are still checked; this clears on its own.');
+    expect(t.blocking).toBe(false);
+    // A fail-open cause never gets the self-healing wording.
+    const failing = inactiveText('engine-error', 'stale-top', { failOpen: true });
+    expect(failing.headline).toBe(NOT_CHECKING);
+    expect(failing.explain).not.toContain('clears on its own');
+  });
+
   it('explains engine-error stale-frame', () => {
     expect(inactiveText('engine-error', 'stale-frame').explain).toMatch(/out of date/);
   });

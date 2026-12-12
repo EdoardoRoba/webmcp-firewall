@@ -63,6 +63,11 @@ export const APPROVALS_CAPPED_DETAIL = 'approvals-capped';
 export const APPROVALS_RATE_DETAIL = 'approvals-rate';
 /** `firewall_inactive` detail (engine-error) logged once per tab when a stale frame first sends. */
 export const STALE_FRAME_DETAIL = 'stale-frame';
+/**
+ * `firewall_inactive` detail (engine-error) logged once per tab when a departed top document sends
+ * a late message; it clears on the current top document's next live message.
+ */
+export const STALE_TOP_DETAIL = 'stale-top';
 /** `firewall_inactive` detail (engine-error) when a proven liar cannot be kept: the liar set is full (MAX_STORED_KEYS). */
 export const LIAR_STORE_FULL_DETAIL = 'liar store full';
 /**
@@ -88,7 +93,7 @@ export const POLICY_NOT_READ_DETAIL = 'policy-not-read';
 export const PARTIAL_CHECK_DETAILS: ReadonlySet<string> = new Set([PINS_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, PINS_DOMAIN_FULL_DETAIL, PINS_STORE_FULL_DETAIL, LIAR_STORE_FULL_DETAIL, POLICY_NOT_READ_DETAIL]);
 /**
  * engine-error details that grey the tab without failing open: calls are still blocked (approval
- * caps), the grey heals itself (stale frame), or only some checks are off (PARTIAL_CHECK_DETAILS).
+ * caps), the grey heals itself (stale frame, stale top), or only some checks are off (PARTIAL_CHECK_DETAILS).
  * The one set the engine and the UI both use.
  */
 export const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([
@@ -96,6 +101,7 @@ export const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([
   APPROVALS_CAPPED_DETAIL,
   APPROVALS_RATE_DETAIL,
   STALE_FRAME_DETAIL,
+  STALE_TOP_DETAIL,
   ...PARTIAL_CHECK_DETAILS,
 ]);
 /** `inactive.detail` the relay sends when its replay lost registrations past its caps. */
