@@ -127,8 +127,8 @@ managed by an organization.
   the filter shown in the Log section.
 - **Settings.** Trap tools (Advanced), how long the log is kept, the tools you allowed for this browser
   session, and the tool versions the firewall remembers.
-- **Policy** (Advanced, only in a browser with an organization policy). What your organization sets,
-  in plain words: each key, any problem under it, and when the policy was last read. Settings the
+- **Policy** (Advanced, only in a browser that is or was managed by an organization). What your
+  organization sets, in plain words: each key, any problem under it, and when the policy was last read. Settings the
   organization sets are greyed elsewhere and say "Set by your organization".
 
 Exported files hold text that web pages wrote: tool names, descriptions, arguments and outputs. Treat

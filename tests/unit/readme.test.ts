@@ -83,6 +83,11 @@ describe('docs/limits.md', () => {
     for (const h of LIMIT_HEADINGS) expect(limits, h).toContain(`\n- **${h}**`);
   });
 
+  it('says "assistant", never "agent", like the extension, and the README says when Policy is shown (final wave C4)', () => {
+    for (const p of ['README.md', 'docs/limits.md']) expect(withoutCode(read(p)), p).not.toMatch(/\bagents?\b/i);
+    expect(read('README.md').replace(/\s+/g, ' ')).toContain('- **Policy** (Advanced, only in a browser that is or was managed by an organization).');
+  });
+
   it('relative links in docs/limits.md resolve', () => {
     const limits = read('docs/limits.md');
     const links = relativeLinks(limits);

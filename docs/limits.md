@@ -16,7 +16,7 @@ not a vulnerability to report (see "What does not count" in [SECURITY.md](../SEC
   nothing. The policy browser tests run locally only, not on CI. Corrupted stored settings fail
   open, visibly, even under a policy. You can switch tools off yourself on at most 4,990 sites.
 
-- **Declarative forms with a JavaScript `submit` handler.** When an agent submits a declarative
+- **Declarative forms with a JavaScript `submit` handler.** When an assistant submits a declarative
   WebMCP form (`<form toolname=…>`), the firewall holds the submit before any of the page's own
   `submit` listeners run. If the call is allowed, the firewall submits the form with the browser's
   native `form.submit()`, which navigates to the form's `action`. The page's JavaScript handler for
@@ -82,7 +82,7 @@ not a vulnerability to report (see "What does not count" in [SECURITY.md](../SEC
   make its code look first-party, for example with `eval` and a `//# sourceURL` naming the site's
   own script, or with a `blob:` URL. First-party calls are only logged, and a disguised third-party
   registration also escapes the look-alike checks. Page code can also make its call look like it
-  came from an outside agent (for example by calling from a timer), so the approval window's
+  came from an outside assistant (for example by calling from a timer), so the approval window's
   "Requested by" line is a hint, not proof. For the same reason the quarter share of remembered tool
   versions for other websites' scripts (below) stops ordinary widgets, not a script that hides where
   it came from: that one counts as the site's own and can fill the site's whole share.
@@ -100,7 +100,7 @@ not a vulnerability to report (see "What does not count" in [SECURITY.md](../SEC
   outputs on the tab (outputs of calls the page's own scripts made are not read), non-text output as
   its JSON text.
 - **Very deep input.** Arguments or schemas nested deeper than 256 levels, or with more than 100,000
-  values, are not inspected. Such a call from an agent or a third-party script always asks the
+  values, are not inspected. Such a call from an assistant or a third-party script always asks the
   person (unless a check or a block rule blocks it), even when the tool was allowed for the site
   earlier or an allow rule matches it. Such a tool is treated as consequential.
 - **A background worker that keeps crashing.** After 5 disconnects within 10 seconds, a frame's relay
