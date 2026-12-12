@@ -606,6 +606,46 @@ describe('form guard in shadow roots', () => {
     });
   });
 
+  it('a shadow root removed and reattached stays guarded', () => {
+    const p = setup(blockForms);
+    const host = p.win.document.createElement('div');
+    p.win.document.body.append(host);
+    host.attachShadow({ mode: 'open' }).innerHTML = '<form toolname="x"></form>';
+    host.remove();
+    // Fill the registry, then one more root: the prune drops every disconnected entry, x's root too.
+    for (let i = 0; i < 9_999; i++) p.win.document.createElement('div').attachShadow({ mode: 'open' });
+    p.win.document.createElement('div').attachShadow({ mode: 'open' });
+    expect(p.guarded!().forms.map((f) => f.name)).toEqual(['send_payment']);
+    p.win.document.body.append(host);
+    expect(p.guarded!()).toEqual({
+      forms: [
+        { name: 'send_payment', description: 'Sends a payment.' },
+        { name: 'x', description: '' },
+      ],
+      truncated: false,
+    });
+    // Still guarded at creation: an agent submit is blocked.
+    const form = host.shadowRoot!.querySelector('form') as HTMLFormElement;
+    p.agentSubmitIn(form);
+    expect(formMessages(p.sent)[0]).toMatchObject({ toolName: 'x' });
+  });
+
+  it('a reattached root guarded at creation is listed once, inside a reattached open root too', () => {
+    const p = setup(blockForms);
+    const host = p.win.document.createElement('div');
+    p.win.document.body.append(host);
+    const outer = host.attachShadow({ mode: 'open' });
+    const inner = p.win.document.createElement('span');
+    outer.append(inner);
+    inner.attachShadow({ mode: 'open' }).innerHTML = '<form toolname="nested_x"></form>';
+    host.remove();
+    for (let i = 0; i < 9_998; i++) p.win.document.createElement('div').attachShadow({ mode: 'open' });
+    p.win.document.createElement('div').attachShadow({ mode: 'open' });
+    p.win.document.body.append(host);
+    expect(p.guarded!().forms.map((f) => f.name)).toEqual(['send_payment', 'nested_x']);
+    expect(p.guarded!().forms.map((f) => f.name)).toEqual(['send_payment', 'nested_x']);
+  });
+
   it('registry full of connected roots: the new root is left out and the list is marked incomplete', () => {
     const p = setup(blockForms);
     const holder = p.win.document.createElement('div');

@@ -1,7 +1,7 @@
 import type { FindingKind, Outcome, PresetName } from '../shared/types';
 
 /** The call outcome for each finding kind the presets rate. */
-export type PresetTable = Record<Exclude<FindingKind, 'unwrapped-tool' | 'decoy-called' | 'incomplete-input'>, Outcome>;
+export type PresetTable = Record<Exclude<FindingKind, 'unwrapped-tool' | 'decoy-called' | 'canary-echo' | 'incomplete-input'>, Outcome>;
 
 export interface Preset {
   name: PresetName;

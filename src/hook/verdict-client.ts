@@ -1,7 +1,7 @@
-import { APPROVAL_TIMEOUT_MS, FAIL_OPEN_MS, TIMEOUT_REASON } from '../shared/constants';
+import { APPROVAL_TIMEOUT_MS, FAIL_OPEN_MS, MAX_MESSAGE_CHARS, TIMEOUT_REASON } from '../shared/constants';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
 import type { DecidedBy, Verdict } from '../shared/types';
-import { bare, dict, newPromise } from './pristine';
+import { P, bare, dict, newPromise } from './pristine';
 
 /*
  * Runs in the page's MAIN world inside the hook bundle. It defines no page
@@ -50,8 +50,15 @@ interface OutputWait {
   timer: Timer | undefined;
 }
 
-/** A switch, not Array.prototype.includes, which a page could patch. */
-function isDecidedBy(x: string): x is DecidedBy {
+/** Why an output wait gave the original output back: the engine did not answer in time, or there was no channel. */
+export type OutputFailOpen = (reason: 'timeout' | 'channel') => void;
+
+/**
+ * A switch, not Array.prototype.includes, which a page could patch. Must list the same values as
+ * DECIDED_BY in src/shared/protocol.ts (tests/unit/protocol.test.ts compares them): a value
+ * missing here drops the verdict as malformed and the call fails open.
+ */
+export function isDecidedBy(x: string): x is DecidedBy {
   switch (x) {
     case 'preset':
     case 'user-rule':
@@ -61,6 +68,8 @@ function isDecidedBy(x: string): x is DecidedBy {
     case 'timeout':
     case 'first-party':
     case 'fail-open':
+    case 'site-list':
+    case 'decoy':
       return true;
     default:
       return false;
@@ -157,15 +166,23 @@ export class VerdictClient {
     this.armFailOpen(p.callId, wait);
     if (p.kind === 'ask' && wait.cap === undefined) {
       const callId = p.callId;
-      wait.cap = this.setTimer(
-        () => this.finishCall(callId, { kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } }),
-        ASK_CAP_MS,
-      );
+      wait.cap = this.setTimer(() => {
+        // The engine answers at APPROVAL_TIMEOUT_MS; reaching the cap means that answer was lost.
+        // `cancel` closes the approval window; the engine ignores it for an approval it already
+        // concluded. The deny does not depend on the send.
+        this.trySend({ kind: 'cancel', callId });
+        this.finishCall(callId, { kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } });
+      }, ASK_CAP_MS);
     }
   }
 
-  /** Resolves to the engine's filtered output, or the original after FAIL_OPEN_MS or with no channel. */
-  requestOutput(callId: string, output: string): Promise<string> {
+  /**
+   * Resolves to the engine's filtered output, or the original after FAIL_OPEN_MS or with no
+   * channel; then `onFailOpen` is told why (the hook reports it as `inactive`, as for a call). An
+   * output longer than MAX_MESSAGE_CHARS is sent as its head with `truncated`: the engine filters
+   * that head and the filtered head is what resolves.
+   */
+  requestOutput(callId: string, output: string, onFailOpen?: OutputFailOpen): Promise<string> {
     // A repeated request for an in-flight callId shares the first wait and does not resend.
     const existing = this.outputs[callId];
     if (existing) return existing.promise;
@@ -173,8 +190,22 @@ export class VerdictClient {
     const { promise, resolve } = newPromise<string>();
     const wait: OutputWait = { promise, resolve, timer: undefined };
     this.outputs[callId] = wait;
-    wait.timer = this.setTimer(() => this.finishOutput(callId, output), FAIL_OPEN_MS);
-    if (!this.trySend({ kind: 'result', callId, output, threw: false })) this.finishOutput(callId, output);
+    const failOpen = (reason: 'timeout' | 'channel'): void => {
+      if (this.outputs[callId] !== wait) return;
+      this.finishOutput(callId, output);
+      if (onFailOpen === undefined) return;
+      try {
+        onFailOpen(reason);
+      } catch {
+        // the output already went back
+      }
+    };
+    wait.timer = this.setTimer(() => failOpen('timeout'), FAIL_OPEN_MS);
+    const m: HookMessage =
+      output.length > MAX_MESSAGE_CHARS
+        ? { kind: 'result', callId, output: P.slice(output, 0, MAX_MESSAGE_CHARS), threw: false, truncated: true }
+        : { kind: 'result', callId, output, threw: false };
+    if (!this.trySend(m)) failOpen('channel');
     return promise;
   }
 

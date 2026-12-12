@@ -11,9 +11,18 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ApprovalRequest, Choice } from '../../engine/approvals';
 import type { FirewallApi } from '../shared/api';
-import { lineDiff, type DiffLine } from '../shared/diff';
-import { ARGS_INCOMPLETE, argsText, countdown, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline } from '../shared/text';
+import { descriptionDiff, type DescriptionDiff } from '../shared/diff';
+import { DiffView } from '../shared/DiffView';
+import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible } from '../shared/text';
 
+/** A defensive bound on the worker's rendering, which is already bounded (APPROVAL_ARGS_MAX_BYTES). */
+const ARGS_VIEW_CHARS = 262_144;
+/** The window's one heading: while the request waits (or is loading, or the worker is silent)... */
+export const APPROVAL_TITLE = 'A tool call needs your approval';
+/** ...once it was answered elsewhere or expired (EXPIRED says which may have happened)... */
+export const CLOSED_TITLE = 'This request is closed';
+/** ...and after this window's answer was taken. */
+export const ANSWERED_TITLE = 'Answer sent';
 /** Clicks this soon after the request is shown are ignored. */
 export const CLICK_GUARD_MS = 500;
 const TICK_MS = 250;
@@ -39,8 +48,10 @@ interface Shown {
   callerOrigin: string | null;
   args: string;
   argsIncomplete: boolean;
+  /** The worker cut the arguments before sending them (`ApprovalRequest.argsTruncated`). */
+  argsTruncated: boolean;
   why: string[];
-  diff: DiffLine[] | null;
+  diff: DescriptionDiff | null;
   standIn: boolean;
   /** No session grant possible (stand-in or sandboxed frame): no "Allow this tool on this site". */
   noGrant: boolean;
@@ -51,9 +62,9 @@ const str = (x: unknown): string => (typeof x === 'string' ? x : '');
 
 /** Who started the call, in words (final review 3): not the tool's owner, which has its own row. */
 export const CALLER_TEXT: Record<string, string> = {
-  external: 'an outside agent, or page code that hid where it came from',
-  'page-third-party': 'a third-party script on this page',
-  'page-first-party': "a script of this site",
+  external: 'an outside caller (an AI assistant, or page code that hid where it came from)',
+  'page-third-party': 'a script from another website',
+  'page-first-party': "this site's own script",
 };
 const callerText = (c: unknown): string => (typeof c === 'string' && Object.hasOwn(CALLER_TEXT, c) ? CALLER_TEXT[c]! : 'unknown');
 
@@ -66,8 +77,12 @@ function shownOf(req: ApprovalRequest): Shown | null {
     const ownerScript = typeof req.ownerScript === 'string' ? safeInline(req.ownerScript) : null;
     const pinFinding = findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party');
     const pinned = req.pinned;
-    const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? lineDiff(safe(str(pinned.description), DESCRIPTION_CHARS), safe(str(tool.description), DESCRIPTION_CHARS)) : null;
-    const args = argsText(req.args);
+    const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? descriptionDiff(str(pinned.description), str(tool.description)) : null;
+    // Rendered by the worker (shared argsText); shown again through `visible`, and anything else
+    // in its place is shown as the sentence, never as data.
+    const view = req.argsShown as Partial<ApprovalRequest['argsShown']> | undefined;
+    const usable = typeof view === 'object' && view !== null && typeof view.text === 'string';
+    const args = usable ? { text: visible(cut(view.text!, ARGS_VIEW_CHARS)), incomplete: view.incomplete === true || view.text!.length > ARGS_VIEW_CHARS } : { text: ARGS_NOT_SHOWN, incomplete: true };
     return {
       site: safeInline(str(req.site)),
       tool: safeInline(str(tool.name)),
@@ -77,7 +92,8 @@ function shownOf(req: ApprovalRequest): Shown | null {
       caller: callerText(req.caller),
       callerOrigin: req.caller === 'page-third-party' && typeof req.callerOrigin === 'string' ? safeInline(req.callerOrigin) : null,
       args: args.text,
-      argsIncomplete: args.incomplete,
+      argsIncomplete: args.incomplete || req.argsTruncated === true,
+      argsTruncated: req.argsTruncated === true,
       why: findings.map(findingText),
       diff,
       standIn: req.standIn === true,
@@ -177,21 +193,23 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
     );
   };
 
-  if (phase.kind === 'loading') return <main class="approval"><p>Loading…</p></main>;
-  if (phase.kind === 'expired') return <main class="approval"><p class="notice" data-testid="notice">{EXPIRED}</p></main>;
-  if (phase.kind === 'not-responding') return <main class="approval"><p class="notice" data-testid="notice">{NOT_RESPONDING}</p></main>;
-  if (phase.kind === 'answered') return <main class="approval"><p class="notice">Answer sent.</p></main>;
+  // Every phase has the page's one h1, saying the phase.
+  const title = <h1>{APPROVAL_TITLE}</h1>;
+  if (phase.kind === 'loading') return <main class="approval">{title}<p>Loading…</p></main>;
+  if (phase.kind === 'expired') return <main class="approval"><h1>{CLOSED_TITLE}</h1><p class="notice" data-testid="notice">{EXPIRED}</p></main>;
+  if (phase.kind === 'not-responding') return <main class="approval">{title}<p class="notice" data-testid="notice">{NOT_RESPONDING}</p></main>;
+  if (phase.kind === 'answered') return <main class="approval"><h1>{ANSWERED_TITLE}</h1></main>;
 
   const s = phase.shown;
   return (
     <main class="approval">
-      <h1>A tool call needs your approval</h1>
+      {expired ? <h1>{CLOSED_TITLE}</h1> : title}
       <dl class="facts">
         <dt>Site</dt>
-        <dd class="value">{s.site}</dd>
+        <dd class="value" data-testid="approval-site">{s.site}</dd>
         <dt>Tool</dt>
         <dd class="value">
-          {s.tool}
+          <span data-testid="approval-tool">{s.tool}</span>
           {s.standIn && <p class="warn">The firewall could not identify this tool.</p>}
           {!s.standIn && s.noGrant && <p class="warn">This page or frame is sandboxed, so the firewall cannot remember a choice for it.</p>}
         </dd>
@@ -218,7 +236,13 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
         </>
       )}
       <h2>Arguments (sent by the caller)</h2>
-      {s.argsIncomplete && <p class="warn" data-testid="args-incomplete">{ARGS_INCOMPLETE}</p>}
+      {s.argsIncomplete && (
+        <p class="warn" data-testid="args-warning">
+          {s.argsTruncated && <span data-testid="args-truncated">{ARGS_TRUNCATED_BY_FIREWALL}</span>}
+          {s.argsTruncated && ' '}
+          <span data-testid="args-incomplete">{ARGS_INCOMPLETE}</span>
+        </p>
+      )}
       <pre class="value" data-testid="args">{s.args}</pre>
       <h2>Why</h2>
       <ul class="value" data-testid="why">
@@ -229,11 +253,7 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
       {s.diff !== null && (
         <>
           <h2>What changed in the description</h2>
-          <pre class="value diff" data-testid="pin-diff">
-            {s.diff.map((l, i) => (
-              <span key={i} class={l.op === '-' ? 'del' : l.op === '+' ? 'add' : 'same'}>{`${l.op} ${l.text}\n`}</span>
-            ))}
-          </pre>
+          <DiffView diff={s.diff} testId="pin-diff" />
         </>
       )}
       <p class="countdown">
@@ -242,8 +262,8 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
       {expired ? (
         <p class="notice" data-testid="notice">{EXPIRED}</p>
       ) : (
-        <div class="buttons">
-          <button type="button" ref={denyRef} data-testid="deny" disabled={sent} onClick={answer('deny')}>Deny</button>
+        <div class="buttons answers">
+          <button type="button" class="deny" ref={denyRef} data-testid="deny" disabled={sent} onClick={answer('deny')}>Deny</button>
           <button type="button" data-testid="allow-once" disabled={sent} onClick={answer('allow-once')}>Allow once</button>
           {!s.noGrant && (
             <button type="button" data-testid="allow-site" disabled={sent} onClick={answer('allow-site')}>

@@ -1,4 +1,5 @@
 import { boundedCanonicalJson, CANONICAL_MARKERS, canonicalJson, markedCanonicalJson, MAX_CANONICAL_CHARS, MAX_CANONICAL_DEPTH, MAX_CANONICAL_NODES } from '../../src/shared/canonical';
+import { countReads } from '../helpers/work';
 
 test('sorts keys at every depth and keeps array order', () => {
   expect(canonicalJson({ b: 1, a: { d: 2, c: [3, { f: 1, e: 0 }] } })).toBe('{"a":{"c":[3,{"e":0,"f":1}],"d":2},"b":1}');
@@ -64,10 +65,11 @@ describe('work budgets', () => {
     return d;
   }
 
-  it('a 40-level DAG gives null from boundedCanonicalJson, fast, without throwing', () => {
-    const t0 = performance.now();
-    expect(boundedCanonicalJson(dag(40))).toBeNull();
-    expect(performance.now() - t0).toBeLessThan(500);
+  it('a 40-level DAG gives null from boundedCanonicalJson, within the node budget, without throwing', () => {
+    // 2^40 paths: a walk without the budget would read far past this bound.
+    const v = countReads(dag(40), 4 * MAX_CANONICAL_NODES);
+    expect(boundedCanonicalJson(v.value)).toBeNull();
+    expect(v.exceeded()).toBe(false);
   });
 
   it('a small DAG within the budget is written in full, like canonicalJson', () => {
@@ -95,22 +97,23 @@ describe('exhausted budget stops each open container', () => {
     return a;
   }
 
-  it('a 60-deep chain of distinct 99k arrays gives a small text, fast', () => {
-    const v = chain(60, 99_000);
-    const t0 = performance.now();
-    const r = markedCanonicalJson(v, 256);
-    expect(performance.now() - t0).toBeLessThan(500);
+  it('a 60-deep chain of distinct 99k arrays gives a small text, within the node budget', () => {
+    // About 6M entries in all; the walk may read about the node budget of them.
+    const v = countReads(chain(60, 99_000), 4 * MAX_CANONICAL_NODES);
+    const r = markedCanonicalJson(v.value, 256);
+    expect(v.exceeded()).toBe(false);
     expect(r.complete).toBe(false);
     expect(r.text.length).toBeLessThan(1_000_000);
   });
 
-  it('a 200-deep chain of 10k arrays gives a small text, fast, and is deterministic', () => {
-    const v = chain(200, 10_000);
-    const t0 = performance.now();
-    const r = markedCanonicalJson(v, 256);
-    expect(performance.now() - t0).toBeLessThan(500);
+  it('a 200-deep chain of 10k arrays gives a small text, within the node budget, and is deterministic', () => {
+    // About 2M entries in all.
+    const raw = chain(200, 10_000);
+    const v = countReads(raw, 4 * MAX_CANONICAL_NODES);
+    const r = markedCanonicalJson(v.value, 256);
+    expect(v.exceeded()).toBe(false);
     expect(r.text.length).toBeLessThan(1_000_000);
-    expect(markedCanonicalJson(v, 256).text).toBe(r.text);
+    expect(markedCanonicalJson(raw, 256).text).toBe(r.text);
   });
 
   it('within the budget the output is still canonicalJson', () => {

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { VerdictClient, type ClientResult, type VerdictClientDeps } from '../../src/hook/verdict-client';
-import { APPROVAL_TIMEOUT_MS, FAIL_OPEN_MS, TIMEOUT_REASON } from '../../src/shared/constants';
+import { APPROVAL_TIMEOUT_MS, FAIL_OPEN_MS, MAX_MESSAGE_CHARS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 
 const CALL = { kind: 'call', callId: 'c-1', regId: 'r-1', name: 'search', args: { q: 'x' }, caller: 'external', callerScript: null } as const;
@@ -51,6 +51,16 @@ describe('VerdictClient', () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('a block decided by decoy or site-list resolves as a block, not dropped as malformed', async () => {
+    for (const decidedBy of ['decoy', 'site-list'] as const) {
+      const { client } = harness();
+      const p = client.request(CALL);
+      client.onEngineMessage({ kind: 'verdict', callId: 'c-1', verdict: { outcome: 'block', reason: 'decoy tool called', decidedBy } });
+      expect(await p).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: 'decoy tool called', decidedBy } });
+      expect(vi.getTimerCount()).toBe(0);
+    }
   });
 
   it('allow resolves', async () => {
@@ -141,6 +151,45 @@ describe('VerdictClient', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('ask cap sends cancel before denying', async () => {
+    const { client, sent } = harness();
+    const r = client.request(CALL);
+    client.onEngineMessage(ask());
+    const cap = APPROVAL_TIMEOUT_MS + 5000;
+    for (let t = 1000; t < cap; t += 1000) {
+      await tick(1000);
+      client.onEngineMessage(pending());
+    }
+    expect(sent).toEqual([CALL]);
+    await tick(1000);
+    expect(await r).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } });
+    expect(sent).toEqual([CALL, { kind: 'cancel', callId: 'c-1' }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('ask cap still denies when the cancel cannot be sent', async () => {
+    let calls = 0;
+    const deps: VerdictClientDeps = {
+      send: () => {
+        calls++;
+        if (calls > 1) throw new Error('channel gone');
+        return true;
+      },
+      now: () => Date.now(),
+      setTimeout: globalThis.setTimeout,
+      clearTimeout: globalThis.clearTimeout,
+    };
+    const client = new VerdictClient(deps);
+    const r = track(client.request(CALL));
+    client.onEngineMessage(ask());
+    for (let t = 1000; t <= APPROVAL_TIMEOUT_MS + 5000; t += 1000) {
+      await tick(1000);
+      client.onEngineMessage(pending());
+    }
+    expect(calls).toBe(2);
+    expect(r.value).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } });
+  });
+
   it('ask then worker silent fails open after 3 s', async () => {
     // Documented: an unresponsive engine fails open; the relay's resend (Task 10) normally prevents this.
     const { client } = harness();
@@ -205,6 +254,35 @@ describe('VerdictClient', () => {
     await tick(1);
     expect(r.value).toBe('raw text');
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('requestOutput tells the hook why it gave the original back: timeout after 3 s, channel with none', async () => {
+    const reasons: string[] = [];
+    const { client } = harness();
+    const r = track(client.requestOutput('c-1', 'raw text', (reason) => reasons.push(reason)));
+    await tick(FAIL_OPEN_MS);
+    expect(r.value).toBe('raw text');
+    expect(reasons).toEqual(['timeout']);
+    const answered = track(client.requestOutput('c-2', 'raw', (reason) => reasons.push(reason)));
+    client.onEngineMessage({ kind: 'output', callId: 'c-2', output: 'filtered' });
+    await tick(FAIL_OPEN_MS);
+    expect(answered.value).toBe('filtered');
+    expect(reasons).toEqual(['timeout']);
+    const closed = harness(false);
+    expect(await closed.client.requestOutput('c-3', 'raw', (reason) => reasons.push(reason))).toBe('raw');
+    expect(reasons).toEqual(['timeout', 'channel']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('requestOutput sends an output longer than the message limit as its head, flagged truncated', async () => {
+    const { client, sent } = harness();
+    const long = 'z'.repeat(MAX_MESSAGE_CHARS + 1);
+    const p = client.requestOutput('c-1', long);
+    const [m] = sent as Extract<HookMessage, { kind: 'result' }>[];
+    expect(m!.truncated).toBe(true);
+    expect((m!.output as string).length).toBe(MAX_MESSAGE_CHARS);
+    client.onEngineMessage({ kind: 'output', callId: 'c-1', output: 'filtered head' });
+    expect(await p).toBe('filtered head');
   });
 
   it('requestOutput with no channel returns the original at once', async () => {
@@ -509,7 +587,7 @@ describe('VerdictClient after the page patches built-ins', () => {
     });
     expect(hits).toEqual([]);
     expect(timers.count()).toBe(0);
-    expect(sent).toEqual([CALL, { kind: 'result', callId: 'c-1', output: 'raw', threw: false }]);
+    expect(sent).toEqual([CALL, { kind: 'cancel', callId: 'c-1' }, { kind: 'result', callId: 'c-1', output: 'raw', threw: false }]);
     expect(await p).toEqual({ kind: 'verdict', verdict: { outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' } });
     expect(await out).toBe('filtered');
   });

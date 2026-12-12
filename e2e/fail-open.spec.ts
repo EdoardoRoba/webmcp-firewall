@@ -107,7 +107,7 @@ test('a third-party script calling a consequential tool with 1,000- to 3,000-dee
     const asked = await approvals.next(5000).catch(() => null);
     if (asked !== null) {
       // The window names the third-party script that asked, not only the site's own tool.
-      await expect(asked.getByTestId('caller')).toContainText('a third-party script on this page');
+      await expect(asked.getByTestId('caller')).toContainText('a script from another website');
       await expect(asked.getByTestId('caller-origin')).toHaveText(THIRD_PARTY_ORIGIN);
       await approvals.answer(asked, 'deny');
     }

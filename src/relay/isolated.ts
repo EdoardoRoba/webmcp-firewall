@@ -33,6 +33,14 @@ const RECONNECT_DELAYS_MS = [0, 250, 1000];
 /** This many disconnects within FAILURE_WINDOW_MS, with no port message in between, stop the relay. */
 const MAX_FAILURES = 5;
 const FAILURE_WINDOW_MS = 10_000;
+/** After the relay stopped, it tries once more after this long (once per document). */
+export const RELAY_FINAL_RETRY_MS = 30_000;
+/** Most `unregister`/`side-effect` messages queued while the port is down; the oldest is dropped beyond this. */
+export const MAX_QUEUED_WHILE_DOWN = 200;
+/** Detail of the `inactive: channel` report the final retry sends when it reconnects. */
+export const RELAY_STOPPED_DETAIL = 'relay-stopped';
+/** Detail of the `inactive: channel` report kept (and replayed) once the down-queue first dropped a message. */
+export const QUEUE_TRUNCATED_DETAIL = 'queue-truncated';
 
 export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): void {
   const channel = openRelaySide(win, doc);
@@ -59,9 +67,61 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   let failures = 0;
   let firstFailureAt = 0;
   let stopped = false;
+  let finalRetryUsed = false;
+  /**
+   * `unregister`, `cancel` and `side-effect` messages the hook sent while there was no port, in
+   * arrival order, sent once after the next replay. Nothing else needs it: registrations, the
+   * reconcile and inactive reports are replayed from memory, calls and results from `outstanding`.
+   * Each message is queued at most once (an exact repeat changes nothing in the engine). A queued
+   * `cancel` closes a stale approval window on reconnect; the engine ignores one for a call it
+   * already settled. Side effects of a call cancelled while down are not queued (the engine never
+   * decided that call, so it would drop them) and would only push out real ones. The first time the
+   * queue drops a message, an `inactive` QUEUE_TRUNCATED_DETAIL report is kept for replay.
+   */
+  type Queued = Extract<HookMessage, { kind: 'unregister' | 'cancel' | 'side-effect' }>;
+  let downQueue: Queued[] = [];
+  /** callIds cancelled while the port was down (cleared on flush; the oldest dropped beyond the cap). */
+  const cancelledWhileDown = new Set<string>();
+  let queueTruncated = false;
+
+  const queueKey = (m: Queued): string =>
+    m.kind === 'unregister' ? `u|${m.regId}` : m.kind === 'cancel' ? `c|${m.callId}` : `s|${m.regId}|${m.callId}|${m.effect}|${m.ambiguous ? 1 : 0}`;
+
+  function enqueue(m: Queued): void {
+    if (m.kind === 'side-effect' && cancelledWhileDown.has(m.callId)) return;
+    if (m.kind === 'cancel') {
+      cancelledWhileDown.add(m.callId);
+      if (cancelledWhileDown.size > MAX_QUEUED_WHILE_DOWN) {
+        const oldest = cancelledWhileDown.values().next();
+        if (!oldest.done) cancelledWhileDown.delete(oldest.value);
+      }
+      const callId = m.callId;
+      downQueue = downQueue.filter((q) => !(q.kind === 'side-effect' && q.callId === callId));
+    }
+    const key = queueKey(m);
+    if (downQueue.some((q) => queueKey(q) === key)) return;
+    downQueue.push(m);
+    if (downQueue.length > MAX_QUEUED_WHILE_DOWN) {
+      downQueue.shift();
+      if (!queueTruncated) {
+        queueTruncated = true;
+        remember({ kind: 'inactive', reason: 'channel', detail: QUEUE_TRUNCATED_DETAIL });
+      }
+    }
+  }
+
+  function flushQueue(): void {
+    const queued = downQueue;
+    downQueue = [];
+    cancelledWhileDown.clear();
+    for (const m of queued) post(m);
+  }
 
   const post = (m: HookMessage): void => {
-    if (port === null) return;
+    if (port === null) {
+      if (m.kind === 'unregister' || m.kind === 'cancel' || m.kind === 'side-effect') enqueue(m);
+      return;
+    }
     try {
       port.postMessage(m);
     } catch {
@@ -111,6 +171,10 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
       failures += 1;
       if (failures >= MAX_FAILURES) {
         stopped = true; // the hook fails open by its timer
+        if (!finalRetryUsed) {
+          finalRetryUsed = true;
+          setTimeout(finalRetry, RELAY_FINAL_RETRY_MS);
+        }
         return;
       }
       const delay = RECONNECT_DELAYS_MS[Math.min(failures, RECONNECT_DELAYS_MS.length) - 1]!;
@@ -135,9 +199,63 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   }
 
   /**
+   * The one retry after the relay stopped. On a new port it reports `inactive: channel` with
+   * RELAY_STOPPED_DETAIL (the frame was without the firewall meanwhile), replays, and starts the
+   * failure count again. The report is then kept for later replays.
+   */
+  function finalRetry(): void {
+    try {
+      if (!stopped || port !== null) return;
+      if (!connect()) return; // still stopped
+      resume();
+    } catch {
+      // never throw out of a timer
+    }
+  }
+
+  /** A stopped relay that got a new port: relay-stopped, the replay, a fresh failure count. */
+  function resume(): void {
+    stopped = false;
+    const report: HookMessage = { kind: 'inactive', reason: 'channel', detail: RELAY_STOPPED_DETAIL };
+    post(report);
+    replay();
+    remember(report);
+    failures = 0;
+  }
+
+  /**
+   * A trusted bfcache restore or prerender activation. Chrome closed a cached page's port without
+   * an onDisconnect here (seen in Chrome for Testing 158, e2e/bfcache.spec.ts), so a post on it
+   * would be lost and the hook would fail open unseen; an activated prerender must reach the
+   * engine as an active top document. So: a fresh port, then the replay on it. A stopped relay
+   * gets one connect attempt (protection comes back when the person returns). Every restore does
+   * this, however soon after the last one: the port it had may be dead (back, forward, back in
+   * quick succession), and only trusted events reach here, so a page cannot trigger it.
+   */
+  function restore(): void {
+    const old = port;
+    port = null; // a late onDisconnect of the old port is then ignored (`from !== port`)
+    try {
+      old?.disconnect();
+    } catch {
+      // already gone
+    }
+    const wasStopped = stopped;
+    if (!connect()) {
+      stopped = true;
+      return;
+    }
+    if (wasStopped) resume();
+    else replay();
+  }
+
+  /**
    * In this order: the inactive reports (a stack-tampered report must precede the registrations it
    * concerns), a `replay-truncated` report if registrations were dropped, the registrations (live
-   * and failed, in arrival order), the last reconcile, then the outstanding calls.
+   * and failed, in arrival order), the last reconcile, the outstanding calls and form submits, the
+   * messages queued while the port was down, then the outstanding results. A call's side effects
+   * happen before its result, and the engine only counts a side effect while the call runs, so a
+   * queued side effect must reach it before the result that ends the call.
    */
   function replay(): void {
     for (const list of inactiveReports.values()) for (const m of list) post({ ...m, replayed: true });
@@ -145,7 +263,9 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
     const regs = [...registrations.values(), ...failedRegistrations.values()].sort((a, b) => a[0] - b[0]);
     for (const [, m] of regs) post({ ...m, replayed: true });
     if (lastReconcile !== null) post({ ...lastReconcile, replayed: true });
-    for (const m of outstanding.values()) post(m);
+    for (const m of outstanding.values()) if (m.kind !== 'result') post(m);
+    flushQueue();
+    for (const m of outstanding.values()) if (m.kind === 'result') post(m);
   }
 
   function keep(map: Map<string, [number, Register]>, m: Register, cap: number): void {
@@ -201,6 +321,8 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   }
 
   function settle(m: EngineMessage): void {
+    // `config` belongs to no call: it settles nothing and is never kept.
+    if (m.kind === 'config') return;
     const kept = outstanding.get(m.callId);
     if (kept === undefined) return;
     const final = m.kind === 'verdict' && m.verdict.outcome !== 'ask';
@@ -227,6 +349,17 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   });
 
   // Global constraint "frame without a channel": no HOOK_READY by DOMContentLoaded → inactive.
+  // Only the browser's DOMContentLoaded counts: one the page dispatches is ignored and does not use
+  // up the listener.
+  const onLoaded = (e: Event): void => {
+    try {
+      if (!e.isTrusted) return;
+      doc.removeEventListener('DOMContentLoaded', onLoaded);
+      checkHook();
+    } catch {
+      // never throw out of an event handler
+    }
+  };
   const checkHook = (): void => {
     try {
       if (hookReady || reported) return;
@@ -240,12 +373,21 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
     }
   };
 
-  // A document restored from the back/forward cache: the engine may have reset the tab meanwhile.
+  // A bfcache restore or a prerender activation (see `restore`). Only trusted events: page script
+  // can dispatch a `pageshow` with persisted: true or a `prerenderingchange` at will, and each
+  // reconnect would drop the port a verdict is on its way to.
   win.addEventListener('pageshow', (e) => {
     try {
-      if (!(e as PageTransitionEvent).persisted || stopped) return;
-      if (port === null) reconnect();
-      else replay();
+      if (!e.isTrusted || !(e as PageTransitionEvent).persisted) return;
+      restore();
+    } catch {
+      // never throw out of an event handler
+    }
+  });
+  doc.addEventListener('prerenderingchange', (e) => {
+    try {
+      if (!e.isTrusted) return;
+      restore();
     } catch {
       // never throw out of an event handler
     }
@@ -253,7 +395,7 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
 
   connect();
   if (doc.readyState === 'loading') {
-    doc.addEventListener('DOMContentLoaded', checkHook, { once: true });
+    doc.addEventListener('DOMContentLoaded', onLoaded);
   } else {
     // Past DOMContentLoaded already (e.g. an initial about:blank). The hook
     // runs right after this script, so check on the next task, not now.

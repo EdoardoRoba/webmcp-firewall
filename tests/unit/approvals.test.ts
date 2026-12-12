@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApprovalManager, type ApprovalDeps, type ApprovalRequest, type Choice } from '../../src/engine/approvals';
+import { APPROVAL_ARGS_MAX_BYTES, approvalArgs, ApprovalManager, type ApprovalDeps, type ApprovalRequest, type Choice } from '../../src/engine/approvals';
+import { argsText, ARGS_NOT_SHOWN } from '../../src/shared/args-text';
 import { APPROVAL_TIMEOUT_MS } from '../../src/shared/constants';
 import type { ToolSnapshot } from '../../src/shared/types';
 
@@ -13,7 +14,7 @@ function input(p: Partial<ApprovalRequest> = {}): Omit<ApprovalRequest, 'approva
     tool: TOOL,
     ownerScript: null,
     thirdParty: false,
-    args: { to: 'p-alice', amount: 1 },
+    argsShown: { text: '{ "to": "p-alice" }', incomplete: false },
     findings: [{ kind: 'consequential', reason: 'moves money' }],
     pinned: null,
     caller: 'external',
@@ -248,5 +249,24 @@ describe('ApprovalManager', () => {
     r.tabId = 99;
     expect(m.get(approvalId)?.tabId).toBe(7);
     expect(m.get('a-unknown')).toBeNull();
+  });
+});
+
+describe('approvalArgs (what the window is sent)', () => {
+  it('is the shared renderer\'s text; argsTruncated only when something was cut', () => {
+    expect(approvalArgs({ to: 'p-alice' })).toEqual({ argsShown: argsText({ to: 'p-alice' }) });
+    const cut = approvalArgs({ memo: 'x'.repeat(300_000), to: 'p-alice' });
+    expect(cut.argsTruncated).toBe(true);
+    expect(cut.argsShown.incomplete).toBe(true);
+    expect(cut.argsShown.text).toContain('"to": "p-alice"');
+    expect(cut.argsShown.text.length).toBeLessThan(APPROVAL_ARGS_MAX_BYTES);
+  });
+
+  it('over the byte cap: a sentence with the size; unreadable: a sentence; both flagged', () => {
+    const big = approvalArgs({ memo: 'x'.repeat(5000) }, 100);
+    expect(big.argsShown.text).toMatch(/^The arguments are too large to show \(\d+ bytes\)\.$/);
+    expect(big).toMatchObject({ argsTruncated: true, argsShown: { incomplete: true } });
+    const unreadable = approvalArgs({ get boom(): never { throw new Error('no'); } });
+    expect(unreadable).toEqual({ argsShown: { text: ARGS_NOT_SHOWN, incomplete: true }, argsTruncated: true });
   });
 });

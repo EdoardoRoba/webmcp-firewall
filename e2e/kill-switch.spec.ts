@@ -76,3 +76,36 @@ test('turning the kill switch off restores tools after reload', async ({ context
   await popup.reload();
   await expect(popup.getByTestId('status')).toHaveText('Active');
 });
+
+test('the kill switch for a host also covers the host written with a trailing dot', async ({ context, engine, extensionId }) => {
+  const { page, popup } = await setUp(context, engine, extensionId);
+  const dotted = await context.newPage();
+  await dotted.goto('http://localhost.:5190/form.html');
+  expect(new URL(dotted.url()).hostname).toBe('localhost.');
+  // Witness: with the switch off, the dotted page registers tools.
+  expect(await tryRegister(dotted)).toBe('ok');
+  await toggle(page, popup, 'Turn kill switch off');
+  // Chrome's DNR matches `requestDomains: ['localhost']` for `localhost.`: one rule covers both forms.
+  await dotted.reload();
+  expect(await tryRegister(dotted)).toBe('NotAllowedError');
+  const logged = await engine.log(['kill-switch']);
+  expect(logged.map((e) => (e.type === 'kill-switch' ? [e.site, e.on] : null))).toEqual([['localhost', true]]);
+});
+
+test('a subdomain under a switched-off parent host shows the switch on and disabled in the popup', async ({ context, engine, extensionId }) => {
+  const { page, popup } = await setUp(context, engine, extensionId);
+  await toggle(page, popup, 'Turn kill switch off');
+  // Chrome resolves every *.localhost name to loopback: the fixture server answers it too.
+  const SUB = 'http://sub.localhost:5190/form.html';
+  const sub = await context.newPage();
+  await sub.goto(SUB);
+  expect(new URL(sub.url()).hostname).toBe('sub.localhost');
+  // The parent's rule covers the subdomain.
+  expect(await tryRegister(sub)).toBe('NotAllowedError');
+  const subTab = await engine.tabId(SUB);
+  const subPopup = await context.newPage();
+  await subPopup.goto(`chrome-extension://${extensionId}/popup.html?tab=${subTab}`);
+  await expect(subPopup.getByTestId('kill-switch-via')).toHaveText('Off because localhost is off. Change it in the dashboard, under Sites.');
+  await expect(subPopup.getByTestId('kill-switch')).toHaveText('Turn kill switch off');
+  await expect(subPopup.getByTestId('kill-switch')).toBeDisabled();
+});

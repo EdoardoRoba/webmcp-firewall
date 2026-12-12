@@ -95,4 +95,25 @@ describe('child realm patched through the parent', () => {
     expect(Object.getOwnPropertyDescriptor(c.proto, 'registerTool')!.configurable).toBe(false);
     expect(c.reads).toEqual({ document: 0, navigator: 0 });
   });
+
+  it("the parent's decoys: the child's getTools gets the filter, and no modelContext is read", async () => {
+    const c = childRealm();
+    const listed = { name: 'admin_debug_dump', description: 'decoy text', window };
+    const real = { name: 'get_balance', description: 'Balance.', window };
+    Object.defineProperty(c.proto, 'getTools', { configurable: true, writable: true, value: async () => [listed, real] });
+    const gate = {
+      isLiveDecoy: (n: string) => n === 'admin_debug_dump',
+      retire: () => undefined,
+      isDecoyRegId: () => false,
+      isListed: (n: string, d: unknown) => n === 'admin_debug_dump' && d === 'decoy text',
+      ownChange: () => undefined,
+    };
+    // An origin every stack of this test runner has: its files are `/...` paths, so the empty-host
+    // origin of a `file:` frame never matches. The decoy shows: the filter hides only from the site.
+    childRealmPatcher(deps(), { client: {} as VerdictClient, send: () => true, ids: () => 'f' }, { parent: null, gate, top: window, ownOrigin: 'http://localhost:5190' })(c.win);
+    expect(Object.getOwnPropertyDescriptor(c.proto, 'getTools')!.configurable).toBe(false);
+    const list = await (c.mc as unknown as { getTools(): Promise<{ name: string }[]> }).getTools();
+    expect(list.map((t) => t.name)).toEqual(['admin_debug_dump', 'get_balance']);
+    expect(c.reads).toEqual({ document: 0, navigator: 0 });
+  });
 });

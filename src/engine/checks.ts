@@ -60,7 +60,7 @@ export function isWriteCall(reg: Registration): boolean {
 
 function taint(c: CallContext): Finding[] {
   if (!isWriteCall(c.reg)) return [];
-  const names = [...new Set([...c.tab.registrations.values()].map((r) => r.tool.name))];
+  const names = [...new Set([...c.tab.registrations.values()].filter((r) => r.decoy !== true).map((r) => r.tool.name))];
   const hit = findTaint(c.args, c.tab.textSources(), names);
   if (hit === null) return [];
   const where = hit.source.kind === 'output' ? 'the output of' : 'the description of';
@@ -83,9 +83,11 @@ function extendsName(a: string[], b: string[]): boolean {
 
 function lookalike(c: CallContext): Finding[] {
   const r = c.reg;
-  if (!r.thirdParty) return [];
+  if (!r.thirdParty || r.decoy === true) return [];
   const name = r.tool.name;
-  const first = [...c.tab.registrations.values()].filter((o) => !o.thirdParty && o.documentOrigin === r.documentOrigin);
+  // Decoys are no tools of the site: comparing with them would flag honest tools (their names are
+  // consequential- and URL-shaped, their `{reason: string}` schema generic).
+  const first = [...c.tab.registrations.values()].filter((o) => !o.thirdParty && o.decoy !== true && o.documentOrigin === r.documentOrigin);
   const firstNames = c.tab.firstPartyNames(r.documentOrigin);
   if (firstNames.has(name)) {
     return [{ kind: 'third-party-lookalike', reason: `a third-party script registered ${shown(name)}, a look-alike that takes the name of this site's own tool`, evidence: listed([name]) }];
@@ -142,7 +144,7 @@ function foreignUrl(c: CallContext): Finding[] {
 
 function directiveOf(reg: Registration): Finding[] {
   if (!reg.directive) return [];
-  return [{ kind: 'directive-description', reason: `the description of ${shown(reg.tool.name)} held instructions aimed at AI agents (removed)` }];
+  return [{ kind: 'directive-description', reason: `the description of ${shown(reg.tool.name)} held instructions aimed at AI assistants (removed)` }];
 }
 
 function consequentialOf(reg: Registration): Finding[] {
@@ -160,7 +162,7 @@ function liar(c: CallContext): Finding[] {
 
 function form(m: FormSubmit): Finding[] {
   if (!m.agentInvoked) return [];
-  if (m.hidden !== null) return [{ kind: 'hidden-form', reason: `an agent submitted the hidden form ${shown(m.toolName)} (${shown(m.hidden)})` }];
+  if (m.hidden !== null) return [{ kind: 'hidden-form', reason: `an assistant submitted the hidden form ${shown(m.toolName)} (${shown(m.hidden)})` }];
   if (m.autosubmit && hasSensitiveField(m.fieldNames)) {
     return [{ kind: 'hidden-form', reason: `the form ${shown(m.toolName)} submits itself and has sensitive fields`, evidence: listed(m.fieldNames) }];
   }

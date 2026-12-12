@@ -74,6 +74,10 @@ const getPrototypeOf = Reflect.getPrototypeOf;
 const stringIndexOf = String.prototype.indexOf;
 const stringLastIndexOf = String.prototype.lastIndexOf;
 const stringSlice = String.prototype.slice;
+const WeakSetCtor = WeakSet;
+const weakSetAddFn = WeakSetCtor.prototype.add;
+const weakSetHasFn = WeakSetCtor.prototype.has;
+const weakSetDeleteFn = WeakSetCtor.prototype.delete;
 
 function getterOf(proto: object, name: string): (self: unknown) => unknown {
   const desc = getOwnDescriptor(proto, name);
@@ -88,6 +92,9 @@ const abortedGetter = typeof AbortSignal === 'function' ? getterOf(AbortSignal.p
 const signalAddListenerFn = typeof AbortSignal === 'function' ? AbortSignal.prototype.addEventListener : addEventListenerFn;
 const documentUrlGetter = getterOf(Document.prototype, 'URL');
 const domExceptionNameGetter = getterOf(DOMException.prototype, 'name');
+const AbortControllerCtor = typeof AbortController === 'function' ? AbortController : null;
+const abortFn = AbortControllerCtor === null ? null : AbortControllerCtor.prototype.abort;
+const controllerSignalGetter = AbortControllerCtor === null ? null : getterOf(AbortControllerCtor.prototype, 'signal');
 
 /*
  * Promise.prototype.then looks up `constructor` and then Symbol.species to
@@ -155,7 +162,26 @@ export const P = bare({
   /** DOMException.prototype.name getter; throws on a non-DOMException. */
   domExceptionName: (e: unknown): unknown => domExceptionNameGetter(e),
 
+  /** A new WeakSet; with no iterable the constructor looks up no `add`. Use it only through the three below. */
+  newWeakSet: (): WeakSet<object> => new WeakSetCtor<object>(),
+  weakSetAdd: (set: WeakSet<object>, v: object): void => {
+    apply(weakSetAddFn, set, [v]);
+  },
+  weakSetHas: (set: WeakSet<object>, v: unknown): boolean => apply(weakSetHasFn, set, [v]) as boolean,
+  weakSetDelete: (set: WeakSet<object>, v: unknown): boolean => apply(weakSetDeleteFn, set, [v]) as boolean,
+
   apply: <R>(fn: (...a: never[]) => R, self: unknown, args: readonly unknown[]): R => apply(fn as (...a: unknown[]) => R, self, args),
+
+  /** A new AbortController and its signal (captured constructor and getter); null without AbortController. */
+  newAbortController: (): { controller: AbortController; signal: AbortSignal } | null => {
+    if (AbortControllerCtor === null || controllerSignalGetter === null) return null;
+    const controller = new AbortControllerCtor();
+    return bare({ controller, signal: controllerSignalGetter(controller) as AbortSignal });
+  },
+  /** AbortController.prototype.abort, captured; a no-op without AbortController. */
+  abort: (controller: AbortController): void => {
+    if (abortFn !== null) apply(abortFn, controller, []);
+  },
 });
 
 /**
@@ -188,6 +214,20 @@ export function methodIn(o: object | null | undefined, key: string): ((...a: nev
 }
 
 const ProxyCtor = Proxy;
+
+type AnyFn = (...a: unknown[]) => unknown;
+
+/**
+ * Replaces `obj[key]` with a non-configurable Proxy of the native function whose apply trap is
+ * `trap`; no-op if absent, not a function, or already non-configurable (locked). The handler is
+ * prototype-less: absent traps must not be found on a page-patched Object.prototype.
+ */
+export function lock(obj: object, key: string, trap: (target: AnyFn, thisArg: unknown, args: unknown[]) => unknown): void {
+  const d = P.getOwnDescriptor(obj, key);
+  if (d === undefined || typeof d.value !== 'function' || d.configurable !== true) return;
+  const proxy = new ProxyCtor(d.value as AnyFn, bare({ apply: trap }));
+  P.defineProperty(obj, key, { value: proxy, writable: false, enumerable: d.enumerable, configurable: false });
+}
 
 /**
  * Replaces the own method (`kind: 'method'`) or getter (`kind: 'getter'`) `key` of `obj` with a

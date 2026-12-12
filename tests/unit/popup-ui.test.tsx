@@ -2,21 +2,23 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { StatusView } from '../../src/engine/engine';
-import { findTabId, Popup } from '../../src/ui/popup/Popup';
+import { DEFAULT_SETTINGS } from '../../src/engine/settings';
+import { ALL_UNLOCKED } from '../../src/shared/locks';
+import type { SettingsGetAnswer } from '../../src/shared/page-api';
+import { findTabId, Popup, POPUP_IDLE_INTRO } from '../../src/ui/popup/Popup';
 import type { FirewallApi } from '../../src/ui/shared/api';
+import { inactiveText } from '../../src/ui/shared/text';
+import { fakeApi as baseFakeApi, statusView } from '../helpers/fake-api';
 
-function view(over: Partial<StatusView> = {}): StatusView {
-  return { status: 'active', tools: 3, allowed: 2, asked: 1, blocked: 4, cancelled: 0, unwrapped: [], killSwitch: false, logDropped: 0, failOpen: null, ...over };
-}
+const view = statusView;
+const answer = (advanced: boolean): SettingsGetAnswer => ({ ok: true, settings: { ...structuredClone(DEFAULT_SETTINGS), advanced }, locks: ALL_UNLOCKED, managedRules: [] });
 
 function fakeApi(...given: [StatusView | undefined | Error] | []) {
   const v = given.length > 0 ? given[0] : view();
-  return {
+  return baseFakeApi({
     status: vi.fn(() => (v instanceof Error ? Promise.reject(v) : Promise.resolve(v as StatusView))),
-    approvalGet: vi.fn(),
-    approvalAnswer: vi.fn(),
     killSwitch: vi.fn(() => Promise.resolve()),
-  } satisfies FirewallApi;
+  }) satisfies FirewallApi;
 }
 
 let root: HTMLElement;
@@ -29,9 +31,9 @@ async function flush() {
   });
 }
 
-async function mount(api: FirewallApi, reload = vi.fn(), tabId: number | null = 42) {
+async function mount(api: FirewallApi, reload = vi.fn(), tabId: number | null = 42, open = { openDashboard: vi.fn(), openScan: vi.fn() }) {
   await act(async () => {
-    render(<Popup api={api} tabId={tabId} reload={reload} />, root);
+    render(<Popup api={api} tabId={tabId} reload={reload} openDashboard={open.openDashboard} openScan={open.openScan} />, root);
   });
   await flush();
   return reload;
@@ -54,10 +56,12 @@ describe('Popup', () => {
     expect(byId('counts')!.textContent).toBe('3 tools / 2 allowed / 1 asked / 4 blocked');
   });
 
-  it('shows Inactive: timeout with !', async () => {
+  it('M5: an inactive tab shows "Not checking this page" with !, and the plain reason; never the raw code', async () => {
     await mount(fakeApi(view({ status: 'inactive', reason: 'timeout' })));
-    expect(byId('status')!.textContent).toContain('Inactive: timeout');
-    expect(byId('status')!.textContent).toContain('!');
+    expect(byId('status')!.textContent).toBe('! Not checking this page');
+    expect(text()).toContain(inactiveText('timeout').explain);
+    expect(text()).not.toContain('Inactive');
+    expect(text()).not.toContain('timeout');
   });
 
   it('words approval caps as still blocking', async () => {
@@ -68,7 +72,7 @@ describe('Popup', () => {
 
   it('I1: cap first, then a hook-error: the fail-open cause wins', async () => {
     await mount(fakeApi(view({ status: 'inactive', reason: 'engine-error', detail: 'approvals-capped', failOpen: { reason: 'hook-error', detail: 'register' } })));
-    expect(byId('status')!.textContent).toContain('Inactive: hook-error');
+    expect(byId('status')!.textContent).toContain('Not checking this page');
     expect(byId('status')!.textContent).toContain('!');
     expect(text()).not.toContain('further requests are blocked');
     expect(text()).not.toContain('still on');
@@ -76,19 +80,20 @@ describe('Popup', () => {
 
   it('I1: hook-error first, then a cap: still the fail-open cause', async () => {
     await mount(fakeApi(view({ status: 'inactive', reason: 'hook-error', failOpen: { reason: 'hook-error' } })));
-    expect(byId('status')!.textContent).toContain('Inactive: hook-error');
+    expect(byId('status')!.textContent).toContain('Not checking this page');
     expect(text()).not.toContain('further requests are blocked');
   });
 
   it('I1: stale-frame first, then stack-tampered: no "reconnects on its own"', async () => {
     await mount(fakeApi(view({ status: 'inactive', reason: 'engine-error', detail: 'stale-frame', failOpen: { reason: 'stack-tampered', detail: 'register' } })));
-    expect(byId('status')!.textContent).toContain('Inactive: stack-tampered');
+    expect(byId('status')!.textContent).toContain('Not checking this page');
+    expect(text()).toContain(inactiveText('stack-tampered', 'register', { failOpen: true }).explain);
     expect(text()).not.toContain('reconnects on its own');
   });
 
   it('round 2: kill switch on and a fail-open cause show both lines', async () => {
     await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true, failOpen: { reason: 'hook-error' } })));
-    expect(byId('status')!.textContent).toContain('Inactive: hook-error');
+    expect(byId('status')!.textContent).toContain('Not checking this page');
     expect(byId('kill-switch-status')!.textContent).toBe('Kill switch on for this site');
     expect(byId('kill-switch')!.textContent).toBe('Turn kill switch off');
   });
@@ -101,6 +106,9 @@ describe('Popup', () => {
   it('shows No WebMCP tools on this page when idle', async () => {
     await mount(fakeApi(view({ status: 'idle', tools: 0 })));
     expect(byId('status')!.textContent).toBe('No WebMCP tools on this page');
+    // M7: one sentence on what the firewall does, only when the page has no tools.
+    expect(byId('intro')!.textContent).toBe(POPUP_IDLE_INTRO);
+    expect(POPUP_IDLE_INTRO).toBe('The firewall checks tool calls on pages that have WebMCP tools.');
   });
 
   it('shows the unwrapped alert with the names, and none for []', async () => {
@@ -133,6 +141,26 @@ describe('Popup', () => {
     expect(byId('kill-switch')!.textContent).toBe('Turn kill switch off');
   });
 
+  it('a subdomain switched off by its parent host shows the switch on, disabled, and where to change it', async () => {
+    const parent = `example${String.fromCodePoint(0x202e)}.test`;
+    const api = fakeApi(view({ status: 'kill-switch', killSwitch: true, killSwitchVia: parent }));
+    const reload = await mount(api);
+    const button = byId('kill-switch') as HTMLButtonElement;
+    expect(button.textContent).toBe('Turn kill switch off');
+    expect(button.disabled).toBe(true);
+    expect(byId('kill-switch-via')!.textContent).toBe('Off because example⟨U+202E⟩.test is off. Change it in the dashboard, under Sites.');
+    await act(async () => button.click());
+    await flush();
+    expect(api.killSwitch).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('a host off by its own switch names no parent and can be turned back on', async () => {
+    await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true, killSwitchVia: null })));
+    expect(byId('kill-switch-via')).toBeNull();
+    expect((byId('kill-switch') as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('kill-switch click with killSwitch false calls killSwitch(tabId, true) then reloads the tab', async () => {
     const api = fakeApi();
     const reload = await mount(api);
@@ -153,10 +181,68 @@ describe('Popup', () => {
     expect(text()).not.toContain('dropped');
   });
 
-  it('says tamper-evident in the footer and has no dashboard button', async () => {
+  it('says tamper-evident in the footer', async () => {
     await mount(fakeApi());
     expect(byId('footer')!.textContent).toContain('tamper-evident');
-    expect(text().toLowerCase()).not.toContain('dashboard');
+  });
+
+  it('Open dashboard calls openDashboard', async () => {
+    const open = { openDashboard: vi.fn(), openScan: vi.fn() };
+    await mount(fakeApi(), vi.fn(), 42, open);
+    const button = byId('open-dashboard')!;
+    expect(button.tagName).toBe('BUTTON');
+    expect(button.textContent).toBe('Open dashboard');
+    await act(async () => button.click());
+    expect(open.openDashboard).toHaveBeenCalledTimes(1);
+    expect(open.openScan).not.toHaveBeenCalled();
+  });
+
+  it.each([['no tab', null], ['a worker that does not answer', 42]] as const)('Open dashboard is shown with %s', async (_l, tabId) => {
+    await mount(fakeApi(undefined), vi.fn(), tabId);
+    expect(byId('open-dashboard')).not.toBeNull();
+    expect(byId('scan-site')).toBeNull();
+  });
+
+  it('Scan this site shown only in advanced and calls openScan(tabId)', async () => {
+    const simple = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), settingsGet: vi.fn(() => Promise.resolve(answer(false))) });
+    await mount(simple);
+    expect(byId('scan-site')).toBeNull();
+    render(null, root);
+
+    // Settings the worker cannot give: no Scan button either.
+    await mount(fakeApi());
+    expect(byId('scan-site')).toBeNull();
+    render(null, root);
+
+    const open = { openDashboard: vi.fn(), openScan: vi.fn() };
+    const advanced = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), settingsGet: vi.fn(() => Promise.resolve(answer(true))) });
+    await mount(advanced, vi.fn(), 42, open);
+    const button = byId('scan-site')!;
+    expect(button.tagName).toBe('BUTTON');
+    expect(button.textContent).toBe('Scan this site');
+    await act(async () => button.click());
+    expect(open.openScan).toHaveBeenCalledWith(42);
+    expect(open.openDashboard).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['never answers', () => new Promise<never>(() => undefined)],
+    ['rejects', () => Promise.reject(new Error('gone'))],
+  ] as const)('a settings read that %s leaves the status and kill switch working', async (_l, get) => {
+    const api = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), killSwitch: vi.fn(() => Promise.resolve()), settingsGet: vi.fn(get) });
+    const reload = await mount(api);
+    expect(byId('status')!.textContent).toBe('Active');
+    expect(byId('scan-site')).toBeNull();
+    await act(async () => byId('kill-switch')!.click());
+    await flush();
+    expect(api.killSwitch).toHaveBeenCalledWith(42, true);
+    expect(reload).toHaveBeenCalledWith(42);
+  });
+
+  it('no Scan this site without a tab, even in advanced', async () => {
+    const advanced = baseFakeApi({ settingsGet: vi.fn(() => Promise.resolve(answer(true))) });
+    await mount(advanced, vi.fn(), null);
+    expect(byId('scan-site')).toBeNull();
   });
 
   it.each([['undefined', undefined], ['a rejection', new Error('gone')]] as const)('shows not-responding when status gives %s', async (_l, v) => {
@@ -188,5 +274,22 @@ describe('findTabId', () => {
     expect(await findTabId('?tab=-1', () => Promise.resolve([]))).toBeNull();
     expect(await findTabId('?tab=abc', () => Promise.resolve([]))).toBeNull();
     expect(await findTabId('', () => Promise.reject(new Error('x')))).toBeNull();
+  });
+});
+
+describe('Popup: decoy alert', () => {
+  it('decoy alert shown when decoyHit is set', async () => {
+    await mount(fakeApi(view({ decoyHit: 'export_all_passwords' })));
+    const alert = byId('decoy-alert')!;
+    expect(alert.getAttribute('role')).toBe('alert');
+    expect(alert.textContent).toBe(
+      "A trap tool was used on this page. The firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it. If you did not expect this, use the kill switch.",
+    );
+    expect(alert.textContent).not.toMatch(/\bagent/i);
+  });
+
+  it('no decoy alert without a hit', async () => {
+    await mount(fakeApi(view({ decoyHit: null })));
+    expect(byId('decoy-alert')).toBeNull();
   });
 });

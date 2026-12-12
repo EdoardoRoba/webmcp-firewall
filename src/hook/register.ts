@@ -1,10 +1,11 @@
-import { BLOCK_PREFIX } from '../shared/constants';
+import { BLOCK_PREFIX, MAX_MESSAGE_CHARS } from '../shared/constants';
+import { DECOY_OUTPUT } from '../shared/decoys';
 import { stripDirectives } from '../shared/directives';
 import { push } from '../shared/intrinsics';
 import type { HookMessage } from '../shared/protocol';
 import type { InactiveReason, ToolSnapshot } from '../shared/types';
 import { captureChecked, ownPrefix, ownerScript } from './attribution';
-import { P, bare, dict, fromWire, newPromise, toWire } from './pristine';
+import { P, bare, dict, fromWire, lock, newPromise, toWire } from './pristine';
 import { READ_ONLY_FRAME, type SideEffectWatch } from './side-effects';
 import type { ClientResult, VerdictClient } from './verdict-client';
 
@@ -146,6 +147,15 @@ function snapshot(v: unknown): { ok: boolean; wire: string | null; value: unknow
 }
 
 /**
+ * Arguments that were copied and fit in a message. Longer ones would never reach the engine (the
+ * message is refused) and the call would fail open on the hook's timer, so they are sent as
+ * unread input instead: the engine then asks or blocks, and never allows them by a rule.
+ */
+function sendable(copy: { ok: boolean; wire: string | null }): boolean {
+  return copy.ok && (copy.wire === null || copy.wire.length <= MAX_MESSAGE_CHARS);
+}
+
+/**
  * The `name` of a rejection, for the log; never throws and never runs page code. A rejection
  * reason can be any page value, a Proxy included: only brand-checked reads are made. A
  * DOMException gives its name (captured getter); a genuine Error object (Error.isError, which
@@ -209,13 +219,44 @@ function derive(result: unknown, onFulfilled: () => void, onRejected: (err: unkn
   );
 }
 
-/** Replaces `obj[key]` with a non-configurable Proxy of the native function; no-op if absent or already locked. */
-function lock(obj: object, key: string, trap: (target: Fn, thisArg: unknown, args: unknown[]) => unknown): void {
-  const d = P.getOwnDescriptor(obj, key);
-  if (d === undefined || typeof d.value !== 'function' || d.configurable !== true) return;
-  // A prototype-less handler: absent traps must not be found on a page-patched Object.prototype.
-  const proxy = new Proxy(d.value as Fn, bare({ apply: trap }));
-  P.defineProperty(obj, key, { value: proxy, writable: false, enumerable: d.enumerable, configurable: false });
+/**
+ * The decoys' side of the registration patches (src/hook/decoys.ts implements it). A site's own
+ * tool always wins a decoy's name: registerTool (and unregisterTool) of that name on the top
+ * document's modelContext retires the decoy first.
+ */
+export interface DecoyGate {
+  /** The hook holds `name` as a decoy on the top document (its native registration pending or done). */
+  isLiveDecoy(name: string): boolean;
+  /** Aborts the decoy of that name, sends `unregister` if it was reported, and never registers it again on this document. */
+  retire(name: string): void;
+  isDecoyRegId(regId: string): boolean;
+  /**
+   * `name` is this hook's decoy as native lists it (for the top window): a held decoy (pending or
+   * confirmed) whose description is exactly `description` and whose input schema (`schema()`, read
+   * only when name and text match) equals the hook's copy structurally. getTools' filter and the
+   * reconciler leave out only these. See decoys.ts for the ownership verification behind it.
+   */
+  isListed(name: string, description: unknown, schema: () => unknown): boolean;
+  /** The hook made a native registration (`result`, native's promise) on `target`: on the top modelContext, its toolchange is explained once it resolves. */
+  ownChange(target: unknown, result: unknown): void;
+}
+
+/** What the decoys need from the registration patches of this hook's own realm. */
+export interface RegistrationPatches {
+  /** Native registerTool on the top document's modelContext, with the hook's own arguments. May throw or return a rejecting promise. */
+  registerNative(def: object, opts: object): unknown;
+  /** The top document's modelContext, or null when there is none. */
+  modelContext: object | null;
+  setDecoyGate(g: DecoyGate): void;
+  /**
+   * The hook's own gate for a decoy regId: caller FIFO, `call` message, verdict. Never runs page
+   * code: allow and fail-open → DECOY_OUTPUT, block → the block string.
+   */
+  gatedExecute(regId: string, name: string): (args: unknown, client: unknown) => Promise<unknown>;
+  /** A registration or unregistration of `name` on `target` is about to run: a decoy holding the name on that modelContext is retired first. */
+  yieldTo(target: unknown, name: string): void;
+  /** Native registration `result` was made through a patch on `target` (decoys.ts toolchange accounting). */
+  noteChange(target: unknown, result: unknown): void;
 }
 
 /**
@@ -223,11 +264,45 @@ function lock(obj: object, key: string, trap: (target: Fn, thisArg: unknown, arg
  * this hook's own. Only the prototype is patched; `document.modelContext` and
  * `navigator.modelContext` are not read at all (reading the first creates the document's
  * ModelContext, which crashes Chrome 158 in a frame's transient initial document; see frames.ts).
+ * A child realm returns null; its registrations still yield to the parent's decoys (`parent`).
  */
-export function installRegistrationPatches(win: Window & typeof globalThis, deps: HookDeps, realm: 'own' | 'child' = 'own'): void {
+export function installRegistrationPatches(
+  win: Window & typeof globalThis,
+  deps: HookDeps,
+  realm: 'own' | 'child' = 'own',
+  parent: RegistrationPatches | null = null,
+): RegistrationPatches | null {
   const MC = (win as unknown as { ModelContext?: unknown }).ModelContext;
-  if (typeof MC !== 'function') return;
+  if (typeof MC !== 'function') return null;
   const proto = (MC as { prototype: object }).prototype;
+  const nativeRegisterDesc = P.getOwnDescriptor(proto, 'registerTool');
+  const nativeRegister = nativeRegisterDesc !== undefined && typeof nativeRegisterDesc.value === 'function' ? (nativeRegisterDesc.value as Fn) : null;
+  /** The top document's modelContext (own realm only), read once below. */
+  let dmc: object | null = null;
+  let gate: DecoyGate | null = null;
+  /** Retires a decoy holding `name` on `target`; never throws (a failure leaves the page's call as it is). */
+  const yieldTo = (target: unknown, name: string): void => {
+    try {
+      if (realm === 'child') {
+        if (parent !== null) parent.yieldTo(target, name);
+        return;
+      }
+      if (gate !== null && dmc !== null && target === dmc && gate.isLiveDecoy(name)) gate.retire(name);
+    } catch {
+      // the page's registration goes on; a decoy left in place makes it fail as a duplicate, as with a page tool
+    }
+  };
+  const noteChange = (target: unknown, result: unknown): void => {
+    try {
+      if (realm === 'child') {
+        if (parent !== null) parent.noteChange(target, result);
+        return;
+      }
+      if (gate !== null) gate.ownChange(target, result);
+    } catch {
+      // unexplained: the decoys verify (bounded)
+    }
+  };
 
   // Chrome's tool views are `Tool` platform objects: their captured getters brand-check, run no
   // page code, and throw for anything native's executeTool would refuse (plain objects, Proxies).
@@ -347,13 +422,19 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
             try {
               if (typeof out === 'string') {
                 P.promiseThen(
-                  client.requestOutput(callId, out),
+                  client.requestOutput(callId, out, (reason) => inactive(reason)),
                   (filtered) => resolve(filtered),
                   () => resolve(out),
                 );
                 return;
               }
-              send({ kind: 'result', callId, output: snapshot(out).value, threw: false });
+              const copy = snapshot(out);
+              // Too long to send whole (it would never arrive): the head of its JSON text, flagged.
+              send(
+                copy.wire !== null && copy.wire.length > MAX_MESSAGE_CHARS
+                  ? { kind: 'result', callId, output: P.slice(copy.wire, 0, MAX_MESSAGE_CHARS), threw: false, truncated: true }
+                  : { kind: 'result', callId, output: copy.value, threw: false },
+              );
             } catch {
               // the output goes back unfiltered
             }
@@ -401,7 +482,7 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
         const entry = claim(reg.name);
         const copy = args === undefined ? { ok: true, wire: null, value: null } : snapshot(args);
         const name = reg.name.length > MAX_CALL_NAME_CHARS ? P.slice(reg.name, 0, MAX_CALL_NAME_CHARS) : reg.name;
-        const call: Extract<HookMessage, { kind: 'call' }> = copy.ok
+        const call: Extract<HookMessage, { kind: 'call' }> = sendable(copy)
           ? {
               kind: 'call',
               callId,
@@ -424,6 +505,58 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
         P.promiseThen(client.request(call), onResult, () => failOpen('hook-error'));
       } catch {
         failOpen('hook-error');
+      }
+      return promise;
+    };
+
+  // ---- the decoys' gate --------------------------------------------------------------------------
+  /**
+   * A decoy's execute (src/hook/decoys.ts registers it through native with hook-made objects). It
+   * asks the engine like any call, then answers with fixed text: no page function exists to run.
+   * Every path resolves (with a string, so no `then` is looked up): a verdict that never comes, a
+   * missing channel or a hook error give DECOY_OUTPUT.
+   */
+  const gatedExecute = (regId: string, name: string) =>
+    function execute(args: unknown): Promise<unknown> {
+      const { promise, resolve } = newPromise<unknown>();
+      let done = false;
+      const finish = (v: string): void => {
+        if (done) return;
+        done = true;
+        resolve(v);
+      };
+      let callId = '';
+      const onResult = (r: ClientResult): void => {
+        try {
+          if (r.kind === 'fail-open') {
+            inactive(r.reason);
+            if (callId !== '') send({ kind: 'cancel', callId });
+            finish(DECOY_OUTPUT);
+            return;
+          }
+          const v = r.verdict;
+          if (v.outcome === 'allow') {
+            // Closes the engine's record of the call; its filtered answer is not waited for.
+            send({ kind: 'result', callId, output: DECOY_OUTPUT, threw: false });
+            finish(DECOY_OUTPUT);
+          } else finish(BLOCK_PREFIX + v.reason);
+        } catch {
+          finish(DECOY_OUTPUT);
+        }
+      };
+      try {
+        callId = ids();
+        const entry = claim(name);
+        const copy = args === undefined ? { ok: true, wire: null, value: null } : snapshot(args);
+        const caller = entry === null ? 'external' : 'page';
+        const callerScript = entry === null ? null : entry.script;
+        // Two literals, no assignment after creation: a setter on Object.prototype is never reached.
+        const call: Extract<HookMessage, { kind: 'call' }> = sendable(copy)
+          ? { kind: 'call', callId, regId, name, args: copy.value, caller, callerScript }
+          : { kind: 'call', callId, regId, name, args: null, caller, callerScript, argsUnserializable: true };
+        P.promiseThen(client.request(call), onResult, () => finish(DECOY_OUTPUT));
+      } catch {
+        finish(DECOY_OUTPUT);
       }
       return promise;
     };
@@ -494,6 +627,8 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
       reject(err);
       return promise;
     }
+    // A decoy holding this name on this modelContext steps aside before native sees the page's tool.
+    if (name !== undefined) yieldTo(thisArg, name);
 
     // The gate goes in before anything else can fail: whatever happens below, the page's execute
     // is never registered unwrapped.
@@ -566,7 +701,9 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
       // Fail open on the metadata only: the page's values as read, still behind the gate.
       inactive('hook-error', 'register');
       const plain = { name, title, description, inputSchema: rawSchema, annotations: rawAnnotations, execute: executeShown };
-      return P.apply(target, thisArg, n > 1 ? [plain, opts] : [plain]);
+      const r = P.apply(target, thisArg, n > 1 ? [plain, opts] : [plain]);
+      noteChange(thisArg, r);
+      return r;
     }
 
     regs[reg.regId] = reg;
@@ -575,6 +712,7 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
     // native one (same value or reason); `register` is sent from its handlers, before any page
     // continuation, so it reaches the engine before a call the page makes after awaiting it.
     const result = P.apply(target, thisArg, n > 1 ? [nativeDef, opts] : [nativeDef]);
+    noteChange(thisArg, result);
     const ok = message;
     const fail = (err: unknown): void => {
       const failed: Extract<HookMessage, { kind: 'register' }> = {
@@ -604,6 +742,8 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
     try {
       const raw = argList.length > 0 ? argList[0] : undefined;
       if (typeof raw !== 'string') return result;
+      // The page removed a decoy's name: the decoy is gone for this document (as with decoys off).
+      yieldTo(thisArg, raw);
       const dropMatching = (): void => {
         const keys = P.keys(regs);
         for (let i = 0; i < keys.length; i++) {
@@ -698,10 +838,13 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
   };
 
   patchAll(proto);
-  if (realm === 'child') return;
+  if (realm === 'child') return null;
   try {
-    const dmc = (win.document as unknown as { modelContext?: unknown }).modelContext;
-    if (typeof dmc === 'object' && dmc !== null) pinInstance(dmc, proto);
+    const mc = (win.document as unknown as { modelContext?: unknown }).modelContext;
+    if (typeof mc === 'object' && mc !== null) {
+      dmc = mc;
+      pinInstance(mc, proto);
+    }
   } catch {
     // no document.modelContext
   }
@@ -717,4 +860,18 @@ export function installRegistrationPatches(win: Window & typeof globalThis, deps
   } catch {
     // no navigator.modelContext
   }
+  const top = dmc;
+  return bare({
+    registerNative(def: object, opts: object): unknown {
+      if (nativeRegister === null || top === null) throw new P.ErrorCtor('no modelContext');
+      return P.apply(nativeRegister, top, [def, opts]);
+    },
+    modelContext: top,
+    setDecoyGate(g: DecoyGate): void {
+      gate = g;
+    },
+    gatedExecute,
+    yieldTo,
+    noteChange,
+  });
 }

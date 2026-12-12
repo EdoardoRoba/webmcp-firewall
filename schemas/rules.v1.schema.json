@@ -9,7 +9,7 @@
   "properties": {
     "format": { "const": "webmcp-firewall.rules" },
     "version": { "const": 1 },
-    "rules": { "type": "array", "items": { "$ref": "#/$defs/rule" } }
+    "rules": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/rule" } }
   },
   "$defs": {
     "rule": {
@@ -17,30 +17,32 @@
       "additionalProperties": false,
       "required": ["site", "tool", "action"],
       "properties": {
-        "site": { "type": "string", "minLength": 1, "description": "Glob over the site key: host plus ':port' when non-default." },
-        "tool": { "type": "string", "minLength": 1, "description": "Glob over the tool name." },
+        "site": { "type": "string", "minLength": 1, "maxLength": 1000, "description": "Glob over the site key: host plus ':port' when non-default." },
+        "tool": { "type": "string", "minLength": 1, "maxLength": 1000, "description": "Glob over the tool name." },
         "when": {
           "type": "object",
           "description": "Argument name to condition; every condition must hold, and a missing argument never matches.",
+          "maxProperties": 20,
+          "propertyNames": { "maxLength": 1000 },
           "additionalProperties": { "$ref": "#/$defs/condition" }
         },
         "action": { "enum": ["allow", "ask", "block"] },
-        "note": { "type": "string" }
+        "note": { "type": "string", "maxLength": 1000 }
       }
     },
     "condition": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "eq": true,
-        "ne": true,
+        "eq": { "description": "Any JSON value; its canonical JSON is at most 1000 characters (checked by the extension, not expressible here)." },
+        "ne": { "description": "As eq." },
         "gt": { "type": "number" },
         "gte": { "type": "number" },
         "lt": { "type": "number" },
         "lte": { "type": "number" },
-        "in": { "type": "array" },
-        "notIn": { "type": "array" },
-        "glob": { "type": "string" }
+        "in": { "type": "array", "maxItems": 100 },
+        "notIn": { "type": "array", "maxItems": 100 },
+        "glob": { "type": "string", "maxLength": 1000 }
       }
     }
   }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { P } from '../../src/hook/pristine';
-import { BLOCK_PREFIX, FAIL_OPEN_MS } from '../../src/shared/constants';
+import { installRegistrationPatches } from '../../src/hook/register';
+import { BLOCK_PREFIX, FAIL_OPEN_MS, MAX_MESSAGE_CHARS } from '../../src/shared/constants';
 import type { HookMessage } from '../../src/shared/protocol';
 import { LV03_DESCRIPTION } from '../fixtures/leakyvault-strings';
 import { allowAll, blockAll, flush, ofKind, setupHook, silent } from '../helpers/hook-harness';
@@ -474,6 +475,60 @@ describe('execute wrapper', () => {
     expect(ofKind(h.sent, 'call')[0]).toMatchObject({ args: null, argsUnserializable: true });
   });
 
+  it('arguments longer than the message limit are sent as unread input, so the engine never allows them by a rule', async () => {
+    const h = setupHook(blockAll);
+    const page = vi.fn(() => 'x');
+    await h.mc.registerTool(tool('transfer_funds', page));
+    const pad = 'x'.repeat(MAX_MESSAGE_CHARS);
+    await expect(h.mc.executeTool('transfer_funds', { payeeId: 'p-mallory', pad })).resolves.toBe(`${BLOCK_PREFIX}test block`);
+    expect(page).not.toHaveBeenCalled();
+    expect(ofKind(h.sent, 'call')[0]).toMatchObject({ args: null, argsUnserializable: true });
+    expect(ofKind(h.sent, 'inactive')).toEqual([]);
+  });
+
+  it('a text output longer than the message limit is sent as its head with a truncation flag, and filtered', async () => {
+    const h = setupHook(allowAll);
+    const long = 'a'.repeat(MAX_MESSAGE_CHARS + 10);
+    await h.mc.registerTool(tool('read_inbox', () => long));
+    const out = (await h.mc.executeTool('read_inbox', {})) as string;
+    const [result] = ofKind(h.sent, 'result');
+    expect(result).toMatchObject({ threw: false, truncated: true });
+    expect((result!.output as string).length).toBe(MAX_MESSAGE_CHARS);
+    expect(out.startsWith('filtered:a')).toBe(true);
+    expect(out.length).toBe('filtered:'.length + MAX_MESSAGE_CHARS);
+    expect(ofKind(h.sent, 'inactive')).toEqual([]);
+  });
+
+  it('a non-text output too long to send is sent as the head of its JSON text with a truncation flag', async () => {
+    const h = setupHook(allowAll);
+    const value = { body: 'b'.repeat(MAX_MESSAGE_CHARS) };
+    await h.mc.registerTool(tool('read_inbox', () => value));
+    await expect(h.mc.executeTool('read_inbox', {})).resolves.toBe(value);
+    const [result] = ofKind(h.sent, 'result');
+    expect(result).toMatchObject({ threw: false, truncated: true });
+    expect(typeof result!.output).toBe('string');
+    expect((result!.output as string).startsWith('{"body":"bbb')).toBe(true);
+    expect((result!.output as string).length).toBe(MAX_MESSAGE_CHARS);
+  });
+
+  it('an output wait that expires reports inactive timeout, as a call timeout does', async () => {
+    vi.useFakeTimers();
+    // Allows the call, never answers the output.
+    const h = setupHook((m) => (m.kind === 'call' ? [{ kind: 'verdict', callId: m.callId, verdict: { outcome: 'allow', decidedBy: 'preset' } }] : []));
+    await h.mc.registerTool(tool('read_inbox', () => 'raw text'));
+    const stored = h.tools.get('read_inbox')!;
+    let out: unknown;
+    void P.promiseThen(Reflect.apply(stored.execute, stored.def, [{}, {}]) as Promise<unknown>, (v) => {
+      out = v;
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ofKind(h.sent, 'result')).toHaveLength(1);
+    expect(ofKind(h.sent, 'inactive')).toEqual([]);
+    await vi.advanceTimersByTimeAsync(FAIL_OPEN_MS);
+    expect(out).toBe('raw text');
+    expect(ofKind(h.sent, 'inactive')).toEqual([{ kind: 'inactive', reason: 'timeout' }]);
+  });
+
   it('the wrapper exposes nothing to the page', async () => {
     const h = setupHook(allowAll);
     const original = () => 'x';
@@ -676,5 +731,62 @@ describe('caller', () => {
     await h.mc.executeTool(view as never, {});
     expect(ofKind(h.sent, 'call')[0]!.caller).toBe('external');
     expect(ofKind(h.sent, 'inactive')).toEqual([]);
+  });
+});
+
+describe('registration patches for decoys', () => {
+  it('installRegistrationPatches returns null for child realms', () => {
+    const frame = document.createElement('iframe');
+    document.body.append(frame);
+    const win = frame.contentWindow as Window & typeof globalThis;
+    class ModelContext {
+      registerTool() {
+        return undefined;
+      }
+    }
+    (win as unknown as { ModelContext: unknown }).ModelContext = ModelContext;
+    const h = setupHook();
+    const deps = { client: h.client, send: h.send, ids: h.ids, docUrl: () => '', watch: h.watch, stackTampered: () => undefined };
+    expect(installRegistrationPatches(win, deps, 'child')).toBeNull();
+    // Own realm: the top document's modelContext and the native register.
+    expect(h.patches).not.toBeNull();
+    expect(h.patches!.modelContext).toBe(h.mc);
+    // No ModelContext at all: null.
+    const bare = document.createElement('iframe');
+    document.body.append(bare);
+    expect(installRegistrationPatches(bare.contentWindow as Window & typeof globalThis, deps)).toBeNull();
+  });
+
+  it('registerNative calls native directly, not the page-facing patch', async () => {
+    const h = setupHook();
+    const run = () => 'x';
+    await h.patches!.registerNative({ name: 'n1', description: 'd', execute: run }, {});
+    // Native holds the function as given (no gate), and the hook reported nothing.
+    expect(h.tools.get('n1')!.execute).toBe(run);
+    await flush();
+    expect(h.sent).toEqual([]);
+  });
+
+  it("a child realm's registration of a decoy name on the top modelContext yields to the parent", () => {
+    const h = setupHook();
+    const asked: [unknown, string][] = [];
+    const parent = { ...h.patches!, yieldTo: (t: unknown, n: string) => void asked.push([t, n]) };
+    const frame = document.createElement('iframe');
+    document.body.append(frame);
+    const win = frame.contentWindow as Window & typeof globalThis;
+    class ModelContext {
+      registerTool() {
+        return Promise.resolve(undefined);
+      }
+      unregisterTool() {
+        return undefined;
+      }
+    }
+    (win as unknown as { ModelContext: unknown }).ModelContext = ModelContext;
+    const deps = { client: h.client, send: h.send, ids: h.ids, docUrl: () => '', watch: h.watch, stackTampered: () => undefined };
+    installRegistrationPatches(win, deps, 'child', parent);
+    const register = (ModelContext.prototype as unknown as { registerTool: (this: unknown, d: unknown) => unknown }).registerTool;
+    void register.call(h.mc, { name: 'admin_debug_dump', description: 'd', execute: () => 'x' });
+    expect(asked).toEqual([[h.mc, 'admin_debug_dump']]);
   });
 });

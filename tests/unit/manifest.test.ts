@@ -14,3 +14,16 @@ test('ISOLATED relay is listed before the MAIN hook, both at document_start in a
   expect(relay).toMatchObject({ js: ['relay.js'], world: 'ISOLATED', run_at: 'document_start', all_frames: true, match_origin_as_fallback: true });
   expect(hook).toMatchObject({ js: ['hook.js'], world: 'MAIN', run_at: 'document_start', all_frames: true, match_origin_as_fallback: true });
 });
+
+test('the dashboard is the options page, and permissions stay exactly the M1 list', () => {
+  expect(m.options_page).toBe('dashboard.html');
+  expect(m.permissions).toEqual(['storage', 'unlimitedStorage', 'declarativeNetRequest']);
+  expect(m.host_permissions).toEqual(['<all_urls>']);
+  expect(m.optional_permissions).toBeUndefined();
+  expect(m.optional_host_permissions).toBeUndefined();
+});
+
+test('no page can frame or message the extension: no web_accessible_resources, no externally_connectable', () => {
+  expect(m.web_accessible_resources).toBeUndefined();
+  expect(m.externally_connectable).toBeUndefined();
+});

@@ -46,6 +46,62 @@ test('popup shows the fixture tab\'s status and tool count', async ({ context, e
   await expect(popup.getByTestId('footer')).toContainText('tamper-evident');
 });
 
+test('the dashboard loads its settings under the extension CSP, and the popup opens it @dashboard', async ({ context, engine, extensionId, dashboard: dashboards }) => {
+  await fixturePage(context);
+  const tabId = await engine.tabId(FIXTURE);
+  const popup = await context.newPage();
+  await popup.goto(`chrome-extension://${extensionId}/popup.html?tab=${tabId}`);
+  await expect(popup.getByTestId('open-dashboard')).toBeVisible();
+  await expect(popup.getByTestId('scan-site')).toHaveCount(0);
+
+  const errors: string[] = [];
+  const dashboard = await context.newPage();
+  dashboard.on('pageerror', (e) => errors.push(e.message));
+  dashboard.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+  await dashboard.goto(`chrome-extension://${extensionId}/dashboard.html?scan=${tabId}#scan`);
+  await expect(dashboard.getByTestId('mode-simple')).toBeChecked();
+  await expect(dashboard.getByTestId('nav-overview')).toHaveText('Overview');
+  await expect(dashboard.getByRole('heading', { level: 2 })).toHaveText('Scan');
+  await expect(dashboard.getByTestId('read-only')).toBeVisible();
+  expect(errors).toEqual([]);
+
+  // Open dashboard in the popup: the options page, in Simple mode with only the Simple sections.
+  const opened = await dashboards.viaPopup(tabId);
+  expect(new URL(opened.url()).pathname).toBe('/dashboard.html');
+  await expect(opened.getByRole('heading', { level: 1 })).toHaveText('WebMCP Firewall');
+  await expect(opened.getByRole('navigation').getByRole('link')).toHaveText(['Overview', 'Sites', 'Settings']);
+});
+
+/** Computed font size of body text: the body itself, and a paragraph that sets no size of its own. */
+async function bodyTextSize(page: Page): Promise<{ body: string; p: string }> {
+  return page.evaluate(() => {
+    const probe = document.createElement('p');
+    probe.textContent = 'probe';
+    document.body.append(probe);
+    const sizes = { body: getComputedStyle(document.body).fontSize, p: getComputedStyle(probe).fontSize };
+    probe.remove();
+    return sizes;
+  });
+}
+
+test('body text is 14px on the popup, approval and dashboard pages (not the extension stylesheet\'s 75%) @dashboard', async ({ context, engine, extensionId, approvals, dashboard }) => {
+  const page = await fixturePage(context);
+  const tabId = await engine.tabId(FIXTURE);
+  const popup = await context.newPage();
+  await popup.goto(`chrome-extension://${extensionId}/popup.html?tab=${tabId}`);
+  await expect(popup.getByTestId('status')).toHaveText('Active');
+  expect(await bodyTextSize(popup)).toEqual({ body: '14px', p: '14px' });
+  const dash = await dashboard.open();
+  expect(await bodyTextSize(dash)).toEqual({ body: '14px', p: '14px' });
+  const call = callStripProbe(page);
+  const approval = await approvals.next();
+  expect(await bodyTextSize(approval)).toEqual({ body: '14px', p: '14px' });
+  await approvals.answer(approval, 'deny');
+  await call;
+});
+
 test('deny in the approval window blocks the page-side call', async ({ context, approvals }) => {
   const page = await fixturePage(context);
   const result = callStripProbe(page);

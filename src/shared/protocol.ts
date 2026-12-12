@@ -17,6 +17,11 @@ export type HookMessage =
       scriptForeignExtension?: boolean;
       /** True: re-sent by the relay after a reconnect or a bfcache restore (not a new registration). */
       replayed?: boolean;
+      /**
+       * True: the hook's own decoy (src/shared/decoys.ts). The engine trusts it only from frame 0, for
+       * a name in DECOY_NAMES, while decoys are on; otherwise the tool is an ordinary one.
+       */
+      decoy?: boolean;
     }
   | { kind: 'unregister'; regId: string }
   /** The engine resolves 'page' to page-first-party / page-third-party. */
@@ -32,7 +37,11 @@ export type HookMessage =
       /** True: the arguments could not be copied (cycle, throwing getter, BigInt...), so `args` is null; the engine asks. */
       argsUnserializable?: boolean;
     }
-  | { kind: 'result'; callId: string; output: unknown; threw: boolean }
+  /**
+   * `truncated`: the output was too long to send (MAX_MESSAGE_CHARS), so `output` is its first
+   * MAX_MESSAGE_CHARS characters (of its JSON text, for an output that is not text).
+   */
+  | { kind: 'result'; callId: string; output: unknown; threw: boolean; truncated?: boolean }
   /** The hook stopped waiting for this call (it failed open by timer); the engine can drop a pending approval. */
   | { kind: 'cancel'; callId: string }
   | {
@@ -83,7 +92,9 @@ export type HookMessage =
 export type EngineMessage =
   | { kind: 'verdict'; callId: string; verdict: Verdict }
   | { kind: 'pending'; callId: string }
-  | { kind: 'output'; callId: string; output: string };
+  | { kind: 'output'; callId: string; output: string }
+  /** Sent once per top-frame connect: whether the hook registers decoys on this page. No callId. */
+  | { kind: 'config'; decoys: boolean };
 
 type Obj = Record<string, unknown>;
 
@@ -124,7 +135,8 @@ export function isHookMessage(x: unknown): x is HookMessage {
         isOptStr(x.error) &&
         isOptBool(x.schemaUnserializable) &&
         isOptBool(x.scriptForeignExtension) &&
-        isOptBool(x.replayed)
+        isOptBool(x.replayed) &&
+        isOptBool(x.decoy)
       );
     case 'unregister':
       return isStr(x.regId);
@@ -138,7 +150,7 @@ export function isHookMessage(x: unknown): x is HookMessage {
         isOptBool(x.argsUnserializable)
       );
     case 'result':
-      return isStr(x.callId) && isBool(x.threw);
+      return isStr(x.callId) && isBool(x.threw) && isOptBool(x.truncated);
     case 'cancel':
       return isStr(x.callId);
     case 'side-effect':
@@ -170,7 +182,11 @@ export function isHookMessage(x: unknown): x is HookMessage {
   }
 }
 
-const DECIDED_BY: readonly unknown[] = [
+/**
+ * Every DecidedBy value a verdict may carry. src/hook/verdict-client.ts keeps its own switch (the
+ * hook makes no Array method calls at call time); tests/unit/protocol.test.ts checks the two agree.
+ */
+export const DECIDED_BY: readonly unknown[] = Object.freeze([
   'preset',
   'user-rule',
   'managed-rule',
@@ -179,7 +195,9 @@ const DECIDED_BY: readonly unknown[] = [
   'timeout',
   'first-party',
   'fail-open',
-] satisfies DecidedBy[];
+  'site-list',
+  'decoy',
+] satisfies DecidedBy[]);
 
 function isVerdict(x: unknown): x is Verdict {
   if (!isObj(x)) return false;
@@ -197,7 +215,10 @@ function isVerdict(x: unknown): x is Verdict {
 
 /** Structural guard for messages arriving from the worker; the relay forwards only these to the hook. */
 export function isEngineMessage(x: unknown): x is EngineMessage {
-  if (!isObj(x) || !isStr(x.callId)) return false;
+  if (!isObj(x)) return false;
+  // The one message without a callId.
+  if (x.kind === 'config') return isBool(x.decoys);
+  if (!isStr(x.callId)) return false;
   switch (x.kind) {
     case 'verdict':
       return isVerdict(x.verdict);

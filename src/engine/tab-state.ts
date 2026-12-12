@@ -20,6 +20,12 @@ export interface Registration {
   at: number;
   /** The hook stripped directive text from the description. */
   directive: boolean;
+  /**
+   * The firewall's own decoy (milestone 2), as the engine accepted it (frame 0, a DECOY_NAMES name,
+   * decoys on). Counted as seen, but no tool of the site: never pinned, and left out of
+   * firstPartyNames, liveTools, textSources and every look-alike comparison.
+   */
+  decoy?: boolean;
 }
 
 /** How many tool outputs are kept as taint sources. */
@@ -87,23 +93,23 @@ export class TabState {
     if (this.outputs.length > MAX_OUTPUTS) this.outputs.splice(0, this.outputs.length - MAX_OUTPUTS);
   }
 
-  /** Names the site's own scripts registered, or tried to, in documents of `origin`. */
+  /** Names the site's own scripts registered, or tried to, in documents of `origin` (decoys left out). */
   firstPartyNames(origin: string): Set<string> {
     const out = new Set<string>();
-    for (const r of this.registrations.values()) if (!r.thirdParty && r.documentOrigin === origin) out.add(r.tool.name);
+    for (const r of this.registrations.values()) if (!r.thirdParty && r.decoy !== true && r.documentOrigin === origin) out.add(r.tool.name);
     return out;
   }
 
-  /** Successful registrations in documents of `origin`. */
+  /** Successful registrations in documents of `origin` (decoys left out). */
   liveTools(origin: string): Registration[] {
-    return [...this.registrations.values()].filter((r) => r.ok && r.documentOrigin === origin);
+    return [...this.registrations.values()].filter((r) => r.ok && r.decoy !== true && r.documentOrigin === origin);
   }
 
-  /** Original descriptions of every live tool on the tab, then the kept outputs. */
+  /** Original descriptions of every live tool on the tab (decoys left out), then the kept outputs. */
   textSources(): TextSource[] {
     const out: TextSource[] = [];
     for (const r of this.registrations.values()) {
-      if (!r.ok) continue;
+      if (!r.ok || r.decoy === true) continue;
       out.push({ kind: 'description', tool: r.tool.name, text: r.tool.description, untrusted: r.tool.annotations?.untrustedContentHint === true });
     }
     return out.concat(this.outputs);

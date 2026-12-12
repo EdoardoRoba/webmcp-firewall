@@ -18,10 +18,12 @@ function removeProfile(dir: string): void {
  * Launches Chrome with native WebMCP and the unpacked extension in a fresh profile.
  * Browser: `FIREWALL_CHROME`, else the installed Chrome for Testing, else Playwright's Chromium.
  * Never the headless shell (`channel` omitted with no executable): it cannot load extensions.
+ * `bfcache: true` drops Playwright's default `--disable-back-forward-cache`, for the spec that
+ * needs a real back/forward cache restore.
  */
 export async function launchWithExtension(
   extDir: string,
-  opts?: { headless?: boolean },
+  opts?: { headless?: boolean; bfcache?: boolean },
 ): Promise<{ context: BrowserContext; extensionId: string; worker: Worker }> {
   mkdirSync(PROFILES_DIR, { recursive: true });
   const userDataDir = mkdtempSync(PROFILES_DIR);
@@ -29,6 +31,7 @@ export async function launchWithExtension(
   const context = await chromium.launchPersistentContext(userDataDir, {
     headless: opts?.headless ?? !process.env.HEADED,
     ...(executablePath ? { executablePath } : { channel: 'chromium' }),
+    ...(opts?.bfcache ? { ignoreDefaultArgs: ['--disable-back-forward-cache'] } : {}),
     args: ['--enable-features=WebMCP', `--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`],
   });
   context.on('close', () => removeProfile(userDataDir));

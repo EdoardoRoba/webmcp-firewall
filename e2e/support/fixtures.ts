@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { test as base, expect, type BrowserContext, type Page, type Worker } from '@playwright/test';
 import type { StatusView } from '../../src/engine/engine';
@@ -83,6 +84,19 @@ export interface Server {
   requests(): Promise<RecordedRequest[]>;
 }
 
+export interface DashboardFixture {
+  /** Opens popup.html?tab=<id> in a tab, clicks Open dashboard and returns the dashboard page it opened. */
+  viaPopup(tabId: number): Promise<Page>;
+  /** Opens chrome-extension://<id>/dashboard.html + `path` (for example `#rules` or `?scan=3#scan`). */
+  open(path?: string): Promise<Page>;
+  /** Clicks the element with `testId`, waits for the download it starts and returns the file's text. */
+  download(page: Page, testId: string): Promise<string>;
+  /** Every request URL an extension page (dashboard, popup, approval window) of this context made since the test started. */
+  extensionPageRequests(): string[];
+  /** Those whose URL is not the extension's own (`chrome-extension://<id>/`, or a `blob:` URL it made). */
+  foreignRequests(): string[];
+}
+
 interface ExtensionFixtures {
   context: BrowserContext;
   extensionId: string;
@@ -90,10 +104,13 @@ interface ExtensionFixtures {
 }
 
 interface Launched extends ExtensionFixtures {
+  /** Option (`test.use({ bfcache: true })`): launch with the back/forward cache enabled. */
+  bfcache: boolean;
   launched: ExtensionFixtures;
   approvals: Approvals;
   engine: Engine;
   server: Server;
+  dashboard: DashboardFixture;
 }
 
 function approvalsFor(context: BrowserContext, extensionId: string): Approvals {
@@ -199,12 +216,50 @@ function engineFor(context: BrowserContext, extensionId: string): Engine {
   };
 }
 
+function dashboardFor(context: BrowserContext, extensionId: string): DashboardFixture {
+  const base = `chrome-extension://${extensionId}/`;
+  const own = (url: string): boolean => url.startsWith(base) || url.startsWith(`blob:${base}`);
+  const seen: string[] = [];
+  const watch = (page: Page): void => {
+    page.on('request', (req) => {
+      // Only extension pages: the page's URL is the extension's, or this is its own document request.
+      if (own(page.url()) || own(req.url())) seen.push(req.url());
+    });
+  };
+  for (const p of context.pages()) watch(p);
+  context.on('page', watch);
+  const dashboardUrl = `${base}dashboard.html`;
+  return {
+    async viaPopup(tabId) {
+      const before = new Set(context.pages());
+      const popup = await context.newPage();
+      await popup.goto(`${base}popup.html?tab=${tabId}`);
+      await popup.getByTestId('open-dashboard').click();
+      const page = await until(() => context.pages().find((p) => !before.has(p) && p !== popup && p.url().startsWith(dashboardUrl)), 'the dashboard tab the popup opened');
+      await page.waitForLoadState('domcontentloaded');
+      await popup.close();
+      return page;
+    },
+    async open(path = '') {
+      const page = await context.newPage();
+      await page.goto(`${dashboardUrl}${path}`);
+      return page;
+    },
+    async download(page, testId) {
+      const [download] = await Promise.all([page.waitForEvent('download'), page.getByTestId(testId).click()]);
+      const file = await download.path();
+      return readFile(file, 'utf8');
+    },
+    extensionPageRequests: () => [...seen],
+    foreignRequests: () => seen.filter((u) => !own(u)),
+  };
+}
+
 /** Each test gets a fresh profile with the extension loaded. */
 export const test = base.extend<Launched>({
-  // Playwright requires an object pattern for fixture dependencies, even when there are none.
-  // eslint-disable-next-line no-empty-pattern
-  launched: async ({}, use) => {
-    const launched = await launchWithExtension(EXT_DIR);
+  bfcache: [false, { option: true }],
+  launched: async ({ bfcache }, use) => {
+    const launched = await launchWithExtension(EXT_DIR, { bfcache });
     await use(launched);
     await launched.context.close();
   },
@@ -213,6 +268,7 @@ export const test = base.extend<Launched>({
   worker: async ({ launched }, use) => use(launched.worker),
   approvals: async ({ launched }, use) => use(approvalsFor(launched.context, launched.extensionId)),
   engine: async ({ launched }, use) => use(engineFor(launched.context, launched.extensionId)),
+  dashboard: async ({ launched }, use) => use(dashboardFor(launched.context, launched.extensionId)),
   // eslint-disable-next-line no-empty-pattern
   server: async ({}, use) => {
     const run = randomUUID();

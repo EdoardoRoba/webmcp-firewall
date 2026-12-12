@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canonicalJson } from '../../src/shared/canonical';
+import { canonicalJson, MAX_CANONICAL_NODES } from '../../src/shared/canonical';
 import { STORAGE_KEYS } from '../../src/shared/constants';
 import type { ToolSnapshot } from '../../src/shared/types';
 import {
@@ -13,6 +13,7 @@ import {
   type PinnedDef,
 } from '../../src/engine/pins';
 import { fakeStorageArea } from '../helpers/fake-chrome';
+import { countReads } from '../helpers/work';
 
 const OWNER = 'http://localhost:5180';
 
@@ -123,6 +124,45 @@ describe.each([
     expect(await store.get('t.test', 'a')).toEqual(p1);
   });
 
+  it('list: every pin sorted by site then tool, or one site, at most limit; no hash or definition', async () => {
+    const store = make();
+    const p = await pinned();
+    await store.put('b.test', 'z', { ...p, pinnedAt: 3 });
+    await store.put('a.test', 'y', { ...p, pinnedAt: 2 });
+    await store.put('a.test', 'x', { ...p, pinnedAt: 1 });
+    expect(await store.list()).toEqual([
+      { site: 'a.test', tool: 'x', ownerOrigin: OWNER, pinnedAt: 1 },
+      { site: 'a.test', tool: 'y', ownerOrigin: OWNER, pinnedAt: 2 },
+      { site: 'b.test', tool: 'z', ownerOrigin: OWNER, pinnedAt: 3 },
+    ]);
+    expect((await store.list('a.test')).map((v) => v.tool)).toEqual(['x', 'y']);
+    expect((await store.list(undefined, 2)).map((v) => v.tool)).toEqual(['x', 'y']);
+    expect(await store.list('c.test')).toEqual([]);
+  });
+
+  it('a tool name holding | stays whole in list and remove', async () => {
+    const store = make();
+    await store.put('a.test', 'x|y', await pinned());
+    expect((await store.list('a.test')).map((v) => v.tool)).toEqual(['x|y']);
+    expect(await store.remove('a.test', 'x|y')).toBe(1);
+    expect(await store.get('a.test', 'x|y')).toBeNull();
+  });
+
+  it('remove: one tool, or a whole site; the next put pins again', async () => {
+    const store = make();
+    const p = await pinned();
+    await Promise.all([store.put('a.test', 'x', p), store.put('a.test', 'y', p), store.put('b.test', 'x', p)]);
+    expect(await store.remove('a.test', 'x')).toBe(1);
+    expect(await store.get('a.test', 'x')).toBeNull();
+    expect(await store.get('a.test', 'y')).toEqual(p);
+    expect(await store.remove('a.test')).toBe(1);
+    expect(await store.list('a.test')).toEqual([]);
+    expect(await store.get('b.test', 'x')).toEqual(p);
+    expect(await store.remove('a.test')).toBe(0);
+    await store.put('a.test', 'x', p);
+    expect(await store.get('a.test', 'x')).toEqual(p);
+  });
+
   it('returned pins are copies', async () => {
     const store = make();
     const p = await pinned();
@@ -140,6 +180,40 @@ describe('storagePinStore', () => {
     await storagePinStore(fake.area).put('localhost:5180', 'transfer_funds', p);
     expect([...fake.data.keys()]).toEqual([STORAGE_KEYS.pins]);
     expect(fake.data.get(STORAGE_KEYS.pins)).toEqual({ 'localhost:5180|transfer_funds': p });
+  });
+
+  it('a pin stored for a dotted host (before siteKey dropped the dot) counts for the plain site', async () => {
+    const fake = fakeStorageArea();
+    const p = await pinned();
+    const q = { ...p, pinnedAt: 5 };
+    fake.data.set(STORAGE_KEYS.pins, { 'a.test.|x': p, 'a.test.:8080|x': p, 'b.test.|x': p, 'b.test|x': q });
+    const store = storagePinStore(fake.area);
+    expect(await store.get('a.test', 'x')).toEqual(p);
+    expect(await store.get('a.test:8080', 'x')).toEqual(p);
+    // The plain key wins over its legacy twin.
+    expect(await store.get('b.test', 'x')).toEqual(q);
+    expect(await store.list()).toEqual([
+      { site: 'a.test', tool: 'x', ownerOrigin: OWNER, pinnedAt: p.pinnedAt },
+      { site: 'a.test:8080', tool: 'x', ownerOrigin: OWNER, pinnedAt: p.pinnedAt },
+      { site: 'b.test', tool: 'x', ownerOrigin: OWNER, pinnedAt: 5 },
+    ]);
+    expect(await store.remove('b.test', 'x')).toBe(1);
+    expect(await store.remove('a.test')).toBe(1);
+    expect(Object.keys(fake.data.get(STORAGE_KEYS.pins) as object)).toEqual(['a.test.:8080|x']);
+  });
+
+  it('list skips malformed entries; list and remove reject on a corrupted map or a storage failure', async () => {
+    const fake = fakeStorageArea();
+    fake.data.set(STORAGE_KEYS.pins, { 'a.test|x': { nope: 1 } });
+    const store = storagePinStore(fake.area);
+    expect(await store.list()).toEqual([]);
+    fake.data.set(STORAGE_KEYS.pins, 'garbage');
+    await expect(store.list()).rejects.toThrow(PIN_STORE_CORRUPTED);
+    await expect(store.remove('a.test')).rejects.toThrow(PIN_STORE_CORRUPTED);
+    fake.data.delete(STORAGE_KEYS.pins);
+    fake.failWith = new Error('quota');
+    await expect(store.list()).rejects.toThrow('quota');
+    await expect(store.remove('a.test')).rejects.toThrow('quota');
   });
 
   it('a storage failure rejects (never throws synchronously) and a later call works again', async () => {
@@ -205,10 +279,11 @@ describe('pinHash on hostile definitions', () => {
   }
   const def = (inputSchema: unknown, description = 'Deep tool.'): ToolSnapshot => ({ name: 'deep', title: '', description, inputSchema, annotations: null });
 
-  it('a schema nested 5000 levels deep resolves to a hash, fast', async () => {
-    const t0 = performance.now();
-    await expect(pinHash(def(deepSchema(5000)), OWNER_ORIGIN)).resolves.toMatch(/^[0-9a-f]{64}$/);
-    expect(performance.now() - t0).toBeLessThan(500);
+  it('a schema nested 5000 levels deep resolves to a hash, with bounded reads', async () => {
+    // Canonicalised to PIN_MAX_DEPTH: the work (measured 1404) does not grow with the 5000 levels.
+    const schema = countReads(deepSchema(5000), 8 * PIN_MAX_DEPTH);
+    await expect(pinHash(def(schema.value), OWNER_ORIGIN)).resolves.toMatch(/^[0-9a-f]{64}$/);
+    expect(schema.exceeded()).toBe(false);
   });
 
   it('a cyclic schema resolves to a hash', async () => {
@@ -246,35 +321,42 @@ describe('pinHash on hostile definitions', () => {
 });
 
 describe('pinHash on shared-reference definitions', () => {
-  it('a 40-level DAG schema resolves to a stable hash, fast', async () => {
+  it('a 40-level DAG schema resolves to a stable hash, with bounded reads', async () => {
     const dag = (): unknown => {
       let d: unknown = { type: 'string' };
       for (let i = 0; i < 40; i++) d = [d, d];
       return d;
     };
     const def = (): ToolSnapshot => ({ name: 'dag', title: '', description: 'DAG tool.', inputSchema: { type: 'object', anyOf: dag() }, annotations: null });
-    const t0 = performance.now();
-    const a = await pinHash(def(), 'http://localhost:5180/a.js');
-    expect(performance.now() - t0).toBeLessThan(500);
+    // 2^40 paths: the canonical node budget bounds the walk.
+    const counted = countReads(def(), 4 * MAX_CANONICAL_NODES);
+    const a = await pinHash(counted.value, 'http://localhost:5180/a.js');
+    expect(counted.exceeded()).toBe(false);
     expect(a).toMatch(/^[0-9a-f]{64}$/);
     expect(await pinHash(def(), 'http://localhost:5180/a.js')).toBe(a);
   });
 });
 
 describe('pinHash on a very wide definition', () => {
-  it('a schema with 1M properties resolves to a stable hash, fast', async () => {
+  it('a schema with 4x the canonical node budget in properties resolves to a stable hash without reading its values', async () => {
     const properties: Record<string, unknown> = {};
-    for (let i = 0; i < 1_000_000; i++) properties[`p${i}`] = { type: 'string' };
+    for (let i = 0; i < 4 * MAX_CANONICAL_NODES; i++) properties[`p${i}`] = { type: 'string' };
     const def: ToolSnapshot = { name: 'wide', title: '', description: 'Wide tool.', inputSchema: { type: 'object', properties }, annotations: null };
-    const t0 = performance.now();
-    const a = await pinHash(def, null);
-    expect(performance.now() - t0).toBeLessThan(500);
+    // More keys than the node budget: the capped for…in stops after MAX_CANONICAL_NODES / 2 keys
+    // (two descriptor reads each, so about MAX_CANONICAL_NODES: measured 100,004) and no value is
+    // read. Bound: twice that. `Object.keys` over the object would read all 4 × MAX_CANONICAL_NODES
+    // descriptors. Listing every key once is not avoidable for a plain object (V8's for…in
+    // materialises the key list): keysListed is the full width.
+    const counted = countReads(def, 2 * MAX_CANONICAL_NODES);
+    const a = await pinHash(counted.value, null);
+    expect(counted.keysListed()).toBe(4 * MAX_CANONICAL_NODES + 2);
+    expect(counted.exceeded()).toBe(false);
     expect(await pinHash(def, null)).toBe(a);
   });
 });
 
 describe('pinHash on a deep chain of wide arrays', () => {
-  it('a 200-deep chain of 10k arrays resolves, fast', async () => {
+  it('a 200-deep chain of 10k arrays resolves, with bounded reads', async () => {
     let a: unknown[] = new Array<unknown>(10_000).fill(0);
     for (let i = 0; i < 200; i++) {
       const next = new Array<unknown>(10_001).fill(0);
@@ -282,8 +364,38 @@ describe('pinHash on a deep chain of wide arrays', () => {
       a = next;
     }
     const def: ToolSnapshot = { name: 'chain', title: '', description: 'Chain tool.', inputSchema: { type: 'object', anyOf: a }, annotations: null };
-    const t0 = performance.now();
-    await expect(pinHash(def, null)).resolves.toMatch(/^[0-9a-f]{64}$/);
-    expect(performance.now() - t0).toBeLessThan(500);
+    // About 2M entries in all: the canonical node budget bounds the walk.
+    const counted = countReads(def, 4 * MAX_CANONICAL_NODES);
+    await expect(pinHash(counted.value, null)).resolves.toMatch(/^[0-9a-f]{64}$/);
+    expect(counted.exceeded()).toBe(false);
+  });
+});
+
+describe('snapshot (Task 8 fix round 1)', () => {
+  const pin = (hash: string): PinnedDef => ({ hash, tool: tool(), ownerOrigin: OWNER, pinnedAt: 1 });
+
+  it.each([['storage'], ['memory']])('%s: one read answers every lookup as get does', async (kind) => {
+    const s = fakeStorageArea();
+    const store: PinStore = kind === 'storage' ? storagePinStore(s.area) : memoryPinStore();
+    await store.put('a.test', 'x', pin('h1'));
+    await store.put('b.test:8080', 'y', pin('h2'));
+    const look = await store.snapshot();
+    expect(look('a.test', 'x')?.hash).toBe('h1');
+    expect(look('b.test:8080', 'y')?.hash).toBe('h2');
+    expect(look('a.test', 'y')).toBeNull();
+    // A later write does not change a snapshot already taken.
+    await store.put('a.test', 'y', pin('h3'));
+    expect(look('a.test', 'y')).toBeNull();
+  });
+
+  it('storage: a legacy dotted key is found; a malformed pin throws on lookup; a failed read rejects', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.pins, { 'a.test.|x': pin('old'), 'a.test|bad': { nope: 1 } });
+    const store = storagePinStore(s.area);
+    const look = await store.snapshot();
+    expect(look('a.test', 'x')?.hash).toBe('old');
+    expect(() => look('a.test', 'bad')).toThrow(PIN_STORE_CORRUPTED);
+    s.failWith = new Error('gone');
+    await expect(store.snapshot()).rejects.toThrow('gone');
   });
 });

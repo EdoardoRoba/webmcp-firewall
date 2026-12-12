@@ -596,9 +596,21 @@ export function installFormGuard(win: Window, deps: FormGuardDeps, realm: 'own' 
    * the realm has it (a root lives as long as its host), so removed hosts do not leak. Bounded: when
    * full, dead and disconnected entries are dropped; only if it is still full is the new root left
    * out, and `guardedTruncated` is reported from then on.
+   *
+   * A root keeps its listener when its host is removed and put back, so a pruned root is still
+   * guarded. `everGuarded` holds every root guarded at creation and is never pruned (weak, so it
+   * does not keep removed hosts alive); `listed` holds those now in createdRoots. Once a prune
+   * dropped a root, guardedFormToolNames also walks the open roots of the document (bounded as the
+   * scan) and lists those in `everGuarded` but not in `listed` (a root left out of a full registry
+   * is in `everGuarded` too, so after a prune it can be listed this way; the list stays truncated).
+   * A pruned closed root that is put back is not found (no JS route to it) and is reported as
+   * unwrapped; so is any root past the walk's bound, and the list then says it may be incomplete.
    */
   let createdRoots: unknown[] = [];
   let rootsOverflow = false;
+  let rootsPruned = false;
+  const everGuarded = P.newWeakSet();
+  const listed = P.newWeakSet();
   const rootOf = (entry: unknown): unknown => (WeakRefCtor === null ? entry : P.apply(weakRefDeref as Fn, entry, []));
   const pruneRoots = (): void => {
     const kept: unknown[] = [];
@@ -607,65 +619,98 @@ export function installFormGuard(win: Window, deps: FormGuardDeps, realm: 'own' 
       const entry = createdRoots[i];
       const root = rootOf(entry);
       if (root !== undefined && isConnected(root) === true) push(kept, entry);
+      else if (root !== undefined) {
+        P.weakSetDelete(listed, root);
+        rootsPruned = true;
+      }
     }
     createdRoots = kept;
   };
   wrapNative(elementProto, 'attachShadow', 'method', (root) => {
     guardRoot(root);
+    if (typeof root !== 'object' || root === null) return;
+    P.weakSetAdd(everGuarded, root);
     if (createdRoots.length >= MAX_REGISTERED_ROOTS) pruneRoots();
     if (createdRoots.length >= MAX_REGISTERED_ROOTS) {
       rootsOverflow = true;
       return;
     }
-    push(createdRoots, WeakRefCtor === null ? root : new WeakRefCtor(root as object));
+    push(createdRoots, WeakRefCtor === null ? root : new WeakRefCtor(root));
+    P.weakSetAdd(listed, root);
   });
   const doc = win.document;
 
+  /**
+   * Calls `visit` on every open shadow root in the document (nested ones too), looking at most at
+   * MAX_SHADOW_SCAN elements; false if it stopped at that bound.
+   */
+  const walkOpenRoots = (visit: (root: unknown) => void): boolean => {
+    const scopes: unknown[] = [];
+    push(scopes, doc);
+    let budget = MAX_SHADOW_SCAN;
+    for (let s = 0; s < scopes.length && budget > 0; s++) {
+      const list = P.apply(s === 0 ? docQuery : fragmentQuery, scopes[s], ['*' as never]);
+      const len = nodeListLength(list);
+      const count = typeof len === 'number' ? len : 0;
+      for (let i = 0; i < count && budget > 0; i++) {
+        budget--;
+        const root = shadowRootOfElement(P.apply(nodeListItem, list, [i as never]));
+        if (root === null || root === undefined) continue;
+        visit(root);
+        push(scopes, root);
+      }
+    }
+    return budget > 0;
+  };
+
   const guardedFormToolNames: GuardedFormNames = () => {
     const forms: GuardedForm[] = [];
-    let truncated = rootsOverflow;
-    let budget = MAX_GUARDED_FORM_SCAN;
-    const scopes = createdRoots.length + 1;
-    for (let s = 0; s < scopes; s++) {
-      const scope = s === 0 ? doc : rootOf(createdRoots[s - 1]);
-      if (scope === undefined) continue; // collected with its host
-      const list = P.apply(s === 0 ? docQuery : fragmentQuery, scope, ['form[toolname]' as never]);
+    const state = bare({ truncated: rootsOverflow, budget: MAX_GUARDED_FORM_SCAN });
+    /** Lists the guarded forms of one scope; false once the form budget is spent. */
+    const collect = (scope: unknown, isDoc: boolean): boolean => {
+      const list = P.apply(isDoc ? docQuery : fragmentQuery, scope, ['form[toolname]' as never]);
       const len = nodeListLength(list);
       const count = typeof len === 'number' ? len : 0;
       for (let i = 0; i < count; i++) {
-        if (budget-- <= 0) return { forms, truncated: true };
+        if (state.budget-- <= 0) return false;
         const form = P.apply(nodeListItem, list, [i as never]);
         if (isConnected(form) !== true) continue; // a detached root: its forms are no tools
         const raw = P.apply(getAttribute, form, ['toolname' as never]);
         if (typeof raw !== 'string' || raw === '') continue; // Chrome exposes no tool for toolname=""
         const name = cut(raw, MAX_NAME_CHARS);
-        if (name.length !== raw.length) truncated = true;
+        if (name.length !== raw.length) state.truncated = true;
         const description = P.apply(getAttribute, form, ['tooldescription' as never]);
         push(forms, bare({ name, description: typeof description === 'string' ? description : '' }));
       }
+      return true;
+    };
+    const scopes = createdRoots.length + 1;
+    for (let s = 0; s < scopes; s++) {
+      const scope = s === 0 ? doc : rootOf(createdRoots[s - 1]);
+      if (scope === undefined) continue; // collected with its host
+      if (!collect(scope, s === 0)) return { forms, truncated: true };
     }
-    return { forms, truncated };
+    if (rootsPruned) {
+      let spent = false;
+      try {
+        const complete = walkOpenRoots((root) => {
+          if (spent || !P.weakSetHas(everGuarded, root) || P.weakSetHas(listed, root)) return;
+          if (!collect(root, false)) spent = true;
+        });
+        if (!complete) state.truncated = true;
+      } catch {
+        state.truncated = true; // best effort: some reattached roots may be missing
+      }
+      if (spent) return { forms, truncated: true };
+    }
+    return { forms, truncated: state.truncated };
   };
 
   /** Guards every open shadow root in the document (nested ones too), looking at most at MAX_SHADOW_SCAN elements. */
   const scanOpenRoots = (): void => {
     scanScheduled = false;
     try {
-      const scopes: unknown[] = [];
-      push(scopes, doc);
-      let budget = MAX_SHADOW_SCAN;
-      for (let s = 0; s < scopes.length && budget > 0; s++) {
-        const list = P.apply(s === 0 ? docQuery : fragmentQuery, scopes[s], ['*' as never]);
-        const len = nodeListLength(list);
-        const count = typeof len === 'number' ? len : 0;
-        for (let i = 0; i < count && budget > 0; i++) {
-          budget--;
-          const root = shadowRootOfElement(P.apply(nodeListItem, list, [i as never]));
-          if (root === null || root === undefined) continue;
-          guardRoot(root);
-          push(scopes, root);
-        }
-      }
+      walkOpenRoots(guardRoot);
     } catch {
       // best effort
     }

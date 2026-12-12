@@ -2,49 +2,52 @@
  * Display text for the popup and approval pages. Pure. Every input may come from a page (tool
  * names, details, finding reasons): callers render the results as Preact text nodes only.
  */
+import { CUT_MARK, headUnits, invisibleToken, visible } from '../../shared/args-text';
 import { invisiblePattern } from '../../shared/invisible';
 import type { Finding } from '../../shared/types';
 
-export const CUT_MARK = '… (cut)';
+// The argument renderer is shared with the worker, which renders an approval's arguments itself.
+export {
+  ARG_HEAD_CHARS,
+  ARG_KEY_CHARS,
+  ARG_MAX_DEPTH,
+  ARG_MAX_NODES,
+  ARG_STRING_CHARS,
+  ARG_TAIL_CHARS,
+  ARGS_INCOMPLETE,
+  ARGS_MAX_CHARS,
+  ARGS_NOT_SHOWN,
+  argsText,
+  CUT_MARK,
+  visible,
+  type ArgsText,
+} from '../../shared/args-text';
 /** Short page-provided values (names, URLs, details, reasons) are cut to this length. */
 export const SHORT_CHARS = 500;
 /** Descriptions are cut to this length. */
 export const DESCRIPTION_CHARS = 4000;
 
+/** The footer of the popup and the dashboard. */
+export const FOOTER_TEXT =
+  'The firewall is tamper-evident, not tamper-proof: a hostile page can try to get around it, and the firewall reports what it notices. Nothing leaves your browser.';
+
 export const NOT_RESPONDING = 'The firewall is not responding. If it has stopped, this call may run unchecked.';
 export const POPUP_NOT_RESPONDING = 'The firewall is not responding.';
 export const EXPIRED = 'This request has already been answered or has expired.';
+/** Shown when the worker cut a call's arguments before sending them to the approval window. */
+export const ARGS_TRUNCATED_BY_FIREWALL = 'This input was too large to show in full; the firewall cut it.';
 export const APPROVALS_BLOCKED = 'Too many approval requests on this page; further requests are blocked.';
-
-/** The first `n` UTF-16 units of `s`, one fewer if that would split a surrogate pair. */
-function headUnits(s: string, n: number): string {
-  if (n <= 0) return '';
-  const c = s.charCodeAt(n - 1);
-  return s.slice(0, c >= 0xd800 && c <= 0xdbff ? n - 1 : n);
-}
 
 export function cut(s: string, max: number): string {
   return s.length > max ? headUnits(s, max) + CUT_MARK : s;
 }
 
-/** Invisible and bidi characters, except tab and newline (which a `<pre>` shows as they are). */
-const HIDDEN = invisiblePattern([0x09, 0x0a]);
-
-/**
- * Shows every invisible, control or bidi character as a token like ⟨U+202E⟩, so text cannot
- * reorder itself, hide characters, or make two different strings look the same.
- */
-export function visible(text: string): string {
-  return text.replace(HIDDEN, token);
-}
-
 /** Also tab, newline and carriage return: for one-line cells, where they would collapse to spaces. */
 const HIDDEN_INLINE = invisiblePattern();
-const token = (ch: string): string => `⟨U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`;
 
 /** `visible`, and tab, newline and carriage return as tokens too. */
 export function visibleInline(text: string): string {
-  return text.replace(HIDDEN_INLINE, token);
+  return text.replace(HIDDEN_INLINE, invisibleToken);
 }
 
 /** Cut, then made visible: the safe form of a short page-provided value. */
@@ -55,15 +58,22 @@ export const shownInline = (s: string, max = SHORT_CHARS): string => visibleInli
 const asText = (x: unknown): string => (typeof x === 'string' ? x : x === undefined || x === null ? '' : String(x));
 
 export interface InactiveText {
-  /** The status line. */
+  /** The status line with the raw reason (the log and the entry details). */
   status: string;
+  /** The popup's status line (M5): plain words, never the raw reason. */
+  headline: string;
   /** One sentence on what it means. */
   explain: string;
   /** The tab is grey but its calls are still blocked (approval caps), not failing open. */
   blocking: boolean;
 }
 
-const FAIL_OPEN = "Tool calls on this page run without the firewall's checks.";
+export const FAIL_OPEN = "Tool calls on this page run without the firewall's checks.";
+/** FAIL_OPEN for a history (Fail-open history): what happened then, not what holds now. */
+export const FAIL_OPEN_PAST = "Tool calls there ran without the firewall's checks.";
+export const NOT_CHECKING = 'Not checking this page';
+/** A stale frame's grey (not failing open): calls are still decided, and the frame reconnects. */
+const STALE_HEADLINE = 'Part of this page is reconnecting to the firewall';
 
 const REASONS: Record<string, string> = {
   timeout: `The firewall did not answer in time. ${FAIL_OPEN}`,
@@ -78,6 +88,11 @@ const DETAILS: Record<string, string> = {
   'stale-frame': 'A frame on this page is out of date with the firewall; it reconnects on its own.',
   'unknown-registration': 'A tool was called that the firewall never saw registered.',
   'replay-truncated': 'Some tool registrations were lost when the firewall restarted; their calls are checked as unknown tools.',
+  'relay-stopped': 'The firewall lost contact with part of this page for a while. Tool calls there in that time ran without its checks, and may still.',
+  'queue-truncated': 'The firewall lost some reports from this page while it was out of contact. Tool calls there may not have been fully checked.',
+  'decoy-restore-late': 'The firewall restarted and was slow to restore that a trap tool had been used on this page. Tool calls made in that moment may not have been blocked for it.',
+  'calls-evicted': 'Too many tool calls were running on this page at once, so the firewall lost track of some of them. Their results and side effects were not checked.',
+  'liar store full': "The firewall's list of tools that changed data while saying they only read it is full. A tool that did so on this page is not remembered, so its later calls are not treated as suspect.",
 };
 
 const APPROVAL_CAP_DETAILS = new Set(['approvals-cancelled', 'approvals-capped', 'approvals-rate']);
@@ -104,9 +119,10 @@ export function inactiveText(reason: unknown, detail?: unknown, opts: { failOpen
   const r = asText(reason) || 'unknown';
   const d = asText(detail);
   if (opts.failOpen !== true && r === 'engine-error' && APPROVAL_CAP_DETAILS.has(d)) {
-    return { status: APPROVALS_BLOCKED, explain: "The firewall is still on: this page's calls that need approval are blocked until it is reloaded.", blocking: true };
+    return { status: APPROVALS_BLOCKED, headline: APPROVALS_BLOCKED, explain: "The firewall is still on: this page's calls that need approval are blocked until it is reloaded.", blocking: true };
   }
   const status = `Inactive: ${shown(r)}`;
+  const headline = opts.failOpen !== true && r === 'engine-error' && d === 'stale-frame' ? STALE_HEADLINE : NOT_CHECKING;
   const base = Object.hasOwn(REASONS, r) ? REASONS[r]! : `The firewall stopped checking this page. ${FAIL_OPEN}`;
   let explain = base;
   if (d !== '') {
@@ -114,122 +130,18 @@ export function inactiveText(reason: unknown, detail?: unknown, opts: { failOpen
     const known = !trusted ? null : Object.hasOwn(DETAILS, d) ? DETAILS[d]! : formDetail(d);
     explain = known ?? `${base} Detail: ${shown(d)}`;
   }
-  return { status, explain, blocking: false };
+  return { status, headline, explain, blocking: false };
 }
 
 /** The "Why" line for one finding. */
 export function findingText(f: Finding): string {
   const reason = shown(typeof f.reason === 'string' ? f.reason : '');
+  if (f.kind === 'canary-echo') return 'It repeats a marker the firewall put in an earlier suspicious tool output. An assistant may be passing that output along.';
   if (f.kind === 'incomplete-input') {
     const sentence = "The firewall could not read all of this call's input.";
     return reason === '' ? sentence : `${sentence} (${reason})`;
   }
   return reason === '' ? shown(asText(f.kind)) : reason;
-}
-
-/** A string value longer than this (in code points) is shown as its head and tail only. */
-export const ARG_STRING_CHARS = 2000;
-export const ARG_HEAD_CHARS = 1500;
-export const ARG_TAIL_CHARS = 300;
-export const ARG_KEY_CHARS = 100;
-export const ARG_MAX_DEPTH = 8;
-export const ARG_MAX_NODES = 500;
-/** Hard ceiling on the whole text (the `<pre>` scrolls below it). */
-export const ARGS_MAX_CHARS = 20_000;
-export const ARGS_INCOMPLETE = 'This call has more input than can be shown. Deny if unsure.';
-
-export interface ArgsText {
-  text: string;
-  /** Some of the input is not shown (a cut string or key, node or length limit): the page shows ARGS_INCOMPLETE. */
-  incomplete: boolean;
-}
-
-/** A string value: whole, or head and tail around a count, cut on code points. `cut` is set if cut. */
-function stringValue(s: string, cutFlag: { cut: boolean }): string {
-  if (s.length <= ARG_STRING_CHARS) return JSON.stringify(s); // UTF-16 length ≥ code points
-  const cps = Array.from(s);
-  if (cps.length <= ARG_STRING_CHARS) return JSON.stringify(s);
-  cutFlag.cut = true;
-  const head = cps.slice(0, ARG_HEAD_CHARS).join('');
-  const tail = cps.slice(cps.length - ARG_TAIL_CHARS).join('');
-  return `${JSON.stringify(head)} … (${cps.length - ARG_HEAD_CHARS - ARG_TAIL_CHARS} characters not shown) … ${JSON.stringify(tail)}`;
-}
-
-function keyText(k: string, cutFlag: { cut: boolean }): string {
-  const cps = k.length <= ARG_KEY_CHARS ? null : Array.from(k);
-  if (cps === null || cps.length <= ARG_KEY_CHARS) return JSON.stringify(k);
-  cutFlag.cut = true;
-  return `${JSON.stringify(cps.slice(0, ARG_KEY_CHARS).join(''))}… (${cps.length - ARG_KEY_CHARS} more characters)`;
-}
-
-/**
- * Arguments pretty-printed for a `<pre>`, JSON-like, in the caller's order. Each string is cut on
- * its own, head and tail kept, so one padded string cannot push other fields out of view. Keys are
- * shown up to ARG_MAX_NODES values, ARG_MAX_DEPTH levels and ARGS_MAX_CHARS characters of text in
- * all: past the node cap the rest is counted as "more fields not shown", past the character cap the
- * text is cut, so many or long keys can still hide later fields. Any cut sets `incomplete` (the page
- * then warns). Invisible characters are made visible. Never throws.
- */
-export function argsText(args: unknown): ArgsText {
-  if (args === undefined) return { text: '(no arguments)', incomplete: false };
-  let nodes = 0;
-  let skipped = 0;
-  let length = 0;
-  let over = false;
-  const cutFlag = { cut: false };
-  const out: string[] = [];
-  const emit = (s: string): void => {
-    if (over) return;
-    if (length + s.length > ARGS_MAX_CHARS) {
-      out.push(headUnits(s, ARGS_MAX_CHARS - length), CUT_MARK);
-      over = true;
-      return;
-    }
-    out.push(s);
-    length += s.length;
-  };
-  const ancestors = new Set<object>();
-
-  const walk = (v: unknown, depth: number, indent: string): void => {
-    nodes++;
-    if (typeof v === 'string') return emit(stringValue(v, cutFlag));
-    if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return emit(String(v));
-    if (v === null) return emit('null');
-    if (typeof v !== 'object') return emit(String(v));
-    if (ancestors.has(v)) return emit('⟨circular⟩');
-    if (depth >= ARG_MAX_DEPTH) return emit('⟨nested⟩');
-    const isArray = Array.isArray(v);
-    const plain = isArray || Object.prototype.toString.call(v) === '[object Object]';
-    if (!plain) return emit(v instanceof Date ? `⟨date ${Number.isNaN(v.getTime()) ? 'invalid' : v.toISOString()}⟩` : `⟨${Object.prototype.toString.call(v).slice(8, -1)}⟩`);
-    const keys = isArray ? null : Object.keys(v);
-    const size = isArray ? (v as unknown[]).length : keys!.length;
-    const [open, close] = isArray ? ['[', ']'] : ['{', '}'];
-    if (size === 0) return emit(open + close);
-    ancestors.add(v);
-    emit(`${open}\n`);
-    const inner = `${indent}  `;
-    for (let i = 0; i < size; i++) {
-      if (over) break;
-      if (nodes >= ARG_MAX_NODES) {
-        skipped += size - i;
-        break;
-      }
-      emit(inner);
-      if (keys) emit(`${keyText(keys[i]!, cutFlag)}: `);
-      walk(isArray ? (v as unknown[])[i] : (v as Record<string, unknown>)[keys![i]!], depth + 1, inner);
-      emit(i < size - 1 ? ',\n' : '\n');
-    }
-    emit(`${indent}${close}`);
-    ancestors.delete(v);
-  };
-
-  try {
-    walk(args, 0, '');
-  } catch {
-    return { text: '(arguments could not be shown)', incomplete: true };
-  }
-  if (skipped > 0) emit(`\n… ${skipped} more fields not shown`);
-  return { text: visible(out.join('')), incomplete: skipped > 0 || over || cutFlag.cut };
 }
 
 /** `m:ss`, never below 0:00. */

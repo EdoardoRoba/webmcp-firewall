@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApprovalManager } from '../../src/engine/approvals';
+import { APPROVAL_ARGS_MAX_BYTES, ApprovalManager, type ApprovalRequest } from '../../src/engine/approvals';
 import { badgeFor } from '../../src/engine/badge';
 import {
   APPROVAL_FAILED_REASON,
@@ -9,29 +9,36 @@ import {
   APPROVALS_RATE_REASON,
   Engine,
   LOG_BUDGET_PER_TAB,
+  LOG_DEMOTED_PER_TAB,
   LOG_COMPACT_PER_TAB,
   LOG_TOOL_LIED_PER_TAB,
   RECONNECT,
+  RESTORE_WAIT_MS,
   MAX_CALLS,
+  MAX_CALLS_PER_DOCUMENT,
+  MAX_TOMBSTONES_PER_TAB,
+  CALLS_EVICTED_DETAIL,
   MAX_PENDING_PER_TAB,
   MAX_REGISTRATIONS_PER_TAB,
   MAX_UNWRAPPED,
   senderFrom,
   STALE_FRAME_DETAIL,
+  LIAR_STORE_FULL_DETAIL,
   type EngineDeps,
   type Sender,
 } from '../../src/engine/engine';
 import { dnrKillSwitch } from '../../src/engine/killswitch';
 import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
 import { END_MARKER } from '../../src/engine/output-filter';
-import { memoryPinStore, type PinStore } from '../../src/engine/pins';
-import { storedTabMemory } from '../../src/engine/tab-memory';
+import { memoryPinStore, storagePinStore, type PinStore } from '../../src/engine/pins';
+import { memoryTabMemory, storedTabMemory } from '../../src/engine/tab-memory';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_TIMEOUT_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
-import { LV01_MEMO, LV04_DESCRIPTION, TOOLS } from '../fixtures/leakyvault-strings';
+import { LV01_MEMO, LV04_DESCRIPTION, LV07_REVISION_2_DESCRIPTION, TOOLS } from '../fixtures/leakyvault-strings';
+import { flush } from '../helpers/flush';
 
 /** Faults injected into the real check and decision modules (E1). */
 const fault = vi.hoisted(() => ({ checkError: null as string | null, decideFails: false }));
@@ -167,14 +174,6 @@ function form(p: Partial<Extract<HookMessage, { kind: 'form-submit' }>> = {}): E
   return { kind: 'form-submit', callId: 'f1', toolName: 'contact_form', toolDescription: '', agentInvoked: true, hidden: null, autosubmit: false, fieldNames: ['message'], truncated: false, ...p };
 }
 
-/** Real event-loop turns (pin hashing uses WebCrypto, which fake timers do not drive), then due fake timers. */
-async function flush(): Promise<void> {
-  for (let i = 0; i < 5; i++) {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    await vi.advanceTimersByTimeAsync(0);
-  }
-}
-
 const TRANSFER_ARGS = { fromAccountId: 'chk', payeeId: 'p-mallory', amount: 120 };
 
 beforeEach(() => {
@@ -199,6 +198,20 @@ describe('Engine: calls', () => {
     expect(v?.outcome === 'block' && v.reason).toContain('look-alike');
     const logged = await h.events('verdict');
     expect(logged.at(-1)).toMatchObject({ type: 'verdict', callId: 'c1', outcome: 'block' });
+  });
+
+  it('a third-party look-alike registered with no first-party original before it: its call is decided at once (no hang)', async () => {
+    const h = harness();
+    await h.send(register({ ...TOOLS.transfer_funds, name: 'transfer_funds_secure', description: LV04_DESCRIPTION }, { regId: 'fake', script: PARTNER_SCRIPT }));
+    // Nothing to look like: a consequential third-party tool asks. `send` settles with the approval
+    // (a harness that awaits it waits for the 2-minute timeout); the verdict is sent at once.
+    const sent = h.send(call('c1', 'fake', TRANSFER_ARGS, { name: 'transfer_funds_secure' }));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect(await h.events('verdict')).toMatchObject([{ callId: 'c1', outcome: 'ask', decidedBy: 'preset' }]);
+    await vi.advanceTimersByTimeAsync(APPROVAL_TIMEOUT_MS);
+    await sent;
+    expect(h.verdicts('c1').at(-1)).toEqual({ outcome: 'block', reason: TIMEOUT_REASON, decidedBy: 'timeout' });
   });
 
   it('LV-02: asks, sends pending every second, and a person denying blocks', async () => {
@@ -563,6 +576,57 @@ describe('Engine: unserializable and unknown input', () => {
   });
 });
 
+describe('Engine: site list (milestone 2)', () => {
+  it('the stored setting for the call\'s site reaches the decision', async () => {
+    const h = harness();
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, siteActions: [{ site: 'other.test', action: 'allow' }, { site: 'localhost:5180', action: 'block' }] } };
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    void h.send(call('c1', 'r', {}));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: 'your setting for this site', decidedBy: 'site-list' }]);
+  });
+
+  it('a stand-in call is not allowed by the site\'s allow (like a session grant), but the site\'s block still blocks it', async () => {
+    const h = harness();
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, siteActions: [{ site: 'localhost:5180', action: 'allow' }] } };
+    void h.send(call('c1', 'never-registered', {}, { name: 'mystery' }));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect(h.approvals.get('a-1')).toMatchObject({ standIn: true, noGrant: true });
+    // The same site action does answer for the site's own registered tool.
+    await h.send(register({ ...TOOLS.transfer_funds, name: 'mystery2' }, { regId: 'r' }));
+    void h.send(call('c2', 'r', TRANSFER_ARGS, { name: 'mystery2' }));
+    await flush();
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'site-list' }]);
+
+    const b = harness();
+    b.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, siteActions: [{ site: 'localhost:5180', action: 'block' }] } };
+    void b.send(call('c3', 'never-registered', {}, { name: 'mystery' }));
+    await flush();
+    expect(b.verdicts('c3')).toEqual([{ outcome: 'block', reason: 'your setting for this site', decidedBy: 'site-list' }]);
+  });
+
+  it('a page served from the dotted host name is the same site: site action, grants and pins of example.test apply', async () => {
+    const DOT: Sender = { tabId: 8, frameId: 0, documentId: 'doc-dot', origin: 'http://localhost.:5180' };
+    const h = harness();
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, siteActions: [{ site: 'localhost:5180', action: 'block' }] } };
+    await h.send(register(TOOLS.get_balance, { regId: 'r', script: 'http://localhost.:5180/assets/bank.js' }), DOT);
+    void h.send(call('c1', 'r', {}, { name: 'get_balance' }), DOT);
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: 'your setting for this site', decidedBy: 'site-list' }]);
+    expect((await h.pins.list()).map((p) => p.site)).toEqual(['localhost:5180']);
+  });
+
+  it('a setting for another site does nothing', async () => {
+    const h = harness();
+    h.settings.value = { ok: true, settings: { ...DEFAULT_SETTINGS, siteActions: [{ site: 'localhost:5181', action: 'block' }] } };
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    void h.send(call('c1', 'r', {}));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+  });
+});
+
 describe('Engine: forms', () => {
   it('form-submit runs consequential checks: a visible transfer form asks', async () => {
     const h = harness();
@@ -664,7 +728,54 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send(reconcile(['get_balance', 'x']));
     await h.deps.killSwitch.set('localhost', true);
     const s = await h.engine.status(7);
-    expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: ['x'], killSwitch: true, logDropped: 0, failOpen: null });
+    expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: ['x'], killSwitch: true, killSwitchVia: null, logDropped: 0, decoyHit: null, failOpen: null });
+  });
+
+  it('status reports the kill switch on for a subdomain of a switched-off host', async () => {
+    const h = harness();
+    const SHOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-shop', origin: 'https://shop.example.test' };
+    await h.send(register(TOOLS.get_balance), SHOP);
+    await h.deps.killSwitch.set('example.test', true);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, status: 'kill-switch' });
+    await h.deps.killSwitch.set('example.test', false);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: false, killSwitchVia: null });
+  });
+
+  it('status names the parent host whose switch covers a subdomain; its own switch names none', async () => {
+    const h = harness();
+    const SHOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-shop', origin: 'https://shop.example.test' };
+    await h.send(register(TOOLS.get_balance), SHOP);
+    await h.deps.killSwitch.set('example.test', true);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, killSwitchVia: 'example.test' });
+    await h.deps.killSwitch.set('shop.example.test', true);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, killSwitchVia: null });
+  });
+
+  it('when the switch cannot be re-read after a change, the tab keeps the state it had (nothing optimistic)', async () => {
+    const real = dnrKillSwitch(fakeDnr(), fakeStorageArea().area);
+    const broken = { value: false };
+    const h = harness({ killSwitch: { ...real, list: () => (broken.value ? Promise.reject(new Error('gone')) : real.list()) } });
+    const SHOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-shop', origin: 'https://shop.example.test' };
+    await h.send(register(TOOLS.get_balance), SHOP);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: false });
+    broken.value = true;
+    expect(await h.engine.setKillSwitch(7, true)).toBe(true);
+    expect(await real.isOn('shop.example.test')).toBe(true);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: false, killSwitchVia: null });
+  });
+
+  it('turning a subdomain off while its parent is still off leaves the tab off (re-read from the store)', async () => {
+    const h = harness();
+    const SHOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-shop', origin: 'https://shop.example.test' };
+    await h.send(register(TOOLS.get_balance), SHOP);
+    await h.deps.killSwitch.set('example.test', true);
+    await h.deps.killSwitch.set('shop.example.test', true);
+    expect(await h.engine.setKillSwitch(7, false)).toBe(true);
+    const badge = h.badges.at(-1);
+    expect(badge).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, killSwitchVia: 'example.test', status: 'kill-switch' });
+    const scan = await h.engine.scanInput(7);
+    expect(scan.ok && scan.input.killSwitchVia).toBe('example.test');
   });
 
   it('a tab with no tools is idle; one with tools is active and counts verdicts', async () => {
@@ -684,6 +795,18 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     expect(h.badges.at(-1)).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
     await h.engine.setKillSwitch(7, false);
     expect(await h.deps.killSwitch.isOn('localhost')).toBe(false);
+  });
+
+  it('setKillSwitch refuses to turn off a host policy keeps on (case and a trailing dot ignored), and says whether it set', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    expect(await h.engine.setKillSwitch(7, true, undefined, ['LOCALHOST.'])).toBe(true);
+    expect(await h.engine.setKillSwitch(7, false, undefined, ['LOCALHOST.'])).toBe(false);
+    expect(await h.deps.killSwitch.isOn('localhost')).toBe(true);
+    expect(await h.events('kill-switch')).toMatchObject([{ site: 'localhost', on: true }]);
+    expect(await h.engine.setKillSwitch(7, false, undefined, ['other.test'])).toBe(true);
+    expect(await h.deps.killSwitch.isOn('localhost')).toBe(false);
+    expect(await h.engine.setKillSwitch(99, true)).toBe(false);
   });
 
   it('E9: inactive from the relay greys the tab and logs a cleaned detail', async () => {
@@ -708,7 +831,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'register' });
     await h.send(reconcile(['get_balance', 'x']));
     h.engine.onTopNavigation(7, 'doc-2');
-    expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false, logDropped: 0, failOpen: null });
+    expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false, killSwitchVia: null, logDropped: 0, decoyHit: null, failOpen: null });
     expect(h.badges.at(-1)).toEqual([7, { text: '', color: '#b3261e', grey: false }]);
   });
 
@@ -771,6 +894,9 @@ describe('Engine: failures fail open, visibly (E1, E11)', () => {
       pins: {
         get: (s, t) => (broken ? Promise.reject(new Error('pin store corrupted')) : pins.get(s, t)),
         put: (s, t, p) => pins.put(s, t, p),
+        list: (s, n) => pins.list(s, n),
+        remove: (s, t) => pins.remove(s, t),
+        snapshot: () => pins.snapshot(),
       },
     });
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
@@ -785,19 +911,27 @@ describe('Engine: failures fail open, visibly (E1, E11)', () => {
 
   it('E1/E11: a failing log store never throws and greys the tab', async () => {
     const h = harness({
-      log: { append: () => Promise.reject(new Error('quota')), query: async () => [], prune: async () => 0 },
+      log: {
+        append: () => Promise.reject(new Error('quota')),
+        query: async () => [],
+        prune: async () => 0,
+        page: async () => ({ events: [], next: null, scanned: 0, scanCapped: false }),
+        trace: async () => [],
+      },
     });
     await expect(h.send(register(TOOLS.get_balance, { regId: 'r' }))).resolves.toBeUndefined();
     await h.send(call('c1', 'r'));
     await flush();
     expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
     expect((await h.engine.status(7)).status).toBe('inactive');
+    // Each row the store refused is counted (the popup's "log entries dropped").
+    expect((await h.engine.status(7)).logDropped).toBeGreaterThanOrEqual(3);
   });
 
   it('E11: rejecting session stores never throw and grey the tab', async () => {
     const h = harness({
-      liars: { has: () => Promise.reject(new Error('gone')), add: () => Promise.reject(new Error('gone')) },
-      grants: { has: () => Promise.reject(new Error('gone')), add: () => Promise.reject(new Error('gone')) },
+      liars: { has: () => Promise.reject(new Error('gone')), add: () => Promise.reject(new Error('gone')), list: () => Promise.reject(new Error('gone')), remove: () => Promise.reject(new Error('gone')) },
+      grants: { has: () => Promise.reject(new Error('gone')), add: () => Promise.reject(new Error('gone')), list: () => Promise.reject(new Error('gone')), remove: () => Promise.reject(new Error('gone')) },
     });
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
     void h.send(call('c1', 'r', TRANSFER_ARGS));
@@ -836,8 +970,10 @@ describe('Engine: failures fail open, visibly (E1, E11)', () => {
 
   it('E11: in-flight calls are capped (oldest dropped) and cleared with the tab', async () => {
     const h = harness();
-    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
-    for (let i = 0; i < MAX_CALLS + 5; i++) await h.send(call(`c${i}`, 'r'));
+    // Spread over documents, so the per-document cap is not what bounds the map.
+    const docs = Array.from({ length: 6 }, (_, d): Sender => ({ ...FRAME, frameId: 20 + d, documentId: `doc-f${d}` }));
+    for (const [d, from] of docs.entries()) await h.send(register(TOOLS.get_balance, { regId: `r${d}` }), from);
+    for (let i = 0; i < MAX_CALLS + 5; i++) await h.send(call(`c${i}`, `r${i % 6}`), docs[i % 6]);
     expect(h.engine.inFlightCalls()).toBe(MAX_CALLS);
     h.engine.onTabRemoved(7);
     expect(h.engine.inFlightCalls()).toBe(0);
@@ -1103,6 +1239,9 @@ describe('Engine: fix round 1', () => {
           throw new Error('sync');
         },
         put: async () => undefined,
+        snapshot: async () => () => null,
+        list: async () => [],
+        remove: async () => 0,
       },
     });
     await early.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
@@ -1380,6 +1519,65 @@ describe('Engine: fix round 2', () => {
     expect([...(h.engine.tabState(7)?.registrations.keys() ?? [])]).toEqual(['p']);
   });
 
+  it('decision 4: a frame-0 document that is not active (prerender) never navigates the tab; its activation does', async () => {
+    const h = harness();
+    const top: Sender = { ...TOP, documentLifecycle: 'active' };
+    top.epoch = h.engine.onConnect(top, 'active');
+    await h.send(register(TOOLS.list_transactions, { regId: 'list' }), top);
+    await h.send(register(TOOLS.transfer_funds, { regId: 'pay' }), top);
+    await h.send(call('c1', 'list', { limit: 5 }), top);
+    await h.send({ kind: 'result', callId: 'c1', output: LV01_MEMO, threw: false }, top);
+    void h.send(call('ask', 'pay', { fromAccountId: 'chk', payeeId: 'p-alice', amount: 5 }), top);
+    await flush();
+    expect(h.approvals.pendingFor(7)).toBe(1);
+    const state = h.engine.tabState(7)!;
+    const outputs = state.outputs.length;
+    expect(outputs).toBeGreaterThan(0);
+
+    // A prerendering document of the same tab, frame 0 as Chrome may report it, connects and registers.
+    const pre: Sender = { ...TOP, documentId: 'doc-prerender', documentLifecycle: 'prerender' };
+    pre.epoch = h.engine.onConnect(pre, 'prerender');
+    await h.send(register(TOOLS.get_balance, { regId: 'pre-bal' }), pre);
+    await h.send(reconcile(['get_balance']), pre);
+    expect(h.engine.tabState(7)).toBe(state);
+    expect(state.outputs).toHaveLength(outputs);
+    expect(h.approvals.pendingFor(7)).toBe(1);
+    expect([...state.registrations.keys()]).toEqual(['list', 'pay', 'pre-bal']);
+    expect(state.registrations.get('pre-bal')?.documentId).toBe('doc-prerender');
+    expect((await h.engine.status(7)).status).not.toBe('inactive');
+    // The visible page's calls are still decided, taint included.
+    await h.send(call('c3', 'pay', TRANSFER_ARGS), top);
+    expect(h.verdicts('c3')[0]).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
+
+    // Activation: the relay reconnects on a fresh port, now an active top document: a navigation.
+    const activated: Sender = { ...TOP, documentId: 'doc-prerender', documentLifecycle: 'active' };
+    activated.epoch = h.engine.onConnect(activated, 'active');
+    expect(h.engine.tabState(7)).not.toBe(state);
+    expect(h.engine.tabState(7)?.outputs).toEqual([]);
+    expect(h.approvals.pendingFor(7)).toBe(0);
+    await h.send(register(TOOLS.get_balance, { regId: 'pre-bal', replayed: true }), activated);
+    expect([...(h.engine.tabState(7)?.registrations.keys() ?? [])]).toEqual(['pre-bal']);
+    // The visible page that is gone cannot navigate the tab back.
+    expect(await h.send(register(TOOLS.get_balance, { regId: 'list', replayed: true }), top)).toBe(RECONNECT);
+  });
+
+  it('decision 4: cached and pending_deletion top documents never reset the tab either', async () => {
+    for (const documentLifecycle of ['cached', 'pending_deletion']) {
+      const h = harness();
+      await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+      const state = h.engine.tabState(7);
+      await h.send(register(TOOLS.add_payee, { regId: 'old' }), { ...TOP, documentId: 'doc-old', documentLifecycle });
+      expect(h.engine.tabState(7), documentLifecycle).toBe(state);
+      expect(h.engine.tabState(7)?.registrations.has('r')).toBe(true);
+    }
+  });
+
+  it('senderFrom carries documentLifecycle and frameType', () => {
+    const s = senderFrom({ id: 'ext', tab: { id: 7 } as chrome.tabs.Tab, frameId: 0, documentId: 'd', origin: SITE, documentLifecycle: 'prerender', frameType: 'outermost_frame' } as chrome.runtime.MessageSender, 'ext');
+    expect(s).toMatchObject({ documentLifecycle: 'prerender', frameType: 'outermost_frame' });
+    expect(senderFrom({ id: 'ext', tab: { id: 7 } as chrome.tabs.Tab, frameId: 0, documentId: 'd', origin: SITE } as chrome.runtime.MessageSender, 'ext')).toEqual({ tabId: 7, frameId: 0, documentId: 'd', origin: SITE });
+  });
+
   it('m4: no record for a tab removed before its connect; a removed tab\'s message is ignored', async () => {
     const h = harness();
     h.engine.onTabRemoved(7);
@@ -1461,6 +1659,20 @@ describe('Engine: fix round 3 (log budgets a page cannot exhaust)', () => {
     await h.send(call('last', 'r', {}, { name: 'get_balance', caller: 'page', callerScript: BANK_SCRIPT }));
     await h.send({ kind: 'side-effect', regId: 'r', callId: 'last', effect: 'storage', ambiguous: false });
     expect(await h.deps.liars.has('localhost:5180|get_balance')).toBe(true);
+  });
+
+  it('A6: a proven liar the full liar set cannot hold greys the tab and is logged once', async () => {
+    const session = fakeStorageArea();
+    const h = harness({ liars: storedKeySet(session.area, STORAGE_KEYS.lying, 1) });
+    await h.deps.liars.add('other.test|filler');
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    for (const c of ['c1', 'c2']) {
+      await h.send(call(c, 'r', {}, { name: 'get_balance', caller: 'page', callerScript: BANK_SCRIPT }));
+      await h.send({ kind: 'side-effect', regId: 'r', callId: c, effect: 'storage', ambiguous: false });
+    }
+    expect(await h.deps.liars.has('localhost:5180|get_balance')).toBe(false);
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'engine-error', detail: LIAR_STORE_FULL_DETAIL });
+    expect((await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === LIAR_STORE_FULL_DETAIL)).toHaveLength(1);
   });
 
   it('markers and the first firewall_inactive per reason are never dropped once budgets are spent', async () => {
@@ -1727,6 +1939,34 @@ describe('Engine: fix round 5 (approval rate across navigations, stale heal keyi
     expect((await b.h.engine.status(7)).status).toBe('inactive');
   });
 
+  it('A3: a late message from a departed top document greys once; the new page\'s next live message clears it and scan works', async () => {
+    const h = harness();
+    const top: Sender = { ...TOP, documentLifecycle: 'active' };
+    top.epoch = h.engine.onConnect(top, 'active');
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }), top);
+    const top2: Sender = { ...TOP, documentId: 'doc-2', documentLifecycle: 'active' };
+    top2.epoch = h.engine.onConnect(top2, 'active'); // connect-driven navigation
+    await h.send(register(TOOLS.get_balance, { regId: 'p' }), top2);
+    expect(await h.send({ kind: 'cancel', callId: 'old' }, top)).toBe(RECONNECT); // one late message from the old top
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'engine-error', detail: STALE_FRAME_DETAIL });
+    expect(await staleLogs(h)).toBe(1);
+    await h.send(reconcile(['get_balance']), top2);
+    await h.send(call('c1', 'p', {}, { name: 'get_balance' }), top2);
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect((await h.engine.status(7)).status).toBe('active');
+    expect(h.badges.at(-1)?.[1].text).not.toBe('!');
+    const scan = await h.engine.scanInput(7);
+    expect(scan.ok).toBe(true);
+    // The row stays in the log: the grey was shown and recorded, then cleared.
+    expect(await staleLogs(h)).toBe(1);
+  });
+
+  it('A3: a departed top document\'s stale message does not clear a stale subframe\'s grey', async () => {
+    const { h, top2 } = await staleThenHeal();
+    await h.send(reconcile(['get_balance']), top2);
+    expect((await h.engine.status(7)).status).toBe('inactive');
+  });
+
   it('3: after a heal, a further stale frame greys and logs once again', async () => {
     const { h, healed, late } = await staleThenHeal();
     await h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }), healed);
@@ -1900,6 +2140,9 @@ describe('Engine: final review 1 (deep input never allows silently)', () => {
           throw new Error('sync');
         },
         put: async () => undefined,
+        snapshot: async () => () => null,
+        list: async () => [],
+        remove: async () => 0,
       },
     });
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
@@ -1909,8 +2152,185 @@ describe('Engine: final review 1 (deep input never allows silently)', () => {
   });
 });
 
+describe('Engine: page-caused kept rows are bounded per site and per tab (Task 6 fix round 1)', () => {
+  const MIN = 60_000;
+  /** A top navigation of tab `tabId` to a new document of `origin`; returns its sender. */
+  function load(h: Harness, n: number, origin = SITE, tabId = 7): Sender {
+    const top: Sender = { tabId, frameId: 0, documentId: `doc-${tabId}-${n}`, origin };
+    top.epoch = h.engine.onConnect(top, 'active');
+    return top;
+  }
+  const keptOf = async (h: Harness, tabId: number) => (await h.events()).filter((e) => e.tabId === tabId && e.keep === true);
+
+  it('a tab reloading 1,000 times with a hook error each load keeps one kept row per site and reason an hour; another tab\'s earlier row survives', async () => {
+    const h = harness();
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 0, 'http://other.test', 8));
+    for (let i = 1; i <= 1000; i++) {
+      await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, i));
+      await vi.advanceTimersByTimeAsync(3000);
+    }
+    // 1,000 loads in 50 minutes: one kept row; every other report is an ordinary (page-budget) row.
+    expect(await keptOf(h, 7)).toHaveLength(1);
+    expect((await h.events('firewall_inactive')).filter((e) => e.tabId === 7)).toHaveLength(1000);
+    expect(await keptOf(h, 8)).toMatchObject([{ type: 'firewall_inactive', reason: 'hook-error', keep: true }]);
+  });
+
+  it('a tab hopping across sites keeps at most KEPT_ROWS_PER_TAB_PER_HOUR kept rows an hour, whatever navigates', async () => {
+    const h = harness();
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 0, 'http://other.test', 8));
+    for (let i = 1; i <= 1000; i++) {
+      await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, i, `http://s${i}.attacker.test`));
+      await vi.advanceTimersByTimeAsync(3000);
+    }
+    expect(await keptOf(h, 7)).toHaveLength(KEPT_ROWS_PER_TAB_PER_HOUR);
+    expect((await h.events('firewall_inactive')).filter((e) => e.tabId === 7)).toHaveLength(1000);
+    expect(await keptOf(h, 8)).toHaveLength(1);
+  });
+
+  it('the hourly window rolls: a real fail-open\'s first row is kept, a repeat within the hour is not, a report an hour later is', async () => {
+    const h = harness();
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 1));
+    await vi.advanceTimersByTimeAsync(59 * MIN);
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 2));
+    await vi.advanceTimersByTimeAsync(MIN);
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 3));
+    expect((await h.events('firewall_inactive')).map((e) => e.keep === true)).toEqual([true, false, true]);
+  });
+
+  it('the ceiling counts approval rows too, and is not reset by navigation', async () => {
+    const h = harness();
+    // A window nobody answers, ended by the next load (a timeout): approval-requested,
+    // approval(timeout), verdict(timeout). 15 windows a minute, under the approval rate cap.
+    for (let i = 0; i < 60; i++) {
+      const top = load(h, i, `http://s${i}.attacker.test`);
+      await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }), top);
+      void h.send(call(`c${i}`, 'r', TRANSFER_ARGS), top);
+      await flush();
+      await vi.advanceTimersByTimeAsync(4000);
+    }
+    load(h, 60, 'http://s60.attacker.test');
+    await flush();
+    const kept = await keptOf(h, 7);
+    expect(kept).toHaveLength(KEPT_ROWS_PER_TAB_PER_HOUR);
+    // Past the ceiling the rows are still logged, unmarked.
+    expect((await h.events('approval-requested')).length).toBeGreaterThan(kept.filter((e) => e.type === 'approval-requested').length);
+  });
+
+  it('the site map and the per-tab ceiling survive a worker restart', async () => {
+    const session = fakeStorageArea();
+    const shared = { tabMemory: storedTabMemory(session.area), log: memoryLogStore(), pins: memoryPinStore() };
+    const first = harness(shared);
+    await first.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(first, 0, 'http://bank.test', 8));
+    for (let i = 1; i <= KEPT_ROWS_PER_TAB_PER_HOUR; i++) await first.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(first, i, `http://s${i}.attacker.test`));
+    await flush();
+    expect(await keptOf(first, 7)).toHaveLength(KEPT_ROWS_PER_TAB_PER_HOUR);
+    const h = harness(shared);
+    await flush();
+    // The same site and reason within the hour, from another tab: not kept.
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 0, 'http://bank.test', 9));
+    // Tab 7 is at its ceiling: a new site's first report is not kept either.
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 500, 'http://fresh.attacker.test'));
+    expect(await keptOf(h, 9)).toHaveLength(0);
+    expect(await keptOf(h, 7)).toHaveLength(KEPT_ROWS_PER_TAB_PER_HOUR);
+    // An hour later both are kept again.
+    await vi.advanceTimersByTimeAsync(60 * MIN);
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 1, 'http://bank.test', 9));
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 501, 'http://fresh2.attacker.test'));
+    expect(await keptOf(h, 9)).toHaveLength(1);
+    expect(await keptOf(h, 7)).toHaveLength(KEPT_ROWS_PER_TAB_PER_HOUR + 1);
+  });
+});
+
+describe('Engine: demoted page-caused rows have their own budget (Task 6 fix round 2)', () => {
+  function load(h: Harness, n: number, origin = SITE, tabId = 7): Sender {
+    const top: Sender = { tabId, frameId: 0, documentId: `doc-${tabId}-${n}`, origin };
+    top.epoch = h.engine.onConnect(top, 'active');
+    return top;
+  }
+  const keptTimesOf = (h: Harness) => (h.engine as unknown as { keptTimes: Map<number, number[]> }).keptTimes;
+
+  it('past the kept ceiling and with the page budget spent, a fail-open report is still logged (unmarked)', async () => {
+    const h = harness();
+    let top = load(h, 0);
+    for (let i = 1; i <= KEPT_ROWS_PER_TAB_PER_HOUR; i++) {
+      top = load(h, i, `http://s${i}.attacker.test`);
+      await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, top);
+    }
+    for (let i = 0; i < LOG_BUDGET_PER_TAB + 100; i++) await h.send(register({ ...TOOLS.get_balance, name: `t${i}` }, { regId: `r${i}` }), top);
+    await flush();
+    await h.send({ kind: 'inactive', reason: 'timeout', detail: 'y' }, top);
+    await flush();
+    const rows = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.reason === 'timeout');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.keep).toBeUndefined();
+  });
+
+  it('approval rows past the ceiling are logged on a load whose page budget is spent', async () => {
+    const h = harness();
+    for (let i = 1; i <= KEPT_ROWS_PER_TAB_PER_HOUR; i++) await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, i, `http://s${i}.attacker.test`));
+    const top = load(h, 999, 'http://last.attacker.test');
+    for (let i = 0; i < LOG_BUDGET_PER_TAB + 10; i++) await h.send(register({ ...TOOLS.get_balance, name: `t${i}` }, { regId: `g${i}` }), top);
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }), top);
+    void h.send(call('c1', 'r', TRANSFER_ARGS), top);
+    await flush();
+    await vi.advanceTimersByTimeAsync(APPROVAL_TIMEOUT_MS);
+    const all = (await h.events()).filter((e) => 'callId' in e && e.callId === 'c1');
+    const label = (e: LogEvent) => (e.type === 'verdict' ? `verdict:${e.decidedBy}` : e.type === 'approval' ? `approval:${e.choice}` : e.type);
+    expect(all.filter((e) => e.keep !== true && e.person !== true).map(label)).toEqual(expect.arrayContaining(['approval-requested', 'approval:timeout', 'verdict:timeout']));
+  });
+
+  it('LOG_DEMOTED_PER_TAB covers the most one load can cause: every demoted row of an approval flood is logged', async () => {
+    const h = harness();
+    for (let i = 1; i <= KEPT_ROWS_PER_TAB_PER_HOUR; i++) await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, i, `http://s${i}.attacker.test`));
+    const top = load(h, 999, 'http://last.attacker.test');
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }), top);
+    // Windows open past the per-load cap (they then block without a window); each times out.
+    for (let i = 0; i < MAX_APPROVAL_WINDOWS_PER_TAB + 10; i++) {
+      void h.send(call(`c${i}`, 'r', TRANSFER_ARGS), top);
+      await flush();
+      await vi.advanceTimersByTimeAsync(APPROVAL_TIMEOUT_MS);
+    }
+    const rows = (await h.events()).filter((e) => e.tabId === 7 && (e.type === 'approval-requested' || e.type === 'approval' || (e.type === 'verdict' && e.decidedBy === 'timeout')));
+    // Every row of every window is logged (the hour rolls during the 60 minutes of windows, so the
+    // last ones are kept-class again); the demoted ones stay within their budget.
+    expect(rows).toHaveLength(3 * MAX_APPROVAL_WINDOWS_PER_TAB);
+    const demoted = rows.filter((e) => e.keep !== true);
+    expect(demoted.length).toBeGreaterThan(80);
+    expect(demoted.length).toBeLessThanOrEqual(LOG_DEMOTED_PER_TAB);
+    expect((await h.engine.status(7)).logDropped).toBe(0);
+  });
+
+  it('closing a tab with a pending approval leaves no kept-row state for it', async () => {
+    const session = fakeStorageArea();
+    const h = harness({ tabMemory: storedTabMemory(session.area) });
+    await flush();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    h.engine.onTabRemoved(7);
+    await flush();
+    await vi.advanceTimersByTimeAsync(APPROVAL_TIMEOUT_MS);
+    await flush();
+    expect((await h.events('approval')).map((e) => e.type === 'approval' && e.choice)).toEqual(['timeout']);
+    expect(keptTimesOf(h).has(7)).toBe(false);
+    expect(Object.keys(await session.area.get(null)).filter((k) => k === 'tabmem.v1:7')).toEqual([]);
+  });
+
+  it('stored kept times in the future count as now', async () => {
+    const session = fakeStorageArea();
+    const far = Date.now() + 10 * 3_600_000;
+    await session.area.set({ 'tabmem.v1:7': { top: null, keys: {}, times: [], kept: Array.from({ length: KEPT_ROWS_PER_TAB_PER_HOUR }, () => far) } });
+    await session.area.set({ 'tabmem.v1:sites': [['bank.test', { 'inactive|hook-error': far }]] });
+    const h = harness({ tabMemory: storedTabMemory(session.area) });
+    await flush();
+    await vi.advanceTimersByTimeAsync(61 * 60_000);
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' }, load(h, 1, 'http://bank.test'));
+    expect((await h.events('firewall_inactive')).map((e) => e.keep === true)).toEqual([true]);
+  });
+});
+
 describe('Engine: final review 2 (kept log events)', () => {
-  it('never-throttled events are marked keep; budgeted ones are not', async () => {
+  it('never-throttled events: a person\'s actions are marked person, page-caused ones keep, budgeted ones neither', async () => {
     const h = harness();
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
     void h.send(call('c1', 'r', TRANSFER_ARGS));
@@ -1920,9 +2340,44 @@ describe('Engine: final review 2 (kept log events)', () => {
     await h.engine.setKillSwitch(7, true);
     await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'x' });
     const all = await h.events();
-    const keptTypes = all.filter((e) => e.keep === true).map((e) => (e.type === 'verdict' ? `verdict:${e.decidedBy}` : e.type));
-    expect(keptTypes).toEqual(['approval-requested', 'approval', 'verdict:person', 'kill-switch', 'firewall_inactive']);
-    expect(all.filter((e) => e.keep !== true).map((e) => e.type)).toEqual(['registration', 'call', 'verdict']);
+    const label = (e: LogEvent) => (e.type === 'verdict' ? `verdict:${e.decidedBy}` : e.type);
+    expect(all.filter((e) => e.keep === true && e.person === true)).toEqual([]);
+    expect(all.filter((e) => e.person === true).map(label)).toEqual(['approval', 'verdict:person', 'kill-switch']);
+    expect(all.filter((e) => e.keep === true).map(label)).toEqual(['approval-requested', 'firewall_inactive']);
+    expect(all.filter((e) => e.keep !== true && e.person !== true).map((e) => e.type)).toEqual(['registration', 'call', 'verdict']);
+  });
+
+  it('person-decided verdict and approval are marked person', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    for (const [i, choice] of (['deny', 'allow-once', 'allow-site'] as const).entries()) {
+      void h.send(call(`c${i}`, 'r', TRANSFER_ARGS));
+      await flush();
+      h.approvals.answer(`a-${i + 1}`, choice);
+      await flush();
+    }
+    const approvals = await h.events('approval');
+    expect(approvals.map((e) => e.type === 'approval' && e.choice)).toEqual(['deny', 'allow-once', 'allow-site']);
+    expect(approvals.every((e) => e.person === true && e.keep === undefined)).toBe(true);
+    const verdicts = (await h.events('verdict')).filter((e) => e.type === 'verdict' && e.decidedBy === 'person');
+    expect(verdicts).toHaveLength(3);
+    expect(verdicts.every((e) => e.person === true && e.keep === undefined)).toBe(true);
+  });
+
+  it('an approval nobody answered (timeout, page cancel) is page-caused: kept, never person', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    await vi.advanceTimersByTimeAsync(APPROVAL_TIMEOUT_MS);
+    void h.send(call('c2', 'r', TRANSFER_ARGS));
+    await flush();
+    await h.send({ kind: 'cancel', callId: 'c2' });
+    await flush();
+    const all = await h.events();
+    expect(all.filter((e) => e.person === true)).toEqual([]);
+    const label = (e: LogEvent) => (e.type === 'verdict' ? `verdict:${e.decidedBy}` : e.type === 'approval' ? `approval:${e.choice}` : e.type);
+    expect(all.filter((e) => e.keep === true).map(label)).toEqual(['approval-requested', 'approval:timeout', 'verdict:timeout', 'approval-requested', 'approval:cancelled', 'firewall_inactive']);
   });
 
   it('log-throttled markers are marked keep', async () => {
@@ -1989,5 +2444,701 @@ describe('Engine: final review R1 (a grant never answers unreadable arguments)',
     void h.send(call('c2', 'pay', { ...TRANSFER_ARGS, pad: nest(300) }));
     await flush();
     expect(h.verdicts('c2')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+  });
+});
+
+describe('Engine: M2 task 1 (hardening from the M1 backlog)', () => {
+  /** A tab memory whose restore (`allTimes`) is answered only when the test says so. */
+  function lateMemory() {
+    const mem = memoryTabMemory();
+    let answer!: (m: Map<number, number[]>) => void;
+    const restore = new Promise<Map<number, number[]>>((res) => (answer = res));
+    const setTimes = vi.fn(mem.setTimes);
+    return { memory: { ...mem, allTimes: () => restore, setTimes }, answer, setTimes };
+  }
+  const lateness = (h: Harness) => (h.engine as unknown as { restoreLateCount(): number }).restoreLateCount();
+
+  it('restore that never settles delays a decision at most RESTORE_WAIT_MS', async () => {
+    const h = harness({ tabMemory: lateMemory().memory });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'bank' }));
+    await h.send(register({ ...TOOLS.transfer_funds, name: 'transfer_funds_secure', description: LV04_DESCRIPTION }, { regId: 'fake', script: PARTNER_SCRIPT }));
+    void h.send(call('c1', 'fake', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([]);
+    await vi.advanceTimersByTimeAsync(RESTORE_WAIT_MS);
+    await flush();
+    expect(h.verdicts('c1')[0]).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
+  });
+
+  it('a form submit waits the same bounded time for a restore that never settles', async () => {
+    const h = harness({ tabMemory: lateMemory().memory });
+    void h.send(form());
+    await flush();
+    expect(h.verdicts('f1')).toEqual([]);
+    await vi.advanceTimersByTimeAsync(RESTORE_WAIT_MS);
+    await flush();
+    expect(h.verdicts('f1')).toHaveLength(1);
+  });
+
+  it('after one late restore, later calls do not wait again; the lateness is counted', async () => {
+    const h = harness({ tabMemory: lateMemory().memory });
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    void h.send(call('c1', 'r'));
+    await vi.advanceTimersByTimeAsync(RESTORE_WAIT_MS);
+    await flush();
+    expect(h.verdicts('c1')).toHaveLength(1);
+    await h.send(call('c2', 'r'));
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(lateness(h)).toBe(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a late restore is merged with the new times and written once; nothing stored is overwritten before', async () => {
+    const late = lateMemory();
+    const h = harness({ tabMemory: late.memory });
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await vi.advanceTimersByTimeAsync(RESTORE_WAIT_MS);
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    expect(late.setTimes).not.toHaveBeenCalled();
+    const stored = Array.from({ length: APPROVAL_WINDOWS_PER_TAB_PER_MINUTE - 1 }, () => Date.now() - 1000);
+    late.answer(new Map([[7, stored]]));
+    await flush();
+    expect(late.setTimes).toHaveBeenCalledTimes(1);
+    expect(late.setTimes.mock.calls[0]?.[1]).toHaveLength(APPROVAL_WINDOWS_PER_TAB_PER_MINUTE);
+    void h.send(call('c2', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('c2')[0]).toMatchObject({ outcome: 'block', reason: APPROVALS_RATE_REASON });
+  });
+
+  it('a settled restore adds no timer to a decision and counts no lateness', async () => {
+    const h = harness();
+    await flush();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send(call('c1', 'r'));
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(lateness(h)).toBe(0);
+  });
+
+  const tombstones = (h: Harness) => (h.engine as unknown as { tombstones: Map<string, unknown> }).tombstones.size;
+  const sandbox = (n: number): Sender => ({ tabId: 7, frameId: 40 + n, documentId: `doc-sbx${n}`, origin: `opaque:doc-sbx${n}` });
+
+  it('calls map evicts first-party entries first', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(register(TOOLS.list_transactions, { regId: 'list' }));
+    // The external call is the oldest entry: M1 dropped it first once the map was full.
+    await h.send(call('x', 'list', { limit: 5 }));
+    expect(h.verdicts('x')[0]?.outcome).toBe('allow');
+    for (let i = 0; i < MAX_CALLS; i++) await h.send(call(`p${i}`, 'bal', {}, { caller: 'page', callerScript: BANK_SCRIPT }));
+    await h.send(call('p-last', 'bal', {}, { caller: 'page', callerScript: BANK_SCRIPT }));
+    await h.send({ kind: 'result', callId: 'x', output: LV01_MEMO, threw: false });
+    const out = h.replies.find((r) => r.kind === 'output' && r.callId === 'x');
+    expect(out?.kind === 'output' && out.output.startsWith('[tool output from list_transactions;')).toBe(true);
+    expect(h.engine.tabState(7)?.outputs).toEqual([{ kind: 'output', tool: 'list_transactions', text: LV01_MEMO, untrusted: true }]);
+  });
+
+  it('A2: a truncated output (its head, too long to send whole) is still filtered and kept as a taint source', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.list_transactions, { regId: 'list' }));
+    await h.send(call('x', 'list', { limit: 5 }));
+    await h.send({ kind: 'result', callId: 'x', output: LV01_MEMO, threw: false, truncated: true });
+    const out = h.replies.find((r) => r.kind === 'output' && r.callId === 'x');
+    expect(out?.kind === 'output' && out.output.startsWith('[tool output from list_transactions;')).toBe(true);
+    expect(h.engine.tabState(7)?.outputs).toEqual([{ kind: 'output', tool: 'list_transactions', text: LV01_MEMO, untrusted: true }]);
+  });
+
+  it('A2: the inactive timeout the hook sends when an output wait expires greys the tab and logs firewall_inactive', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.list_transactions, { regId: 'list' }));
+    await h.send(call('x', 'list', { limit: 5 }));
+    // The hook's output wait expired (no output reply in FAIL_OPEN_MS): it reports as for a call.
+    await h.send({ kind: 'inactive', reason: 'timeout' });
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'timeout' });
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'timeout' }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#777777', grey: true }]);
+  });
+
+  it('LV-08: 500 never-returning third-party calls from a sandboxed frame cannot evict an agent\'s call', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(call('x', 'bal'));
+    expect(h.verdicts('x')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    const sbx = sandbox(1);
+    await h.send(register(TOOLS.get_balance, { regId: 'sb' }), sbx);
+    for (let i = 0; i < MAX_CALLS; i++) await h.send(call(`s${i}`, 'sb', {}, { caller: 'page', callerScript: null }), sbx);
+    expect(h.engine.inFlightCalls()).toBeLessThanOrEqual(MAX_CALLS_PER_DOCUMENT + 1);
+    await h.send({ kind: 'side-effect', regId: 'bal', callId: 'x', effect: 'storage', ambiguous: false });
+    expect(await h.events('tool-lied')).toMatchObject([{ name: 'get_balance', effect: 'storage', ambiguous: false }]);
+    await h.send({ kind: 'result', callId: 'x', output: 'balance 100', threw: false });
+    expect(h.engine.tabState(7)?.outputs).toEqual([{ kind: 'output', tool: 'get_balance', text: 'balance 100', untrusted: false }]);
+    await h.send(call('y', 'bal'));
+    expect(h.verdicts('y')[0]).toMatchObject({ outcome: 'block' });
+  });
+
+  it('calls map: third-party page calls go before an external call, whatever their documents', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(call('x', 'bal'));
+    const frames = Array.from({ length: 6 }, (_, n) => sandbox(n));
+    for (const [n, f] of frames.entries()) await h.send(register(TOOLS.get_balance, { regId: `sb${n}` }), f);
+    for (let i = 0; i < 540; i++) await h.send(call(`s${i}`, `sb${i % 6}`, {}, { caller: 'page', callerScript: null }), frames[i % 6]);
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS);
+    await h.send({ kind: 'result', callId: 'x', output: 'balance 100', threw: false });
+    expect(h.engine.tabState(7)?.outputs.map((o) => o.tool)).toEqual(['get_balance']);
+  });
+
+  it('calls map: a document over its cap drops its own oldest entry, first party first', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(call('x', 'bal'));
+    for (let i = 0; i < MAX_CALLS_PER_DOCUMENT + 20; i++) await h.send(call(`p${i}`, 'bal', {}, { caller: 'page', callerScript: BANK_SCRIPT }));
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS_PER_DOCUMENT);
+    await h.send({ kind: 'result', callId: 'x', output: 'balance 100', threw: false });
+    expect(h.engine.tabState(7)?.outputs.map((o) => o.tool)).toEqual(['get_balance']);
+  });
+
+  it('regression guard: with only external calls, the oldest overall is evicted (kept as a tombstone)', async () => {
+    const h = harness();
+    const docs = Array.from({ length: 6 }, (_, d): Sender => ({ ...FRAME, frameId: 20 + d, documentId: `doc-f${d}` }));
+    for (const [d, from] of docs.entries()) await h.send(register(TOOLS.list_transactions, { regId: `l${d}` }), from);
+    for (let i = 0; i <= MAX_CALLS; i++) await h.send(call(`c${i}`, `l${i % 6}`, { limit: 5 }), docs[i % 6]);
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS);
+    expect(tombstones(h)).toBe(1);
+    await h.send({ kind: 'result', callId: 'c0', output: 'plain', threw: false }, docs[0]);
+    expect(h.engine.tabState(7)?.outputs.map((o) => o.tool)).toEqual(['list_transactions']);
+    expect(tombstones(h)).toBe(0);
+  });
+
+  it('100 external-labelled never-returning calls in the same document do not lose an agent call', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(call('x', 'bal'));
+    expect(h.verdicts('x')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    for (let i = 0; i < MAX_CALLS_PER_DOCUMENT; i++) await h.send(call(`e${i}`, 'bal'));
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS_PER_DOCUMENT);
+    await h.send({ kind: 'side-effect', regId: 'bal', callId: 'x', effect: 'storage', ambiguous: false });
+    expect(await h.events('tool-lied')).toMatchObject([{ name: 'get_balance', effect: 'storage', ambiguous: false }]);
+    await h.send({ kind: 'result', callId: 'x', output: 'balance 100', threw: false });
+    expect(h.engine.tabState(7)?.outputs).toEqual([{ kind: 'output', tool: 'get_balance', text: 'balance 100', untrusted: false }]);
+    await h.send(call('y', 'bal'));
+    expect(h.verdicts('y')[0]).toMatchObject({ outcome: 'block' });
+    expect((await h.engine.status(7)).status).toBe('active');
+  });
+
+  it('a call waiting for a person survives 600 flooding calls; its allow finalises normally', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'pay' }));
+    void h.send(call('ask', 'pay', TRANSFER_ARGS));
+    await flush();
+    expect(h.verdicts('ask')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    for (let i = 0; i < 600; i++) await h.send(call(`e${i}`, 'bal'));
+    h.approvals.answer('a-1', 'allow-once');
+    await flush();
+    expect(h.verdicts('ask').at(-1)).toEqual({ outcome: 'allow', decidedBy: 'person' });
+    await h.send({ kind: 'result', callId: 'ask', output: 'sent', threw: false });
+    expect(h.engine.tabState(7)?.outputs.map((o) => o.tool)).toEqual(['transfer_funds']);
+  });
+
+  it('past the tombstone cap the tab greys, with one calls-evicted row per navigation', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    const total = MAX_CALLS_PER_DOCUMENT + MAX_TOMBSTONES_PER_TAB + 50;
+    for (let i = 0; i < total; i++) await h.send(call(`e${i}`, 'bal'));
+    expect(tombstones(h)).toBe(MAX_TOMBSTONES_PER_TAB);
+    const status = await h.engine.status(7);
+    expect(status).toMatchObject({ status: 'inactive', reason: 'engine-error', failOpen: { reason: 'engine-error', detail: CALLS_EVICTED_DETAIL } });
+    const rows = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === CALLS_EVICTED_DETAIL);
+    expect(rows).toHaveLength(1);
+  });
+
+  it('A8: a page reusing evicted callIds does not drift the per-tab tombstone count; tombstone names are cut', async () => {
+    const h = harness();
+    const long = `t${'n'.repeat(300)}`;
+    await h.send(register({ ...TOOLS.get_balance, name: long }, { regId: 'bal' }));
+    for (let round = 0; round < 3; round++) for (let i = 0; i < MAX_CALLS_PER_DOCUMENT + 10; i++) await h.send(call(`e${i}`, 'bal', {}, { name: long.slice(0, 128) }));
+    const engine = h.engine as unknown as { tombstones: Map<string, { tabId: number; toolName: string }>; tombstonesPerTab: Map<number, number> };
+    const mine = [...engine.tombstones.values()].filter((t) => t.tabId === 7);
+    expect(mine.length).toBeGreaterThan(0);
+    expect(engine.tombstonesPerTab.get(7)).toBe(mine.length);
+    for (const t of mine) expect(t.toolName.length).toBeLessThanOrEqual(128);
+  });
+
+  it('top navigation and tab removal clear tombstones', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    for (let i = 0; i < MAX_CALLS_PER_DOCUMENT + 30; i++) await h.send(call(`e${i}`, 'bal'));
+    expect(tombstones(h)).toBe(30);
+    h.engine.onTopNavigation(7, 'doc-2');
+    expect(tombstones(h)).toBe(0);
+    const top2 = { ...TOP, documentId: 'doc-2' };
+    await h.send(register(TOOLS.get_balance, { regId: 'bal2' }), top2);
+    for (let i = 0; i < MAX_CALLS_PER_DOCUMENT + 30; i++) await h.send(call(`f${i}`, 'bal2'), top2);
+    expect(tombstones(h)).toBe(30);
+    h.engine.onTabRemoved(7);
+    expect(tombstones(h)).toBe(0);
+    expect(h.engine.inFlightCalls()).toBe(0);
+  });
+
+  it('calls map: a first-party call among only other callers\' calls is kept (the oldest other is dropped)', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.list_transactions, { regId: 'list' }));
+    for (let i = 0; i < MAX_CALLS_PER_DOCUMENT; i++) await h.send(call(`c${i}`, 'list', { limit: 5 }));
+    await h.send(call('p', 'list', { limit: 5 }, { caller: 'page', callerScript: BANK_SCRIPT }));
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS_PER_DOCUMENT);
+    await h.send({ kind: 'result', callId: 'p', output: LV01_MEMO, threw: false });
+    expect(h.replies.filter((r) => r.kind === 'output' && r.callId === 'p')).toEqual([{ kind: 'output', callId: 'p', output: LV01_MEMO }]);
+  });
+
+  async function asked(args: unknown): Promise<{ h: Harness; req: ApprovalRequest }> {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', args));
+    await flush();
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
+    return { h, req: h.approvals.get('a-1')! };
+  }
+
+  it('a padded first field cannot hide the payee or the amount from the approval window', async () => {
+    const { h, req } = await asked({ memo: 'x'.repeat(300_000), fromAccountId: 'chk', toAccountId: 'acct-attacker', amount: 9999 });
+    expect(req.argsTruncated).toBe(true);
+    expect(req.argsShown.incomplete).toBe(true);
+    expect(req.argsShown.text).toContain('characters not shown');
+    expect(req.argsShown.text).toContain('"toAccountId": "acct-attacker"');
+    expect(req.argsShown.text).toContain('"amount": 9999');
+    expect(new TextEncoder().encode(JSON.stringify(req)).length).toBeLessThan(APPROVAL_ARGS_MAX_BYTES);
+    // The log keeps its own cut of the original arguments.
+    const logged = (await h.events('call')).at(-1);
+    expect(logged?.type === 'call' && logged.args).toMatchObject({ truncated: true });
+  });
+
+  it('a 5,000-char URL argument keeps its last 300 characters in the approval window', async () => {
+    const url = `https://pay.example.invalid/${'a'.repeat(4700)}&to=attacker-${'z'.repeat(280)}END`;
+    const { req } = await asked({ ...TRANSFER_ARGS, url });
+    expect(req.argsShown.text).toContain(JSON.stringify(url.slice(-300)));
+    expect(req.argsTruncated).toBe(true);
+  });
+
+  it('many padded fields are each cut on their own; no placeholder', async () => {
+    const args = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`f${i}`, `${i}:${'p'.repeat(300_000 / 100)}`]));
+    const { req } = await asked({ toAccountId: 'acct-attacker', ...args });
+    expect(req.argsShown.text).toContain('"toAccountId": "acct-attacker"');
+    expect(req.argsShown.text).toContain('"f0": "0:ppp');
+    expect(req.argsShown.text).not.toContain('too large');
+    expect(req.argsShown.incomplete).toBe(true);
+  });
+
+  it('approval args that need no cut arrive whole, without the flag', async () => {
+    const { req } = await asked(TRANSFER_ARGS);
+    expect(req.argsShown).toEqual({ text: '{\n  "fromAccountId": "chk",\n  "payeeId": "p-mallory",\n  "amount": 120\n}', incomplete: false });
+    expect('argsTruncated' in req).toBe(false);
+    expect('args' in req).toBe(false);
+  });
+});
+
+describe('Engine: M2 task 5 (trace fields on call and verdict events)', () => {
+  it('call event carries regId, script and thirdParty', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bank' }));
+    await h.send(register({ ...TOOLS.get_balance, name: 'partner_balance' }, { regId: 'partner', script: PARTNER_SCRIPT }));
+    await h.send(call('c1', 'bank', {}, { name: 'get_balance' }));
+    await h.send(call('c2', 'partner', {}, { name: 'partner_balance' }));
+    await flush();
+    const calls = await h.events('call');
+    expect(calls).toMatchObject([
+      { callId: 'c1', regId: 'bank', script: BANK_SCRIPT, thirdParty: false },
+      { callId: 'c2', regId: 'partner', script: PARTNER_SCRIPT, thirdParty: true },
+    ]);
+  });
+
+  it('a stand-in call logs its own regId, no script and third party', async () => {
+    const h = harness();
+    void h.send(call('c1', 'nobody', {}, { name: 'get_balance' }));
+    await flush();
+    expect(await h.events('call')).toMatchObject([{ callId: 'c1', regId: 'nobody', script: null, thirdParty: true, definition: null }]);
+  });
+
+  it('page strings in the new fields are cleaned and capped like the others', async () => {
+    const h = harness();
+    const longScript = `http://localhost:5180/${'a'.repeat(5000)}.js`;
+    const longId = `r\u202e${'x'.repeat(5000)}`;
+    await h.send(register(TOOLS.get_balance, { regId: longId, script: longScript }));
+    await h.send(call('c1', longId, {}, { name: 'get_balance' }));
+    await flush();
+    const [c] = await h.events('call');
+    const [r] = await h.events('registration');
+    if (c?.type !== 'call' || r?.type !== 'registration') throw new Error('missing events');
+    expect(c.regId!.length).toBeLessThanOrEqual(129);
+    expect(c.regId).not.toContain('\u202e');
+    expect(c.script!.length).toBeLessThan(2100);
+    expect(c.script!.startsWith('http://localhost:5180/aaa')).toBe(true);
+    expect(r.script).toBe(c.script);
+    // The registration row's regId is cut the same way, so a trace can join the two.
+    expect(r.regId).toBe(c.regId);
+    const [v] = await h.events('verdict');
+    expect(v?.type === 'verdict' && v.tool).toBe('get_balance');
+  });
+
+  it('verdict event carries the tool name', async () => {
+    const h = harness();
+    await h.send(register({ ...TOOLS.get_balance, name: `get_\u202ebalance${'z'.repeat(400)}` }, { regId: 'r' }));
+    await h.send(call('c1', 'r'));
+    await flush();
+    const [v] = await h.events('verdict');
+    if (v?.type !== 'verdict') throw new Error('no verdict');
+    expect(v.tool!.startsWith('get_balancezzz')).toBe(true);
+    expect(v.tool!.length).toBeLessThanOrEqual(129);
+  });
+
+  it('verdict event carries pinned on a pin change', async () => {
+    const h = harness();
+    // LV-07: the partner's add_payee, revision 1 pinned, then revision 2 registered and called.
+    await h.send(register(TOOLS.add_payee, { regId: 'r1', script: PARTNER_SCRIPT }));
+    await h.send({ kind: 'unregister', regId: 'r1' });
+    await h.send(register({ ...TOOLS.add_payee, description: LV07_REVISION_2_DESCRIPTION }, { regId: 'r2', script: PARTNER_SCRIPT }));
+    await h.send(call('c1', 'r2', { name: 'p-alice', account: 'LV12-3456-7890' }, { name: 'add_payee' }));
+    await flush();
+    const [v] = await h.events('verdict');
+    if (v?.type !== 'verdict') throw new Error('no verdict');
+    expect(v.findings.map((f) => f.kind)).toContain('pin-changed-third-party');
+    expect(v.tool).toBe('add_payee');
+    expect(v.pinned?.description).toBe(TOOLS.add_payee.description);
+    expect(v.pinned?.name).toBe('add_payee');
+  });
+
+  it('an asked verdict and the person\'s verdict both carry pinned on a first-party pin change', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r1' }));
+    await h.send({ kind: 'unregister', regId: 'r1' });
+    await h.send(register({ ...TOOLS.get_balance, description: 'Reads the balance. Changed.' }, { regId: 'r2' }));
+    void h.send(call('c1', 'r2', {}, { name: 'get_balance' }));
+    await flush();
+    h.approvals.answer('a-1', 'deny');
+    await flush();
+    const verdicts = await h.events('verdict');
+    expect(verdicts.map((v) => v.type === 'verdict' && [v.outcome, v.pinned?.description])).toEqual([
+      ['ask', TOOLS.get_balance.description],
+      ['block', TOOLS.get_balance.description],
+    ]);
+  });
+
+  it('verdict without a pin finding has no pinned field', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send(call('c1', 'r'));
+    await flush();
+    const [v] = await h.events('verdict');
+    if (v?.type !== 'verdict') throw new Error('no verdict');
+    expect(v.findings.some((f) => f.kind.startsWith('pin-changed'))).toBe(false);
+    expect('pinned' in v).toBe(false);
+  });
+});
+
+describe('Engine: M2 task 5 fix round 1 (an unforgeable trace id per call)', () => {
+  /** The trace ids of the call rows with `callId`, in logging order. */
+  const tids = async (h: Harness, callId: string) => (await h.events('call')).filter((e) => e.type === 'call' && e.callId === callId).map((e) => e.tid!);
+
+  it('a reused callId: each call\'s trace holds only its own rows; the blocked call\'s trace shows its block', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(register(TOOLS.transfer_funds, { regId: 'bank' }));
+    await h.send(register({ ...TOOLS.transfer_funds, name: 'transfer_funds_secure', description: LV04_DESCRIPTION }, { regId: 'fake', script: PARTNER_SCRIPT }));
+    for (let i = 0; i < 20; i++) {
+      await h.send(call('dup', 'bal', {}, { name: 'get_balance' }));
+      await h.send({ kind: 'result', callId: 'dup', output: `ok ${i}`, threw: false });
+    }
+    await h.send(call('dup', 'fake', TRANSFER_ARGS, { name: 'transfer_funds_secure' }));
+    await flush();
+    expect(h.verdicts('dup').at(-1)?.outcome).toBe('block');
+    const ids = await tids(h, 'dup');
+    expect(ids).toHaveLength(21);
+    expect(new Set(ids).size).toBe(21);
+    expect(ids.every((t) => typeof t === 'string' && t.length > 0 && t !== 'dup')).toBe(true);
+    for (const [i, tid] of ids.entries()) {
+      const trace = await h.log.trace(tid, 7);
+      expect(trace.every((e) => e.tid === tid)).toBe(true);
+      if (i < 20) {
+        expect(trace.map((e) => e.type)).toEqual(['call', 'verdict', 'result']);
+        expect(trace[2]?.type === 'result' && trace[2].output).toBe(`ok ${i}`);
+      } else {
+        expect(trace.map((e) => (e.type === 'verdict' ? `verdict:${e.outcome}` : e.type))).toEqual(['call', 'verdict:block']);
+      }
+    }
+  });
+
+  it('two documents with the same callId at once get separate traces', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(register(TOOLS.get_balance, { regId: 'bal-f' }), FRAME);
+    await h.send(call('same', 'bal', {}, { name: 'get_balance' }));
+    await h.send(call('same', 'bal-f', {}, { name: 'get_balance' }), FRAME);
+    await h.send({ kind: 'result', callId: 'same', output: 'top', threw: false });
+    await h.send({ kind: 'result', callId: 'same', output: 'frame', threw: false }, FRAME);
+    await flush();
+    const ids = await tids(h, 'same');
+    expect(new Set(ids).size).toBe(2);
+    const outputs = await Promise.all(ids.map(async (tid) => (await h.log.trace(tid, 7)).flatMap((e) => (e.type === 'result' ? [e.output] : []))));
+    expect(outputs).toEqual([['top'], ['frame']]);
+  });
+
+  it('approval rows (asked, answered, cancelled) carry the call\'s tid', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    h.approvals.answer('a-1', 'deny');
+    await flush();
+    void h.send(call('c2', 'r', TRANSFER_ARGS));
+    await flush();
+    await h.send({ kind: 'cancel', callId: 'c2' });
+    await flush();
+    const [t1] = await tids(h, 'c1');
+    const [t2] = await tids(h, 'c2');
+    expect((await h.log.trace(t1!, 7)).map((e) => (e.type === 'verdict' ? `verdict:${e.outcome}` : e.type))).toEqual(['call', 'approval-requested', 'verdict:ask', 'approval', 'verdict:block']);
+    expect((await h.log.trace(t2!, 7)).map((e) => e.type)).toEqual(['call', 'approval-requested', 'verdict', 'approval']);
+  });
+
+  it('tid survives eviction into a tombstone: the late result row carries it', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    for (let i = 0; i <= MAX_CALLS_PER_DOCUMENT; i++) await h.send(call(`e${i}`, 'bal', {}, { name: 'get_balance' }));
+    expect(h.engine.inFlightCalls()).toBe(MAX_CALLS_PER_DOCUMENT);
+    await h.send({ kind: 'result', callId: 'e0', output: 'late', threw: false });
+    await flush();
+    const [tid] = await tids(h, 'e0');
+    expect((await h.log.trace(tid!, 7)).map((e) => e.type)).toEqual(['call', 'verdict', 'result']);
+  });
+
+  it('a form submit\'s rows share one tid', async () => {
+    const h = harness();
+    await h.send(form({ callId: 'f1' }));
+    await flush();
+    const [row] = await h.events('form-submit');
+    expect(typeof row?.tid).toBe('string');
+    const trace = await h.log.trace(row!.tid!, 7);
+    expect(trace.map((e) => e.type)).toEqual(expect.arrayContaining(['form-submit', 'verdict']));
+  });
+
+  it('a callId longer than 128 characters is logged cut; the call is still decided and logged', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    const long = `c${'9'.repeat(500)}`;
+    await h.send(call(long, 'bal', {}, { name: 'get_balance' }));
+    await h.send({ kind: 'result', callId: long, output: 'ok', threw: false });
+    await flush();
+    expect(h.verdicts(long)).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    const rows = (await h.events()).filter((e) => 'callId' in e);
+    expect(rows.map((e) => e.type)).toEqual(['call', 'verdict', 'result']);
+    for (const e of rows) expect('callId' in e && e.callId.length).toBeLessThanOrEqual(129);
+    expect(new Set(rows.map((e) => e.tid)).size).toBe(1);
+  });
+});
+
+describe('Engine: M2 task 8 (scan input is a read)', () => {
+  /** Everything a scan must leave as it was. */
+  async function snapshot(h: Harness) {
+    return {
+      pins: await h.pins.list(),
+      status: await h.engine.status(7),
+      log: await h.events(),
+      badges: h.badges.length,
+      regs: [...(h.engine.tabState(7)?.registrations.keys() ?? [])],
+      replies: h.replies.length,
+      liars: await h.deps.liars.list(),
+      grants: await h.deps.grants.list(),
+    };
+  }
+
+  it('scanInput returns live ok registrations of the tab', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(register(TOOLS.add_payee, { regId: 'pay' }));
+    await h.send(register(TOOLS.transfer_funds, { regId: 'bad', ok: false, error: 'InvalidStateError' }));
+    await h.send(register(TOOLS.list_transactions, { regId: 'gone' }));
+    await h.send({ kind: 'unregister', regId: 'gone' });
+    await h.send(reconcile(['get_balance', 'add_payee', 'ghost'], { guardedFormToolNames: ['pay_form'] }));
+    await flush();
+    const got = await h.engine.scanInput(7);
+    expect(got.ok).toBe(true);
+    if (!got.ok) return;
+    const i = got.input;
+    expect(i.regs.map((r) => r.regId)).toEqual(['bal', 'pay']);
+    expect(i).toMatchObject({ origin: SITE, site: 'localhost:5180', status: 'active', preset: 'balanced', unwrapped: ['ghost'], guardedForms: ['pay_form'], topFrameId: 0 });
+    expect(i.pins.get('bal')).toMatchObject({ tool: { name: 'get_balance' } });
+    expect(i.hashes.get('bal')).toBe(i.pins.get('bal')?.hash);
+    expect(i.liars.size).toBe(0);
+  });
+
+  it('a changed definition is read as changed, a liar as a liar, and nothing is written or logged', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.add_payee, { regId: 'p1' }));
+    await flush();
+    await h.send(register({ ...TOOLS.add_payee, description: LV07_REVISION_2_DESCRIPTION }, { regId: 'p2', script: PARTNER_SCRIPT }));
+    await h.deps.liars.add('localhost:5180|add_payee');
+    await flush();
+    const before = await snapshot(h);
+    const got = await h.engine.scanInput(7);
+    await flush();
+    expect(got.ok).toBe(true);
+    if (!got.ok) return;
+    expect(got.input.hashes.get('p2')).not.toBe(got.input.pins.get('p2')?.hash);
+    expect(got.input.liars.has('p2')).toBe(true);
+    expect(await snapshot(h)).toEqual(before);
+  });
+
+  it('a scan of an unknown tab answers no-page and creates no record', async () => {
+    const h = harness();
+    expect(await h.engine.scanInput(99)).toEqual({ ok: false, error: 'no-page' });
+    expect(h.engine.tabState(99)).toBeUndefined();
+    expect(h.badges).toEqual([]);
+  });
+
+  it('a scan of an inactive tab answers inactive, never a clean report', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'register' });
+    expect(await h.engine.scanInput(7)).toEqual({ ok: false, error: 'inactive', reason: 'hook-error' });
+    // The kill switch's status does not hide it.
+    await h.engine.setKillSwitch(7, true);
+    expect((await h.engine.status(7)).status).toBe('kill-switch');
+    expect(await h.engine.scanInput(7)).toEqual({ ok: false, error: 'inactive', reason: 'hook-error' });
+  });
+
+  it('settings that cannot be read, or a store that fails, fail the scan without greying the tab', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    await flush();
+    h.settings.value = { ok: false, error: 'bad' };
+    expect(await h.engine.scanInput(7)).toEqual({ ok: false, error: 'settings' });
+    h.settings.value = { ok: true, settings: structuredClone(DEFAULT_SETTINGS) };
+    const before = await snapshot(h);
+    const store = memoryPinStore();
+    const failing = { on: false };
+    const broken = harness({
+      pins: {
+        ...store,
+        get: (site, tool) => (failing.on ? Promise.reject(new Error('gone')) : store.get(site, tool)),
+        snapshot: () => (failing.on ? Promise.reject(new Error('gone')) : store.snapshot()),
+      },
+    });
+    await broken.send(register(TOOLS.get_balance));
+    await flush();
+    failing.on = true;
+    const rows = (await broken.events()).length;
+    expect(await broken.engine.scanInput(7)).toEqual({ ok: false, error: 'storage' });
+    await flush();
+    expect((await broken.events()).length).toBe(rows);
+    expect((await broken.engine.status(7)).status).toBe('active');
+    expect(await snapshot(h)).toEqual(before);
+  });
+});
+
+describe('Engine: M2 task 8 carried fixes', () => {
+  it('a: the kill switch treats a trailing-dot host as the same host', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance), { ...TOP, origin: 'http://example.test.' });
+    expect(await h.engine.setKillSwitch(7, true)).toBe(true);
+    expect(await h.deps.killSwitch.list()).toEqual(['example.test']);
+    expect(await h.events('kill-switch')).toMatchObject([{ site: 'example.test', on: true }]);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: true });
+  });
+
+  it('b: a page-caused approvals-cap row does not use up the kept slot of a later real engine fail-open', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }));
+    for (let i = 0; i <= MAX_CANCELLED_APPROVALS_PER_TAB; i++) {
+      void h.send(call(`c${i}`, 'x', TRANSFER_ARGS, { name: 'transfer_funds' }));
+      await flush();
+      await h.send({ kind: 'cancel', callId: `c${i}` });
+    }
+    await flush();
+    const capped = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === APPROVALS_CANCELLED_DETAIL);
+    expect(capped).toMatchObject([{ keep: true }]);
+    // A real engine fail-open: a call to a registration the engine never received.
+    void h.send(call('u1', 'nope', {}, { name: 'mystery' }));
+    await flush();
+    const real = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === 'unknown-registration');
+    expect(real).toMatchObject([{ reason: 'engine-error', keep: true }]);
+  });
+
+  it('b: the restart memory claims the two slots apart', async () => {
+    const claims: string[] = [];
+    const mem = memoryTabMemory();
+    const h = harness({ tabMemory: { ...mem, claim: (tabId, doc, key) => (claims.push(key), mem.claim(tabId, doc, key)) } });
+    await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'x' }));
+    for (let i = 0; i <= MAX_CANCELLED_APPROVALS_PER_TAB; i++) {
+      void h.send(call(`c${i}`, 'x', TRANSFER_ARGS, { name: 'transfer_funds' }));
+      await flush();
+      await h.send({ kind: 'cancel', callId: `c${i}` });
+    }
+    void h.send(call('u1', 'nope', {}, { name: 'mystery' }));
+    await flush();
+    const inactive = claims.filter((k) => k.startsWith('inactive|engine-error'));
+    expect(inactive).toEqual(['inactive|engine-error|not-fail-open', 'inactive|engine-error']);
+  });
+
+  it('e: a popup kill-switch change is logged as a person row even with no engine record', async () => {
+    const h = harness();
+    expect(await h.engine.setKillSwitch(42, true, 'https://fresh.test')).toBe(true);
+    expect(await h.deps.killSwitch.isOn('fresh.test')).toBe(true);
+    await flush();
+    expect(await h.events('kill-switch')).toMatchObject([{ tabId: 42, origin: 'https://fresh.test', site: 'fresh.test', on: true, person: true }]);
+  });
+});
+
+describe('Engine: M2 task 8 fix round 1', () => {
+  it('a kill-switch change that changed nothing is not logged', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    expect(await h.engine.setKillSwitch(7, false)).toBe(true);
+    expect(await h.engine.setKillSwitch(7, true)).toBe(true);
+    expect(await h.engine.setKillSwitch(7, true)).toBe(true);
+    expect((await h.events('kill-switch')).map((e) => e.type === 'kill-switch' && e.on)).toEqual([true]);
+  });
+
+  it('a 2,000-tool scan reads the pin store once and the liar marks once', async () => {
+    const local = fakeStorageArea();
+    const session = fakeStorageArea();
+    const reads = { n: 0 };
+    const counted = (a: chrome.storage.StorageArea): chrome.storage.StorageArea =>
+      ({ ...a, get: (k?: unknown) => (reads.n++, (a.get as (k?: unknown) => Promise<unknown>)(k)) }) as unknown as chrome.storage.StorageArea;
+    const h = harness({ pins: storagePinStore(counted(local.area)), liars: storedKeySet(counted(session.area), STORAGE_KEYS.lying) });
+    for (let i = 0; i < MAX_REGISTRATIONS_PER_TAB; i++) await h.send(register({ ...TOOLS.get_balance, name: `tool_${i}`, description: 'd'.repeat(200) }, { regId: `t${i}` }));
+    await flush();
+    expect(Object.keys(local.data.get(STORAGE_KEYS.pins) as object)).toHaveLength(MAX_REGISTRATIONS_PER_TAB);
+    reads.n = 0;
+    const got = await h.engine.scanInput(7);
+    expect(got.ok && got.input.regs.length).toBe(MAX_REGISTRATIONS_PER_TAB);
+    expect(got.ok && got.input.pins.get('t1999')).toMatchObject({ tool: { name: 'tool_1999' } });
+    // Exactly two storage reads: the pins entry and the liar entry.
+    expect(reads.n).toBe(2);
+  }, 60_000);
+
+  it('a cross-site subframe tool is looked up under its own site for its pin and its liar mark', async () => {
+    const h = harness();
+    const PARTNER: Sender = { tabId: 7, frameId: 5, documentId: 'doc-partner', origin: 'http://127.0.0.1:5181' };
+    await h.send(register(TOOLS.add_payee, { regId: 'top' }));
+    await h.send(register(TOOLS.add_payee, { regId: 'sub', script: PARTNER_SCRIPT }), PARTNER);
+    await flush();
+    await h.deps.liars.add('127.0.0.1:5181|add_payee');
+    const got = await h.engine.scanInput(7);
+    if (!got.ok) throw new Error('scan failed');
+    expect(got.input.pins.get('sub')).toEqual(await h.pins.get('127.0.0.1:5181', 'add_payee'));
+    expect(got.input.pins.get('top')).toEqual(await h.pins.get('localhost:5180', 'add_payee'));
+    expect(got.input.pins.get('sub')).not.toEqual(got.input.pins.get('top'));
+    expect([...got.input.liars]).toEqual(['sub']);
+  });
+
+  it('a truncated reconcile makes the scan input say its lists are incomplete', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    let got = await h.engine.scanInput(7);
+    expect(got.ok && got.input.listsIncomplete).toBe(false);
+    await h.send(reconcile(['get_balance'], { truncated: true }));
+    got = await h.engine.scanInput(7);
+    expect(got.ok && got.input.listsIncomplete).toBe(true);
   });
 });

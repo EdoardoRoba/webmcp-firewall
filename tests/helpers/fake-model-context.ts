@@ -28,6 +28,8 @@ export interface StoredTool {
 export interface ToolView {
   name: string;
   description: string;
+  /** As Chrome's `Tool.inputSchema`: the registered schema object. */
+  inputSchema?: unknown;
   window: unknown;
 }
 
@@ -46,8 +48,12 @@ export interface FakeInstall {
   nativeCalls: string[];
   /** Every promise native registerTool returned, in order. */
   registerResults: Promise<undefined>[];
-  /** Set `rejectNextRegister` to make the next registerTool reject with that value. */
-  control: { rejectNextRegister: unknown };
+  /**
+   * Set `rejectNextRegister` to make the next registerTool reject with that value. Set
+   * `settleLater` to resolve each registration one macrotask after its toolchange event (as Chrome
+   * may), instead of at once.
+   */
+  control: { rejectNextRegister: unknown; settleLater?: boolean };
 }
 
 export function installFakeModelContext(win: Window & typeof globalThis = window): FakeInstall {
@@ -80,12 +86,16 @@ export function installFakeModelContext(win: Window & typeof globalThis = window
         return rejected(new TypeError('name, description and execute are required'));
       }
       if (tools.has(name)) return rejected(new DOMException(`Duplicate tool name: ${name}`, 'InvalidStateError'));
-      tools.set(name, { def: d, name, description, execute: execute as (...a: unknown[]) => unknown });
+      const stored: StoredTool = { def: d, name, description, execute: execute as (...a: unknown[]) => unknown };
+      tools.set(name, stored);
+      // As in Chrome: an abort removes that registration only (not a later one of the same name).
       opts?.signal?.addEventListener('abort', () => {
+        if (tools.get(name) !== stored) return;
         tools.delete(name);
         changed(this);
       });
       changed(this);
+      if (control.settleLater === true) return new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 0));
       return resolved(undefined);
     }
 
@@ -105,7 +115,7 @@ export function installFakeModelContext(win: Window & typeof globalThis = window
     }
 
     async getTools(): Promise<ToolView[]> {
-      return [...tools.values()].map((t) => ({ name: t.name, description: t.description, window: win }));
+      return [...tools.values()].map((t) => ({ name: t.name, description: t.description, inputSchema: t.def.inputSchema, window: win }));
     }
   }
 

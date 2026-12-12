@@ -8,6 +8,6 @@ export default defineConfig({
     environment: 'jsdom',
     include: ['tests/unit/**/*.test.ts?(x)'],
     globals: true,
-    setupFiles: ['fake-indexeddb/auto'],
+    setupFiles: ['fake-indexeddb/auto', './tests/helpers/error-is-error.ts'],
   },
 });

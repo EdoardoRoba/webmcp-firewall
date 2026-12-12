@@ -1,5 +1,26 @@
+import { argsText, argsTooLarge, type ArgsText } from '../shared/args-text';
 import { APPROVAL_TIMEOUT_MS } from '../shared/constants';
 import type { CallerKind, Finding, ToolSnapshot } from '../shared/types';
+
+/**
+ * The approval window is sent its arguments already rendered (`argsText`, shared with the UI): at
+ * most ARG_MAX_NODES values, each string cut to its head and tail, ARGS_MAX_CHARS characters in
+ * all. A rendering whose UTF-8 size is still over this is replaced by a sentence. The checks, the
+ * decision and the log always use the full arguments.
+ */
+export const APPROVAL_ARGS_MAX_BYTES = 262_144;
+
+/** What the approval window is sent for `args`: one walk, and one size check of bounded text. */
+export function approvalArgs(args: unknown, maxBytes = APPROVAL_ARGS_MAX_BYTES): Pick<ApprovalRequest, 'argsShown' | 'argsTruncated'> {
+  let shown: ArgsText = argsText(args);
+  // A defensive bound: at the default caps it is not reachable (at most ARGS_MAX_CHARS units, each
+  // at most a 12-byte ⟨U+XXXX⟩ token, is under 256 KiB); a smaller maxBytes or larger caps reach it.
+  if (shown.text.length * 3 > maxBytes) {
+    const bytes = new TextEncoder().encode(shown.text).length;
+    if (bytes > maxBytes) shown = { text: argsTooLarge(bytes), incomplete: true };
+  }
+  return shown.incomplete ? { argsShown: shown, argsTruncated: true } : { argsShown: shown };
+}
 
 /** What the person picked in the approval window. */
 export type Choice = 'deny' | 'allow-once' | 'allow-site';
@@ -12,7 +33,10 @@ export interface ApprovalRequest {
   tool: ToolSnapshot;
   ownerScript: string | null;
   thirdParty: boolean;
-  args: unknown;
+  /** The call's arguments as the window shows them (see `approvalArgs`); text from the page. */
+  argsShown: ArgsText;
+  /** Some of the arguments are not in `argsShown` (cut, past a cap, or not renderable). */
+  argsTruncated?: true;
   findings: Finding[];
   pinned: ToolSnapshot | null;
   /** Who started the call (not who registered the tool: see ownerScript and thirdParty). */

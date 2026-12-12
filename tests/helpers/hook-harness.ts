@@ -1,9 +1,13 @@
 import { installStackGuard } from '../../src/hook/attribution';
-import { installRegistrationPatches } from '../../src/hook/register';
+import { installRegistrationPatches, type RegistrationPatches } from '../../src/hook/register';
 import { installSideEffectWatch, type SideEffectWatch } from '../../src/hook/side-effects';
 import { VerdictClient } from '../../src/hook/verdict-client';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import { installFakeModelContext, type FakeInstall } from './fake-model-context';
+
+// Captured: tests that poison JSON around hook code must not break the harness's own channel copy.
+const stringify = JSON.stringify;
+const parse = JSON.parse;
 
 /** A scripted engine: the replies it sends for one hook message. */
 export type EngineScript = (m: HookMessage) => EngineMessage[];
@@ -26,6 +30,13 @@ export interface Harness extends FakeInstall {
   watch: SideEffectWatch & { begun: string[]; ended: string[] };
   /** [callId, regId, effect, ambiguous] per side-effect report (real watch only). */
   effects: [string, string, string, boolean][];
+  /** What installRegistrationPatches returned (the decoys' side). */
+  patches: RegistrationPatches | null;
+  /** The hook's send (records in `sent`, runs the engine script). Set `channel.open = false` to make it fail. */
+  send(m: HookMessage): boolean;
+  channel: { open: boolean };
+  /** The hook's id source. */
+  ids(): string;
 }
 
 /**
@@ -39,8 +50,10 @@ export function setupHook(engine: EngineScript = allowAll, realWatch = false): H
   const sent: HookMessage[] = [];
   const effects: Harness['effects'] = [];
   let client: VerdictClient | null = null;
+  const channel = { open: true };
   const send = (m: HookMessage): boolean => {
-    const wire = JSON.parse(JSON.stringify(m)) as HookMessage;
+    if (!channel.open) return false;
+    const wire = parse(stringify(m)) as HookMessage;
     sent.push(wire);
     const replies = engine(wire);
     queueMicrotask(() => {
@@ -84,8 +97,9 @@ export function setupHook(engine: EngineScript = allowAll, realWatch = false): H
     },
   };
   let n = 0;
-  installRegistrationPatches(window, { client, send, ids: () => `id-${++n}`, docUrl: () => 'http://localhost:5190/', watch, stackTampered });
-  return { ...fake, sent, client, watch, effects };
+  const ids = (): string => `id-${++n}`;
+  const patches = installRegistrationPatches(window, { client, send, ids, docUrl: () => 'http://localhost:5190/', watch, stackTampered });
+  return { ...fake, sent, client, watch, effects, patches, send, channel, ids };
 }
 
 /** Lets microtasks and short timers run (real timers); the hook reports registrations two macrotasks late. */

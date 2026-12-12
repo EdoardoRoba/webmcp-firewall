@@ -1,6 +1,7 @@
+import { installDecoyToolFilter } from './decoys';
 import { installFormGuard, type FormGuardDeps } from './forms';
 import { P, getterIn, wrapNative } from './pristine';
-import { installRegistrationPatches, type HookDeps } from './register';
+import { installRegistrationPatches, type DecoyGate, type HookDeps, type RegistrationPatches } from './register';
 
 /*
  * Best-effort patch of fresh same-origin realms the content script does not reach (spike item 4).
@@ -121,15 +122,40 @@ export function installFrameGetterWrap(win: Window, patchRealm: (w: Window) => v
   wrapNative(win, 'open', 'method', visitWindow);
 }
 
+/** The parent's decoys, as a child realm needs them: it never gets decoys of its own. */
+export interface ChildDecoys {
+  /** The parent's registration patches: a child realm's registerTool of a decoy's name on the parent's modelContext retires the decoy first. */
+  parent: RegistrationPatches | null;
+  gate: DecoyGate | null;
+  /** The parent's window: its live decoys are what the child's getTools hides from the site's own scripts. */
+  top: Window;
+  ownOrigin: string;
+}
+
 /**
  * The patch `installFrameGetterWrap` applies to a fresh same-origin child realm: the registration
- * patches and the form guard, prototypes only (see the header). Failures are swallowed (a page can
- * provoke them): reconciliation is the control.
+ * patches, the form guard and (with `decoys`) the getTools filter for the parent's decoys,
+ * prototypes only (see the header). Failures are swallowed (a page can provoke them):
+ * reconciliation is the control. A realm this patcher reaches routes its registrations' yield and
+ * toolchange accounting to the parent through `parent` (a closure, never a page-visible property).
+ *
+ * Accepted limitation (decoys): a same-origin iframe whose document loaded with its own injected
+ * hook is a separate hook instance; nothing links it to the top hook except page-visible state,
+ * which the hook never uses. So that iframe's realm registering a decoy's name on the top
+ * modelContext is refused as a duplicate while the decoy holds the name (the site can register it
+ * from the top document instead), its own getTools on the top modelContext lists the decoys (its UI
+ * may show them), and its registrations on the top modelContext count as unexplained toolchanges
+ * (a verification follows, at most once per VERIFY_MIN_MS).
  */
-export function childRealmPatcher(hookDeps: HookDeps, formDeps: FormGuardDeps): (w: Window) => void {
+export function childRealmPatcher(hookDeps: HookDeps, formDeps: FormGuardDeps, decoys: ChildDecoys | null = null): (w: Window) => void {
   return (w) => {
     try {
-      installRegistrationPatches(w as Window & typeof globalThis, hookDeps, 'child');
+      installRegistrationPatches(w as Window & typeof globalThis, hookDeps, 'child', decoys === null ? null : decoys.parent);
+    } catch {
+      // see above
+    }
+    try {
+      if (decoys !== null) installDecoyToolFilter(w, decoys.gate, decoys.ownOrigin, { top: decoys.top });
     } catch {
       // see above
     }

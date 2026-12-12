@@ -1,10 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { lineDiff } from '../../src/ui/shared/diff';
-import { ARG_MAX_NODES, argsText, cut, findingText, inactiveText, visible, visibleInline } from '../../src/ui/shared/text';
+import { ARG_HEAD_CHARS, ARG_MAX_NODES, ARG_STRING_CHARS, ARG_TAIL_CHARS, ARGS_MAX_CHARS, argsText, cut, findingText, inactiveText, visible, visibleInline } from '../../src/ui/shared/text';
 
 describe('inactiveText', () => {
   it('keeps the brief\'s status line for a timeout', () => {
-    expect(inactiveText('timeout')).toMatchObject({ status: 'Inactive: timeout', blocking: false });
+    expect(inactiveText('engine-error', 'liar store full', { failOpen: true }).explain).toContain('is full');
+    expect(inactiveText('timeout')).toMatchObject({ status: 'Inactive: timeout', headline: 'Not checking this page', blocking: false });
+    // M5: the popup's line (headline) never carries the raw code; the log's (status) does.
+    expect(inactiveText('<b>new-reason</b>').headline).toBe('Not checking this page');
+    expect(inactiveText('engine-error', 'stale-frame').headline).toBe('Part of this page is reconnecting to the firewall');
+    expect(inactiveText('engine-error', 'stale-frame', { failOpen: true }).headline).toBe('Not checking this page');
+    expect(inactiveText('engine-error', 'approvals-capped').headline).toBe(inactiveText('engine-error', 'approvals-capped').status);
   });
 
   it.each(['channel', 'rules', 'hook-error', 'stack-tampered', 'engine-error'])('explains %s', (reason) => {
@@ -71,7 +77,30 @@ describe('findingText', () => {
   });
 });
 
+describe('Task 15 fix round 1 texts', () => {
+  it('has a sentence for canary-echo', () => {
+    expect(findingText({ kind: 'canary-echo', reason: 'x' })).toBe('It repeats a marker the firewall put in an earlier suspicious tool output. An assistant may be passing that output along.');
+  });
+  it('explains a decoy hit restored late', () => {
+    expect(inactiveText('engine-error', 'decoy-restore-late', { failOpen: true }).explain).toContain('trap tool');
+    // Softened (Task 16): the late window may have held no call at all.
+    expect(inactiveText('engine-error', 'decoy-restore-late', { failOpen: true }).explain).toBe(
+      'The firewall restarted and was slow to restore that a trap tool had been used on this page. Tool calls made in that moment may not have been blocked for it.',
+    );
+  });
+});
+
+describe('calls-evicted detail', () => {
+  it('explains a tab that lost track of calls', () => {
+    expect(inactiveText('engine-error', 'calls-evicted', { failOpen: true }).explain).toContain('lost track of some of them');
+  });
+});
+
 describe('cut and argsText', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('cuts with a visible marker', () => {
     expect(cut('abcdef', 3)).toBe('abc… (cut)');
     expect(cut('abc', 3)).toBe('abc');
@@ -138,6 +167,63 @@ describe('cut and argsText', () => {
     expect(r.text.length).toBeLessThan(20_100);
   });
 
+  it('character ceiling reports the fields it hid', () => {
+    const fields = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`f${String(i).padStart(2, '0')}`, String.fromCharCode(97 + i).repeat(1900)]));
+    const { text, incomplete } = argsText(fields);
+    expect(incomplete).toBe(true);
+    // A field is shown only if its whole line was written before the ceiling stopped output.
+    const shownWhole = Object.entries(fields).filter(([k, v]) => text.includes(`"${k}": "${v}"`)).length;
+    const hidden = 12 - shownWhole;
+    expect(hidden).toBeGreaterThan(Object.keys(fields).filter((k) => !text.includes(`"${k}"`)).length); // the cut one counts
+    expect(text).toContain('… (cut)');
+    expect(text.endsWith(`\n… ${hidden} more fields not shown`)).toBe(true);
+    expect(text.length).toBeLessThan(ARGS_MAX_CHARS + 100);
+  });
+
+  it('a ceiling that falls inside a key counts that field as not shown', () => {
+    // Fillers shown whole, so that the next line starts 40 characters before the ceiling; that
+    // line's 90-character key is where the ceiling falls.
+    const line = (k: string, v: string) => `  ${JSON.stringify(k)}: ${JSON.stringify(v)},\n`;
+    const fields: Record<string, unknown> = {};
+    let used = 2; // "{\n"
+    let i = 0;
+    while (ARGS_MAX_CHARS - 40 - used >= line('f00', 'a'.repeat(1000)).length + 50) {
+      const k = `f${String(i++).padStart(2, '0')}`;
+      fields[k] = 'a'.repeat(1000);
+      used += line(k, 'a'.repeat(1000)).length;
+    }
+    const last = `f${String(i).padStart(2, '0')}`;
+    fields[last] = 'b'.repeat(ARGS_MAX_CHARS - 40 - used - line(last, '').length);
+    fields['k'.repeat(90)] = 1;
+    fields.z = 2;
+    const { text } = argsText(fields);
+    expect(text).toContain(`"${'k'.repeat(30)}`);
+    expect(text).toContain('… (cut)');
+    expect(text).not.toContain('"z"');
+    expect(text.endsWith('\n… 2 more fields not shown')).toBe(true);
+  });
+
+  it('head and tail cut on code points without splitting pairs', () => {
+    const emoji = '\u{1F600}';
+    const s = emoji.repeat(2_500_000);
+    expect(s.length).toBe(5_000_000);
+    const { text, incomplete } = argsText(s);
+    expect(incomplete).toBe(true);
+    // Past EXACT_COUNT_UNITS the middle is counted as "about N" UTF-16 units, without a scan.
+    const middleUnits = s.length - 2 * ARG_HEAD_CHARS - 2 * ARG_TAIL_CHARS;
+    expect(text).toBe(`"${emoji.repeat(ARG_HEAD_CHARS)}" … (about ${middleUnits} characters not shown) … "${emoji.repeat(ARG_TAIL_CHARS)}"`);
+    expect(text).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/);
+  });
+
+  it('long string cut does not copy the whole string into an array', () => {
+    const from = vi.spyOn(Array, 'from');
+    argsText({ memo: '\u{1F600}'.repeat(2_500_000), to: 'p-alice' });
+    for (const call of from.mock.calls) {
+      const first = call[0] as unknown;
+      if (typeof first === 'string') expect(first.length).toBeLessThanOrEqual(ARG_STRING_CHARS * 4);
+    }
+  });
+
   it('never throws on values JSON cannot print', () => {
     expect(argsText(undefined).text).toBe('(no arguments)');
     expect(argsText(10n as unknown).text).toBe('10');
@@ -195,5 +281,24 @@ describe('lineDiff', () => {
     const big = Array.from({ length: 5000 }, (_, i) => `line ${i}`).join('\n');
     const d = lineDiff(big, `${big}\nmore`);
     expect(d.length).toBeLessThanOrEqual(402);
+  });
+});
+
+describe('relay-stopped detail', () => {
+  it('explains channel relay-stopped without reading as an all-clear', () => {
+    for (const opts of [{}, { failOpen: true }]) {
+      const t = inactiveText('channel', 'relay-stopped', opts).explain;
+      expect(t).toBe('The firewall lost contact with part of this page for a while. Tool calls there in that time ran without its checks, and may still.');
+      expect(t).toContain('ran without its checks');
+      expect(t).not.toContain('reconnected');
+    }
+  });
+
+  it('explains channel queue-truncated', () => {
+    for (const opts of [{}, { failOpen: true }]) {
+      const t = inactiveText('channel', 'queue-truncated', opts).explain;
+      expect(t).toBe('The firewall lost some reports from this page while it was out of contact. Tool calls there may not have been fully checked.');
+      expect(t).toContain('may not have been fully checked');
+    }
   });
 });

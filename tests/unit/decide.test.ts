@@ -4,7 +4,9 @@ import { PRESETS } from '../../src/engine/presets';
 import type { Rule } from '../../src/engine/rules';
 import type { Registration } from '../../src/engine/tab-state';
 import type { Finding, ToolSnapshot } from '../../src/shared/types';
+import { MAX_CANONICAL_DEPTH, MAX_CANONICAL_NODES } from '../../src/shared/canonical';
 import { TOOLS } from '../fixtures/leakyvault-strings';
+import { countReads } from '../helpers/work';
 
 const SITE = 'localhost:5180';
 
@@ -38,6 +40,7 @@ function input(p: Partial<DecisionInput> = {}): DecisionInput {
     managedRules: [],
     userRules: [],
     grants: new Set(),
+    siteAction: null,
     ...p,
   };
 }
@@ -55,6 +58,7 @@ describe('FINDING_ORDER', () => {
       'hidden-form',
       'proven-liar',
       'decoy-called',
+      'canary-echo',
       'unwrapped-tool',
       'incomplete-input',
       'directive-description',
@@ -181,6 +185,74 @@ describe('decide: callers, rules and grants', () => {
   });
 });
 
+describe('decide: site list (milestone 2)', () => {
+  const SITE_REASON = 'your setting for this site';
+  const LOOKALIKE: Finding = { kind: 'third-party-lookalike', reason: 'a third-party script registered a look-alike of transfer_funds' };
+  const FOREIGN: Finding = { kind: 'foreign-url', reason: 'the arguments carry a URL of another site' };
+  const DECOY: Finding = { kind: 'decoy-called', reason: 'a decoy tool was called on this tab' };
+  const UNREAD: Finding = { kind: 'incomplete-input', reason: 'the arguments could not be read, so they were not checked' };
+
+  it('site allow turns ask into allow, never lifts a block', () => {
+    expect(decide(input({ findings: [CONSEQ], siteAction: 'allow' }))).toEqual({ outcome: 'allow', decidedBy: 'site-list', reason: SITE_REASON, findings: [CONSEQ] });
+    expect(decide(input({ findings: [TAINT, CONSEQ], siteAction: 'allow' }))).toMatchObject({ outcome: 'block', decidedBy: 'preset', reason: TAINT.reason });
+  });
+
+  it('site allow leaves a foreign-URL block and a look-alike block as they are', () => {
+    expect(decide(input({ findings: [FOREIGN], siteAction: 'allow' }))).toMatchObject({ outcome: 'block', decidedBy: 'preset', reason: FOREIGN.reason });
+    expect(decide(input({ findings: [LOOKALIKE], siteAction: 'allow' }))).toMatchObject({ outcome: 'block', decidedBy: 'preset', reason: LOOKALIKE.reason });
+  });
+
+  it('site allow answers a Relaxed foreign-URL ask, as a session grant would', () => {
+    expect(decide(input({ preset: PRESETS.relaxed, findings: [FOREIGN], siteAction: 'allow' }))).toMatchObject({ outcome: 'allow', decidedBy: 'site-list' });
+  });
+
+  it('site allow does not answer an unread-input ask', () => {
+    expect(decide(input({ findings: [UNREAD], args: null, siteAction: 'allow' }))).toMatchObject({ outcome: 'ask', decidedBy: 'preset', reason: UNREAD.reason });
+    expect(decide(input({ findings: [UNREAD, CONSEQ], args: null, siteAction: 'allow' }))).toMatchObject({ outcome: 'ask', decidedBy: 'preset' });
+    expect(decide(input({ reg: reg(TOOLS.get_balance), findings: [UNREAD], args: null, siteAction: 'allow', grants: new Set([`${SITE}|get_balance`]) })).outcome).toBe('ask');
+  });
+
+  it('site allow does not lift a decoy block', () => {
+    expect(decide(input({ findings: [DECOY], siteAction: 'allow' }))).toMatchObject({ outcome: 'block', decidedBy: 'decoy', reason: DECOY.reason });
+  });
+
+  it('site ask turns allow into ask', () => {
+    expect(decide(input({ reg: reg(TOOLS.get_balance), args: {}, siteAction: 'ask' }))).toEqual({ outcome: 'ask', decidedBy: 'site-list', reason: SITE_REASON, findings: [] });
+    expect(decide(input({ findings: [TAINT], siteAction: 'ask' }))).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
+    expect(decide(input({ findings: [CONSEQ], siteAction: 'ask' }))).toMatchObject({ outcome: 'ask', decidedBy: 'preset', reason: CONSEQ.reason });
+  });
+
+  it('a session grant still answers a site ask (the grant comes last)', () => {
+    const d = decide(input({ reg: reg(TOOLS.get_balance), args: {}, siteAction: 'ask', grants: new Set([`${SITE}|get_balance`]) }));
+    expect(d).toMatchObject({ outcome: 'allow', decidedBy: 'session-grant' });
+  });
+
+  it('site block blocks a clean read-only call', () => {
+    expect(decide(input({ reg: reg(TOOLS.get_balance), args: {}, siteAction: 'block' }))).toEqual({ outcome: 'block', decidedBy: 'site-list', reason: SITE_REASON, findings: [] });
+    expect(decide(input({ findings: [CONSEQ], siteAction: 'block', grants: new Set([`${SITE}|transfer_funds`]) }))).toMatchObject({ outcome: 'block', decidedBy: 'site-list' });
+  });
+
+  it('a site block keeps the preset reason when the preset already blocks', () => {
+    expect(decide(input({ findings: [TAINT], siteAction: 'block' }))).toMatchObject({ outcome: 'block', decidedBy: 'preset', reason: TAINT.reason });
+  });
+
+  it('user rule beats the site list', () => {
+    expect(decide(input({ userRules: [rule({ action: 'allow' })], siteAction: 'block' }))).toMatchObject({ outcome: 'allow', decidedBy: 'user-rule' });
+    expect(decide(input({ userRules: [rule({ action: 'ask' })], siteAction: 'allow' }))).toMatchObject({ outcome: 'ask', decidedBy: 'user-rule' });
+    expect(decide(input({ managedRules: [rule({ action: 'ask' })], siteAction: 'allow' }))).toMatchObject({ outcome: 'ask', decidedBy: 'managed-rule' });
+  });
+
+  it('decoy finding blocks before an allow user rule', () => {
+    const d = decide(input({ userRules: [{ site: '*', tool: '*', action: 'allow' }], findings: [DECOY] }));
+    expect(d).toEqual({ outcome: 'block', decidedBy: 'decoy', reason: DECOY.reason, findings: [DECOY] });
+    expect(decide(input({ managedRules: [{ site: '*', tool: '*', action: 'allow' }], findings: [DECOY], grants: new Set([`${SITE}|transfer_funds`]) }))).toMatchObject({ decidedBy: 'decoy' });
+  });
+
+  it('first-party caller with a decoy finding is allowed (logged only)', () => {
+    expect(decide(input({ caller: 'page-first-party', findings: [DECOY], siteAction: 'block' }))).toMatchObject({ outcome: 'allow', decidedBy: 'first-party', findings: [DECOY] });
+  });
+});
+
 describe('decide: unreadable arguments (milestone 1 final review, R1)', () => {
   const UNREAD: Finding = { kind: 'incomplete-input', reason: 'the arguments could not be read, so they were not checked' };
   const GRANT = new Set([`${SITE}|transfer_funds`]);
@@ -216,10 +288,11 @@ describe('decide: hostile input', () => {
   }
 
   it('args nested 3000 levels under an eq rule cannot turn a taint block into an allow', () => {
-    const args = { payeeId: nested(3000, 'p-x'), amount: 10 };
-    const t0 = performance.now();
-    const d = decide(input({ findings: [TAINT], userRules: [rule({ tool: '*', when: { payeeId: { eq: 'p-x' } }, action: 'allow' })], args }));
-    expect(performance.now() - t0).toBeLessThan(500);
+    // Bounded by the canonical depth cap, not by the 3000 levels: a walk to the bottom reads each level.
+    const bound = 8 * MAX_CANONICAL_DEPTH;
+    const args = countReads({ payeeId: nested(3000, 'p-x'), amount: 10 }, bound);
+    const d = decide(input({ findings: [TAINT], userRules: [rule({ tool: '*', when: { payeeId: { eq: 'p-x' } }, action: 'allow' })], args: args.value }));
+    expect(args.exceeded()).toBe(false);
     expect(d).toMatchObject({ outcome: 'block', decidedBy: 'preset', reason: TAINT.reason });
   });
 
@@ -259,12 +332,29 @@ describe('decide: hostile input', () => {
 });
 
 describe('decide: shared-reference arguments', () => {
-  it('a 40-level DAG under an eq rule cannot turn a taint block into an allow, fast', () => {
+  it('a 40-level DAG under an eq rule cannot turn a taint block into an allow, within the node budget', () => {
     let d: unknown = 'p-x';
     for (let i = 0; i < 40; i++) d = [d, d];
-    const t0 = performance.now();
-    const res = decide(input({ findings: [TAINT], userRules: [rule({ when: { payeeId: { eq: 'p-x' } }, action: 'allow' })], args: { payeeId: d } }));
-    expect(performance.now() - t0).toBeLessThan(500);
+    // 2^40 paths: only the canonical node budget keeps the comparison small.
+    const args = countReads({ payeeId: d }, 4 * MAX_CANONICAL_NODES);
+    const res = decide(input({ findings: [TAINT], userRules: [rule({ when: { payeeId: { eq: 'p-x' } }, action: 'allow' })], args: args.value }));
+    expect(args.exceeded()).toBe(false);
     expect(res).toMatchObject({ outcome: 'block', decidedBy: 'preset' });
+  });
+});
+
+describe('decide: canary-echo (Task 15 fix round 1)', () => {
+  const ECHO: Finding = { kind: 'canary-echo', reason: 'the call repeats a marker the firewall put in an earlier suspicious tool output' };
+  it('asks in every preset, decided by the preset, for that call only', () => {
+    for (const name of ['relaxed', 'balanced', 'strict'] as const) {
+      expect(decide(input({ preset: PRESETS[name], reg: reg(TOOLS.get_balance), findings: [ECHO] }))).toMatchObject({ outcome: 'ask', decidedBy: 'preset', reason: ECHO.reason });
+    }
+  });
+  it('rules, site settings and grants apply to it as to any ask', () => {
+    const base = { reg: reg(TOOLS.get_balance), findings: [ECHO] };
+    expect(decide(input({ ...base, userRules: [rule({ tool: 'get_balance', action: 'allow' })] }))).toMatchObject({ outcome: 'allow', decidedBy: 'user-rule' });
+    expect(decide(input({ ...base, siteAction: 'allow' }))).toMatchObject({ outcome: 'allow', decidedBy: 'site-list' });
+    expect(decide(input({ ...base, grants: new Set([`${SITE}|get_balance`]) }))).toMatchObject({ outcome: 'allow', decidedBy: 'session-grant' });
+    expect(decide(input({ ...base, siteAction: 'block' }))).toMatchObject({ outcome: 'block', decidedBy: 'site-list' });
   });
 });
