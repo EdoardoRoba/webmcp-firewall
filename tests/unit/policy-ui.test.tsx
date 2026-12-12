@@ -246,6 +246,12 @@ describe('milestone 4: truthful policy states', () => {
     expect(byId('policy-summary')!.textContent).toBe(POLICY_TEXT.beingRead);
     expect(text()).not.toContain(POLICY_TEXT.none);
     expect(byId('policy-whole')).toBeNull();
+    // The read answered empty, but it is not the policy yet: no "Last read" beside "still being read".
+    expect(byId('policy-read')).toBeNull();
+    render(null, root);
+    // Still being read with the last valid policy in use: when it was read is still said.
+    await mount(<PolicyView policy={BEING_READ_KEPT} />);
+    expect(byId('policy-read')!.textContent).toMatch(/^Last read( successfully)?: .+/);
     render(null, root);
     await mount(<PolicySimple policy={EMPTY_UNCONFIRMED} />);
     expect(byId('policy-simple')!.textContent).toBe(POLICY_TEXT.beingRead);
@@ -272,7 +278,7 @@ describe('milestone 4: truthful policy states', () => {
     const issue = byId('policy-issue')!.textContent!;
     expect(issue).toContain(POLICY_TEXT.keptInstalled);
     expect(issue).not.toContain(POLICY_TEXT.keptNone);
-    expect(POLICY_TEXT.keptInstalled).toBe('This list could not be used. The sites listed below stay switched off from an earlier policy until your organization sends a valid list.');
+    expect(POLICY_TEXT.keptInstalled).toBe('The sites listed above stay switched off from an earlier policy until a valid list arrives or the policy is removed.');
     render(null, root);
     // The list could not be installed (nothing was before): the hosts listed are the policy's, not kept ones.
     await mount(<PolicyView policy={KILL_NOT_APPLIED} />);

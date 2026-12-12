@@ -43,7 +43,7 @@ export const POLICY_TEXT = Object.freeze({
   keptLast: 'The last valid value from this browser session is used instead.',
   keptNone: 'No earlier valid value is known, so this is not set.',
   /** A broken kill-switch list with no earlier valid value, while the installed rule keeps an earlier policy's sites off (listed). */
-  keptInstalled: 'This list could not be used. The sites listed below stay switched off from an earlier policy until your organization sends a valid list.',
+  keptInstalled: 'The sites listed above stay switched off from an earlier policy until a valid list arrives or the policy is removed.',
   /** `Could not be used: <error>.` (the error is the policy model's text). */
   issue: (error: string) => `Could not be used: ${error.replace(/[.\s]+$/u, '')}.`,
   /** Before the chrome://policy hint (Advanced only). */
@@ -170,7 +170,7 @@ export function PolicyView({ policy, checksDone = false }: Pick<SectionProps, 'p
     <section aria-labelledby="section-title" data-testid="policy">
       <h2 id="section-title">{T.title}</h2>
       <p data-testid="policy-summary">{reading ? (checksDone ? `${T.beingRead} ${T.reloadToCheck}` : T.beingRead) : p.managed ? T.managed : policyNoneSet(p) ? T.none : T.notUsable}</p>
-      {typeof p.readAt === 'number' ? (
+      {typeof p.readAt === 'number' && !(reading && !p.managed) ? (
         <p class="explain" data-testid="policy-read">
           {failed ? T.lastReadOk(localTime(p.readAt)) : T.lastRead(localTime(p.readAt))}
         </p>

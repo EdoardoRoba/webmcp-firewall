@@ -119,11 +119,9 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   not be handed over yet: the firewall waits up to about 2.5 seconds, then uses your own settings
   and turns the page's icon grey; the notice clears once the read is confirmed (when the policy
   arrives, or about 60 seconds into the browser session) unless something else keeps the page grey,
-  or when the page is reloaded or left. A browser
-  never managed whose first policy
-  read fails shows nothing. The policy browser tests run locally only, not on CI. Corrupted stored
-  settings fail open, visibly, even under a policy. You can switch tools off yourself on at most
-  4,990 sites.
+  or when the page is reloaded or left. A browser never managed whose first policy read fails shows
+  nothing. The policy browser tests run locally only, not on CI. Corrupted stored settings fail
+  open, visibly, even under a policy. You can switch tools off yourself on at most 4,990 sites.
 
 - **Declarative forms with a JavaScript `submit` handler.** When an agent submits a declarative
   WebMCP form (`<form toolname=…>`), the firewall holds the submit before any of the page's own
