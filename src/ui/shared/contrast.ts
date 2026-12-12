@@ -208,6 +208,8 @@ const PAIRS: PairSpec[] = [
   ['an invalid border or a warning on a disabled field', '--danger', '--disabled-bg', 'text'],
   ["a disabled control's border", '--line', '--disabled-bg', 'graphic'],
   ['a disabled checkbox or radio in a locked part', '--disabled-fg', '--locked-bg', 'graphic'],
+  // Task 3b fix round 1: a disabled link-style button is text on the page, not in a grey box.
+  ['a disabled link-style button', '--disabled-fg', '--bg', 'graphic'],
   // Decorative (1.3:1), only --line-subtle.
   ['dividers, card outlines', '--line-subtle', '--bg', 'decorative'],
   ['dividers on a card', '--line-subtle', '--surface', 'decorative'],

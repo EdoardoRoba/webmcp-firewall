@@ -203,9 +203,12 @@ pre {
   border-left-width: 4px;
   border-radius: var(--radius-md);
 }
+/* An alert's border is heavier than a notice's (2 px, the 4 px bar kept), so it differs by shape too. */
 .alert {
   background: var(--danger-bg);
   border-color: var(--danger);
+  border-width: 2px;
+  border-left-width: 4px;
 }
 .alert strong:first-of-type {
   color: var(--danger);
@@ -227,6 +230,11 @@ pre {
 .notice > :last-child,
 .grey-box > :last-child {
   margin-bottom: 0;
+}
+/* A list as a callout: its bullets sit inside the box, clear of the bar. */
+ul.alert,
+ul.notice {
+  padding-left: calc(var(--space-3) + 1.25em);
 }
 /* A live region is in the page before it has anything to say (so screen readers hear it when it
    does): empty, it draws nothing. Not display: none, which would take it out of the accessibility tree. */
@@ -340,6 +348,12 @@ button .sub {
   font: var(--text-xs) var(--font-sans);
   color: var(--muted);
 }
+/* On a filled button the second line takes the button's own text colour (muted on the accent is 1.05:1). */
+button.primary .sub,
+button.danger.strong .sub,
+.answers button.deny .sub {
+  color: inherit;
+}
 /* Form controls: a token border of their own (the browser's inset border nearly vanishes on the
    dark page), labels above fields (V1, V5). */
 input:not([type='checkbox']):not([type='radio']),
@@ -356,6 +370,10 @@ textarea {
 }
 textarea {
   font-family: var(--font-mono);
+}
+/* A select is as wide as its longest option unless held: never wider than its container (320 px Log). */
+select {
+  max-width: 100%;
 }
 /* An invalid field: a heavier red border beside its error text (the base rule above is more specific than a bare attribute). */
 input:not([type='checkbox']):not([type='radio'])[aria-invalid='true'],
@@ -405,14 +423,16 @@ input[type='radio']:checked {
 input[type='radio']:checked::before {
   border-width: 0.25em;
 }
+/* The tick exists only when checked: forced colours repaint every border, a transparent one too, so
+   an unchecked box must have no border on its mark at all. Checked survives the loss of the fill in
+   forced colours: the tick (and the radio's dot) is a border, which the system draws in its text colour. */
 input[type='checkbox']::before {
   content: '';
   box-sizing: border-box;
   width: 0.375em;
   height: 0.7em;
   margin-top: -0.12em;
-  border: solid transparent;
-  border-width: 0 0.14em 0.14em 0;
+  border: 0 solid transparent;
   transform: rotate(45deg);
 }
 input[type='checkbox']:checked {
@@ -421,6 +441,7 @@ input[type='checkbox']:checked {
 }
 input[type='checkbox']:checked::before {
   border-color: var(--on-accent);
+  border-width: 0 0.14em 0.14em 0;
 }
 /* Disabled controls are exempt from contrast rules but stay legible (over 4:1, contrast.ts). */
 button:disabled,
@@ -522,6 +543,13 @@ fieldset {
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
 }
+/* A fieldset that only disables what is inside it: no box of its own (it would draw a box in a box). */
+fieldset.plain {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
 legend {
   padding: 0 var(--space-1);
   font: 600 var(--text-sm) var(--font-sans);
@@ -597,6 +625,13 @@ table.log td {
   padding: var(--space-2) var(--space-3);
   border-bottom: 1px solid var(--line-subtle);
 }
+/* Cells line up on their first line of text, so a compact button's label sits on the row's text line. */
+table.sites td,
+table.log td,
+table.sites th[scope='row'],
+table.log th[scope='row'] {
+  vertical-align: baseline;
+}
 table.sites th[scope='col'],
 table.log th[scope='col'] {
   color: var(--fg);
@@ -634,6 +669,8 @@ form.log-filters label {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
+  max-width: 100%;
   font: 600 var(--text-sm) var(--font-sans);
 }
 section.trace {
@@ -681,7 +718,17 @@ form.fields label {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
+  max-width: 100%;
   font: 600 var(--text-sm) var(--font-sans);
+}
+/* A button beside 32 px fields is 32 px too, so their tops and bottoms line up. */
+form.fields button,
+.row button,
+.field button {
+  min-height: 32px;
+  padding-top: var(--space-1);
+  padding-bottom: var(--space-1);
 }
 form.rule-editor {
   flex-direction: column;
@@ -746,6 +793,10 @@ button.link {
 button.link:hover:not(:disabled) {
   background: none;
   text-decoration-thickness: 2px;
+}
+button.link:disabled {
+  color: var(--disabled-fg);
+  text-decoration: none;
 }
 /* A stacked cell's column name (StackCell.tsx): seen only in the narrow card layout below, where
    the table head is out of sight; aria-hidden, as the column header names the cell to a screen reader. */

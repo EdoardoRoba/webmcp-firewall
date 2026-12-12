@@ -160,9 +160,11 @@ export function colourGuard(css: string): string[] {
 }
 
 /**
- * Rules that set both a text colour and a background (each a token) whose pair is not in UI_PAIRS.
- * A rule that sets only a background under `:hover` takes its text colour from the rule of the same
- * selector without the hover (`button.danger:hover:not(:disabled)` from `button.danger`).
+ * Rules that set a background (a token) whose text colour on it is not a pair of UI_PAIRS. The text
+ * colour is the rule's own, else the last colour any rule sets for the same selector (`.alert` takes
+ * `--fg` from `.alert, .notice, .grey-box`), else that of the selector without its state
+ * (`button.danger:hover:not(:disabled)` from `button.danger`), else the page's `--fg`, which it
+ * inherits. Checkboxes and radios hold no text: their marks are in DESCENDANT_PAIRS.
  */
 export function rulePairProblems(css: string): string[] {
   const rules = rulesOf(parseCss(stripComments(css)).blocks).filter((r) => r.selector !== ':root');
@@ -172,18 +174,43 @@ export function rulePairProblems(css: string): string[] {
     const c = tokenOf(r.decls.find(([p]) => p === 'color')?.[1]);
     if (c !== undefined) for (const sel of r.selector.split(',')) colourOf.set(sel.trim(), c);
   }
+  const STATES = /:(?:hover|focus|active|checked|disabled|empty)(?![\w-])|:not\(:disabled\)/g;
+  const resolve = (sel: string): string | undefined => colourOf.get(sel) ?? colourOf.get(sel.replace(STATES, ''));
   const listed = new Set(Object.values(UI_PAIRS).map((p) => `${p.fg} on ${p.bg}`));
   const out: string[] = [];
   for (const r of rules) {
     const bg = tokenOf(r.decls.find(([p]) => p === 'background' || p === 'background-color')?.[1]);
     if (bg === undefined) continue;
     for (const sel of r.selector.split(',').map((x) => x.trim())) {
-      const fg = tokenOf(r.decls.find(([p]) => p === 'color')?.[1]) ?? (sel.includes(':hover') ? colourOf.get(sel.replace(/:hover(?::not\(:disabled\))?/, '')) : undefined);
-      if (fg !== undefined && !listed.has(`${fg} on ${bg}`)) out.push(`${sel}: ${fg} on ${bg} is not in UI_PAIRS`);
+      const own = tokenOf(r.decls.find(([p]) => p === 'color')?.[1]);
+      if (own === undefined && /input\[type='(?:checkbox|radio)'\]/.test(sel)) continue;
+      const fg = own ?? resolve(sel) ?? '--fg';
+      if (!listed.has(`${fg} on ${bg}`)) out.push(`${sel}: ${fg} on ${bg} is not in UI_PAIRS`);
     }
   }
   return out;
 }
+
+/**
+ * Colours drawn inside another rule's background, which a per-rule reading cannot see:
+ * `[where, fg, bg]`. Each must be a pair of UI_PAIRS.
+ */
+export const DESCENDANT_PAIRS: readonly [string, UiVar, UiVar][] = [
+  ['a filled primary button\'s second line (color: inherit)', '--on-accent', '--accent'],
+  ['the same under the pointer', '--on-accent', '--accent-hover'],
+  ['a filled danger button\'s second line', '--on-danger', '--danger'],
+  ['the same under the pointer', '--on-danger', '--danger-hover'],
+  ['a secondary button\'s second line', '--muted', '--surface'],
+  ['a disabled button\'s second line', '--disabled-fg', '--disabled-bg'],
+  ['.warn in an alert', '--danger', '--danger-bg'],
+  ['.warn in a notice', '--danger', '--info-bg'],
+  ['.warn in a grey box', '--danger', '--grey-bg'],
+  ['.warn in a locked box', '--danger', '--locked-bg'],
+  ['a checked checkbox\'s tick', '--on-accent', '--accent'],
+  ['a checked radio\'s dot', '--accent', '--bg'],
+  ['a locked checkbox or radio', '--disabled-fg', '--locked-bg'],
+  ['a disabled link-style button', '--disabled-fg', '--bg'],
+];
 
 /** The two :root blocks as the guard accepts them, for the self-tests. */
 const OK_LIGHT = ':root {\n  color-scheme: light dark;\n  --fg: #000000;\n  --bg: #ffffff;\n  --danger: #b3261e;\n  --space-1: 4px;\n}\n';
@@ -248,10 +275,10 @@ describe('UI colours, light and dark', () => {
     }
     expect(failing).toEqual([]);
     // The plan's 54 pairs, the 15 the components use (preflight P25), 2 found in ui.css (3a), and
-    // 4 for disabled and locked controls (3b, from the 3a review).
-    expect(Object.keys(UI_PAIRS)).toHaveLength(75);
+    // 4 for disabled and locked controls (3b, from the 3a review), 1 for a disabled link-style button (3b fix round 1).
+    expect(Object.keys(UI_PAIRS)).toHaveLength(76);
     // UI_COLOURS is every pair in both themes, with the values of that theme.
-    expect(Object.keys(UI_COLOURS)).toHaveLength(75 * 2);
+    expect(Object.keys(UI_COLOURS)).toHaveLength(76 * 2);
     for (const theme of THEMES) for (const [key, p] of Object.entries(UI_PAIRS)) expect(UI_COLOURS[`${theme} ${key}`]).toEqual({ fg: UI_THEMES[theme][p.fg], bg: UI_THEMES[theme][p.bg], kind: p.kind });
   });
 
@@ -261,6 +288,12 @@ describe('UI colours, light and dark', () => {
     expect(rulePairProblems('a { color: var(--ok); background: var(--danger-bg); }')).toEqual(['a: --ok on --danger-bg is not in UI_PAIRS']);
     expect(rulePairProblems('b.x { color: var(--ok); background: var(--ok-bg); }\nb.x:hover:not(:disabled) { background: var(--grey-bg); }')).toEqual(['b.x:hover:not(:disabled): --ok on --grey-bg is not in UI_PAIRS']);
     expect(rulePairProblems('a { color: var(--fg); background: var(--surface); }')).toEqual([]);
+    // Fix M5: a rule that sets only a background takes the colour set for its selector elsewhere, else the page's --fg.
+    expect(rulePairProblems('.c { color: var(--ok); }\n.c { background: var(--grey-bg); }')).toEqual(['.c: --ok on --grey-bg is not in UI_PAIRS']);
+    expect(rulePairProblems('a { background: var(--danger); }')).toEqual(['a: --fg on --danger is not in UI_PAIRS']);
+    expect(rulePairProblems("input[type='checkbox']:checked { background: var(--accent); }")).toEqual([]);
+    // Colours drawn inside another rule's background.
+    for (const [where, fg, bg] of DESCENDANT_PAIRS) expect(Object.values(UI_PAIRS).some((p) => p.fg === fg && p.bg === bg), `${where}: ${fg} on ${bg}`).toBe(true);
   });
 
   it('every colour variable is in some pair; decorative only for --line-subtle; keys name their variables', () => {

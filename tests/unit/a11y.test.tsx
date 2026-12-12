@@ -1659,7 +1659,9 @@ describe('the stylesheet', () => {
   });
 
   it('reduced motion: every rule that moves is stopped under prefers-reduced-motion: reduce (11)', () => {
-    const moving = rules.filter((r) => r.within.length === 0 && r.decls.some(([p, v]) => /^(transition|animation)/.test(p) && v !== 'none'));
+    // Every block but the reduced-motion one: a transition inside a narrow-window or other at-rule counts too (fix M6).
+    const reduce = (r: (typeof rules)[number]): boolean => r.within.some((w) => /prefers-reduced-motion:\s*reduce/.test(w));
+    const moving = rules.filter((r) => !reduce(r) && r.decls.some(([p, v]) => /^(transition|animation)/.test(p) && v !== 'none'));
     expect(moving.map((r) => r.selector)).toEqual(['button']);
     const still = rules.filter((r) => r.within.some((w) => /prefers-reduced-motion:\s*reduce/.test(w)));
     for (const r of moving) expect(still.find((x) => x.selector === r.selector && value(x, 'transition') === 'none'), r.selector).toBeDefined();
@@ -1668,6 +1670,42 @@ describe('the stylesheet', () => {
   it('controls are at least 24 px tall: buttons 36, fields 32, link-style buttons and nav links 24', () => {
     const min = (sel: string): string | undefined => value(rules.find((r) => r.selector.split(',').map((x) => x.trim()).includes(sel))!, 'min-height');
     expect([min('button'), min("input:not([type='checkbox']):not([type='radio'])"), min('button.link')]).toEqual(['36px', '32px', '24px']);
+  });
+
+  /** The declarations of the rule whose selector list holds exactly `sel` (the last such rule). */
+  const ruleFor = (sel: string): Record<string, string> => Object.fromEntries(rules.filter((r) => r.within.length === 0 && r.selector.split(',').map((x) => x.trim()).includes(sel)).flatMap((r) => r.decls));
+
+  it('fix C1: a checkbox or radio draws its mark only when checked (forced colours repaint even a transparent border)', () => {
+    const marks = rules.filter((r) => /input\[type='(?:checkbox|radio)'\][^,]*::before/.test(r.selector));
+    expect(marks.length).toBeGreaterThanOrEqual(4);
+    for (const r of marks) {
+      if (r.selector.split(',').every((x) => x.includes(':checked'))) continue;
+      const widths = r.decls.filter(([p]) => p === 'border' || p === 'border-width' || /^border-(?:top|right|bottom|left)(?:-width)?$/.test(p)).map(([, v]) => v);
+      for (const w of widths) expect(w.split(/\s+/).filter((t) => /^[\d.]+(?:em|px)$/.test(t) && parseFloat(t) > 0), `${r.selector}: ${w}`).toEqual([]);
+    }
+    expect(ruleFor("input[type='checkbox']:checked::before")['border-width']).toBe('0 0.14em 0.14em 0');
+  });
+
+  it('fix M1: an alert differs from a notice by its border width too, not only by colour', () => {
+    expect([ruleFor('.alert')['border-width'], ruleFor('.alert')['border-left-width']]).toEqual(['2px', '4px']);
+    expect(ruleFor('.notice')['border-width']).toBeUndefined();
+  });
+
+  it('fix M2, M10: a filled button\'s second line takes the button\'s own text colour; a disabled link-style button is grey and not underlined', () => {
+    for (const sel of ['button.primary .sub', 'button.danger.strong .sub', '.answers button.deny .sub']) expect(ruleFor(sel).color, sel).toBe('inherit');
+    expect(ruleFor('button.link:disabled')).toMatchObject({ color: 'var(--disabled-fg)', 'text-decoration': 'none' });
+  });
+
+  it('fix M3, M4, I2: a plain fieldset draws no box; a list callout keeps its bullets off the bar; selects and field labels never pass their container', () => {
+    expect(ruleFor('fieldset.plain')).toMatchObject({ border: '0', padding: '0', margin: '0', 'min-width': '0' });
+    for (const sel of ['ul.alert', 'ul.notice']) expect(ruleFor(sel)['padding-left'], sel).toBe('calc(var(--space-3) + 1.25em)');
+    expect(ruleFor('select')['max-width']).toBe('100%');
+    for (const sel of ['form.log-filters label', 'form.fields label']) expect(ruleFor(sel), sel).toMatchObject({ 'min-width': '0', 'max-width': '100%' });
+  });
+
+  it('fix M8, M9: buttons beside 32 px fields are 32 px too; table cells line up on their first line, so a compact button sits with the row text', () => {
+    for (const sel of ['form.fields button', '.row button', '.field button']) expect(ruleFor(sel)['min-height'], sel).toBe('32px');
+    for (const sel of ['table.sites td', 'table.log td']) expect(ruleFor(sel)['vertical-align'], sel).toBe('baseline');
   });
 });
 
