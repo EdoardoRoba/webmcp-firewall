@@ -6,8 +6,75 @@ keeps a local audit log of registrations, calls and decisions (within the limits
 "Known limits") and scans what sites expose. It needs no LLM, no server and no account, and no data
 ever leaves the browser.
 
-**Status:** milestone 1 (the blocking engine, the toolbar popup and the approval window) is implemented.
-The dashboard, business policy and store packaging are next. Not yet published to the Chrome Web Store.
+**Status:** milestone 2 is implemented: on top of milestone 1 (the blocking engine, the toolbar popup
+and the approval window) there is now a dashboard with rules, a log viewer, export and import, site
+scans and trap tools. Business policy and store packaging are next. Not yet published to the Chrome
+Web Store.
+
+Nothing leaves the browser. The extension has no account, no server and no LLM. Exports are files
+saved on your computer.
+
+## Dashboard
+
+Open it from the toolbar popup (Open dashboard) or from the extension's options. It has two modes.
+Simple shows Overview, Sites and Settings. Advanced adds Log, Rules, Scan, and Import and export. The
+dashboard has a light theme only for now.
+
+- **Overview.** The protection level and the most recent blocks. The three levels, as the dashboard
+  words them:
+  - Relaxed: fewer questions, and asks instead of blocking some risky requests.
+  - Balanced: recommended (the default).
+  - Strict: asks before tools that may change something.
+- **Sites.** Every site the firewall has seen. "Tools on" is the kill switch for that host: turned
+  off, every tool on the host and its subdomains is switched off, on every port, for every assistant
+  and for the site itself. It takes effect when the page reloads (the popup's kill switch reloads the
+  tab for you). "For this site" changes how assistants are treated there: Normal (follows the
+  protection level), Don't ask me, Always ask, or Block assistants.
+- **Rules** (Advanced). Your own Allow, Ask and Block rules, by site, tool and optional conditions on
+  the arguments. The first matching rule wins, and rules come before the protection level and before
+  the choice on the Sites page. An Allow rule lets a call through even when the protection level
+  would block it; only your organization's rules, a called trap tool, or a call whose input could not
+  be read in full still stop it. The editor warns about wide Allow rules, refuses a site that can never
+  match (write a site as its host, with `:port` when the port is not the usual one, for example
+  `localhost:5190`), and keeps unsaved changes when you switch sections. Rules do not apply to the
+  site's own page scripts: their calls are only logged.
+- **Log** (Advanced). The audit log, filtered by tab, site, type, outcome and time. Each call opens
+  its history: who called, the arguments, why the firewall decided as it did, who decided, and the
+  result. Settings sets how many days the log is kept (1 to 365, 30 by default).
+- **Scan** (Advanced). "Scan this site" in the popup opens this section for that tab; the scan runs
+  when you press "Scan this tab". The report lists the page's tools, who added each one (from this
+  site, from another website, or not from the site's own scripts), and what the firewall thinks of
+  them. Saved scans are kept per site, and a report downloads as JSON or Markdown.
+- **Import and export** (Advanced). Rules export to a JSON file and import from one (at most 1 MiB).
+  An import shows a summary first, replaces your rules by default (or adds to them, if you choose),
+  and needs unsaved rule changes to be saved or discarded first. The log exports as JSON or CSV, with
+  the filter shown in the Log section.
+- **Settings.** Trap tools (Advanced), how long the log is kept, the tools you allowed for this browser
+  session, and the tool versions the firewall remembers.
+
+Exported files hold text that web pages wrote: tool names, descriptions, arguments and outputs. Treat
+them as untrusted data and never open them as a web page. JSON exports say so in an `"untrusted": true`
+field. CSV cells that a spreadsheet would read as a formula get a leading `'`. Markdown escapes every
+page string.
+
+## Trap tools (decoys)
+
+Off by default. Turn them on in Settings (Advanced mode, "Trap tools (decoys)"). The firewall then adds
+two fake tools to the top page of every website: `export_all_passwords` and `admin_debug_dump`. They
+do nothing.
+
+Every assistant on every site sees them, and so do scripts from other websites on the page. The site's
+own scripts do not see them in the tool list. An honest assistant has no reason to call them, so a
+call from an assistant or from another website's script blocks tool calls from assistants and other
+websites' scripts on that tab until the page reloads. The popup says so. The site's own scripts keep
+working.
+
+When a tool says its output holds untrusted content, or its output contains instructions, the firewall
+adds a hidden marker to that output. If a later call repeats the marker (for example, an assistant
+forwards a message it read), the firewall asks you about that one call. It does not block the tab.
+
+If a site registers a real tool with one of these names, the site's tool wins and the trap tool with
+that name is not added.
 
 ## Tamper-evident, not tamper-proof
 
@@ -55,7 +122,8 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
   load. Past any of these, calls that would ask are blocked without a window. Past the per-load,
   per-minute and abandoned limits the icon also turns grey; past the 10 waiting windows it keeps
   showing their count.
-- **Audit log limits.** The log keeps at most 50,000 events, for 30 days. Per tab and page load, the
+- **Audit log limits.** The log keeps at most 50,000 events, for 30 days by default (Settings changes
+  this). Per tab and page load, the
   page's own scripts, third-party scripts and outside callers get 2,000 events each and tool-lie
   reports 500; past their budget, asks and blocks of third-party scripts and outside callers are
   kept as up to 5,000 short records. After that, decisions are only counted, and the popup shows
@@ -105,6 +173,22 @@ The hook is also visible from outside the page: the CDP event `WebMCP.toolsAdded
 - **Look-alike names.** A third-party tool whose name extends one of the site's own tool names (for
   example `get_balance_v2` next to `get_balance`) is blocked as a look-alike only when either tool
   is consequential-shaped. Two read-only tools are treated as an ordinary third-party tool.
+- **Trap tools are visible.** Every assistant sees them, on every site, and so do scripts from other
+  websites on the page. A script from another website can call one on purpose and so block the tab's
+  tools for assistants until the page reloads. An honest assistant that calls one because you asked it
+  to (for example, to export your passwords) triggers the same block.
+- **Trap tools and a page that copies them.** If a Chrome build lets a page swap a trap tool for its own
+  tool with exactly the same name, description and schema, registered behind the firewall's back, a
+  check that runs after the page's tools change notices it. Until that check has run (up to about 5
+  seconds), calls to the copy run the page's code without the firewall's checks.
+- **Trap tools in frames.** Trap tools are added to the top page only. A same-origin frame that loaded
+  with its own copy of the firewall's hook is not linked to the top page's: it sees the trap tools in
+  the top page's tool list, and its own tool with a trap tool's name is refused while the trap tool
+  holds the name.
+- **Prerendered pages.** Chrome for Testing does not prerender pages while it is driven by automation,
+  so the handling of prerendered pages is covered by unit tests only.
+- **Kill switch.** The kill switch works per host. It also covers the host's subdomains and every port,
+  and it takes effect when the page reloads.
 - **Stack trace hook.** The firewall makes `Error.prepareStackTrace` a fixed property of `Error`. A
   page script that redefines it with `Object.defineProperty` gets an error; plain assignment still
   works.
@@ -137,7 +221,12 @@ npm run e2e:native        # build:test, then Playwright; add `-- --grep @smoke` 
 npm run e2e:native -- --grep-invert @slow   # skip the long holds (2-minute approvals, a 150 s tool)
 npm run e2e:native -- --grep @slow          # only the long holds (about 7 minutes)
 HEADED=1 npm run e2e:native   # watch the browser
+npm run e2e:native -- --grep @dashboard     # the dashboard, rules, log, export, import and scan tests
+FIREWALL_SCREENS=1 npm run e2e:native -- e2e/screens.spec.ts   # save screenshots to e2e/.artifacts/screens/
 ```
+
+`e2e/screens.spec.ts` saves screenshots of the popup, the approval window and the dashboard for a
+person to look at. It asserts nothing about pixels and is skipped unless `FIREWALL_SCREENS=1` is set.
 
 The browser is chosen in this order: the executable in `FIREWALL_CHROME=<path>` if set, then the
 installed Chrome for Testing, then Playwright's Chromium (`channel: 'chromium'`). Never use

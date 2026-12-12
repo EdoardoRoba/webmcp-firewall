@@ -46,7 +46,7 @@ test('popup shows the fixture tab\'s status and tool count', async ({ context, e
   await expect(popup.getByTestId('footer')).toContainText('tamper-evident');
 });
 
-test('the dashboard loads its settings under the extension CSP, and the popup links to it', async ({ context, engine, extensionId }) => {
+test('the dashboard loads its settings under the extension CSP, and the popup opens it @dashboard', async ({ context, engine, extensionId, dashboard: dashboards }) => {
   await fixturePage(context);
   const tabId = await engine.tabId(FIXTURE);
   const popup = await context.newPage();
@@ -66,6 +66,12 @@ test('the dashboard loads its settings under the extension CSP, and the popup li
   await expect(dashboard.getByRole('heading', { level: 2 })).toHaveText('Scan');
   await expect(dashboard.getByTestId('read-only')).toBeVisible();
   expect(errors).toEqual([]);
+
+  // Open dashboard in the popup: the options page, in Simple mode with only the Simple sections.
+  const opened = await dashboards.viaPopup(tabId);
+  expect(new URL(opened.url()).pathname).toBe('/dashboard.html');
+  await expect(opened.getByRole('heading', { level: 1 })).toHaveText('WebMCP Firewall');
+  await expect(opened.getByRole('navigation').getByRole('link')).toHaveText(['Overview', 'Sites', 'Settings']);
 });
 
 test('deny in the approval window blocks the page-side call', async ({ context, approvals }) => {
