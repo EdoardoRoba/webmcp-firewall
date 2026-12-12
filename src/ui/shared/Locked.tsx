@@ -1,6 +1,7 @@
 /**
  * Wraps a policy-lockable control. Locked: the control sits in a disabled fieldset (so every input
- * inside is disabled, greyed by ui.css) with the note "Set by your organization", which describes
+ * inside is disabled, greyed by ui.css) with the note "Set by your organization" after a lock icon
+ * (hidden from screen readers: the words say it), which describes
  * the fieldset (`aria-describedby`, with `describedBy`: more reasons by id), so a screen reader
  * hears why the control does nothing; the worker refuses the write anyway. Unlocked: the control as
  * it is, in a wrapper that takes no room (`display: contents`).
@@ -12,6 +13,7 @@
 import type { ComponentChildren } from 'preact';
 import { useId, useLayoutEffect, useRef } from 'preact/hooks';
 import { LOCKED_TEXT } from '../../shared/locks';
+import { Icon } from './Icon';
 
 export function Locked({ locked, children, describedBy }: { locked: boolean; children: ComponentChildren; describedBy?: string }) {
   const id = `locked-${useId()}`;
@@ -47,6 +49,7 @@ export function Locked({ locked, children, describedBy }: { locked: boolean; chi
         {children}
       </fieldset>
       <p class="notice" id={id} data-testid="locked-note" tabIndex={-1} ref={note}>
+        <Icon name="lock" />
         {LOCKED_TEXT}
       </p>
     </div>

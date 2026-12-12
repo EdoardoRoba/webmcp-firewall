@@ -27,6 +27,8 @@ import type { SchemaFlag, ScanReport, ScanTool } from '../../engine/scan';
 import { headUnits } from '../../shared/args-text';
 import type { StatusView } from '../../engine/engine';
 import type { Finding, PresetName } from '../../shared/types';
+import { AlertText } from '../shared/AlertText';
+import { Icon } from '../shared/Icon';
 import { download as saveFile } from '../shared/download';
 import { SCAN_INCOMPLETE, scanJson, scanMarkdown, scanPartyText } from '../shared/export';
 import { cut, findingText, inactiveText, PARTIAL_HEADLINE, shown, shownInline } from '../shared/text';
@@ -243,7 +245,8 @@ function ToolRow({ t, site }: { t: unknown; site: unknown }) {
         ) : (
           <ul class="plain">
             {findings.map((f, i) => (
-              <li key={i} data-testid="scan-finding">
+              <li key={i} class="warn" data-testid="scan-finding">
+                <Icon name="alert" />
                 {findingText({ ...f, reason: cut(str(f.reason), SCAN_CELL_CHARS) })}
               </li>
             ))}
@@ -283,16 +286,18 @@ function Report({ r, saved, headingRef, onBack, backText }: { r: ScanReport; sav
   const forms = arr(o.forms).map((f) => (isObj(f) ? `${cell(f.name)}${f.guarded === true ? ` (${T.guarded})` : ''}` : cell(f)));
   const notes = arr(o.notes).map((x) => shown(str(x), SCAN_CELL_CHARS * 2));
   return (
-    <div data-testid="scan-report">
+    <div class="panel" data-testid="scan-report">
       <div data-testid="scan-header">
-        <h3 id="scan-heading" data-testid="scan-heading" tabIndex={-1} ref={headingRef}>
-          {saved ? T.saved(time) : T.latest(site)}
-        </h3>
-        {onBack !== null && (
-          <button type="button" data-testid="scan-back" onClick={onBack}>
-            {backText}
-          </button>
-        )}
+        <div class="row panel-head">
+          <h3 id="scan-heading" data-testid="scan-heading" tabIndex={-1} ref={headingRef}>
+            {saved ? T.saved(time) : T.latest(site)}
+          </h3>
+          {onBack !== null && (
+            <button type="button" data-testid="scan-back" onClick={onBack}>
+              {backText}
+            </button>
+          )}
+        </div>
         <ul class="plain">
           {saved && <li>{T.site(site)}</li>}
           <li>{T.scannedAt(time)}</li>
@@ -303,7 +308,7 @@ function Report({ r, saved, headingRef, onBack, backText }: { r: ScanReport; sav
       </div>
       {o.truncated === true && (
         <p class="alert" data-testid="scan-incomplete">
-          {T.showing(tools.length)} {T.incomplete}
+          <AlertText text={`${T.showing(tools.length)} ${T.incomplete}`} />
         </p>
       )}
       {notes.length > 0 && <NameList id="scan-notes" title={T.notesTitle} names={notes} />}
@@ -344,7 +349,7 @@ async function ask<A>(f: () => Promise<A>): Promise<A | undefined> {
   }
 }
 
-export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
+export function ScanView({ api, readOnly, scanTab, download, lead }: SectionProps) {
   const save = download ?? saveFile;
   const [latest, setLatest] = useState<ScanReport | null>(null);
   const [savedShown, setSavedShown] = useState<HistoryItem | null>(null);
@@ -490,12 +495,15 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
     } else void loadHistory(site);
   };
 
+  /** The scan ran but its report was not kept in the history: a partial failure. */
+  const statusFailed = status.endsWith(T.notStored);
   const historySite =
     savedShown !== null ? str(savedShown.report.site) : latest !== null ? str(latest.site) : sites.phase === 'ok' && pickedSite !== '' ? (sites.items[Number(pickedSite)] ?? null) : null;
 
   return (
     <section aria-labelledby="section-title" data-testid="scan">
       <h2 id="section-title">{T.title}</h2>
+      {lead}
       {readOnly && (
         <p class="notice" data-testid="read-only">
           {READ_ONLY_NOTE}
@@ -503,31 +511,36 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
       )}
       <p class="explain">{T.intro}</p>
       {scanTab === null ? (
-        <p data-testid="scan-no-tab">{T.noTab}</p>
+        <p class="empty-state" data-testid="scan-no-tab">
+          {T.noTab}
+        </p>
       ) : (
-        <div class="row">
+        <div class="row main-actions">
           {latest === null && <p>{T.ready}</p>}
-          <button type="button" data-testid="scan-run" disabled={readOnly || running} onClick={() => void run()}>
+          <button type="button" class="primary" data-testid="scan-run" disabled={readOnly || running} onClick={() => void run()}>
             {latest === null ? T.scan : T.again}
           </button>
         </div>
       )}
-      <p class="notice" role="status" aria-live="polite" data-testid="scan-status">
-        {status}
+      {/* A quiet status line; a scan that finished but was not saved says so as an alert. */}
+      <p class={statusFailed ? 'alert' : 'explain'} role="status" aria-live="polite" data-testid="scan-status">
+        {statusFailed ? <AlertText text={status} /> : status}
       </p>
       {error !== null && (
         <div class="alert" role="alert">
-          <p data-testid="scan-error">{error.text}</p>
+          <p data-testid="scan-error">
+            <AlertText text={error.text} />
+          </p>
           {error.keptTime !== null && <p data-testid="scan-kept">{T.kept(error.keptTime)}</p>}
         </div>
       )}
       {shownReport === null && latest === null && (
         <div data-testid="scan-saved-sites">
-          {sites.phase === 'loading' && <p class="notice">{T.sitesLoading}</p>}
+          {sites.phase === 'loading' && <p class="explain">{T.sitesLoading}</p>}
           {sites.phase === 'failed' && (
             <div class="row">
               <p class="alert" role="alert" data-testid="scan-sites-error">
-                {T.sitesFailed}
+                <AlertText text={T.sitesFailed} />
               </p>
               <button type="button" data-testid="scan-sites-retry" onClick={() => void loadSites()}>
                 {T.tryAgain}
@@ -536,7 +549,7 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
           )}
           {sites.phase === 'ok' &&
             (sites.items.length === 0 ? (
-              <p>{T.sitesEmpty}</p>
+              <p class="empty-state">{T.sitesEmpty}</p>
             ) : (
               <>
                 <label>
@@ -580,7 +593,7 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
           </div>
           {downloadFailed && (
             <p class="alert" role="alert" data-testid="scan-download-error">
-              {T.downloadFailed}
+              <AlertText text={T.downloadFailed} />
             </p>
           )}
         </>
@@ -588,12 +601,16 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
       <div data-testid="scan-history">
         <h3>{T.historyTitle}</h3>
         {history.phase === 'none' && <p class="explain">{T.historyNoReport}</p>}
-        {history.phase === 'loading' && <p class="notice">{T.historyLoading}</p>}
-        {history.phase === 'invalid' && <p class="notice">{T.historyInvalid}</p>}
+        {history.phase === 'loading' && <p class="explain">{T.historyLoading}</p>}
+        {history.phase === 'invalid' && (
+          <p class="alert">
+            <AlertText text={T.historyInvalid} />
+          </p>
+        )}
         {history.phase === 'failed' && (
           <div class="row">
             <p class="alert" role="alert" data-testid="scan-history-error">
-              {T.historyFailed}
+              <AlertText text={T.historyFailed} />
             </p>
             {historySite !== null && (
               <button type="button" data-testid="scan-history-retry" onClick={() => void loadHistory(historySite)}>
@@ -604,7 +621,7 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
         )}
         {history.phase === 'ok' &&
           (history.items.length === 0 ? (
-            <p>{T.historyEmpty}</p>
+            <p class="empty-state">{T.historyEmpty}</p>
           ) : (
             <>
               <ul class="plain">

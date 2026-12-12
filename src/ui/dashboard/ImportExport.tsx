@@ -22,6 +22,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { LogFilter } from '../../engine/log';
 import { RULESET_LIMITS, validateRuleSet, type Rule, type RuleSet } from '../../engine/rules';
+import { AlertText } from '../shared/AlertText';
 import { download as saveFile } from '../shared/download';
 import { exportLog, rulesJson, type LogExport } from '../shared/export';
 import { IMPORT_MAX_BYTES, IMPORT_TEXT, parseRulesImport, type ImportSummary } from '../shared/import';
@@ -147,7 +148,7 @@ type ExportState =
 
 const TYPES: Record<Format, 'application/json' | 'text/csv'> = { json: 'application/json', csv: 'text/csv' };
 
-export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter, download }: SectionProps) {
+export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter, download, lead }: SectionProps) {
   const save = download ?? saveFile;
   const filter: LogFilter = isObj(logFilter) ? logFilter : {};
   const locked = view?.locks?.userRules === true;
@@ -342,11 +343,13 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
               ? T.saveFailed
               : '';
   const desc = filterText(filter);
+  const rulesFailed = rulesStatus !== '' && rulesStatus !== T.rulesExported;
   const s = pending?.summary;
 
   return (
     <section aria-labelledby="section-title" data-testid="import-export">
       <h2 id="section-title">{T.title}</h2>
+      {lead}
       {readOnly && (
         <p class="notice" data-testid="read-only">
           {READ_ONLY_NOTE}
@@ -356,8 +359,8 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
 
       <h3>{T.rulesTitle}</h3>
       {view === null ? (
-        <p class="notice" data-testid="rules-unavailable">
-          {T.rulesUnavailable}
+        <p class="alert" data-testid="rules-unavailable">
+          <AlertText text={T.rulesUnavailable} />
         </p>
       ) : (
         <>
@@ -370,8 +373,9 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
             <button type="button" data-testid="export-rules" onClick={exportRules}>
               {T.exportRules}
             </button>
-            <p class="notice" role="status" aria-live="polite" data-testid="export-rules-status">
-              {rulesStatus}
+            {/* Saved is a note; not exported or not saved is an alert (the same region, so it is announced). */}
+            <p class={rulesFailed ? 'alert' : 'notice'} role="status" aria-live="polite" data-testid="export-rules-status">
+              {rulesFailed ? <AlertText text={rulesStatus} /> : rulesStatus}
             </p>
           </div>
           <Locked locked={locked}>
@@ -394,7 +398,11 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
                 <div data-testid="import-review">
                   <div data-testid="import-preview">
                     <p>{appending ? T.appendPreview(s.rules) : T.replacePreview(s.rules)}</p>
-                    {!appending && stored !== null && stored.length > 0 && <p class="alert">{T.replaceRemoves(stored.length)}</p>}
+                    {!appending && stored !== null && stored.length > 0 && (
+                      <p class="alert">
+                        <AlertText text={T.replaceRemoves(stored.length)} />
+                      </p>
+                    )}
                     <ul class="explain">
                       <li>{T.allowCount(s.allow)}</li>
                       {s.wide > 0 && <li class="alert">{T.wideCount(s.wide)}</li>}
@@ -405,24 +413,28 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
                   <label>
                     <input type="checkbox" data-testid="import-append" checked={appending} disabled={!canAppend} onChange={(e) => setAppend(e.currentTarget.checked)} /> {T.append}
                   </label>
-                  {!canAppend && <p class="notice">{T.appendUnreadable}</p>}
+                  {!canAppend && (
+                    <p class="alert">
+                      <AlertText text={T.appendUnreadable} />
+                    </p>
+                  )}
                   {overLimit && (
                     <p class="alert" role="alert" data-testid="import-over-limit">
-                      {T.overLimit(total)}
+                      <AlertText text={T.overLimit(total)} />
                     </p>
                   )}
                   {drafts && (
                     <div class="row">
                       <p class="alert" role="alert" data-testid="import-drafts">
-                        {T.draftsFirst}
+                        <AlertText text={T.draftsFirst} />
                       </p>
                       <button type="button" data-testid="import-discard-drafts" onClick={() => rulesDraft?.set(null)}>
                         {T.discardDrafts}
                       </button>
                     </div>
                   )}
-                  <div class="row">
-                    <button type="button" data-testid="import-confirm" disabled={!canConfirm} onClick={() => void confirm()}>
+                  <div class="row main-actions">
+                    <button type="button" class="primary" data-testid="import-confirm" disabled={!canConfirm} onClick={() => void confirm()}>
                       {T.confirm}
                     </button>
                     <button type="button" data-testid="import-cancel" onClick={cancelImport}>
@@ -435,7 +447,7 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
           </Locked>
           {/* One live region for every outcome: anything but an import that took looks like an alert. */}
           <p class={importStatus === null || importStatus.kind === 'imported' ? 'notice' : 'alert'} role="status" aria-live="polite" data-testid="import-status">
-            {importStatus === null ? '' : importStatus.kind === 'imported' ? T.imported(importStatus.n) : importStatus.kind === 'locked' ? DRAFT_LOCKED : importStatus.kind === 'conflict' ? (importStatus.append ? T.conflict : T.conflictReplace) : T.notImported}
+            {importStatus === null ? '' : importStatus.kind === 'imported' ? T.imported(importStatus.n) : <AlertText text={importStatus.kind === 'locked' ? DRAFT_LOCKED : importStatus.kind === 'conflict' ? (importStatus.append ? T.conflict : T.conflictReplace) : T.notImported} />}
           </p>
         </>
       )}
@@ -463,17 +475,17 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
         )}
       </div>
       {exp.phase === 'running' && (
-        <p class="notice" data-testid="export-count">
+        <p class="explain" data-testid="export-count">
           {exp.searching ? T.searching(exp.n) : T.progress(exp.n)}
         </p>
       )}
-      <p class="notice" role="status" aria-live="polite" data-testid="export-progress">
-        {progressText}
+      <p class={exp.phase === 'save-failed' ? 'alert' : 'notice'} role="status" aria-live="polite" data-testid="export-progress">
+        {exp.phase === 'save-failed' ? <AlertText text={progressText} /> : progressText}
       </p>
       {exp.phase === 'failed' && (
         <div class="row">
           <p class="alert" role="alert" data-testid="export-error">
-            {T.failed(exp.n)}
+            <AlertText text={T.failed(exp.n)} />
           </p>
           {exp.n > 0 && (
             <>

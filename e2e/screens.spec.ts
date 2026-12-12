@@ -257,6 +257,7 @@ test('screens: dashboard in Simple mode @screens', async ({ context, dashboard }
   const dash = await dashboard.open();
   await expect(dash.getByTestId('mode-simple')).toBeChecked();
   await shot(dash, 'simple-overview');
+  await narrowShot(dash, 'simple-overview-320');
   await section(dash, 'sites');
   await expect(dash.getByTestId('site-row').first()).toBeVisible();
   await shot(dash, 'simple-sites');
@@ -265,6 +266,7 @@ test('screens: dashboard in Simple mode @screens', async ({ context, dashboard }
   await section(dash, 'settings');
   await expect(dash.getByTestId('pin-row').first()).toBeVisible();
   await shot(dash, 'simple-settings');
+  await narrowShot(dash, 'simple-settings-320');
 });
 
 test('screens: dashboard in Advanced mode @screens', async ({ context, engine, approvals, dashboard }) => {
@@ -307,9 +309,18 @@ test('screens: dashboard in Advanced mode @screens', async ({ context, engine, a
   await expect(dash.getByTestId('pin-row').first()).toBeVisible();
   await shot(dash, 'advanced-settings');
   await cardShot(dash, 'advanced-settings-400');
+  await narrowShot(dash, 'advanced-settings-320');
 
   await section(dash, 'import-export');
   await shot(dash, 'advanced-import-export');
+  await narrowShot(dash, 'advanced-import-export-320');
+
+  await section(dash, 'sites');
+  await expect(dash.getByTestId('site-row').first()).toBeVisible();
+  await shot(dash, 'advanced-sites');
+  await section(dash, 'log');
+  await expect(dash.getByTestId('log-row').first()).toBeVisible();
+  await shot(dash, 'advanced-log');
 
   const scan = await dashboard.open(`?scan=${tabId}#scan`);
   await scan.getByTestId('scan-run').click();
@@ -326,11 +337,49 @@ test('screens: a policy in force, the locked level and the Policy section @scree
   await expect(dash.getByTestId('locked-note').first()).toHaveText('Set by your organization');
   await shot(dash, 'policy-locked-level');
   await cardShot(dash, 'policy-locked-level-400');
+  await narrowShot(dash, 'policy-locked-level-320');
   await section(dash, 'settings');
   await shot(dash, 'policy-locked-settings');
+  await narrowShot(dash, 'policy-locked-settings-320');
   await advanced(dash);
   await section(dash, 'policy');
   await expect(dash.getByTestId('policy-field-preset')).toContainText('Strict');
   await shot(dash, 'policy-section');
   await cardShot(dash, 'policy-section-400');
+  await narrowShot(dash, 'policy-section-320');
+});
+
+/**
+ * Every list and table page with nothing in it, in a fresh profile: each must look intentional
+ * (an empty-state block, not a blank page). Overview: nothing blocked; Sites: no sites; Settings: no
+ * session allowances or remembered versions; Log: no entry matches; Rules: no rules; Scan: no tab
+ * and no saved scan.
+ */
+test('screens: empty states @screens', async ({ dashboard }) => {
+  const dash = await dashboard.open();
+  await expect(dash.getByTestId('mode-simple')).toBeChecked();
+  await expect(dash.getByTestId('preset')).toBeVisible();
+  await shot(dash, 'empty-overview');
+  await section(dash, 'sites');
+  await expect(dash.getByText('No sites yet.')).toBeVisible();
+  await shot(dash, 'empty-sites');
+  await narrowShot(dash, 'empty-sites-320');
+  await section(dash, 'settings');
+  await expect(dash.getByText('Nothing is allowed for this session.')).toBeVisible();
+  await shot(dash, 'empty-settings');
+  await advanced(dash);
+  await section(dash, 'log');
+  // The fresh log holds the mode change: a filter that matches nothing.
+  await dash.getByTestId('log-filter-outcome').selectOption('block');
+  await dash.getByTestId('log-apply').click();
+  await expect(dash.getByTestId('log-status')).toHaveText('No log entries match.');
+  await shot(dash, 'empty-log');
+  await narrowShot(dash, 'empty-log-320');
+  await section(dash, 'rules');
+  await expect(dash.getByTestId('rules-empty')).toBeVisible();
+  await shot(dash, 'empty-rules');
+  await section(dash, 'scan');
+  await expect(dash.getByTestId('scan-no-tab')).toBeVisible();
+  await shot(dash, 'empty-scan');
+  await narrowShot(dash, 'empty-scan-320');
 });

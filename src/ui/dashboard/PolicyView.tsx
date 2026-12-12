@@ -12,6 +12,8 @@
 import { KILL_SWITCH_NOT_APPLIED, POLICY_FIELD_LABELS, POLICY_FIELDS, POLICY_NOT_SET_HINT, POLICY_NOT_SET_TEXT, type ManagedPolicy, type PolicyField } from '../../engine/policy';
 import type { PolicyState } from '../../engine/policy-state';
 import type { PresetName } from '../../shared/types';
+import { AlertText } from '../shared/AlertText';
+import { Icon } from '../shared/Icon';
 import { fieldIssues, ISSUE_CHARS, killSwitchNotApplied, policyBeingRead, policyNoneSet, policyNotSaved, policyShown, wholeProblem } from '../shared/policy';
 import { shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
@@ -131,7 +133,9 @@ function Whole({ p }: { p: PolicyState }) {
   }
   return (
     <div class="alert" data-testid="policy-whole">
-      <p>{typeof p.readError === 'string' && p.readError !== '' ? T.readError : T.wholeUnusable}</p>
+      <p>
+        <AlertText text={typeof p.readError === 'string' && p.readError !== '' ? T.readError : T.wholeUnusable} />
+      </p>
       <p>{whole.someApplied ? T.wholeSomeApplied : whole.keptLast ? T.wholeKeptLast : T.wholeKeptNone}</p>
       <p class="value" data-testid="policy-whole-reason">
         {T.reason(shown(whole.reason, ISSUE_CHARS))}
@@ -155,12 +159,12 @@ function KillSwitchFailed({ p }: { p: PolicyState }) {
   const kept = p.issues.some((i) => i.field === 'killSwitchSites' && i.kept === 'last-valid');
   return (
     <p class="alert" data-testid="policy-kill-switch-failed">
-      {T.killSwitchNotApplied} {kept ? T.killSwitchKept : T.killSwitchNone}
+      <AlertText text={`${T.killSwitchNotApplied} ${kept ? T.killSwitchKept : T.killSwitchNone}`} />
     </p>
   );
 }
 
-export function PolicyView({ policy, checksDone = false }: Pick<SectionProps, 'policy'> & { /** The page stopped reading the policy again while it is still being read. */ checksDone?: boolean }) {
+export function PolicyView({ policy, checksDone = false, lead }: Pick<SectionProps, 'policy' | 'lead'> & { /** The page stopped reading the policy again while it is still being read. */ checksDone?: boolean }) {
   if (!policyShown(policy)) return null;
   const p = policy;
   const issues = fieldIssues(p);
@@ -169,6 +173,7 @@ export function PolicyView({ policy, checksDone = false }: Pick<SectionProps, 'p
   return (
     <section aria-labelledby="section-title" data-testid="policy">
       <h2 id="section-title">{T.title}</h2>
+      {lead}
       <p data-testid="policy-summary">{reading ? (checksDone ? `${T.beingRead} ${T.reloadToCheck}` : T.beingRead) : p.managed ? T.managed : policyNoneSet(p) ? T.none : T.notUsable}</p>
       {typeof p.readAt === 'number' && !(reading && !p.managed) ? (
         <p class="explain" data-testid="policy-read">
@@ -183,8 +188,8 @@ export function PolicyView({ policy, checksDone = false }: Pick<SectionProps, 'p
       )}
       <Whole p={p} />
       {policyNotSaved(p) && (
-        <p class="notice" data-testid="policy-not-saved">
-          {T.notSaved}
+        <p class="alert" data-testid="policy-not-saved">
+          <AlertText text={T.notSaved} />
         </p>
       )}
       <KillSwitchFailed p={p} />
@@ -207,7 +212,7 @@ export function PolicyView({ policy, checksDone = false }: Pick<SectionProps, 'p
                     )}
                     {issue !== undefined && (
                       <p class="alert" data-testid="policy-issue">
-                        {T.issue(shown(issue.error, ISSUE_CHARS))} {issue.kept === 'last-valid' ? T.keptLast : keptInstalled(f, issue, hosts) ? T.keptInstalled : T.keptNone}
+                        <AlertText text={`${T.issue(shown(issue.error, ISSUE_CHARS))} ${issue.kept === 'last-valid' ? T.keptLast : keptInstalled(f, issue, hosts) ? T.keptInstalled : T.keptNone}`} />
                       </p>
                     )}
                   </dd>
@@ -262,7 +267,10 @@ export function PolicySimple({ policy, reachable = true, checksDone = false }: {
   const last = parts.filter((x): x is string => x !== null).join(' ');
   return (
     <div class="notice" data-testid="policy-simple">
-      <p>{T.simpleSets}</p>
+      <p>
+        <Icon name="lock" />
+        {T.simpleSets}
+      </p>
       <ul>
         {items.map(({ f, text }) => (
           <li key={f}>

@@ -16,6 +16,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { TRACE_MAX, type LogEvent } from '../../engine/log';
 import { APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, TOO_MANY_PENDING } from '../../shared/constants';
 import type { CallerKind, DecidedBy, Finding } from '../../shared/types';
+import { AlertText } from '../shared/AlertText';
 import type { FirewallApi } from '../shared/api';
 import { descriptionDiff, type DescriptionDiff } from '../shared/diff';
 import { DiffView } from '../shared/DiffView';
@@ -259,19 +260,19 @@ export function Trace({ api, row, onClose }: TraceProps) {
 
   const v = state.kind === 'ready' ? traceView(state.items, row, state.capped) : null;
   return (
-    <section class="trace" role="region" aria-labelledby="trace-title" tabIndex={-1} ref={ref} data-testid="trace">
-      <div class="row">
+    <section class="trace panel" role="region" aria-labelledby="trace-title" tabIndex={-1} ref={ref} data-testid="trace">
+      <div class="row panel-head">
         <h3 id="trace-title">{TRACE_TEXT.title}</h3>
         <button type="button" data-testid="trace-close" onClick={onClose}>
           {TRACE_TEXT.close}
         </button>
       </div>
       {state.kind === 'none' && <p data-testid="trace-none">{TRACE_TEXT.noTrace}</p>}
-      {state.kind === 'loading' && <p class="notice">{TRACE_TEXT.loading}</p>}
+      {state.kind === 'loading' && <p class="explain">{TRACE_TEXT.loading}</p>}
       {state.kind === 'failed' && (
         <div class="row">
           <p class="alert" role="alert" data-testid="trace-error">
-            {LOG_FAILED}
+            <AlertText text={LOG_FAILED} />
           </p>
           <button type="button" data-testid="trace-retry" onClick={() => void load()}>
             {TRACE_TEXT.retry}
@@ -453,8 +454,8 @@ export function EntryDetails({ row, onClose }: { row: Row; onClose(): void }) {
   const facts = entryFacts(row);
   const ids: Record<string, string> = { [ENTRY_TEXT.type]: 'entry-type', [ENTRY_TEXT.time]: 'entry-time', [ENTRY_TEXT.site]: 'entry-site' };
   return (
-    <section class="trace" role="region" aria-labelledby="entry-title" tabIndex={-1} ref={ref} data-testid="entry">
-      <div class="row">
+    <section class="trace panel" role="region" aria-labelledby="entry-title" tabIndex={-1} ref={ref} data-testid="entry">
+      <div class="row panel-head">
         <h3 id="entry-title">{ENTRY_TEXT.title}</h3>
         <button type="button" data-testid="entry-close" onClick={onClose}>
           {ENTRY_TEXT.close}

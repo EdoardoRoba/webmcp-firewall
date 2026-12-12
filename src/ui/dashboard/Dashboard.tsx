@@ -1,13 +1,14 @@
 /**
- * The dashboard (the extension's options page): a header, the Simple/Advanced switch, a section
- * nav and the current section. Sections reach the engine only through the page API, and write
- * settings only through `write(patch)`, which names the revision the view was read at: a write
- * that raced another one is refused whole (`conflict`), never half-applied.
+ * The dashboard (the extension's options page): a header (the app's mark, the title and the
+ * Simple/Advanced switch), the safety notices, the section tabs and the current section. Sections
+ * reach the engine only through the page API, and write settings only through `write(patch)`, which
+ * names the revision the view was read at: a write that raced another one is refused whole
+ * (`conflict`), never half-applied.
  *
  * Fails open, visibly: a worker that does not answer gets a plain notice and Try again; nothing
  * here blocks a site. Safety notices (unreadable settings, unreadable policy, no answer) show in
- * both modes, above everything else. While the settings are not ready, the mode switch is hidden
- * and only the sections that need no settings (`NEEDS_SETTINGS`) are offered, so the log stays
+ * both modes, right under the header, above the tabs and every section. While the settings are not
+ * ready, the mode switch is hidden and only the sections that need no settings (`NEEDS_SETTINGS`) are offered, so the log stays
  * reachable exactly when the firewall is not checking calls; unless the URL named the section,
  * the log is shown then, never an empty page. The stored value of unreadable settings is never rendered:
  * it is only written to a backup file as JSON text.
@@ -15,6 +16,7 @@
  * The location (`dashboard.html?scan=<tabId>#<section>`) is untrusted: anyone can open it.
  * `parseLocation` accepts only a known section and a tab id, and opening one only shows a section.
  */
+import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { LogFilter } from '../../engine/log';
 import type { SettingsPatch, WriteResult } from '../../engine/settings';
@@ -23,6 +25,8 @@ import { LOCKABLE_FIELDS, LOCKED_TEXT, lockedFields, type LockableField, type Lo
 import type { SettingsGetAnswer, SettingsView } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
 import type { download as saveFile } from '../shared/download';
+import { AlertText } from '../shared/AlertText';
+import { AppMark } from '../shared/AppMark';
 import { Boundary, BOUNDARY_TEXT } from '../shared/Boundary';
 import { policyBeingRead, policyHasProblem, policyShown } from '../shared/policy';
 import { FOOTER_TEXT } from '../shared/text';
@@ -156,6 +160,8 @@ export interface SectionProps {
   policy: PolicyState | null;
   /** The policy is still being read and the page has stopped reading it again (a reload checks again). */
   policyChecksDone?: boolean;
+  /** Shown under the section's heading: in Simple mode, the organization's short policy block (PolicySimple). */
+  lead?: ComponentChildren;
 }
 
 const isSection = (x: string): x is Section => (ADVANCED_SECTIONS as readonly string[]).includes(x);
@@ -230,7 +236,9 @@ function stateOf(a: SettingsGetAnswer | undefined): State {
 function NotResponding({ retry }: { retry(): void }) {
   return (
     <div class="alert" role="alert" data-testid="dashboard-error">
-      <p>{DASHBOARD_ERROR}</p>
+      <p>
+        <AlertText text={DASHBOARD_ERROR} />
+      </p>
       <button type="button" onClick={retry}>
         {SHELL_TEXT.tryAgain}
       </button>
@@ -240,7 +248,7 @@ function NotResponding({ retry }: { retry(): void }) {
 
 const PolicyError = () => (
   <p class="alert" role="alert" data-testid="policy-error">
-    {POLICY_ERROR}
+    <AlertText text={POLICY_ERROR} />
   </p>
 );
 
@@ -292,7 +300,9 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
 
   return (
     <div class="alert" data-testid="settings-invalid">
-      <p role="alert">{SETTINGS_INVALID}</p>
+      <p role="alert">
+        <AlertText text={SETTINGS_INVALID} />
+      </p>
       <p>{SHELL_TEXT.backupHint}</p>
       <div class="row">
         {hasRaw ? (
@@ -300,12 +310,12 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
             {SHELL_TEXT.backup}
           </button>
         ) : (
-          <p class="notice" data-testid="backup-unavailable">
+          <p class="explain" data-testid="backup-unavailable">
             {SHELL_TEXT.backupUnavailable}
           </p>
         )}
         {!confirming && (
-          <button type="button" ref={resetRef} data-testid="settings-reset" disabled={busy} onClick={() => setConfirming(true)}>
+          <button type="button" class="danger" ref={resetRef} data-testid="settings-reset" disabled={busy} onClick={() => setConfirming(true)}>
             {SHELL_TEXT.reset}
           </button>
         )}
@@ -313,7 +323,7 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
       {confirming && (
         <div class="row" data-testid="reset-confirmation">
           <p data-testid="reset-confirm-text">{resetConfirmText(answer.locks)}</p>
-          <button type="button" data-testid="settings-reset-confirm" disabled={busy} onClick={() => void reset()}>
+          <button type="button" class="danger strong" data-testid="settings-reset-confirm" disabled={busy} onClick={() => void reset()}>
             {SHELL_TEXT.resetYes}
           </button>
           <button type="button" ref={cancelRef} data-testid="settings-reset-cancel" disabled={busy} onClick={() => setConfirming(false)}>
@@ -324,12 +334,12 @@ function SettingsInvalid({ answer, api, download, reload }: { answer: Invalid; a
       {result === 'policy' && <PolicyError />}
       {result === 'backup-failed' && (
         <p class="alert" role="alert" data-testid="backup-error">
-          {BACKUP_ERROR}
+          <AlertText text={BACKUP_ERROR} />
         </p>
       )}
       {result === 'reset-failed' && (
         <p class="alert" role="alert" data-testid="reset-error">
-          {RESET_ERROR}
+          <AlertText text={RESET_ERROR} />
         </p>
       )}
     </div>
@@ -578,7 +588,9 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
   // Without settings, a section that needs them is not shown at all; with them, one outside the mode is read-only.
   const showSection = view !== null || !NEEDS_SETTINGS[shown];
   const readOnly = view !== null && !offered.includes(shown);
-  const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab, rulesDraft: { value: rulesDraft, set: setRulesDraft }, logFilter, setLogFilter, download, policy, policyChecksDone: checksDone };
+  // Simple mode: the organization's short policy block, under the section's heading (not above it).
+  const lead = view !== null && !advanced ? <PolicySimple policy={policy} reachable checksDone={checksDone} /> : undefined;
+  const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab, rulesDraft: { value: rulesDraft, set: setRulesDraft }, logFilter, setLogFilter, download, policy, policyChecksDone: checksDone, lead };
   // One notice, in both modes, wherever the person is; the Policy section says the details itself.
   const policyNotice = policyHasProblem(policy) && !(showSection && shown === 'policy');
   // M11: the notice alerts when a problem first shows; shown again after navigation (a remount),
@@ -592,8 +604,23 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
 
   return (
     <main class="dashboard">
-      <h1>{SHELL_TEXT.title}</h1>
-      {(state.kind === 'loading' || reloading) && <p class="notice">{SHELL_TEXT.loading}</p>}
+      {/* The header: the app's mark, the title and, once the settings are read, the mode switch (a segmented control). */}
+      <header class="dash-head">
+        <AppMark size={24} />
+        <h1>{SHELL_TEXT.title}</h1>
+        {view !== null && (
+          <fieldset class="mode" disabled={busy}>
+            <legend>{SHELL_TEXT.mode}</legend>
+            <label>
+              <input type="radio" name="mode" data-testid="mode-simple" checked={!advanced} onChange={() => void setMode(false)} /> {SHELL_TEXT.simple}
+            </label>
+            <label>
+              <input type="radio" name="mode" data-testid="mode-advanced" checked={advanced} onChange={() => void setMode(true)} /> {SHELL_TEXT.advanced}
+            </label>
+          </fieldset>
+        )}
+      </header>
+      {(state.kind === 'loading' || reloading) && <p class="explain">{SHELL_TEXT.loading}</p>}
       {!reloading && (state.kind === 'not-responding' || notice === 'not-responding') && <NotResponding retry={retry} />}
       {state.kind === 'policy' && (
         <div data-testid="policy-block">
@@ -607,41 +634,30 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
       {view !== null && notice === 'policy' && <PolicyError />}
       {policyNotice && (
         <p class="alert" role={noticeRole.current} data-testid="policy-notice">
-          {view !== null ? `${POLICY_NOTICE} ${POLICY_NOTICE_SEE}` : POLICY_NOTICE}
+          <AlertText text={view !== null ? `${POLICY_NOTICE} ${POLICY_NOTICE_SEE}` : POLICY_NOTICE} />
         </p>
       )}
       {/* Always in the page, so a notice put in it is announced. */}
       <div role="status" data-testid="shell-status">
         {view !== null && notice === 'locked' && <WriteLocked />}
         {view !== null && notice === 'conflict' && (
-          <p class="notice" data-testid="conflict-notice">
-            {CONFLICT_NOTICE}
+          <p class="alert" data-testid="conflict-notice">
+            <AlertText text={CONFLICT_NOTICE} />
           </p>
         )}
       </div>
       {view !== null && notice === 'write-invalid' && (
         <p class="alert" role="alert" data-testid="write-invalid">
-          {WRITE_INVALID}
+          <AlertText text={WRITE_INVALID} />
         </p>
       )}
       {view !== null && notice === 'write-failed' && (
         <p class="alert" role="alert" data-testid="write-error">
-          {WRITE_ERROR}
+          <AlertText text={WRITE_ERROR} />
         </p>
       )}
-      {view !== null && (
-        <fieldset class="mode" disabled={busy}>
-          <legend>{SHELL_TEXT.mode}</legend>
-          <label>
-            <input type="radio" name="mode" data-testid="mode-simple" checked={!advanced} onChange={() => void setMode(false)} /> {SHELL_TEXT.simple}
-          </label>
-          <label>
-            <input type="radio" name="mode" data-testid="mode-advanced" checked={advanced} onChange={() => void setMode(true)} /> {SHELL_TEXT.advanced}
-          </label>
-        </fieldset>
-      )}
       {state.kind !== 'loading' && (
-        <nav aria-label={SHELL_TEXT.sections}>
+        <nav class="tabs" aria-label={SHELL_TEXT.sections}>
           <ul>
             {offered.map((s) => (
               <li key={s}>
@@ -671,10 +687,11 @@ export function Dashboard({ api, initial, download, subscribePolicy }: Dashboard
           {view === null ? SHELL_TEXT.unsavedRulesKept : SHELL_TEXT.unsavedRulesSimple}
         </p>
       )}
-      {view !== null && !advanced && <PolicySimple policy={policy} reachable checksDone={checksDone} />}
       {rulesLockDropped && rulesLocked && (
         <div class="alert" role="alert" data-testid="rules-lock-dropped">
-          <p>{RULES_TEXT.lockDropped}</p>
+          <p>
+            <AlertText text={RULES_TEXT.lockDropped} />
+          </p>
           <button type="button" data-testid="rules-lock-dropped-dismiss" onClick={() => setRulesLockDropped(false)}>
             {SHELL_TEXT.dismiss}
           </button>
@@ -719,7 +736,7 @@ export function SectionView({ section, ...props }: { section: Section } & Sectio
   if (section === 'policy')
     return (
       <Boundary failedText={BOUNDARY_TEXT.section}>
-        <PolicyView policy={props.policy ?? null} checksDone={props.policyChecksDone === true} />
+        <PolicyView policy={props.policy ?? null} checksDone={props.policyChecksDone === true} lead={props.lead} />
       </Boundary>
     );
   // Settings needs settings (NEEDS_SETTINGS); its lists are worker data, so a failure shows a notice.

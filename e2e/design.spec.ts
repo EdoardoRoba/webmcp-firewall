@@ -50,6 +50,14 @@ function targetProblems(page: Page): Promise<string[]> {
   });
 }
 
+/** Keyboard focus on a control (a mouse click before leaves a plain focus() without its ring): focus it, then Shift+Tab and Tab back. */
+async function byKeyboard(page: Page, testId: string): Promise<void> {
+  await page.getByTestId(testId).focus();
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Tab');
+  await expect(page.getByTestId(testId)).toBeFocused();
+}
+
 /**
  * The checks every surface passes. `width`: the surface's own width (the popup's 360); the rest at 320.
  * `focus`: how to put the keyboard focus on a control (default: Tab from the page).
@@ -202,6 +210,17 @@ test('design: the dashboard, Simple overview and Advanced rules, at 320 px @desi
   const dash = await dashboard.open();
   await expect(dash.getByTestId('mode-simple')).toBeChecked();
   await checkSurface(dash, 'simple-overview');
+  // The mode switch: the radios draw nothing, so the focused one's segment shows the ring,
+  // and the chosen segment keeps a 2 px border where the system replaces colours (P24).
+  await dash.getByTestId('mode-simple').focus();
+  await expect(dash.getByTestId('mode-simple')).toBeFocused();
+  expect(await dash.getByTestId('mode-simple').evaluate((i) => i.matches(':focus-visible'))).toBe(true);
+  const segment = dash.locator('fieldset.mode label', { has: dash.getByTestId('mode-simple') });
+  expect(await segment.evaluate((l) => ({ style: getComputedStyle(l).outlineStyle, width: getComputedStyle(l).outlineWidth }))).toEqual({ style: 'solid', width: '2px' });
+  await dash.emulateMedia({ forcedColors: 'active' });
+  expect(await segment.evaluate((l) => getComputedStyle(l).borderTopWidth)).toBe('2px');
+  expect(await dash.locator('fieldset.mode label', { has: dash.getByTestId('mode-advanced') }).evaluate((l) => getComputedStyle(l).borderTopWidth)).toBe('1px');
+  await dash.emulateMedia({ forcedColors: 'none' });
   await dash.setViewportSize({ width: 1280, height: 720 });
   await dash.getByTestId('mode-advanced').click();
   await dash.getByTestId('nav-rules').click();
@@ -238,6 +257,57 @@ test('design: the dashboard, Simple sites and the Advanced log (and a trace) at 
   await dash.getByTestId('nav-settings').click();
   await expect(dash.getByTestId('decoys-switch')).not.toBeChecked();
   await checkSurface(dash, 'advanced-settings');
+  expect(dashboard.foreignRequests()).toEqual([]);
+});
+
+test('design: every other dashboard page at 320 px: Simple settings, the Advanced overview, sites, scan report, import and export @design', async ({ context, engine, dashboard }) => {
+  const tools = await context.newPage();
+  const agent = await CdpAgent.attach(tools);
+  await tools.goto(fixtureUrl('tools.html'));
+  await agent.waitForTool('echo_tool');
+  await agent.invoke('echo_tool', { x: 'a' });
+  const tabId = await engine.tabId(fixtureUrl('tools.html'));
+  const dash = await dashboard.open();
+  await dash.getByTestId('nav-settings').click();
+  await expect(dash.getByTestId('nav-settings')).toHaveAttribute('aria-current', 'page');
+  await checkSurface(dash, 'simple-settings');
+  await dash.setViewportSize({ width: 1280, height: 720 });
+  await dash.getByTestId('mode-advanced').click();
+  await expect(dash.getByTestId('mode-advanced')).toBeChecked();
+  await dash.getByTestId('nav-overview').click();
+  await checkSurface(dash, 'advanced-overview');
+  await dash.setViewportSize({ width: 1280, height: 720 });
+  await dash.getByTestId('nav-sites').click();
+  await expect(dash.getByTestId('site-row').first()).toBeVisible();
+  await checkSurface(dash, 'advanced-sites');
+  await dash.setViewportSize({ width: 1280, height: 720 });
+  await dash.getByTestId('nav-import-export').click();
+  await expect(dash.getByTestId('export-rules')).toBeVisible();
+  await checkSurface(dash, 'advanced-import-export');
+  const scan = await dashboard.open(`?scan=${tabId}#scan`);
+  await scan.getByTestId('scan-run').click();
+  await expect(scan.getByTestId('scan-report')).toBeVisible();
+  await checkSurface(scan, 'advanced-scan-report', { focus: (p) => byKeyboard(p, 'scan-run') });
+  expect(dashboard.foreignRequests()).toEqual([]);
+});
+
+test('design: the Policy section and a locked level at 320 px, under a policy set through the test seam @design @policy', async ({ dashboard, engine }) => {
+  const dash = await dashboard.open();
+  await engine.setManaged({ preset: 'strict', greyCaseAction: 'deny', killSwitchSites: ['example.test'], decoys: true });
+  await expect(dash.getByTestId('preset-strict')).toBeDisabled();
+  // The locked note: the lock icon, then the words.
+  const note = dash.getByTestId('locked-note').first();
+  await expect(note).toHaveText('Set by your organization');
+  await expect(note.locator('svg.icon')).toHaveCount(1);
+  await checkSurface(dash, 'policy-locked-level');
+  await dash.setViewportSize({ width: 1280, height: 720 });
+  await dash.getByTestId('mode-advanced').click();
+  await expect(dash.getByTestId('mode-advanced')).toBeChecked();
+  await dash.getByTestId('nav-policy').click();
+  await expect(dash.getByTestId('policy-field-preset')).toContainText('Strict');
+  // The section has no control of its own: the keyboard focus is put on its tab.
+  await checkSurface(dash, 'advanced-policy', { focus: (p) => byKeyboard(p, 'nav-policy') });
+  await engine.setManaged(undefined);
   expect(dashboard.foreignRequests()).toEqual([]);
 });
 

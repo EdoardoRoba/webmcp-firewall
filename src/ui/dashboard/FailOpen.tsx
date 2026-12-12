@@ -6,6 +6,7 @@
  */
 import { useEffect, useState } from 'preact/hooks';
 import { FAIL_OPEN_FLAG_COUNT, FAIL_OPEN_SCAN_MAX, MAX_SITES_LISTED, type FailOpenSite } from '../../shared/page-api';
+import { AlertText } from '../shared/AlertText';
 import type { FirewallApi } from '../shared/api';
 import { FAIL_OPEN, FAIL_OPEN_PAST, inactiveText } from '../shared/text';
 import { fieldText, LOG_FAILED, localTime } from './log-text';
@@ -69,19 +70,20 @@ export function FailOpen({ api, retentionDays = null, now = Date.now }: { api: F
   return (
     <div data-testid="fail-open">
       <h3 id="fail-open-title">{FAIL_OPEN_TEXT.title}</h3>
-      <p class="notice">{FAIL_OPEN_TEXT.intro(retentionDays)}</p>
-      {state.kind === 'loading' && <p class="notice">{FAIL_OPEN_TEXT.loading}</p>}
+      {/* It describes calls that ran unchecked: plain words, never the calm blue of a note. */}
+      <p>{FAIL_OPEN_TEXT.intro(retentionDays)}</p>
+      {state.kind === 'loading' && <p class="explain">{FAIL_OPEN_TEXT.loading}</p>}
       {state.kind === 'failed' && (
         <div class="row">
           <p class="alert" role="alert" data-testid="fail-open-error">
-            {LOG_FAILED}
+            <AlertText text={LOG_FAILED} />
           </p>
           <button type="button" data-testid="fail-open-retry" onClick={() => void load()}>
             {FAIL_OPEN_TEXT.retry}
           </button>
         </div>
       )}
-      {state.kind === 'ready' && state.items.length === 0 && <p>{FAIL_OPEN_TEXT.empty(retentionDays)}</p>}
+      {state.kind === 'ready' && state.items.length === 0 && <p class="empty-state">{FAIL_OPEN_TEXT.empty(retentionDays)}</p>}
       {state.kind === 'ready' && state.truncated && (
         <p class="notice" data-testid="fail-open-truncated">
           {FAIL_OPEN_TEXT.truncated}
@@ -130,7 +132,7 @@ export function FailOpen({ api, retentionDays = null, now = Date.now }: { api: F
               ))}
             </tbody>
           </table>
-          {state.items.some((s) => s.flagged === true) && <p class="notice">{FAIL_OPEN_TEXT.flagHint}</p>}
+          {state.items.some((s) => s.flagged === true) && <p class="explain">{FAIL_OPEN_TEXT.flagHint}</p>}
         </>
       )}
     </div>

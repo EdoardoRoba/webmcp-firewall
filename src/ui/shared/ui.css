@@ -239,15 +239,18 @@ ul.notice {
 /* A live region is in the page before it has anything to say (so screen readers hear it when it
    does): empty, it draws nothing. Not display: none, which would take it out of the accessibility tree. */
 .notice:empty,
-.alert:empty {
+.alert:empty,
+.empty-state:empty {
   margin: 0;
   padding: 0;
   border: 0;
   background: transparent;
 }
-/* A note inside a sentence or a list, and the locked note (its .locked box is the callout): text only. */
+/* A note inside a sentence or a list, the locked note (its .locked box is the callout), and a note
+   inside a locked control (no box inside the locked box): text only. */
 span.notice,
-.locked > .notice {
+.locked > .notice,
+.locked fieldset .notice {
   margin: 0;
   padding: 0;
   border: 0;
@@ -374,6 +377,10 @@ textarea {
 }
 /* A select is as wide as its longest option unless held: never wider than its container (320 px Log). */
 select {
+  max-width: 100%;
+}
+/* The file chooser (Import rules) too: it never passes its container at 320 px. */
+input[type='file'] {
   max-width: 100%;
 }
 /* An invalid field: a heavier red border beside its error text (the base rule above is more specific than a bare attribute). */
@@ -529,7 +536,7 @@ footer {
 main.dashboard {
   max-width: 960px;
   margin: 0 auto;
-  padding: var(--space-4) var(--space-5);
+  padding: var(--space-5);
 }
 main.dashboard h1,
 main.approval h1 {
@@ -537,6 +544,13 @@ main.approval h1 {
 }
 main.dashboard h2 {
   font: 700 var(--text-lg) var(--font-sans);
+  margin: var(--space-2) 0 var(--space-3);
+}
+/* The tamper line closes the page, below a divider. */
+main.dashboard footer {
+  margin-top: var(--space-6);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--line-subtle);
 }
 /* Groups of controls: the same border, radius and legend everywhere (the Protection level too). */
 fieldset {
@@ -557,37 +571,203 @@ legend {
   padding: 0 var(--space-1);
   font: 600 var(--text-sm) var(--font-sans);
 }
+/* ---- The dashboard shell (Task 6): the header, the mode switch and the section tabs. ---- */
+/* The header: the app's mark, the title, and the mode switch at the far end (under the title on narrow windows). */
+main.dashboard header.dash-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin: 0 0 var(--space-2);
+}
+main.dashboard header.dash-head h1 {
+  flex: 1 1 auto;
+  margin: 0;
+}
+/* The mode switch: a segmented control. Its legend is a small visible label; the radios draw nothing
+   but keep the keyboard focus, and each label is a segment that shows it. */
 fieldset.mode {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-4);
+  align-items: center;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+fieldset.mode legend {
+  float: left;
+  margin: 0 var(--space-2) 0 0;
+  padding: 0;
+  font: 600 var(--text-xs) var(--font-sans);
+  color: var(--muted);
 }
 fieldset.mode label {
+  position: relative;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  font: 600 var(--text-sm) var(--font-sans);
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+fieldset.mode label:first-of-type {
+  border-radius: var(--radius-md) 0 0 var(--radius-md);
+}
+fieldset.mode label:last-of-type {
+  margin-left: -1px;
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+}
+fieldset.mode label:hover {
+  background: var(--inset);
+}
+/* The chosen mode: filled, bold, and a 2 px border, so it still stands out where the system replaces colours (P24). */
+fieldset.mode label:has(input:checked) {
+  z-index: 1;
+  padding: 0 calc(var(--space-3) - 1px);
+  font-weight: 700;
+  color: var(--on-accent);
+  background: var(--accent);
+  border: 2px solid var(--accent);
+}
+fieldset.mode label:has(input:focus-visible) {
+  z-index: 2;
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+/* Each radio lies over its whole segment, drawn as nothing (no border, no fill, no mark): a click or
+   tap lands on the radio itself, and its own focus ring falls exactly on the segment's. */
+fieldset.mode input {
+  position: absolute;
+  inset: -1px;
+  width: auto;
+  height: auto;
+  margin: 0;
+  background: transparent;
+  border: 0;
+  border-radius: inherit;
+}
+fieldset.mode input::before {
+  content: none;
+}
+fieldset.mode input:disabled {
+  background: transparent;
+}
+fieldset.mode label:has(input:checked) input {
+  inset: -2px;
+}
+/* The section tabs: the current one is marked by weight and a 3 px accent bar, not by colour alone.
+   The others reserve the bar's room in padding, not with a transparent border (forced colours draw it). */
+main.dashboard nav.tabs ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-1);
+  list-style: none;
+  margin: var(--space-3) 0 var(--space-4);
+  padding: 0;
+  border-bottom: 1px solid var(--line-subtle);
+}
+main.dashboard nav.tabs li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+main.dashboard nav.tabs a {
+  display: inline-block;
+  padding: var(--space-2) var(--space-3) 11px;
+  color: inherit;
+  text-decoration: none;
+}
+main.dashboard nav.tabs a:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+main.dashboard nav.tabs a[aria-current='page'] {
+  font-weight: 700;
+  padding-bottom: var(--space-2);
+  border-bottom: 3px solid var(--accent);
+}
+/* "Unsaved rule changes" beside its tab: on the tab's line, clear of the tab's own room. */
+main.dashboard nav.tabs .badge {
+  margin-right: var(--space-2);
+}
+/* Headings: the title, then the section (h2), then its parts (h3), each set apart by size, weight or space. */
+main.dashboard h3 {
+  font: 700 var(--text-md) var(--font-sans);
+  margin: var(--space-5) 0 var(--space-2);
+}
+main.dashboard h4 {
+  font: 600 var(--text-sm) var(--font-sans);
+  margin: var(--space-3) 0 var(--space-1);
+}
+/* A panel: one block of a section (a call's history, a scan report). Nothing boxed sits inside it but code and tables. */
+.panel {
+  margin: var(--space-3) 0;
+  padding: var(--space-4);
+  background: var(--bg);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-lg);
+}
+.panel > :first-child {
+  margin-top: 0;
+}
+.panel > :last-child {
+  margin-bottom: 0;
+}
+/* A panel's title and its Close or Back button, on one line. */
+.row.panel-head {
+  justify-content: space-between;
+  margin-top: 0;
+}
+main.dashboard .panel-head h3 {
+  margin: 0;
+}
+/* A list or a table with nothing in it: an outlined block that says so, so the page never looks broken. */
+.empty-state {
+  margin: var(--space-2) 0;
+  padding: var(--space-4);
+  color: var(--muted);
+  text-align: center;
+  border: 1px dashed var(--line-subtle);
+  border-radius: var(--radius-lg);
+}
+/* A stand-alone row of a section's main actions (Save rules, Scan): full-size buttons. */
+.row.main-actions button {
+  min-height: 36px;
+  padding-top: var(--space-2);
+  padding-bottom: var(--space-2);
+}
+/* An icon before the words of an alert's headline, a locked note or a note's first line. */
+.alert strong > .icon,
+.locked > .notice > .icon,
+.notice > p > .icon:first-child,
+li.warn > .icon:first-child {
+  margin-right: var(--space-1);
+}
+/* A checkbox and its words on one line, centred on each other (Trap tools, Tools on, Add to my rules). */
+main.dashboard label:has(> input[type='checkbox']) {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  min-height: 24px;
 }
-main.dashboard nav ul {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-1) var(--space-4);
+main.dashboard label > input[type='checkbox'] {
+  margin: 0;
+}
+/* The Overview's recent blocks: one line each, divided. */
+ul.recent {
   list-style: none;
-  margin: 0 0 var(--space-3);
-  padding: 0 0 var(--space-2);
+  margin: 0;
+  padding: 0;
+}
+ul.recent li {
+  padding: var(--space-2) 0;
   border-bottom: 1px solid var(--line-subtle);
 }
-main.dashboard nav a {
-  display: inline-block;
-  color: inherit;
-  text-decoration: none;
-  padding: 2px 0;
-}
-/* The current section is marked by weight and an underline, not by colour alone. */
-main.dashboard nav a[aria-current='page'] {
-  font-weight: 700;
-  text-decoration: underline;
-  text-underline-offset: 4px;
+ul.recent li:first-child {
+  border-top: 1px solid var(--line-subtle);
 }
 /* A control locked by policy: disabled, greyed by a tint, a border and the note, never by fading its text (Locked.tsx). */
 .locked {
@@ -657,6 +837,7 @@ table.scan caption {
 table.scan caption {
   text-align: left;
   padding: var(--space-2) 0;
+  font: 700 var(--text-md) var(--font-sans);
 }
 table.log th[scope='row'] {
   font-weight: 400;
@@ -676,12 +857,6 @@ form.log-filters label {
   max-width: 100%;
   font: 600 var(--text-sm) var(--font-sans);
 }
-section.trace {
-  border: 1px solid var(--line-subtle);
-  border-radius: var(--radius-lg);
-  padding: var(--space-2) var(--space-3);
-  margin: var(--space-2) 0;
-}
 /* Lists inside table cells: no indent or bullets, so narrow cells keep their words whole (V3). */
 ul.plain {
   list-style: none;
@@ -691,15 +866,48 @@ ul.plain {
 ul.plain li + li {
   margin-top: var(--space-1);
 }
-/* Protection levels: one per line, the description under the name (V4). */
+/* Protection levels: a card each, the description under the name (V4), side by side where they fit.
+   The chosen one: a 2 px accent border, the info tint and a bold name; the radio stays visible. */
+fieldset.levels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+  padding: 0;
+  border: 0;
+}
+fieldset.levels legend {
+  margin: 0 0 var(--space-2);
+  padding: 0;
+  font: 700 var(--text-md) var(--font-sans);
+}
+fieldset.levels > .notice {
+  flex: 1 1 100%;
+  margin: 0;
+}
+fieldset.levels > label.choice {
+  flex: 1 1 12em;
+}
 label.choice {
+  box-sizing: border-box;
   display: flex;
   align-items: flex-start;
   gap: var(--space-2);
-  margin: 6px 0;
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  cursor: pointer;
+}
+label.choice:has(input:checked) {
+  padding: calc(var(--space-3) - 1px);
+  background: var(--info-bg);
+  border: 2px solid var(--accent);
+}
+label.choice:has(input:checked) .name {
+  font-weight: 700;
 }
 label.choice input {
-  margin-top: 1px;
+  margin: 1px 0 0;
 }
 .name {
   display: block;
@@ -774,6 +982,15 @@ tr.warning-row p.alert {
 }
 table.log td.actions button {
   margin: 0 0 var(--space-1);
+}
+/* A rule's Change cell: Edit and Delete, then Move up and Move down, two compact rows in a narrow column. */
+.rule-actions {
+  display: grid;
+  grid-template-columns: repeat(2, max-content);
+  gap: var(--space-1);
+}
+table.log td.actions .rule-actions button {
+  margin: 0;
 }
 /* Buttons inside a table row: smaller, so a column of actions keeps each label on one line (still 32 px tall). */
 table.sites button:not(.link),
@@ -873,6 +1090,19 @@ button.link:disabled {
   main.dashboard {
     padding: var(--space-3);
   }
+  /* The mode switch under the title; the tabs closer together. */
+  main.dashboard header.dash-head fieldset.mode {
+    flex-basis: 100%;
+  }
+  main.dashboard nav.tabs a {
+    padding-left: var(--space-2);
+    padding-right: var(--space-2);
+  }
+  /* In a rule's card, its four buttons on as few lines as fit. */
+  .rule-actions {
+    display: flex;
+    flex-wrap: wrap;
+  }
   /* The Policy section's fields stack like the table cards: each name above its value (PolicyView.tsx). */
   dl.policy-facts {
     display: block;
@@ -894,10 +1124,17 @@ dl.policy-facts > div {
 dt {
   font-weight: 600;
 }
-/* Scan: the Findings column gets the most room, so its sentences wrap at words (V3). */
+/* Scan: the Findings column gets the most room, so its sentences wrap at words (V3). Rules: a narrow
+   number column and room for the Change buttons in two rows. */
 @media (min-width: 481px) {
   table.scan th:nth-child(6) {
     width: 22%;
+  }
+  table.rules th:first-child {
+    width: 2.5em;
+  }
+  table.rules th:last-child {
+    width: 15em;
   }
 }
 /* The organization's kill-switch hosts, listed under their field. */

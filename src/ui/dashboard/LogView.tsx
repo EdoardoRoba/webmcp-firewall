@@ -22,6 +22,7 @@ import { LOG_SCAN_MAX, type LogCursor, type LogEvent, type LogFilter, type LogPa
 import { siteKey } from '../../engine/rules';
 import { LOG_EVENT_TYPES, MAX_REQUEST_STRING } from '../../shared/page-api';
 import type { Outcome } from '../../shared/types';
+import { AlertText } from '../shared/AlertText';
 import { Boundary } from '../shared/Boundary';
 import type { SectionProps } from './Dashboard';
 import { FailOpen } from './FailOpen';
@@ -195,7 +196,7 @@ interface List {
 }
 const START: List = { phase: 'loading', rows: [], next: null, capped: false, dropped: false };
 
-export function LogView({ api, view, readOnly, setLogFilter, policy }: SectionProps) {
+export function LogView({ api, view, readOnly, setLogFilter, policy, lead }: SectionProps) {
   // The organization's policy rows exist only in a browser that is or was managed: no such filter otherwise.
   const types = policyShown(view?.policy ?? policy) ? LOG_EVENT_TYPES : LOG_EVENT_TYPES.filter((t) => t !== 'policy');
   const [list, setList] = useState<List>(START);
@@ -286,12 +287,13 @@ export function LogView({ api, view, readOnly, setLogFilter, policy }: SectionPr
   return (
     <section aria-labelledby="section-title">
       <h2 id="section-title">{LOG_TEXT.title}</h2>
+      {lead}
       {readOnly && (
         <p class="notice" data-testid="read-only">
           {READ_ONLY_NOTE}
         </p>
       )}
-      <p class="notice">{LOG_TEXT.timeZone}</p>
+      <p class="explain">{LOG_TEXT.timeZone}</p>
       <form class="log-filters" aria-label={LOG_TEXT.filters} onSubmit={apply}>
         <label>
           {LOG_TEXT.tab}{' '}
@@ -341,7 +343,7 @@ export function LogView({ api, view, readOnly, setLogFilter, policy }: SectionPr
       </form>
       {invalid && (
         <p class="alert" role="alert" data-testid="log-filter-invalid">
-          {LOG_TEXT.filterInvalid}
+          <AlertText text={LOG_TEXT.filterInvalid} />
         </p>
       )}
       {open !== null && (
@@ -349,13 +351,14 @@ export function LogView({ api, view, readOnly, setLogFilter, policy }: SectionPr
           {isTraced(open) ? <Trace api={api} row={open} onClose={() => setOpen(null)} /> : <EntryDetails row={open} onClose={() => setOpen(null)} />}
         </Boundary>
       )}
-      <p class="notice" role="status" aria-live="polite" data-testid="log-status">
+      {/* A quiet count line; nothing to show is an empty state (the same region, so it is announced). */}
+      <p class={status === LOG_TEXT.empty || status === LOG_TEXT.noneYet ? 'empty-state' : 'explain'} role="status" aria-live="polite" data-testid="log-status">
         {status}
       </p>
       {failed && (
         <div class="row">
           <p class="alert" role="alert" data-testid="log-error">
-            {LOG_TEXT.failed}
+            <AlertText text={LOG_TEXT.failed} />
           </p>
           <button type="button" data-testid="log-retry" onClick={retry}>
             {LOG_TEXT.retry}

@@ -5,6 +5,7 @@
  * reads its data again).
  */
 import { Component, type ComponentChildren } from 'preact';
+import { AlertText } from './AlertText';
 
 export const BOUNDARY_TEXT = Object.freeze({
   failed: 'This part of the log could not be shown. Try again.',
@@ -36,7 +37,9 @@ export class Boundary extends Component<{ children?: ComponentChildren; failedTe
     if (this.state.failed) {
       return (
         <div class="row" role="alert" data-testid="boundary">
-          <p class="alert">{this.props.failedText ?? BOUNDARY_TEXT.failed}</p>
+          <p class="alert">
+            <AlertText text={this.props.failedText ?? BOUNDARY_TEXT.failed} />
+          </p>
           <button type="button" data-testid="boundary-retry" onClick={() => this.setState((s) => ({ failed: false, round: s.round + 1 }))}>
             {BOUNDARY_TEXT.retry}
           </button>
