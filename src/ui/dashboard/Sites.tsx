@@ -103,7 +103,8 @@ function killMessage(host: string, r: KillAnswer): Message {
           : r.error === 'full'
             ? SITES_TEXT.killFull
             : SITES_TEXT.killStorage;
-  return { text: `${shown}: ${text}`, failed: true };
+  // The organization's lock is not a failure: its sentence has one style everywhere (a note).
+  return { text: `${shown}: ${text}`, failed: r.error !== 'locked' };
 }
 
 /** The new site-action list: the site's entry replaced in place, added at the end, or removed (Normal). */

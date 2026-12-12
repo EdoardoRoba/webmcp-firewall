@@ -13,7 +13,7 @@ import { SCAN_CELL_CHARS, SCAN_TEXT, scanTimeText } from '../../src/ui/dashboard
 import { READ_ONLY_NOTE } from '../../src/ui/dashboard/shell-text';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import type { download as saveFile } from '../../src/ui/shared/download';
-import { mdText, scanJson, scanMarkdown, scanPartyText } from '../../src/ui/shared/export';
+import { SCAN_INCOMPLETE, mdText, scanJson, scanMarkdown, scanPartyText } from '../../src/ui/shared/export';
 import { CUT_MARK, findingText, inactiveText } from '../../src/ui/shared/text';
 import { LV04_DESCRIPTION, TOOLS, TRANSFER_SCHEMA } from '../fixtures/leakyvault-strings';
 import { fakeApi, statusView } from '../helpers/fake-api';
@@ -384,6 +384,19 @@ describe('scan section', () => {
     expect(byId('scan-back')).toBeNull();
   });
 
+  it('a site whose history cannot be kept says so quietly: a property of the page, not a failure (Task 6 fix 1)', async () => {
+    const api = fakeApi({
+      scanNow: vi.fn<FirewallApi['scanNow']>(() => Promise.resolve(okScan(lv04Report()))),
+      scanHistory: vi.fn<FirewallApi['scanHistory']>(() => Promise.resolve({ ok: false, error: 'invalid' })),
+    });
+    await mount(api);
+    await click(byId('scan-run'));
+    const line = [...byId('scan-history')!.querySelectorAll('p')].find((p) => p.textContent === SCAN_TEXT.historyInvalid)!;
+    expect(line.className).toBe('explain');
+    expect(line.querySelector('svg')).toBeNull();
+    expect(byId('scan-history-error')).toBeNull();
+  });
+
   it('a failed history read is not an empty history', async () => {
     const api = fakeApi({
       scanNow: vi.fn<FirewallApi['scanNow']>(() => Promise.resolve(okScan(lv04Report()))),
@@ -659,6 +672,10 @@ describe('scan section', () => {
     await mount(scanApi([okScan(lv04Report(), false)]));
     await click(byId('scan-run'));
     expect(byId('scan-status')!.textContent).toBe(`${SCAN_TEXT.done} This scan was not saved to the history.`);
+    // The failure is the bold headline, not the plain half.
+    expect(byId('scan-status')!.className).toBe('alert');
+    expect(byId('scan-status')!.querySelector('strong > svg')).not.toBeNull();
+    expect(byId('scan-status')!.querySelector('strong')!.textContent).toContain(SCAN_TEXT.notStored);
   });
 
   it('a cut report never looks complete', async () => {
@@ -668,6 +685,7 @@ describe('scan section', () => {
     const cut = byId('scan-incomplete')!;
     expect(cut.textContent).toContain(SCAN_TEXT.showing(2));
     expect(cut.textContent).toContain('This report is not complete.');
+    expect(cut.querySelector('strong')!.textContent).toContain(SCAN_INCOMPLETE);
     expect(SCAN_TEXT.incomplete).toBe('This report is not complete.');
     expect(byId('scan-notes')!.textContent).toContain('3 more tools left out');
     render(null, root);

@@ -309,7 +309,7 @@ function Report({ r, saved, headingRef, onBack, backText }: { r: ScanReport; sav
       </div>
       {o.truncated === true && (
         <p class="alert" data-testid="scan-incomplete">
-          <AlertText text={`${T.showing(tools.length)} ${T.incomplete}`} />
+          <AlertText text={`${T.showing(tools.length)} ${T.incomplete}`} whole />
         </p>
       )}
       {notes.length > 0 && <NameList id="scan-notes" title={T.notesTitle} names={notes} />}
@@ -525,7 +525,7 @@ export function ScanView({ api, readOnly, scanTab, download, lead }: SectionProp
       )}
       {/* A quiet status line; a scan that finished but was not saved says so as an alert. */}
       <p class={statusFailed ? 'alert' : 'explain'} role="status" aria-live="polite" data-testid="scan-status">
-        {statusFailed ? <AlertText text={status} /> : status}
+        {statusFailed ? <AlertText text={status} whole /> : status}
       </p>
       {error !== null && (
         <div class="alert" role="alert">
@@ -604,9 +604,7 @@ export function ScanView({ api, readOnly, scanTab, download, lead }: SectionProp
         {history.phase === 'none' && <p class="explain">{T.historyNoReport}</p>}
         {history.phase === 'loading' && <p class="explain">{T.historyLoading}</p>}
         {history.phase === 'invalid' && (
-          <p class="alert">
-            <AlertText text={T.historyInvalid} />
-          </p>
+          <p class="explain">{T.historyInvalid}</p>
         )}
         {history.phase === 'failed' && (
           <div class="row">

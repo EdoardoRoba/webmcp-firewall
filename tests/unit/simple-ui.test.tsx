@@ -409,6 +409,7 @@ describe('Sites', () => {
     expect(api.settingsWrite).not.toHaveBeenCalled();
     expect(byId('sites-message')!.textContent).toBe('You have chosen a setting for 500 sites, the most allowed. Set one back to Normal to add another.');
     expect(byId('sites-message')!.className).toBe('alert');
+    expect(byId('sites-message')!.querySelector('strong > svg')).not.toBeNull();
     expect(SITES_TEXT.full(MAX_SITE_ACTIONS)).toBe('You have chosen a setting for 500 sites, the most allowed. Set one back to Normal to add another.');
     expect(inRow<HTMLSelectElement>('new.test', 'site-action').value).toBe('');
     // Changing or removing an existing one still works at the limit.
@@ -590,7 +591,14 @@ describe('Sites', () => {
       expect(status.getAttribute('role')).toBe('status');
       expect(status.textContent).toContain(message);
       expect(status.textContent).toContain('a.test');
-      expect(status.className).toBe('alert');
+      // A failure is an alert with its icon in a bold headline; the organization's lock is not a failure (one style for that sentence).
+      if (message === SITES_TEXT.killLocked) {
+        expect(status.className).toBe('notice');
+        expect(status.querySelector('svg')).toBeNull();
+      } else {
+        expect(status.className).toBe('alert');
+        expect(status.querySelector('strong > svg')).not.toBeNull();
+      }
       render(null, root);
     }
   });

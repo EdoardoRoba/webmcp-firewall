@@ -188,8 +188,8 @@ export function PolicyView({ policy, checksDone = false, lead }: Pick<SectionPro
       )}
       <Whole p={p} />
       {policyNotSaved(p) && (
-        <p class="alert" data-testid="policy-not-saved">
-          <AlertText text={T.notSaved} />
+        <p class="explain" data-testid="policy-not-saved">
+          {T.notSaved}
         </p>
       )}
       <KillSwitchFailed p={p} />

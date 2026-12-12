@@ -298,6 +298,7 @@ describe('rule editor', () => {
     expect(byId('rule-errors')!.querySelector('b')).toBeNull();
     expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.notSaved);
     expect(byId('rules-status')!.className).toBe('alert');
+    expect(byId('rules-status')!.querySelector('strong > svg')).not.toBeNull();
     expect(all('rule-row')).toHaveLength(0);
     expect(disabled('rules-apply')).toBe(false);
   });
@@ -598,6 +599,9 @@ describe('rule tester', () => {
     await type('test-tool', 'get_balance');
     await click(byId('test-run'));
     expect(byId('test-result')!.textContent).toBe(RULES_TEXT.testError(RULES_TEXT.testSiteError));
+    // Could not test: an alert with its icon in a bold headline.
+    expect(byId('test-result')!.className).toBe('alert');
+    expect(byId('test-result')!.querySelector('strong > svg')).not.toBeNull();
     await type('test-site', 'localhost:5190');
     await type('test-args', '{');
     await click(byId('test-run'));
