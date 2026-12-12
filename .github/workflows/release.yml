@@ -1,6 +1,6 @@
-# Builds the extension from main for a person to download. It never publishes: no store API, no
-# secret, no push, no tag, no release. Uploading to the Chrome Web Store and tagging are done by
-# hand by the owner (docs/release.md).
+# Builds and packages the extension from main for a person to download. It never publishes: no
+# store API, no secret, no push, no tag, no release. Uploading to the Chrome Web Store and tagging
+# are done by hand by the owner (docs/release.md).
 name: Release package (manual)
 
 on: workflow_dispatch
@@ -27,12 +27,14 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
-      - run: npm run build
-      # PACKAGE STEP (Task 8b): `npm run package` goes here, and the upload below then takes
-      # release/*.zip instead of dist/.
+      # A fresh production build, then the store zip: checked on its own contents, written to
+      # release/ with its sha256 (both printed in this step's log, with the Node version).
+      - run: npm run package
       - uses: actions/upload-artifact@v4
         with:
-          name: webmcp-firewall-build
-          path: dist/
+          name: webmcp-firewall-package
+          path: |
+            release/*.zip
+            release/*.zip.sha256
           if-no-files-found: error
           retention-days: 14

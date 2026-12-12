@@ -2,8 +2,9 @@
 /**
  * The GitHub workflows can never publish anything by themselves: each runs only on the triggers
  * listed here, with read-only rights, no secret beyond the gitleaks token, no store API, no push,
- * no tag and no release. The release workflow runs only by hand, on main, and leaves the build as
- * a workflow artifact for a person to download. deploy.yml stays the empty placeholder (spec §11).
+ * no tag and no release. The release workflow runs only by hand, on main, and leaves the store zip
+ * and its sha256 as a workflow artifact for a person to download. deploy.yml stays the empty
+ * placeholder (spec §11).
  *
  * Read as text (no YAML parser is a dependency). Known limits of a text check: it expects the
  * repository's style (2-space indent, top-level keys at column 0, block or one-line `on:` and
@@ -188,20 +189,26 @@ describe('workflows', () => {
     const steps = c.split('\n').filter((l) => /^ {6}- /.test(l)).map((l) => l.trim());
     expect(steps[0]).toMatch(/^- name: Refuse any ref but main$/);
     expect(c).toMatch(/test "\$GITHUB_REF" = "refs\/heads\/main"/);
-    // Then the same checks as CI, the production build, and the build as a workflow artifact.
+    // Then the same checks as CI, and the store package (`npm run package` builds a fresh
+    // production dist/ first), uploaded as a workflow artifact: the zip and its sha256 only.
     const runs = [...c.matchAll(/run: (.+)$/gm)].map((m) => m[1]!.trim());
-    for (const r of ['npm ci', 'npm run lint', 'npm run typecheck', 'npm test', 'npm run build']) expect(runs).toContain(r);
-    expect(runs.indexOf('npm run build')).toBeGreaterThan(runs.indexOf('npm test'));
+    for (const r of ['npm ci', 'npm run lint', 'npm run typecheck', 'npm test', 'npm run package']) expect(runs).toContain(r);
+    expect(runs.indexOf('npm run package')).toBeGreaterThan(runs.indexOf('npm test'));
+    expect(runs).not.toContain('npm run build');
     expect(c).toContain('uses: actions/upload-artifact@v4');
+    expect(c.indexOf('uses: actions/upload-artifact@v4')).toBeGreaterThan(c.indexOf('run: npm run package'));
+    const upload = c.slice(c.indexOf('uses: actions/upload-artifact@v4'));
+    expect(upload).toMatch(/^ {10}name: webmcp-firewall-package$/m);
+    expect(upload).toMatch(/^ {10}path: \|\n {12}release\/\*\.zip\n {12}release\/\*\.zip\.sha256\n/m);
+    expect(upload).not.toContain('dist/');
+    expect(upload).toMatch(/^ {10}if-no-files-found: error$/m);
     expect(c).toMatch(/node-version: 22/);
     // No dependency cache shared with other runs, and the artifact is kept 14 days only.
     expect(c).not.toMatch(/\bcache:/);
     expect(c).toMatch(/^ {10}retention-days: 14$/m);
     expect(c).toMatch(/persist-credentials: false/);
-    // The place where the packaging step (Task 8b) goes, before the upload.
-    const hook = text.indexOf('# PACKAGE STEP (Task 8b)');
-    expect(hook).toBeGreaterThan(text.indexOf('npm run build'));
-    expect(hook).toBeLessThan(text.indexOf('actions/upload-artifact@v4'));
+    // The 8a placeholder for this step is gone.
+    expect(text).not.toContain('PACKAGE STEP');
   });
 
   it('deploy.yml stays an empty placeholder', () => {
