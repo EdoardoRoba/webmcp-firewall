@@ -1264,6 +1264,72 @@ describe('Engine: the organization policy (milestone 3)', () => {
     expect(await h.events('firewall_inactive')).toEqual([]);
   });
 
+  it('a confirmed policy heals the not-read grey', async () => {
+    const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    const h = harness({ policy: source });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(await h.engine.status(TOP.tabId)).toMatchObject({ status: 'inactive', detail: POLICY_NOT_READ_DETAIL, failOpen: null });
+    const scanned = await h.engine.scanInput(TOP.tabId);
+    expect(scanned.ok && scanned.input.checksOff).toEqual([POLICY_NOT_READ_DETAIL]);
+    const rows = (await h.events()).length;
+    source.confirm();
+    h.engine.healPolicyNotRead();
+    await flush();
+    const status = await h.engine.status(TOP.tabId);
+    expect(status.status).not.toBe('inactive');
+    expect(status.detail).toBeUndefined();
+    const healed = await h.engine.scanInput(TOP.tabId);
+    expect(healed.ok && healed.input.checksOff).toEqual([]);
+    expect(h.badges.at(-1)?.[1].grey).toBe(false);
+    expect(await h.events()).toHaveLength(rows);
+  });
+
+  it('healing keeps other partials', async () => {
+    const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    const h = harness({ policy: source, pins: { ...memoryPinStore(), put: async () => 'site-full' } });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    await flush();
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    const before = await h.engine.scanInput(TOP.tabId);
+    expect(before.ok && [...(before.input.checksOff ?? [])].sort()).toEqual([PINS_FULL_DETAIL, POLICY_NOT_READ_DETAIL].sort());
+    h.engine.healPolicyNotRead();
+    await flush();
+    const after = await h.engine.scanInput(TOP.tabId);
+    expect(after.ok && after.input.checksOff).toEqual([PINS_FULL_DETAIL]);
+    expect(await h.engine.status(TOP.tabId)).toMatchObject({ status: 'inactive', detail: PINS_FULL_DETAIL, failOpen: null });
+    expect(h.badges.at(-1)?.[1].grey).toBe(true);
+  });
+
+  it('healing the not-read grey leaves a tab that also fails open grey, with the fail-open cause', async () => {
+    const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: everManagedLocal(), now: () => Date.now() });
+    const h = harness({ policy: source });
+    h.settings.value = { ok: false, error: 'preset: must be relaxed, balanced or strict' };
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    void h.send(call('c1', 'r', TRANSFER_ARGS));
+    await flush();
+    expect(await h.engine.status(TOP.tabId)).toMatchObject({ status: 'inactive', detail: POLICY_NOT_READ_DETAIL, failOpen: { reason: 'rules' } });
+    h.engine.healPolicyNotRead();
+    await flush();
+    const status = await h.engine.status(TOP.tabId);
+    expect(status).toMatchObject({ status: 'inactive', reason: 'rules', failOpen: { reason: 'rules' } });
+    expect(status.detail).not.toBe(POLICY_NOT_READ_DETAIL);
+    expect(h.badges.at(-1)?.[1].grey).toBe(true);
+  });
+
+  it('healing the not-read grey never clears a different grey', async () => {
+    const h = harness({ pins: { ...memoryPinStore(), put: async () => 'site-full' } });
+    await h.send(register(TOOLS.transfer_funds, { regId: 'r' }));
+    await flush();
+    const badges = h.badges.length;
+    h.engine.healPolicyNotRead();
+    await flush();
+    expect(await h.engine.status(TOP.tabId)).toMatchObject({ status: 'inactive', detail: PINS_FULL_DETAIL });
+    expect(h.badges.length).toBe(badges);
+  });
+
   it('A-I2: a profile that never had a policy is not greyed by an empty read', async () => {
     const source = managedPolicySource({ read: async () => ({}), session: fakeStorageArea().area, local: fakeStorageArea().area, now: () => Date.now() });
     const h = harness({ policy: source });

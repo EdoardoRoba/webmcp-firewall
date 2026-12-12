@@ -204,6 +204,8 @@ const sync = policySync({
     // Reaches this extension's own pages only (never a content script); no page open is no error.
     chrome.runtime.sendMessage(POLICY_CHANGED).catch(ignore);
   },
+  // The policy in force is known: the "not read yet" grey clears from open tabs (as a stale frame's does).
+  onConfirmed: () => engine.healPolicyNotRead(),
   now: () => Date.now(),
   later: (fn, ms) => void setTimeout(fn, ms),
   wait: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),

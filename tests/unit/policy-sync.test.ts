@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LogTrimError, type LogEvent } from '../../src/engine/log';
-import { KILL_SWITCH_NOT_APPLIED_ISSUE, managedPolicySource, POLICY_FIELDS, POLICY_READ_TEXT, UNMANAGED, type ManagedPolicySource, type PolicyState } from '../../src/engine/policy';
+import { KILL_SWITCH_NOT_APPLIED_ISSUE, managedPolicySource, POLICY_FIELDS, POLICY_READ_TEXT, UNMANAGED, withKillSwitchInstalled, type ManagedPolicySource, type PolicyState } from '../../src/engine/policy';
 import { dnrKillSwitch, policyKillSwitchRule, POLICY_KILL_SWITCH_RULE_ID } from '../../src/engine/killswitch';
 import { MAX_NOT_READ_RESYNCS, POLICY_CONFIRM_AFTER_MS, POLICY_RESYNC_MS, policySync, storageChangeListener } from '../../src/engine/policy-sync';
 import { loadSettings } from '../../src/engine/settings';
@@ -104,6 +104,7 @@ function worker(b: Browser, o: { failRead?: () => boolean; failAppend?: () => bo
   const timers: { ms: number; fn: () => void }[] = [];
   const rows: LogEvent[] = [];
   const broadcast = vi.fn();
+  const onConfirmed = vi.fn();
   const prune = vi.fn(async () => undefined);
   // Waits that never end: every storage answer in these tests comes at once.
   const never = (): Promise<void> => new Promise<void>(() => undefined);
@@ -137,6 +138,7 @@ function worker(b: Browser, o: { failRead?: () => boolean; failAppend?: () => bo
     },
     session,
     broadcast,
+    onConfirmed,
     now: () => b.t,
     later: (fn, ms) => void timers.push({ ms, fn }),
     wait: never,
@@ -148,6 +150,7 @@ function worker(b: Browser, o: { failRead?: () => boolean; failAppend?: () => bo
     rows,
     policyRows: () => rows.filter((r) => r.type === 'policy'),
     broadcast,
+    onConfirmed,
     prune,
     changed,
     timers,
@@ -900,6 +903,78 @@ describe("policySync: the organization's kill-switch sites (M3 task 5)", () => {
     await Promise.all([first, second]);
     await flush();
     expect(orgRule(b)).toEqual(['a.test']);
+  });
+});
+
+describe('policySync: the not-read grey heals once the policy is known (M4 task 1)', () => {
+  it('onConfirmed runs on a confirmed readable state, not on an unconfirmed empty one', async () => {
+    const b = browser();
+    b.local.data.set(STORAGE_KEYS.policyEverManaged, true);
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    // Once managed, the empty read at start is not confirmed: the grey is still true.
+    expect((await w.policy.getState()).confirmed).toBe(false);
+    expect(w.onConfirmed).not.toHaveBeenCalled();
+    await w.fire();
+    expect((await w.policy.getState()).confirmed).toBe(true);
+    expect(w.onConfirmed).toHaveBeenCalled();
+  });
+
+  it('a policy in force runs it at the first sync; a policy not read yet or unreadable does not', async () => {
+    const b = browser({ preset: 'strict' });
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    expect(w.onConfirmed).toHaveBeenCalledTimes(1);
+    const b2 = browser();
+    b2.local.data.set(STORAGE_KEYS.policyEverManaged, true);
+    const w2 = worker(b2, { failRead: () => true });
+    await w2.sync.start();
+    await flush();
+    expect(w2.onConfirmed).not.toHaveBeenCalled();
+    const b3 = browser({ preset: 'strict' });
+    const w3 = worker(b3);
+    w3.gate.held = true;
+    void w3.sync.start();
+    await flush();
+    expect(w3.onConfirmed).not.toHaveBeenCalled();
+    w3.release();
+    await flush();
+  });
+
+  it('a stale state (the policy changed while the read was out) does not run it', async () => {
+    const b = browser({ preset: 'strict' });
+    const w = worker(b);
+    w.gate.held = true;
+    const started = w.sync.start();
+    await flush();
+    w.policy.invalidate();
+    w.gate.held = false;
+    w.onConfirmed.mockClear();
+    for (const go of w.gate.pending.splice(0)) go();
+    await flush();
+    // The stale read did nothing; the trailing sync's fresh read runs it once.
+    await started;
+    await flush();
+    expect(w.onConfirmed).toHaveBeenCalledTimes(1);
+  });
+
+  it('a broken kill-switch list beside another key, with no earlier valid value, keeps the installed sites off, even confirmed', async () => {
+    const b = browser({ preset: 'strict', killSwitchSites: ['a.test', 'http://bad.test/'] }, [policyKillSwitchRule(['kept.test'])]);
+    const w = worker(b);
+    await w.sync.start();
+    await w.sync.managedChanged();
+    await flush();
+    const state = await w.policy.getState();
+    expect(state.confirmed).toBe(true);
+    expect(state.issues).toMatchObject([{ field: 'killSwitchSites', kept: 'unset' }]);
+    expect(state.policy.killSwitchSites).toBeUndefined();
+    expect(orgRule(b)).toEqual(['kept.test']);
+    // As the person is shown it: the kept site is listed, from an earlier policy.
+    const shown = withKillSwitchInstalled(state, orgRule(b), false);
+    expect(shown.policy.killSwitchSites).toEqual(['kept.test']);
+    expect(shown.killSwitchFromEarlier).toBe(true);
   });
 });
 

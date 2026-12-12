@@ -1531,6 +1531,31 @@ export class Engine {
   }
 
   /**
+   * The organization's policy is now known (confirmed, or a policy is in force): the "not read yet"
+   * partial grey is no longer true going forward, so it is dropped from every tab, as the
+   * stale-frame grey heals. Where it was the shown grey, the most serious remaining partial takes
+   * its place; the tab reads as active again only when nothing else keeps it grey (no fail-open,
+   * no other inactive cause, no stale frame). A tab that also fails open shows that cause. Every
+   * other partial and every fail-open stays. Writes no log row; `inactiveLogged` and the
+   * tab-memory claim stay, so a later not-read greys again under the existing throttle.
+   */
+  healPolicyNotRead(): void {
+    for (const [tabId, rec] of this.tabs) {
+      if (!rec.partials.delete(POLICY_NOT_READ_DETAIL)) continue;
+      const shown = rec.state.inactive;
+      if (shown?.reason === 'engine-error' && shown.detail === POLICY_NOT_READ_DETAIL) {
+        const worst = mostSeriousPartial(rec.partials);
+        const clear = !rec.otherInactive && rec.staleFrames.size === 0 && rec.state.failOpen === null;
+        if (worst !== null) rec.state.inactive = { reason: 'engine-error', detail: worst };
+        else if (clear) rec.state.inactive = null;
+        else if (rec.state.failOpen !== null) rec.state.inactive = { ...rec.state.failOpen };
+        // else: another grey with no stored detail keeps the tab grey; the not-read sentence is past tense and stays true.
+      }
+      this.badge(tabId);
+    }
+  }
+
+  /**
    * After a reset by an active top document's connect (so this browser reports lifecycles): a
    * subframe port opened before it, or any top-frame port of another document (the old top must
    * not navigate the tab back; a real new top resets on connect first).
