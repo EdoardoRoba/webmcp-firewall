@@ -24,7 +24,7 @@ import { Boundary, BOUNDARY_TEXT } from '../shared/Boundary';
 import { FOOTER_TEXT } from '../shared/text';
 import { LogView } from './LogView';
 import { Overview } from './Overview';
-import { Rules, type RulesDraft, type RulesDraftSlot } from './Rules';
+import { Rules, RULES_TEXT, type RulesDraft, type RulesDraftSlot } from './Rules';
 import { READ_ONLY_NOTE } from './shell-text';
 import { Sites } from './Sites';
 
@@ -82,6 +82,7 @@ export const SHELL_TEXT = Object.freeze({
   resetYes: 'Yes, reset',
   unsavedRules: 'Unsaved rule changes',
   unsavedRulesSimple: 'Unsaved rule changes: switch to Advanced to see and save them.',
+  unsavedRulesKept: 'Unsaved rule changes are kept here until settings can be read again.',
   cancel: 'Cancel',
 });
 
@@ -292,7 +293,16 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   const viewRef = useRef<SettingsView | null>(null);
   viewRef.current = state.kind === 'ready' ? state.view : null;
   const [rulesDraft, setRulesDraft] = useState<RulesDraft | null>(null);
+  const [rulesLockDropped, setRulesLockDropped] = useState(false);
   const unsavedRules = rulesDraft !== null;
+  const rulesLocked = state.kind === 'ready' && state.view.locks?.userRules === true;
+
+  // Rules that the organization now sets: unsaved rule changes are dropped, wherever the person is, and that is said once.
+  useEffect(() => {
+    if (!rulesLocked || rulesDraft === null) return;
+    setRulesDraft(null);
+    setRulesLockDropped(true);
+  }, [rulesLocked, rulesDraft]);
 
   // Unsaved rule changes: leaving the page asks first.
   useEffect(() => {
@@ -436,7 +446,12 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
       )}
       {unsavedRules && !offered.includes('rules') && (
         <p class="notice" data-testid="rules-unsaved">
-          {SHELL_TEXT.unsavedRulesSimple}
+          {view === null ? SHELL_TEXT.unsavedRulesKept : SHELL_TEXT.unsavedRulesSimple}
+        </p>
+      )}
+      {rulesLockDropped && rulesLocked && (
+        <p class="alert" role="alert" data-testid="rules-lock-dropped">
+          {RULES_TEXT.lockDropped}
         </p>
       )}
       {state.kind !== 'loading' && showSection && <SectionView section={section} {...props} />}

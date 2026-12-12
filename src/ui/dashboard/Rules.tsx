@@ -32,7 +32,7 @@ import type { SettingsView } from '../../shared/page-api';
 import type { Outcome } from '../../shared/types';
 import { Boundary, BOUNDARY_TEXT } from '../shared/Boundary';
 import { Locked } from '../shared/Locked';
-import { conditionsSummary, draftOf, moveRule, RULE_EDIT_TEXT, ruleOf, rulesKey, ruleWarning, siteNeverMatches, testRule, type RuleDraft } from '../shared/rule-edit';
+import { conditionsSummary, defaultPortNote, draftOf, moveRule, RULE_EDIT_TEXT, ruleOf, rulesKey, ruleWarning, siteNeverMatches, testRule, type RuleDraft } from '../shared/rule-edit';
 import { shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { READ_ONLY_NOTE } from './shell-text';
@@ -127,13 +127,14 @@ interface RowText {
   note: string;
   warning: string | null;
   never: boolean;
+  portNote: string | null;
 }
 
 /** Row texts built so far (a test counts them: an edit or a move must not rebuild the list's texts). */
 export const ROW_TEXT_STATS = { computed: 0 };
 const rowTexts = new WeakMap<object, RowText>();
 
-const UNREADABLE_ROW: RowText = { readable: false, site: '', tool: '', conditions: '', action: '', note: RULES_TEXT.unreadableRule, warning: null, never: false };
+const UNREADABLE_ROW: RowText = { readable: false, site: '', tool: '', conditions: '', action: '', note: RULES_TEXT.unreadableRule, warning: null, never: false, portNote: null };
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
 const isOutcome = (x: unknown): x is Outcome => (ACTIONS as readonly unknown[]).includes(x);
 
@@ -151,6 +152,7 @@ function buildRowText(r: unknown): RowText {
       note: typeof r.note === 'string' ? shownInline(r.note) : '',
       warning: ruleWarning(rule),
       never: siteNeverMatches(rule.site),
+      portNote: defaultPortNote(rule.site),
     };
   } catch {
     return UNREADABLE_ROW;
@@ -197,6 +199,11 @@ function RuleCells({ t, n }: { t: RowText; n: number }) {
             {RULES_TEXT.neverMatches}
           </p>
         )}
+        {t.portNote !== null && (
+          <p class="notice" data-testid="rule-port-note">
+            {t.portNote}
+          </p>
+        )}
       </td>
       <td class="value">{t.tool}</td>
       <td class="value">{t.conditions}</td>
@@ -239,13 +246,17 @@ interface Editing {
 /** The unsaved state of the section, kept by the shell while the person is elsewhere. */
 export interface RulesDraft {
   working: Rule[];
-  /** The stored rules' key the working copy was last compared with. */
+  /**
+   * The stored rules' key the working copy was based on. Whenever the stored rules' key differs
+   * (in any state: read-only, locked or away), the drafts are stale: the note shows and Save rules
+   * needs a second click.
+   */
   baseKey: string;
   editing: Editing | null;
-  /** The stored rules changed under the working copy. */
-  stale: boolean;
-  /** Stale, and the person has been told: the next Save rules click replaces the stored rules. */
-  armed: boolean;
+  /** The stored rules' key the person agreed to replace (the first click, or a save refused with `conflict`). */
+  armedFor: string | null;
+  /** A save was refused with `conflict`: the stored rules the shell shows next count as agreed to replace. */
+  conflictArm: boolean;
   /** The last save was refused with `conflict`. */
   conflicted: boolean;
 }
@@ -260,7 +271,7 @@ type Status = 'saved' | 'not-saved' | 'confirm' | 'edit-gone' | null;
 type Focus = { testid: 'rule-edit' | 'rule-up' | 'rule-down'; index: number } | { testid: 'rule-add' | 'rule-site' };
 type Field = keyof RuleDraft;
 
-const SITE_MESSAGES = new Set<string>([RULE_EDIT_TEXT.siteSpaces, RULE_EDIT_TEXT.siteUrl, RULE_EDIT_TEXT.sitePort]);
+const SITE_MESSAGES = new Set<string>([RULE_EDIT_TEXT.siteSpaces, RULE_EDIT_TEXT.siteUrl, RULE_EDIT_TEXT.siteDot, RULE_EDIT_TEXT.sitePortForm, RULE_EDIT_TEXT.siteHash, RULE_EDIT_TEXT.siteBackslash]);
 /** The editor input an error is about, or null. */
 function fieldOf(error: string): Field | null {
   if (SITE_MESSAGES.has(error) || error.startsWith('site') || error.startsWith('Write international')) return 'site';
@@ -280,7 +291,7 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
   // Without a shell slot (a section rendered alone), the draft lives here.
   const [localDraft, setLocalDraft] = useState<RulesDraft | null>(null);
   const slot: RulesDraftSlot = rulesDraft ?? { value: localDraft, set: setLocalDraft };
-  const fresh: RulesDraft = { working: stored.rules, baseKey: storedKey, editing: null, stale: false, armed: false, conflicted: false };
+  const fresh: RulesDraft = { working: stored.rules, baseKey: storedKey, editing: null, armedFor: null, conflictArm: false, conflicted: false };
   // Read-only and locked show what is stored, never the drafts.
   const d: RulesDraft = readOnly || locked || slot.value === null ? fresh : slot.value;
   const { working, editing } = d;
@@ -293,9 +304,6 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
   const [testResult, setTestResult] = useState('');
   const sectionRef = useRef<HTMLElement>(null);
   const focusNext = useRef<Focus | null>(null);
-  /** A save is in flight, or its answer was a conflict: a stale state that arrives then was caused by the click itself. */
-  const writing = useRef(false);
-  const conflictSeen = useRef(false);
 
   const workingKey = useMemo(() => rulesKey(working), [working]);
   const dirty = workingKey !== storedKey;
@@ -307,20 +315,21 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
     slot.set(next.editing === null && rulesKey(next.working) === storedKey ? null : next);
   };
 
-  // The stored rules changed (a save, a refresh after a conflict, another tab).
+  // Drafts that equal the stored rules again are no drafts. A save refused with `conflict` counts
+  // as the first click for the stored rules the shell read after it. Neither depends on read-only
+  // or locked: staleness itself is computed on every render from `baseKey`.
+  const conflictArm = slot.value?.conflictArm === true;
   useEffect(() => {
     const v = slot.value;
-    if (v === null || readOnly || locked) return;
+    if (v === null) return;
     if (v.editing === null && rulesKey(v.working) === storedKey) return slot.set(null);
-    if (v.baseKey === storedKey) return;
-    const viaClick = writing.current || conflictSeen.current;
-    conflictSeen.current = false;
-    slot.set({ ...v, baseKey: storedKey, stale: true, armed: viaClick });
-  }, [storedKey]);
+    if (v.conflictArm) slot.set({ ...v, conflictArm: false, armedFor: storedKey });
+  }, [storedKey, conflictArm]);
 
-  // A lock that turns on drops the drafts, and says so.
+  // Without the shell (a section rendered alone), a lock that turns on drops the drafts here, and
+  // says so; with it, the shell does (the drafts may be dropped while the section is not shown).
   useEffect(() => {
-    if (!locked || slot.value === null) return;
+    if (rulesDraft !== undefined || !locked || slot.value === null) return;
     slot.set(null);
     setLockDropped(true);
   }, [locked]);
@@ -348,6 +357,7 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
     el?.focus();
   });
 
+  const stale = slot.value !== null && slot.value.baseKey !== storedKey;
   const blocked = readOnly || locked || busy;
   const rowsLocked = blocked || editing !== null;
   const edited = (): void => {
@@ -413,17 +423,14 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
 
   const apply = async (): Promise<void> => {
     if (blocked || editing !== null || !dirty || !listCheck.ok) return;
-    conflictSeen.current = false;
-    if (d.stale && !d.armed) {
-      update({ ...d, armed: true });
+    if (stale && d.armedFor !== storedKey) {
+      update({ ...d, armedFor: storedKey });
       setStatus('confirm');
       return;
     }
     setBusy(true);
     edited();
-    writing.current = true;
     const r = await write({ userRules: { format: 'webmcp-firewall.rules', version: 1, rules: working } }, { handled: ['invalid', 'conflict'] });
-    writing.current = false;
     setBusy(false);
     if (r.ok) {
       slot.set(null);
@@ -432,8 +439,7 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
     }
     setStatus('not-saved');
     if (r.error === 'conflict') {
-      conflictSeen.current = true;
-      slot.set((prev) => (prev === null ? prev : { ...prev, conflicted: true, armed: true }));
+      slot.set((prev) => (prev === null ? prev : { ...prev, conflicted: true, conflictArm: true }));
     }
     if (r.error === 'invalid') setSaveErrors(Array.isArray(r.errors) ? r.errors.filter((e): e is string => typeof e === 'string') : []);
   };
@@ -595,6 +601,11 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
               <label>
                 {RULES_TEXT.site} <input type="text" data-testid="rule-site" maxLength={MAX_CHARS} value={editing.draft.site} onInput={setDraft('site')} {...aria('site')} />
               </label>
+              {check?.ok === true && defaultPortNote(check.rule.site) !== null && (
+                <p class="notice" data-testid="rule-draft-port">
+                  {defaultPortNote(check.rule.site)}
+                </p>
+              )}
               <label>
                 {RULES_TEXT.tool} <input type="text" data-testid="rule-tool" maxLength={MAX_CHARS} value={editing.draft.tool} onInput={setDraft('tool')} {...aria('tool')} />
               </label>
@@ -642,12 +653,12 @@ export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 
               ))}
             </ul>
           )}
-          {d.stale && (
+          {stale && !readOnly && !locked && (
             <p class="alert" role="alert" data-testid="rules-stale">
               {RULES_TEXT.stale}
             </p>
           )}
-          {!d.stale && d.conflicted && (
+          {!stale && d.conflicted && (
             <p class="alert" role="alert" data-testid="rules-conflict">
               {RULES_TEXT.conflictOther}
             </p>

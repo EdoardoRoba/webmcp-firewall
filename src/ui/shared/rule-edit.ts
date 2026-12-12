@@ -13,6 +13,8 @@
 import { headUnits } from '../../shared/args-text';
 import { boundedCanonicalJson } from '../../shared/canonical';
 import type { Outcome } from '../../shared/types';
+import { getDomain } from 'tldts';
+import { shownInline } from './text';
 import { firstMatchingRule, isSiteKey, validateRuleSet, type ArgCondition, type Rule } from '../../engine/rules';
 
 export type RuleDraft = { site: string; tool: string; when: string /* JSON text, '' = none */; action: Outcome; note: string };
@@ -38,14 +40,20 @@ export const RULE_EDIT_TEXT = Object.freeze({
   whenTooLong: `Conditions: at most ${WHEN_MAX_CHARS.toLocaleString('en-US')} characters`,
   siteSpaces: 'site: must not contain spaces (a site name has none, so it would never match)',
   siteUrl: 'Write the site as bank.test, without https:// or a path.',
-  sitePort: 'Leave out the default port.',
+  siteDot: 'Leave out the dot at the end of the site name.',
+  sitePortForm: 'Write the port as a number without leading zeros, or leave out the colon.',
+  siteHash: 'A site name has no #: leave out everything from # on.',
+  siteBackslash: 'A site name has no backslash.',
   siteIdn: (form: string | null): string => (form === null ? 'Write international names in their xn-- form.' : `Write international names in their xn-- form: ${form}`),
   warnings: Object.freeze({
     everyToolOnSite:
       "This rule lets every call to any tool on this site through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called decoy tool, or a call whose input could not be read in full still stop it.",
     everyToolEverySite:
       "This rule lets every call to any tool on every site through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called decoy tool, or a call whose input could not be read in full still stop it.",
+    everyToolPattern:
+      "This rule lets every call to any tool on every site matching this pattern through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called decoy tool, or a call whose input could not be read in full still stop it.",
     oneToolEverySite: 'This rule allows this tool on every site without asking. Any site can give a tool this name.',
+    toolPatternEverySite: 'This rule allows every tool whose name matches this pattern on every site without asking. Any site can give a tool such a name.',
   }),
   argsNotJson: 'Arguments: not valid JSON',
   argsTooLong: `Arguments: at most ${ARGS_MAX_CHARS.toLocaleString('en-US')} characters`,
@@ -100,16 +108,34 @@ function idnForm(site: string): string | null {
 /** Why a site pattern can never match a site key as the engine makes it, or null. Upper case is not a reason (matching ignores case). */
 function siteProblem(site: string): string | null {
   if (/\s/.test(site)) return RULE_EDIT_TEXT.siteSpaces;
+  if (site.includes('\\')) return RULE_EDIT_TEXT.siteBackslash;
+  if (site.includes('#')) return RULE_EDIT_TEXT.siteHash;
   if (URL_PARTS.test(site)) return RULE_EDIT_TEXT.siteUrl;
+  // siteKey drops a trailing dot, and writes a port without leading zeros.
+  if (/\.(:[^:]*)?$/.test(site)) return RULE_EDIT_TEXT.siteDot;
+  if (/:$|:0\d+$/.test(site)) return RULE_EDIT_TEXT.sitePortForm;
   if (NON_ASCII.test(site)) return RULE_EDIT_TEXT.siteIdn(idnForm(site));
   return null;
 }
 
 /**
- * Whether a stored rule's site pattern can never match: it holds a space, a scheme, a path, user
- * info, a query or a non-ASCII character, none of which a site key has. (A default port is refused
- * in the editor but is not listed here: `host:443` is the key of an http site on port 443.)
+ * Whether a stored rule's site pattern can never match: it holds a space, a backslash, `#`, a
+ * scheme, a path, user info, a query, a trailing dot, an empty or zero-led port or a non-ASCII
+ * character, none of which a site key has. A default port can match (`host:443` is the key of an
+ * http site on port 443): see `defaultPortNote`.
  */
+/**
+ * For a site pattern ending in :443 or :80: what it matches (the other scheme on that port), and
+ * how to write the usual site. The host is made visible (`shownInline`). Null for any other pattern.
+ */
+export function defaultPortNote(site: unknown): string | null {
+  if (typeof site !== 'string') return null;
+  const m = /^(.+):(443|80)$/s.exec(site);
+  if (m === null) return null;
+  const host = shownInline(m[1]!);
+  return m[2] === '443' ? `This matches only http://${host}:443. For https://${host} write ${host}.` : `This matches only https://${host}:80. For http://${host} write ${host}.`;
+}
+
 export function siteNeverMatches(site: unknown): boolean {
   return typeof site === 'string' && siteProblem(site) !== null;
 }
@@ -117,7 +143,6 @@ export function siteNeverMatches(site: unknown): boolean {
 export function ruleOf(d: RuleDraft): { ok: true; rule: Rule } | { ok: false; errors: string[] } {
   const problem = siteProblem(d.site);
   if (problem !== null) return { ok: false, errors: [problem] };
-  if (/:(443|80)$/.test(d.site)) return { ok: false, errors: [RULE_EDIT_TEXT.sitePort] };
   let when: unknown;
   if (d.when.length > WHEN_MAX_CHARS) return { ok: false, errors: [RULE_EDIT_TEXT.whenTooLong] };
   if (d.when.trim() !== '') {
@@ -177,23 +202,48 @@ export function testRule(rules: Rule[], site: string, tool: string, argsText: st
 /** A glob made only of wildcards with at least one `*`: it matches every value (`*`), or every one of a few characters or more. */
 const wildcardOnly = (glob: unknown): boolean => typeof glob === 'string' && /^[*?]+$/.test(glob) && glob.includes('*');
 
+const hasWildcard = (glob: string): boolean => /[*?]/.test(glob);
+
 /**
- * The warning an allow rule with no conditions needs, or null: every tool on one site, every tool
- * on every site, or one tool on every site (any site can give a tool that name).
+ * How widely a site pattern reaches: `one` (no wildcard); `every` (only wildcards, or a wildcard in
+ * a label that anyone can register: the fixed labels after the last wildcard label are a public
+ * suffix or none, as in *.*, bank.*, *.com, *.github.io); `pattern` (any other wildcard, as in
+ * *.bank.test or bank.test:*). The Public Suffix List is the one the engine uses (tldts, already in
+ * the page bundle).
+ */
+export function siteReach(site: string): 'one' | 'every' | 'pattern' {
+  if (!hasWildcard(site)) return 'one';
+  if (wildcardOnly(site)) return 'every';
+  const labels = site.replace(/:[0-9*?]*$/, '').split('.');
+  let last = -1;
+  labels.forEach((l, i) => {
+    if (hasWildcard(l)) last = i;
+  });
+  if (last < 0) return 'pattern';
+  const fixed = labels.slice(last + 1).join('.');
+  return fixed === '' || getDomain(fixed, { allowPrivateDomains: true }) === null ? 'every' : 'pattern';
+}
+
+/**
+ * The warning an allow rule with no conditions needs, or null: every tool (on one site, on every
+ * site, or on every site matching the pattern), or, on every site, one tool or a tool pattern (any
+ * site can give a tool that name).
  */
 export function ruleWarning(r: Rule): string | null {
-  if (!isObj(r) || r.action !== 'allow') return null;
+  if (!isObj(r) || r.action !== 'allow' || typeof r.site !== 'string' || typeof r.tool !== 'string') return null;
   if (!(r.when === undefined || (isObj(r.when) && Object.keys(r.when).length === 0))) return null;
   const W = RULE_EDIT_TEXT.warnings;
-  const everySite = wildcardOnly(r.site);
-  if (wildcardOnly(r.tool)) return everySite ? W.everyToolEverySite : W.everyToolOnSite;
-  return everySite ? W.oneToolEverySite : null;
+  const reach = siteReach(r.site);
+  if (wildcardOnly(r.tool)) return reach === 'one' ? W.everyToolOnSite : reach === 'every' ? W.everyToolEverySite : W.everyToolPattern;
+  if (reach !== 'every') return null;
+  return hasWildcard(r.tool) ? W.toolPatternEverySite : W.oneToolEverySite;
 }
 
 /** An allow rule with no conditions for every tool. */
 export const allowsEverything = (r: Rule): boolean => {
   const w = ruleWarning(r);
-  return w === RULE_EDIT_TEXT.warnings.everyToolOnSite || w === RULE_EDIT_TEXT.warnings.everyToolEverySite;
+  const W = RULE_EDIT_TEXT.warnings;
+  return w === W.everyToolOnSite || w === W.everyToolEverySite || w === W.everyToolPattern;
 };
 
 /** A comparable key of a rule list: field order fixed, an empty note the same as none. A list that cannot be read gets a key of its own. */

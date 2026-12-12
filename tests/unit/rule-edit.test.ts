@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { firstMatchingRule, RULESET_LIMITS, validateRuleSet, type Rule } from '../../src/engine/rules';
-import { allowsEverything, conditionsSummary, draftOf, moveRule, ruleOf, ruleWarning, RULE_EDIT_TEXT, rulesKey, siteNeverMatches, testRule, type RuleDraft } from '../../src/ui/shared/rule-edit';
+import { allowsEverything, conditionsSummary, draftOf, moveRule, ruleOf, ruleWarning, RULE_EDIT_TEXT, defaultPortNote, rulesKey, siteNeverMatches, testRule, type RuleDraft } from '../../src/ui/shared/rule-edit';
 
 const cap: RuleDraft = { site: 'localhost:5190', tool: 'transfer_test', when: '{"amount":{"gt":500}}', action: 'block', note: 'Amount cap 500' };
 const capRule: Rule = { site: 'localhost:5190', tool: 'transfer_test', when: { amount: { gt: 500 } }, action: 'block', note: 'Amount cap 500' };
@@ -214,7 +214,7 @@ describe('ruleWarning (fix round 1)', () => {
     expect(ruleWarning(allow('*', '*', { amount: { lt: 10 } }))).toBeNull();
     expect(ruleWarning({ site: '*', tool: '*', action: 'ask' })).toBeNull();
     expect(ruleWarning(allow('bank.test', 'transfer_funds'))).toBeNull();
-    expect(ruleWarning(allow('?', '*'))).toBe(W.everyToolOnSite);
+    expect(ruleWarning(allow('?', '*'))).toBe(W.everyToolEverySite);
     expect(ruleWarning(null as unknown as Rule)).toBeNull();
   });
 });
@@ -234,10 +234,25 @@ describe('site patterns that can never match (fix round 1)', () => {
     expect(site('?ank.test:?443')).toMatchObject({ ok: true });
   });
 
-  it('a default port is refused', () => {
-    for (const s of ['bank.test:443', 'bank.test:80', '*.bank.test:443']) expect(site(s), s).toEqual({ ok: false, errors: [T.sitePort] });
-    expect(T.sitePort).toBe('Leave out the default port.');
-    expect(site('bank.test:8443')).toMatchObject({ ok: true });
+  it('a default port is accepted (http on 443, https on 80 are real sites) with a note', () => {
+    expect(site('bank.test:443')).toMatchObject({ ok: true, rule: { site: 'bank.test:443' } });
+    expect(site('bank.test:80')).toMatchObject({ ok: true, rule: { site: 'bank.test:80' } });
+    expect(defaultPortNote('bank.test:443')).toBe('This matches only http://bank.test:443. For https://bank.test write bank.test.');
+    expect(defaultPortNote('bank.test:80')).toBe('This matches only https://bank.test:80. For http://bank.test write bank.test.');
+    expect(defaultPortNote(`a${String.fromCodePoint(0x202e)}.test:443`)).toContain('a⟨U+202E⟩.test');
+    expect(defaultPortNote('bank.test:8443')).toBeNull();
+    expect(defaultPortNote('bank.test')).toBeNull();
+    expect(defaultPortNote(5)).toBeNull();
+  });
+
+  it('a trailing dot, an empty or leading-zero port, # and a backslash are refused, each with its message', () => {
+    for (const s of ['bank.test.', 'bank.test.:8080']) expect(site(s), s).toEqual({ ok: false, errors: [T.siteDot] });
+    for (const s of ['bank.test:', 'bank.test:0443', 'bank.test:00']) expect(site(s), s).toEqual({ ok: false, errors: [T.sitePortForm] });
+    expect(site('bank.test#x')).toEqual({ ok: false, errors: [T.siteHash] });
+    expect(site('bank\\test')).toEqual({ ok: false, errors: [T.siteBackslash] });
+    for (const s of ['bank.test.', 'bank.test:', 'bank.test:0443', 'bank.test#x', 'bank\\test']) expect(siteNeverMatches(s), s).toBe(true);
+    expect(site('bank.test:*')).toMatchObject({ ok: true });
+    expect(site('bank.test:0')).toMatchObject({ ok: true });
   });
 
   it('upper case is lower-cased', () => {
@@ -254,7 +269,7 @@ describe('site patterns that can never match (fix round 1)', () => {
 
   it('siteNeverMatches names stored sites the engine can never key', () => {
     for (const s of ['https://bank.test', 'bank.test/', 'a@bank.test', 'bücher.test', 'bank.test?a=1', 'bank .test']) expect(siteNeverMatches(s), s).toBe(true);
-    for (const s of ['bank.test', '*', '*.bank.test', 'Bank.Test', 'localhost:5190', 'bank.test:443']) expect(siteNeverMatches(s), s).toBe(false);
+    for (const s of ['bank.test', '*', '*.bank.test', 'Bank.Test', 'localhost:5190', 'bank.test:443', 'bank.test:80']) expect(siteNeverMatches(s), s).toBe(false);
     expect(siteNeverMatches(5)).toBe(false);
   });
 });
@@ -270,5 +285,31 @@ describe('rulesKey (fix round 1)', () => {
     const c: Record<string, unknown> = { site: 's', tool: 't', action: 'block' };
     c.when = c;
     expect(rulesKey([c as unknown as Rule])).not.toBe(rulesKey([c as unknown as Rule]));
+  });
+});
+
+describe('wide-rule warnings by site pattern (fix round 2)', () => {
+  const W = RULE_EDIT_TEXT.warnings;
+  const allow = (site: string, tool: string): Rule => ({ site, tool, action: 'allow' });
+
+  it('a wildcard in a label anyone can register is every site', () => {
+    expect(ruleWarning(allow('*.github.io', '*'))).toBe(W.everyToolEverySite);
+    for (const s of ['*.*', 'bank.*', '*.com', '?*.*', '*.*:*', '*:*', 'bank.te?t']) expect(ruleWarning(allow(s, '*')), s).toBe(W.everyToolEverySite);
+    expect(ruleWarning(allow('*.*', 'transfer_funds'))).toBe(W.oneToolEverySite);
+    expect(ruleWarning(allow('bank.*', 'transfer_funds'))).toBe(W.oneToolEverySite);
+    expect(ruleWarning(allow('*.com', 'transfer_funds'))).toBe(W.oneToolEverySite);
+  });
+
+  it('a wildcard elsewhere is every site matching the pattern', () => {
+    for (const s of ['*.bank.test', 'bank.test:*', 'a?.bank.test']) expect(ruleWarning(allow(s, '*')), s).toBe(W.everyToolPattern);
+    expect(W.everyToolPattern).toBe(W.everyToolOnSite.replace('on this site', 'on every site matching this pattern'));
+    expect(ruleWarning(allow('*.bank.test', 'transfer_funds'))).toBeNull();
+  });
+
+  it('a tool pattern on every site has its own warning', () => {
+    expect(ruleWarning(allow('*', 'transfer_*'))).toBe(W.toolPatternEverySite);
+    expect(ruleWarning(allow('*.com', 'get_?'))).toBe(W.toolPatternEverySite);
+    expect(W.toolPatternEverySite).toBe('This rule allows every tool whose name matches this pattern on every site without asking. Any site can give a tool such a name.');
+    expect(ruleWarning(allow('bank.test', 'transfer_*'))).toBeNull();
   });
 });

@@ -6,10 +6,11 @@ import { DEFAULT_SETTINGS, type Settings, type SettingsPatch, type WriteResult }
 import { ALL_UNLOCKED, LOCKED_TEXT, type Locks } from '../../src/shared/locks';
 import type { SettingsGetAnswer, SettingsView } from '../../src/shared/page-api';
 import { CONFLICT_NOTICE, Dashboard, READ_ONLY_NOTE, SectionView } from '../../src/ui/dashboard/Dashboard';
-import { ROW_TEXT_STATS, RULES_TEXT } from '../../src/ui/dashboard/Rules';
+import { ROW_TEXT_STATS, RULES_TEXT, type RulesDraft } from '../../src/ui/dashboard/Rules';
+import { useState } from 'preact/hooks';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { Boundary, BOUNDARY_TEXT } from '../../src/ui/shared/Boundary';
-import { RULE_EDIT_TEXT } from '../../src/ui/shared/rule-edit';
+import { draftOf, RULE_EDIT_TEXT, rulesKey } from '../../src/ui/shared/rule-edit';
 import { fakeApi } from '../helpers/fake-api';
 
 const W = RULE_EDIT_TEXT.warnings;
@@ -492,6 +493,65 @@ describe('fix round 1', () => {
   });
 });
 
+describe('fix round 2', () => {
+  const A: Rule = { site: 'a.test', tool: 'a', action: 'block' };
+  const B: Rule = { site: 'b.test', tool: 'b', action: 'block' };
+
+  it('a wildcard below a registrable name warns for every site matching the pattern', async () => {
+    await mount(viewOf([{ site: '*.bank.test', tool: '*', action: 'allow' }, { site: '*', tool: 'transfer_*', action: 'allow' }]));
+    expect(all('rule-row')[0]!.querySelector('[data-testid="rule-warning"]')!.textContent).toBe(W.everyToolPattern);
+    expect(all('rule-row')[1]!.querySelector('[data-testid="rule-warning"]')!.textContent).toBe(W.toolPatternEverySite);
+  });
+
+  it('a default port is accepted with a note in the list and the editor', async () => {
+    const { write } = await mount(viewOf([{ site: 'bank.test:443', tool: 't', action: 'block' }]));
+    expect(all('rule-row')[0]!.querySelector('[data-testid="rule-port-note"]')!.textContent).toBe('This matches only http://bank.test:443. For https://bank.test write bank.test.');
+    expect(all('rule-row')[0]!.querySelector('[data-testid="rule-never"]')).toBeNull();
+    await click(byId('rule-add'));
+    await fillRule({ site: 'shop.test:80', tool: 'x' });
+    expect(byId('rule-draft-port')!.textContent).toBe('This matches only https://shop.test:80. For http://shop.test write shop.test.');
+    await click(byId('rule-save'));
+    await click(byId('rules-apply'));
+    expect((write.mock.calls[0]![0].userRules as RuleSet).rules[1]).toEqual({ site: 'shop.test:80', tool: 'x', action: 'ask' });
+  });
+
+  it('an edit whose rule is gone from the list is dropped visibly, never written over another rule', async () => {
+    const initial: RulesDraft = { working: [A], baseKey: rulesKey([A, B]), editing: { target: B, draft: { ...draftOf(B), note: 'B2' }, touched: true }, armedFor: null, conflictArm: false, conflicted: false };
+    const set = vi.fn();
+    function Driven() {
+      const [v, setV] = useState<RulesDraft | null>(initial);
+      return (
+        <SectionView
+          section="rules"
+          view={viewOf([A, B])}
+          api={fakeApi({}) as FirewallApi}
+          refresh={vi.fn(() => Promise.resolve())}
+          write={vi.fn()}
+          readOnly={false}
+          scanTab={null}
+          rulesDraft={{
+            value: v,
+            set: (n) => {
+              set(n);
+              setV(n);
+            },
+          }}
+        />
+      );
+    }
+    await act(async () => {
+      render(<Driven />, root);
+    });
+    await flush();
+    await click(byId('rule-save'));
+    expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.editGone);
+    expect(byId('rule-site')).toBeNull();
+    expect(all('rule-row')).toHaveLength(1);
+    expect(rowText(0)).toContain('a.test');
+    expect(rowText(0)).not.toContain('B2');
+  });
+});
+
 describe('rule tester', () => {
   it('tests the rules as shown, including unsaved changes, by the first match', async () => {
     await mount(viewOf([reads]));
@@ -638,6 +698,71 @@ describe('rules in the dashboard', () => {
     await click(byId('mode-advanced'));
     await click(byId('nav-rules'));
     expect(all('rule-row')).toHaveLength(1);
+  });
+
+  /** Settings in "storage", as another tab sees them: writes based on an old revision conflict. */
+  function store(initial: Settings) {
+    const db = { settings: initial, locks: ALL_UNLOCKED as Locks, invalid: false };
+    const settingsGet = vi.fn<FirewallApi['settingsGet']>(() =>
+      Promise.resolve(db.invalid ? { ok: false, error: 'invalid', errors: ['x'], rev: db.settings.rev, locks: db.locks, managedRules: [] } : { ok: true, settings: structuredClone(db.settings), locks: db.locks, managedRules: [] }),
+    );
+    const settingsWrite = vi.fn<FirewallApi['settingsWrite']>((rev, patch) => {
+      if (rev !== db.settings.rev) return Promise.resolve({ ok: false, error: 'conflict' });
+      db.settings = { ...db.settings, ...structuredClone(patch), rev: rev + 1 };
+      return Promise.resolve({ ok: true, settings: structuredClone(db.settings) });
+    });
+    return { db, api: fakeApi({ settingsGet, settingsWrite }), settingsWrite };
+  }
+  const unloadPrevented = () => {
+    const e = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+
+  it('rules saved in another tab while this one was read-only are not replaced with one click', async () => {
+    const X: Rule = { site: 'x.test', tool: 'x', action: 'block' };
+    const { db, api, settingsWrite } = store(settings([cap, reads]));
+    await mountDashboard(api);
+    await click(inRow(0, 'rule-delete'));
+    // Another tab: Simple mode, and one more rule.
+    db.settings = { ...db.settings, advanced: false, userRules: ruleSet([cap, reads, X]), rev: 8 };
+    await click(byId('mode-simple'));
+    expect(byId('read-only')).not.toBeNull();
+    await click(byId('mode-advanced'));
+    expect(byId('read-only')).toBeNull();
+    expect(all('rule-row')).toHaveLength(1);
+    expect(byId('rules-stale')!.textContent).toBe(RULES_TEXT.stale);
+    const writes = settingsWrite.mock.calls.length;
+    await click(byId('rules-apply'));
+    expect(settingsWrite.mock.calls.length).toBe(writes);
+    expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.confirmReplace);
+    await click(byId('rules-apply'));
+    expect(settingsWrite).toHaveBeenLastCalledWith(9, { userRules: ruleSet([reads]) });
+  });
+
+  it('unreadable settings: the shell says the drafts are kept, and still guards unloading', async () => {
+    const { db, api } = store(settings([cap, reads]));
+    await mountDashboard(api);
+    await click(inRow(0, 'rule-delete'));
+    db.invalid = true;
+    db.settings = { ...db.settings, rev: 8 };
+    await click(byId('mode-simple'));
+    expect(byId('rules-unsaved')!.textContent).toBe('Unsaved rule changes are kept here until settings can be read again.');
+    expect(unloadPrevented()).toBe(true);
+  });
+
+  it('rules locked while elsewhere: the drafts and the badge go, the shell says so once', async () => {
+    const { db, api } = store(settings([cap, reads]));
+    await mountDashboard(api);
+    await click(inRow(0, 'rule-delete'));
+    await click(byId('nav-log'));
+    db.locks = { ...ALL_UNLOCKED, userRules: true };
+    db.settings = { ...db.settings, rev: 8 };
+    await click(byId('mode-simple'));
+    expect(byId('rules-unsaved')).toBeNull();
+    expect(all('rules-lock-dropped')).toHaveLength(1);
+    expect(byId('rules-lock-dropped')!.textContent).toBe(RULES_TEXT.lockDropped);
+    expect(unloadPrevented()).toBe(false);
   });
 
   it('a part that throws is caught by a boundary that names the rules', async () => {
