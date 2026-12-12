@@ -749,6 +749,21 @@ describe.each([
     expect(await store.list('late.test')).toHaveLength(1);
   });
 
+  it('sites lists each stored site key once, sorted, and follows the site cap', async () => {
+    const store = make();
+    expect(await store.sites()).toEqual([]);
+    await store.put('zeta.test', NOW, { n: 1 });
+    await store.put('alpha.test', NOW + 1, { n: 2 });
+    await store.put('zeta.test', NOW + 2, { n: 3 });
+    await store.put('localhost:5180', NOW + 3, { n: 4 });
+    expect(await store.sites()).toEqual(['alpha.test', 'localhost:5180', 'zeta.test']);
+    for (let i = 0; i < MAX_SCAN_SITES; i++) await store.put(`s${String(i).padStart(3, '0')}.test`, NOW + 100 + i, { n: i });
+    const sites = await store.sites();
+    expect(sites).toHaveLength(MAX_SCAN_SITES);
+    expect(sites).toEqual([...sites].sort());
+    expect(sites).not.toContain('zeta.test');
+  });
+
   it('lists newest first; reports are copies', async () => {
     const store = make();
     const r = { n: 1 };

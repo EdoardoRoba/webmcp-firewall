@@ -25,6 +25,7 @@
  */
 import { LOG_PAGE_MAX, type LogCursor, type LogEvent, type LogFilter, type LogPage } from '../../engine/log';
 import type { RuleSet } from '../../engine/rules';
+import { siteKey } from '../../engine/rules';
 import type { ScanReport } from '../../engine/scan';
 import { invisibleToken } from '../../shared/args-text';
 import { invisiblePattern } from '../../shared/invisible';
@@ -84,7 +85,7 @@ const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object
 /** A tab or CR first. */
 const STARTS_TAB_CR = /^[\t\r]/;
 /** Whitespace (as spreadsheets trim it), then a sign that starts a formula: ASCII, full width, small form, or the minus sign. */
-const FORMULA_SIGN = /^\s*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20\uFE66\uFE62\uFE63\u2212]/;
+const FORMULA_SIGN = /^\s*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20\uFE66\uFE62\uFE63\uFE6B\u2212]/;
 /** Every invisible or control character. */
 const INVISIBLE = invisiblePattern();
 /** Every invisible or control character but LF. */
@@ -243,18 +244,41 @@ function findingsText(fs: unknown): string {
   return reasons.filter((r) => r !== '').map(mdText).join('; ');
 }
 
+/** What a cut scan report says, in the dashboard and in Markdown. */
+export const SCAN_INCOMPLETE = 'This report is not complete.';
+
+/**
+ * Where a scanned tool comes from, in words (the dashboard and the Markdown export): from this
+ * site; from another website only when its owner script is an http(s) URL on another site than the
+ * report's; otherwise (another extension, an opaque document, no script known, or a script on this
+ * site the engine still counts as third-party) not from this site's own scripts.
+ */
+export function scanPartyText(tool: unknown, site: unknown): string {
+  const t = isObj(tool) ? tool : {};
+  if (t.party === 'first') return 'From this site';
+  if (typeof t.ownerScript === 'string') {
+    try {
+      const u = new URL(t.ownerScript);
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && siteKey(u.origin) !== site) return 'From another website';
+    } catch {
+      // not a URL
+    }
+  }
+  return "Not from this site's own scripts";
+}
+
 /** A scan report as Markdown: every value from the report goes through `mdText`. Total. */
 export function scanMarkdown(r: ScanReport): string {
   const o: Record<string, unknown> = isObj(r) ? r : {};
   const tools = arr(o.tools).map((t) => (isObj(t) ? t : {}));
   const out: string[] = ['# WebMCP Firewall scan report', '', UNTRUSTED_NOTE, ''];
   out.push(`- Site: ${md(o.site)}`, `- Origin: ${md(o.origin)}`, `- Scanned at: ${md(timeText(o.at))}`, `- Protection level: ${md(o.preset)}`, `- Status: ${md(o.status)}`);
-  if (o.truncated === true) out.push('- Some of this report was left out or cut to keep it small.');
+  if (o.truncated === true) out.push(`- ${SCAN_INCOMPLETE}`);
   out.push('', `## Tools (${tools.length})`, '');
   if (tools.length === 0) out.push('No tools.');
   else {
     out.push('| # | Tool | Party | Owner script | Findings |', '|---|---|---|---|---|');
-    tools.forEach((t, i) => out.push(`| ${i + 1} | ${md(t.name)} | ${md(t.party)} | ${md(t.ownerScript)} | ${findingsText(t.findings)} |`));
+    tools.forEach((t, i) => out.push(`| ${i + 1} | ${md(t.name)} | ${mdText(scanPartyText(t, o.site))} | ${md(t.ownerScript)} | ${findingsText(t.findings)} |`));
     out.push('', '## Tool descriptions', '');
     tools.forEach((t, i) => out.push(`${i + 1}. ${md(t.name)}: ${md(t.description)}`));
   }

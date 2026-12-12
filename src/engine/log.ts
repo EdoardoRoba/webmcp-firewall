@@ -946,6 +946,8 @@ export interface ScanStore<T> {
   put(site: string, t: number, report: T): Promise<void>;
   /** Newest first, at most MAX_SCANS_PER_SITE. */
   list(site: string): Promise<{ t: number; report: T }[]>;
+  /** Each site key that has a stored report, once, sorted (at most MAX_SCAN_SITES are kept). */
+  sites(): Promise<string[]>;
 }
 
 export const MAX_SCANS_PER_SITE = 10;
@@ -1027,6 +1029,24 @@ export function idbScanStore<T>(dbName = 'webmcp-firewall-log'): ScanStore<T> {
       await Promise.all([walked, done(tr)]);
       return out;
     },
+    async sites() {
+      const out: string[] = [];
+      const tr = await connect(SCANS, 'readonly');
+      // One key read per site: from a site's first key, jump past the site.
+      const walked = new Promise<void>((resolve, reject) => {
+        const req = tr.objectStore(SCANS).index(SITE_INDEX).openKeyCursor(null, 'next');
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const c = req.result;
+          if (!c || out.length > MAX_SCAN_SITES) return resolve();
+          const [s] = c.key as [string, number];
+          out.push(s);
+          c.continue([s, Infinity]);
+        };
+      });
+      await Promise.all([walked, done(tr)]);
+      return out.sort();
+    },
   };
 }
 
@@ -1049,6 +1069,9 @@ export function memoryScanStore<T>(): ScanStore<T> {
     async list(site) {
       if (!isPlainSiteKey(site)) return [];
       return structuredClone(sites.get(site) ?? []);
+    },
+    async sites() {
+      return [...sites.keys()].sort();
     },
   };
 }

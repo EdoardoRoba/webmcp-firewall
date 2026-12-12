@@ -45,7 +45,9 @@ export type PageRequest =
   /** Builds a scan report of the tab now, stores it under its site and returns it. A read: it changes no protection state. */
   | { kind: 'scan-now'; tabId: number }
   /** The stored scan reports of a site key, newest first (at most MAX_SCANS_PER_SITE). */
-  | { kind: 'scan-history'; site: string };
+  | { kind: 'scan-history'; site: string }
+  /** The site keys that have stored scan reports, sorted (at most MAX_SCAN_SITES). */
+  | { kind: 'scan-sites' };
 
 export type PageKind = PageRequest['kind'];
 
@@ -131,6 +133,7 @@ export interface PageResponses {
   'scan-now': ScanNowAnswer;
   /** `invalid`: the site is not a plain site key (`siteKey` form), so no report can be stored under it. */
   'scan-history': ListAnswer<{ t: number; report: ScanReport }, 'storage' | 'invalid'>;
+  'scan-sites': ListAnswer<string>;
 }
 
 export const MAX_SITES_LISTED = 1000;
@@ -236,6 +239,7 @@ const SHAPES: Record<PageKind, { required: Record<string, Guard>; optional?: Rec
   'fail-open-history': { required: { since: finite } },
   'scan-now': { required: { tabId } },
   'scan-history': { required: { site: str(MAX_REQUEST_STRING) } },
+  'scan-sites': { required: {} },
 };
 
 /** The exact shape of one kind: unknown kinds, missing or extra keys, wrong types, over-long strings and non-finite numbers are refused. Never throws. */

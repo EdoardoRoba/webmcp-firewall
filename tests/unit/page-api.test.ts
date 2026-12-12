@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApprovalManager } from '../../src/engine/approvals';
 import { APPROVALS_CAPPED_DETAIL, Engine, STALE_FRAME_DETAIL, type Sender } from '../../src/engine/engine';
 import { dnrKillSwitch } from '../../src/engine/killswitch';
-import { LOG_PAGE_MAX, memoryLogStore, memoryScanStore, type LogEvent, type LogStore, type ScanStore } from '../../src/engine/log';
+import { LOG_PAGE_MAX, memoryLogStore, MAX_SCAN_SITES, memoryScanStore, type LogEvent, type LogStore, type ScanStore } from '../../src/engine/log';
 import type { ScanReport } from '../../src/engine/scan';
 import { failOpenSummary, fromExtensionPage, handlePageRequest, pageMessageListener, type ExtensionSelf, type PageApiDeps } from '../../src/engine/page-api';
 import { storagePinStore } from '../../src/engine/pins';
@@ -62,6 +62,7 @@ const SAMPLES: { [K in PageKind]: Extract<PageRequest, { kind: K }> } = {
   'fail-open-history': { kind: 'fail-open-history', since: 0 },
   'scan-now': { kind: 'scan-now', tabId: 7 },
   'scan-history': { kind: 'scan-history', site: 'localhost:5180' },
+  'scan-sites': { kind: 'scan-sites' },
 };
 const KINDS = Object.keys(SAMPLES) as PageKind[];
 
@@ -237,6 +238,7 @@ describe('isPageRequest', () => {
     ['a scan with an extra key', { kind: 'scan-now', tabId: 1, site: 'a.test' }],
     ['a scan history with no site', { kind: 'scan-history' }],
     ['a scan history with an over-long site', { kind: 'scan-history', site: 'a'.repeat(5000) }],
+    ['a scan sites request with a key', { kind: 'scan-sites', site: 'a.test' }],
     ['an undefined optional field', { kind: 'pins-list', site: undefined }],
     ['a class instance', Object.assign(new (class Req {})(), { kind: 'settings-get' })],
     ['null', null],
@@ -305,7 +307,7 @@ function spyDeps(answer: () => unknown) {
     killSwitch: { isOn: spy('killSwitch.isOn'), set: spy('killSwitch.set'), list: spy('killSwitch.list') },
     grants: { has: spy('grants.has'), add: spy('grants.add'), list: spy('grants.list'), remove: spy('grants.remove') },
     log: { append: spy('log.append'), query: spy('log.query'), prune: spy('log.prune'), page: spy('log.page'), trace: spy('log.trace') },
-    scans: { put: spy('scans.put'), list: spy('scans.list') },
+    scans: { put: spy('scans.put'), list: spy('scans.list'), sites: spy('scans.sites') },
     tabOrigin: spy('tabOrigin'),
     onSettingsWritten: spy('onSettingsWritten'),
     now: () => Date.now(),
@@ -389,6 +391,7 @@ describe('handlePageRequest never rejects', () => {
     'fail-open-history': { ok: false, error: 'storage' },
     'scan-now': { ok: false, error: 'failed' },
     'scan-history': { ok: false, error: 'storage' },
+    'scan-sites': { ok: false, error: 'storage' },
   };
 
   it.each(KINDS)('%s: every store rejecting answers the failed form', async (kind) => {
@@ -805,9 +808,26 @@ describe('scans (Task 8)', () => {
     const w = world();
     await w.send(register(TOOLS.get_balance));
     await flush();
-    const scans: ScanStore<ScanReport> = { put: () => Promise.reject(new Error('quota')), list: () => Promise.reject(new Error('gone')) };
+    const scans: ScanStore<ScanReport> = { put: () => Promise.reject(new Error('quota')), list: () => Promise.reject(new Error('gone')), sites: () => Promise.reject(new Error('gone')) };
     expect(await w.ask({ kind: 'scan-now', tabId: 7 }, { ...w.deps, scans })).toMatchObject({ ok: true, stored: false, report: { tools: [{ name: 'get_balance' }] } });
     expect(await w.ask({ kind: 'scan-history', site: 'localhost:5180' }, { ...w.deps, scans })).toEqual({ ok: false, error: 'storage' });
+    expect(await w.ask({ kind: 'scan-sites' }, { ...w.deps, scans })).toEqual({ ok: false, error: 'storage' });
+  });
+
+  it('scan-sites lists the stored site keys, sorted; only plain keys, at most MAX_SCAN_SITES', async () => {
+    const w = world();
+    expect(await w.ask({ kind: 'scan-sites' })).toEqual({ ok: true, items: [] });
+    await w.send(register(TOOLS.get_balance));
+    await flush();
+    await w.ask({ kind: 'scan-now', tabId: 7 });
+    expect(await w.ask({ kind: 'scan-sites' })).toEqual({ ok: true, items: ['localhost:5180'] });
+    const many = [...Array.from({ length: MAX_SCAN_SITES + 5 }, (_, i) => `s${String(i).padStart(3, '0')}.test`).reverse(), 'http://not-a-key', 'x/y'];
+    const scans: ScanStore<ScanReport> = { put: () => Promise.resolve(), list: () => Promise.resolve([]), sites: () => Promise.resolve(many) };
+    const r = await w.ask({ kind: 'scan-sites' }, { ...w.deps, scans });
+    expect(r.ok && r.items).toHaveLength(MAX_SCAN_SITES);
+    expect(r.ok && r.items[0]).toBe('s000.test');
+    expect(r.ok && r.items.every((x) => /^s\d{3}\.test$/.test(x))).toBe(true);
+    expect(r).toMatchObject({ truncated: true });
   });
 
   it('a scan changes no protection state: pins, tab status and log are as before', async () => {

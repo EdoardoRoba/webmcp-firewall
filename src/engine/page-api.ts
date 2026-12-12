@@ -14,7 +14,7 @@ import type { InactiveReason } from '../shared/types';
 import type { ApprovalManager } from './approvals';
 import { cleanText, NOT_FAIL_OPEN_DETAILS, sameHost, type Engine } from './engine';
 import { coveringHost, plainHost, type KillSwitch } from './killswitch';
-import { isPlainSiteKey, LOG_PAGE_MAX, type LogCursor, type LogEvent, type LogStore, type ScanStore } from './log';
+import { isPlainSiteKey, LOG_PAGE_MAX, MAX_SCAN_SITES, type LogCursor, type LogEvent, type LogStore, type ScanStore } from './log';
 import type { PinStore, PinView } from './pins';
 import { buildScanReport, type ScanReport } from './scan';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SettingsWriter } from './settings';
@@ -130,6 +130,7 @@ const FAILED: { [K in PageKind]: () => PageResponses[K] } = {
   'fail-open-history': () => ({ ...STORAGE }),
   'scan-now': () => ({ ok: false, error: 'failed' }),
   'scan-history': () => ({ ...STORAGE }),
+  'scan-sites': () => ({ ...STORAGE }),
 };
 
 type Handlers = { [K in PageKind]: (req: Extract<PageRequest, { kind: K }>, deps: PageApiDeps) => Promise<PageResponses[K]> };
@@ -390,6 +391,11 @@ const HANDLERS: Handlers = {
     return { ok: true, report, stored };
   },
   'scan-history': async (r, d) => (isPlainSiteKey(r.site) ? { ok: true, items: await d.scans.list(r.site) } : { ok: false, error: 'invalid' }),
+  'scan-sites': async (_r, d) => {
+    const got = await d.scans.sites();
+    const sites = [...new Set(Array.isArray(got) ? got.filter(isPlainSiteKey) : [])].sort();
+    return { ok: true, items: sites.slice(0, MAX_SCAN_SITES), ...(sites.length > MAX_SCAN_SITES ? { truncated: true as const } : {}) };
+  },
 };
 
 function written(d: PageApiDeps, s: Settings): void {

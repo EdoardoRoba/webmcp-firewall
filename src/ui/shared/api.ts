@@ -31,6 +31,7 @@ export interface FirewallApi {
   failOpenHistory(since: number): Answer<'fail-open-history'>;
   scanNow(tabId: number): Answer<'scan-now'>;
   scanHistory(site: string): Answer<'scan-history'>;
+  scanSites(): Answer<'scan-sites'>;
 }
 
 export const api: FirewallApi = {
@@ -53,4 +54,5 @@ export const api: FirewallApi = {
   failOpenHistory: (since) => sendPage({ kind: 'fail-open-history', since }),
   scanNow: (tabId) => sendPage({ kind: 'scan-now', tabId }),
   scanHistory: (site) => sendPage({ kind: 'scan-history', site }),
+  scanSites: () => sendPage({ kind: 'scan-sites' }),
 };

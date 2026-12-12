@@ -89,7 +89,7 @@ describe('csv', () => {
   });
 
   it('csv neutralises the small-form and minus signs', () => {
-    for (const v of ['\uFE661+1', '\uFE621', '\uFE631', '\u22121', ' \u22121']) expect(csvCell(v).startsWith(`"'`)).toBe(true);
+    for (const v of ['\uFE661+1', '\uFE621', '\uFE631', '\uFE6Bx', '\u22121', ' \u22121']) expect(csvCell(v).startsWith(`"'`)).toBe(true);
   });
 
   it('csv quotes and doubles quotes and keeps newlines inside quotes', () => {
@@ -309,6 +309,12 @@ describe('markdown', () => {
       expect(out.replace(/\\/g, '').toLowerCase()).not.toContain('www.');
       expect(out.replace(/\\/g, '').toLowerCase()).toContain('www[.]');
     }
+  });
+
+  it('a cut report says it is not complete, in the same words as the dashboard', () => {
+    const md = scanMarkdown(report([tool()], { truncated: true, notes: ['2 more tools left out'] }));
+    expect(md).toContain('- This report is not complete.');
+    expect(md).not.toContain('left out or cut to keep it small');
   });
 
   it('markdown table cell cannot break the table', () => {

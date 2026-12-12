@@ -12,10 +12,10 @@ import { SCAN_CELL_CHARS, SCAN_TEXT, scanTimeText } from '../../src/ui/dashboard
 import { READ_ONLY_NOTE } from '../../src/ui/dashboard/shell-text';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import type { download as saveFile } from '../../src/ui/shared/download';
-import { scanJson, scanMarkdown } from '../../src/ui/shared/export';
+import { mdText, scanJson, scanMarkdown, scanPartyText } from '../../src/ui/shared/export';
 import { findingText, inactiveText } from '../../src/ui/shared/text';
 import { LV04_DESCRIPTION, TOOLS, TRANSFER_SCHEMA } from '../fixtures/leakyvault-strings';
-import { fakeApi } from '../helpers/fake-api';
+import { fakeApi, statusView } from '../helpers/fake-api';
 
 const SITE = 'http://localhost:5180';
 const PARTNER = 'http://127.0.0.1:5181';
@@ -255,6 +255,7 @@ describe('scan section', () => {
     const r = report([
       tool({ name: 'same_tool', pin: 'same' }),
       tool({ name: 'changed_tool', pin: 'changed' }),
+      tool({ name: 'uncompared_tool', pin: 'changed', schemaFlags: ['schema-unavailable'] }),
       tool({ name: 'unpinned_tool', pin: 'new', schemaFlags: ['read-only-claim', 'consequential-fields', 'uri-field', 'url-shaped', 'schema-unavailable'], directiveStripped: true }),
       tool({ name: 'trap_tool', decoy: true }),
       tool({ name: 'subframe_tool', frame: 'subframe', party: 'third' }),
@@ -263,6 +264,8 @@ describe('scan section', () => {
     await click(byId('scan-run'));
     expect(rowOf('same_tool')!.textContent).toContain(SCAN_TEXT.pin.same);
     expect(rowOf('changed_tool')!.textContent).toContain(SCAN_TEXT.pin.changed);
+    expect(rowOf('uncompared_tool')!.textContent).toContain('Could not be compared: the tool\'s input description could not be read');
+    expect(rowOf('uncompared_tool')!.textContent).not.toContain(SCAN_TEXT.pin.changed);
     expect(rowOf('unpinned_tool')!.textContent).toContain(SCAN_TEXT.pin.new);
     expect(SCAN_TEXT.pin.same).toBe('Unchanged since first seen');
     expect(SCAN_TEXT.pin.changed).toBe('Changed since first seen');
@@ -275,6 +278,25 @@ describe('scan section', () => {
     expect(all('scan-decoy')).toHaveLength(1);
     expect(rowOf('trap_tool')!.querySelector('[data-testid="scan-decoy"]')!.textContent).toBe('Trap tool');
     expect(rowOf('subframe_tool')!.textContent).toContain(SCAN_TEXT.subframe);
+  });
+
+  it('the party says another website only for an http(s) script on another site', async () => {
+    const r = report([
+      tool({ name: 'own', party: 'first' }),
+      tool({ name: 'partner', party: 'third', ownerScript: `${PARTNER}/partner.js` }),
+      tool({ name: 'extension', party: 'third', ownerScript: 'chrome-extension:' }),
+      tool({ name: 'none', party: 'third', ownerScript: null }),
+      tool({ name: 'same_site', party: 'third', ownerScript: `${SITE}/x.js` }),
+    ]);
+    await mount(scanApi([okScan(r)]));
+    await click(byId('scan-run'));
+    expect(rowOf('own')!.textContent).toContain('From this site');
+    expect(rowOf('partner')!.textContent).toContain('From another website');
+    for (const name of ['extension', 'none', 'same_site']) {
+      expect(rowOf(name)!.textContent).toContain("Not from this site's own scripts");
+      expect(rowOf(name)!.textContent).not.toContain('From another website');
+    }
+    for (const t of r.tools) expect(scanMarkdown(r)).toContain(mdText(scanPartyText(t, r.site)));
   });
 
   it('downloads use scanJson and scanMarkdown of the shown report with fixed names; a failure is said', async () => {
@@ -379,36 +401,182 @@ describe('scan section', () => {
     await mount(scanApi([{ ok: false, error: 'no-page' }]));
     await click(byId('scan-run'));
     expect(byId('scan-error')!.textContent).toBe('This tab has no WebMCP tools the firewall has seen.');
-    expect(byId('scan-error')!.getAttribute('role')).toBe('alert');
+    expect(byId('scan-error')!.closest('[role="alert"]')).not.toBeNull();
     expect(byId('scan-report')).toBeNull();
   });
 
-  it('every other failure has its own sentence, and no report is shown for it', async () => {
+  it('every other failure has its own sentence', async () => {
     const cases: [ScanNowAnswer | undefined, string][] = [
-      [{ ok: false, error: 'inactive', reason: 'timeout' }, `${SCAN_TEXT.inactive} ${inactiveText('timeout').explain}`],
-      [{ ok: false, error: 'settings' }, SCAN_TEXT.couldNot],
-      [{ ok: false, error: 'storage' }, SCAN_TEXT.couldNot],
-      [{ ok: false, error: 'failed' }, SCAN_TEXT.couldNot],
+      [{ ok: false, error: 'settings' }, 'The firewall could not read its settings, so it cannot scan. Tool calls may be running without its checks right now.'],
+      [{ ok: false, error: 'storage' }, "The firewall could not read what it has saved about this site's tools, so it cannot scan. Try again."],
+      [{ ok: false, error: 'failed' }, 'The scan report could not be built. Try again.'],
       [undefined, SCAN_TEXT.noAnswer],
     ];
-    expect(SCAN_TEXT.inactive).toMatch(/not checking/);
-    expect(SCAN_TEXT.inactive).toMatch(/incomplete/);
     for (const [answer, sentence] of cases) {
       render(null, root);
-      // A first scan works, then the failure: the old report goes, never passing for a fresh one.
-      await mount(scanApi([okScan(lv04Report()), answer]));
-      await click(byId('scan-run'));
-      expect(byId('scan-report')).not.toBeNull();
+      await mount(scanApi([answer]));
       await click(byId('scan-run'));
       expect(byId('scan-error')!.textContent).toBe(sentence);
       expect(byId('scan-report')).toBeNull();
     }
   });
 
+  it('inactive is worded from the tab status: unchecked, still blocking, or not known', async () => {
+    const inactive: ScanNowAnswer = { ok: false, error: 'inactive', reason: 'engine-error' };
+    const cases: [Awaited<ReturnType<FirewallApi['status']>>, string][] = [
+      [statusView({ status: 'inactive', reason: 'timeout', failOpen: { reason: 'timeout' } }), `${SCAN_TEXT.inactive} ${inactiveText('timeout', undefined, { failOpen: true }).explain}`],
+      [statusView({ status: 'inactive', reason: 'engine-error', detail: 'approvals-capped' }), `${SCAN_TEXT.inactiveBlocking} ${inactiveText('engine-error', 'approvals-capped').explain}`],
+      [undefined, 'The firewall is not checking this tab normally right now, so a scan would be incomplete.'],
+      [statusView({ status: 'active' }), SCAN_TEXT.inactiveUnknown],
+    ];
+    for (const [status, sentence] of cases) {
+      render(null, root);
+      const api = scanApi([inactive]);
+      api.status.mockImplementation(() => Promise.resolve(status));
+      await mount(api, { scanTab: 9 });
+      expect(api.status).not.toHaveBeenCalled();
+      await click(byId('scan-run'));
+      expect(api.status).toHaveBeenCalledWith(9);
+      expect(byId('scan-error')!.textContent).toBe(sentence);
+    }
+    expect(SCAN_TEXT.inactiveBlocking).not.toMatch(/not checking/);
+  });
+
+  it('a failed rescan keeps the shown report and the history, and says which scan is shown', async () => {
+    const first = lv04Report();
+    const api = scanApi([okScan(first), { ok: false, error: 'no-page' }], { ok: true, items: [{ t: first.at, report: first }] });
+    await mount(api);
+    await click(byId('scan-run'));
+    await click(byId('scan-run'));
+    expect(byId('scan-error')!.textContent).toBe(SCAN_TEXT.noPage);
+    expect(byId('scan-kept')!.textContent).toBe(SCAN_TEXT.kept(scanTimeText(first.at)));
+    expect(SCAN_TEXT.kept('x')).toBe('The new scan did not work. Below is the scan from x.');
+    expect(byId('scan-report')).not.toBeNull();
+    expect(all('scan-history-item')).toHaveLength(1);
+  });
+
+  it('a slow rescan: a saved scan opened meanwhile stays open, its failure wipes nothing', async () => {
+    const latest = lv04Report();
+    const old = report([tool({ name: 'old_tool' })], { at: AT - 60_000 });
+    let release!: (a: ScanNowAnswer) => void;
+    let calls = 0;
+    const scanNow = vi.fn<FirewallApi['scanNow']>(() => (calls++ === 0 ? Promise.resolve(okScan(latest)) : new Promise<ScanNowAnswer>((r) => (release = r))));
+    const api = fakeApi({ scanNow, scanHistory: vi.fn<FirewallApi['scanHistory']>(() => Promise.resolve({ ok: true, items: [{ t: latest.at, report: latest }, { t: old.at, report: old }] })) });
+    await mount(api);
+    await click(byId('scan-run'));
+    await click(byId('scan-run'));
+    // While it runs, the person opens an earlier scan; then the answer is no-page.
+    await click(all('scan-history-item')[1]!);
+    release({ ok: false, error: 'no-page' });
+    await flush();
+    expect(rowOf('old_tool')).toBeDefined();
+    expect(byId('scan-header')!.textContent).toContain(SCAN_TEXT.saved(scanTimeText(old.at)));
+    expect(all('scan-history-item')).toHaveLength(2);
+    expect(byId('scan-kept')!.textContent).toBe(SCAN_TEXT.kept(scanTimeText(old.at)));
+  });
+
+  it('a slow rescan that works: a saved scan opened meanwhile stays, with "A newer scan is ready."', async () => {
+    const latest = lv04Report();
+    const newer = report([tool({ name: 'newer_tool' })], { at: AT + 60_000 });
+    const old = report([tool({ name: 'old_tool' })], { at: AT - 60_000 });
+    let release!: (a: ScanNowAnswer) => void;
+    let calls = 0;
+    const scanNow = vi.fn<FirewallApi['scanNow']>(() => (calls++ === 0 ? Promise.resolve(okScan(latest)) : new Promise<ScanNowAnswer>((r) => (release = r))));
+    const scanHistory = vi.fn<FirewallApi['scanHistory']>(() => Promise.resolve({ ok: true, items: [{ t: latest.at, report: latest }, { t: old.at, report: old }] }));
+    await mount(fakeApi({ scanNow, scanHistory }));
+    await click(byId('scan-run'));
+    await click(byId('scan-run'));
+    await click(all('scan-history-item')[1]!);
+    scanHistory.mockImplementation(() => Promise.resolve({ ok: true, items: [{ t: newer.at, report: newer }, { t: latest.at, report: latest }, { t: old.at, report: old }] }));
+    release(okScan(newer));
+    await flush();
+    expect(rowOf('old_tool')).toBeDefined();
+    expect(byId('scan-newer')!.textContent).toContain('A newer scan is ready.');
+    expect(all('scan-history-item')).toHaveLength(3);
+    await click(byId('scan-show-newer'));
+    expect(rowOf('newer_tool')).toBeDefined();
+    expect(byId('scan-newer')).toBeNull();
+    expect(document.activeElement).toBe(byId('scan-heading'));
+  });
+
+  it('a scan started while a saved scan is open shows the new scan', async () => {
+    const latest = lv04Report();
+    const old = report([tool({ name: 'old_tool' })], { at: AT - 60_000 });
+    const second = report([tool({ name: 'second_tool' })], { at: AT + 1000 });
+    const api = scanApi([okScan(latest), okScan(second)], { ok: true, items: [{ t: latest.at, report: latest }, { t: old.at, report: old }] });
+    await mount(api);
+    await click(byId('scan-run'));
+    await click(all('scan-history-item')[1]!);
+    expect(rowOf('old_tool')).toBeDefined();
+    await click(byId('scan-run'));
+    expect(rowOf('second_tool')).toBeDefined();
+    expect(byId('scan-newer')).toBeNull();
+  });
+
+  it('the running guard holds even when the handler is reached past the disabled button', async () => {
+    let release!: (a: ScanNowAnswer) => void;
+    const scanNow = vi.fn<FirewallApi['scanNow']>(() => new Promise<ScanNowAnswer>((r) => (release = r)));
+    await mount(fakeApi({ scanNow }));
+    await click(byId('scan-run'));
+    const btn = byId('scan-run') as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    btn.disabled = false;
+    await click(btn);
+    await click(btn);
+    expect(scanNow).toHaveBeenCalledTimes(1);
+    release(okScan(lv04Report()));
+    await flush();
+  });
+
+  it('an undefined history answer is a failed read', async () => {
+    const api = fakeApi({ scanNow: vi.fn<FirewallApi['scanNow']>(() => Promise.resolve(okScan(lv04Report()))) });
+    await mount(api);
+    await click(byId('scan-run'));
+    expect(byId('scan-history-error')!.textContent).toBe(SCAN_TEXT.historyFailed);
+  });
+
+  it('with no report shown, saved scans can be opened by site (indexes as values, failure is not empty)', async () => {
+    const hostile = `evil.test<b>`;
+    const old = report([tool({ name: 'old_tool' })], { site: 'bank.test', at: AT - 60_000 });
+    const scanSites = vi.fn<FirewallApi['scanSites']>().mockResolvedValueOnce({ ok: false, error: 'storage' }).mockResolvedValue({ ok: true, items: ['bank.test', hostile] });
+    const scanHistory = vi.fn<FirewallApi['scanHistory']>(() => Promise.resolve({ ok: true, items: [{ t: old.at, report: old }] }));
+    const api = fakeApi({ scanSites, scanHistory });
+    await mount(api, { scanTab: null });
+    expect(byId('scan-sites-error')!.textContent).toBe(SCAN_TEXT.sitesFailed);
+    expect(text()).not.toContain(SCAN_TEXT.sitesEmpty);
+    await click(byId('scan-sites-retry'));
+    const select = byId('scan-sites') as HTMLSelectElement;
+    expect(select.tagName).toBe('SELECT');
+    const label = root.querySelector(`label[for="${select.id}"]`) ?? select.closest('label');
+    expect(label!.textContent).toContain('Saved scans for');
+    const options = [...select.options].slice(1);
+    expect(options.map((o) => o.value)).toEqual(['0', '1']);
+    expect(options.map((o) => o.textContent)).toEqual(['bank.test', 'evil.test<b>']);
+    expect(select.querySelector('b')).toBeNull();
+    await act(async () => {
+      select.value = '0';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+    expect(scanHistory).toHaveBeenCalledWith('bank.test');
+    await click(all('scan-history-item')[0]!);
+    expect(rowOf('old_tool')).toBeDefined();
+    expect(byId('scan-header')!.textContent).toContain(SCAN_TEXT.saved(scanTimeText(old.at)));
+    expect(api.scanNow).not.toHaveBeenCalled();
+    // Closing the saved scan returns to the site list.
+    await click(byId('scan-back'));
+    expect(byId('scan-report')).toBeNull();
+    expect(byId('scan-sites')).not.toBeNull();
+
+    render(null, root);
+    await mount(fakeApi({ scanSites: vi.fn<FirewallApi['scanSites']>(() => Promise.resolve({ ok: true, items: [] })) }), { scanTab: null });
+    expect(text()).toContain('No scans are saved yet.');
+  });
+
   it('a report that was not saved says so', async () => {
     await mount(scanApi([okScan(lv04Report(), false)]));
     await click(byId('scan-run'));
-    expect(byId('scan-not-stored')!.textContent).toBe('This scan was not saved to the history.');
+    expect(byId('scan-status')!.textContent).toBe(`${SCAN_TEXT.done} This scan was not saved to the history.`);
   });
 
   it('a cut report never looks complete', async () => {
@@ -417,7 +585,8 @@ describe('scan section', () => {
     await click(byId('scan-run'));
     const cut = byId('scan-incomplete')!;
     expect(cut.textContent).toContain(SCAN_TEXT.showing(2));
-    expect(cut.textContent).toContain(SCAN_TEXT.incomplete);
+    expect(cut.textContent).toContain('This report is not complete.');
+    expect(SCAN_TEXT.incomplete).toBe('This report is not complete.');
     expect(byId('scan-notes')!.textContent).toContain('3 more tools left out');
     render(null, root);
     await mount(scanApi([okScan(report([tool()]))]));
@@ -474,7 +643,7 @@ describe('scan section', () => {
     expect(row.querySelector('td')!.textContent!.length).toBeLessThan(SCAN_CELL_CHARS + 50);
   });
 
-  it('a report that cannot be rendered is caught by a boundary in the dashboard', async () => {
+  it('the dashboard renders Scan inside a boundary; a tool that cannot be read is one row', async () => {
     const broken = { ...report([]), tools: [null] } as unknown as ScanReport;
     const api = fakeApi({
       settingsGet: vi.fn<FirewallApi['settingsGet']>(() => Promise.resolve({ ok: true, ...view() })),
@@ -488,7 +657,8 @@ describe('scan section', () => {
     expect(byId('scan')).not.toBeNull();
     expect(api.scanNow).not.toHaveBeenCalled();
     await click(byId('scan-run'));
-    // A null tool is shown as unreadable, or the boundary catches it: never a blank page.
-    expect(byId('scan-report') !== null || byId('boundary') !== null).toBe(true);
+    // A null tool is one row saying it could not be shown.
+    expect(all('scan-tool')).toHaveLength(1);
+    expect(all('scan-tool')[0]!.textContent).toBe(SCAN_TEXT.unreadableTool);
   });
 });
