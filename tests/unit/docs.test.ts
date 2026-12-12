@@ -234,7 +234,9 @@ describe('CHANGELOG.md', () => {
   const versions = [...changelog.matchAll(/^## (\S+) \((.+)\)$/gm)].map((m) => ({ version: m[1]!, note: m[2]! }));
 
   it("the CHANGELOG's first version is package.json's", () => {
-    expect(versions[0]).toEqual({ version: pkg.version, note: 'not yet released' });
+    expect(versions[0]!.version).toBe(pkg.version);
+    // Until the store publishes it; then the date it did (docs/release.md, last step).
+    expect(versions[0]!.note).toMatch(/^(not yet released|\d{4}-\d{2}-\d{2})$/);
   });
 
   it('lists the milestones newest first, the earlier ones as never published', () => {
@@ -246,7 +248,7 @@ describe('CHANGELOG.md', () => {
 
   it('makes no claim about the store', () => {
     expect(changelog).not.toMatch(/available (on|in|from)|now on the Chrome Web Store|published on|released on/i);
-    for (const m of changelog.matchAll(/\bpublished\b/gi)) expect(changelog.slice(Math.max(0, m.index - 6), m.index), 'only "never published" or "not published"').toMatch(/(never|not) $/);
+    for (const m of changelog.matchAll(/\bpublished\b/gi)) expect(changelog.slice(Math.max(0, m.index - 10), m.index), 'only "never published", "not published" or "not been published"').toMatch(/(never|not|not been) $/);
     expect(cleanProblems(changelog)).toEqual([]);
   });
 });

@@ -5,11 +5,11 @@ The notable changes to WebMCP Firewall, newest first. The format follows
 
 Versions 0.1.0 to 0.3.0 are the first three development milestones, numbered after the fact. They
 were never published, and `package.json` said 0.1.0 through all three. 0.4.0 is the first version
-meant for the Chrome Web Store. It has not been submitted.
+meant for the Chrome Web Store. Until its heading has a date, it has not been published.
 
 ## 0.4.0 (not yet released)
 
-Milestone 4: store readiness and visual design. Work in progress on a feature branch, not yet merged.
+Milestone 4: store readiness and visual design.
 
 ### Added
 

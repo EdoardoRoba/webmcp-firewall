@@ -73,8 +73,6 @@ describe('manifestVersion: package.json is the one source of the version', () =>
   it('the manifest takes the package.json version', () => {
     const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };
     expect(packageVersion()).toBe(pkg.version);
-    // The first store version.
-    expect(pkg.version).toBe('0.4.0');
     // The package-lock's root entry says the same.
     const lock = JSON.parse(readFileSync('package-lock.json', 'utf8')) as { version: string; packages: Record<string, { version?: string }> };
     expect(lock.version).toBe(pkg.version);
