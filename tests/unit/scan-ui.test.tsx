@@ -13,7 +13,7 @@ import { READ_ONLY_NOTE } from '../../src/ui/dashboard/shell-text';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import type { download as saveFile } from '../../src/ui/shared/download';
 import { mdText, scanJson, scanMarkdown, scanPartyText } from '../../src/ui/shared/export';
-import { findingText, inactiveText } from '../../src/ui/shared/text';
+import { CUT_MARK, findingText, inactiveText } from '../../src/ui/shared/text';
 import { LV04_DESCRIPTION, TOOLS, TRANSFER_SCHEMA } from '../fixtures/leakyvault-strings';
 import { fakeApi, statusView } from '../helpers/fake-api';
 
@@ -426,7 +426,7 @@ describe('scan section', () => {
     const cases: [Awaited<ReturnType<FirewallApi['status']>>, string][] = [
       [statusView({ status: 'inactive', reason: 'timeout', failOpen: { reason: 'timeout' } }), `${SCAN_TEXT.inactive} ${inactiveText('timeout', undefined, { failOpen: true }).explain}`],
       [statusView({ status: 'inactive', reason: 'engine-error', detail: 'approvals-capped' }), `${SCAN_TEXT.inactiveBlocking} ${inactiveText('engine-error', 'approvals-capped').explain}`],
-      [undefined, 'The firewall is not checking this tab normally right now, so a scan would be incomplete.'],
+      [undefined, 'The firewall is not checking this tab normally right now, so a scan would be incomplete. It was not scanned.'],
       [statusView({ status: 'active' }), SCAN_TEXT.inactiveUnknown],
     ];
     for (const [status, sentence] of cases) {
@@ -571,6 +571,84 @@ describe('scan section', () => {
     render(null, root);
     await mount(fakeApi({ scanSites: vi.fn<FirewallApi['scanSites']>(() => Promise.resolve({ ok: true, items: [] })) }), { scanTab: null });
     expect(text()).toContain('No scans are saved yet.');
+  });
+
+  it("a slow scan answering while a saved scan of another site is open keeps that site's history", async () => {
+    const bank = report([tool({ name: 'bank_tool' })], { site: 'bank.test', at: AT - 60_000 });
+    const shop = report([tool({ name: 'shop_tool' })], { site: 'shop.test', at: AT });
+    let release!: (a: ScanNowAnswer) => void;
+    const scanNow = vi.fn<FirewallApi['scanNow']>(() => new Promise<ScanNowAnswer>((r) => (release = r)));
+    const scanSites = vi.fn<FirewallApi['scanSites']>(() => Promise.resolve({ ok: true, items: ['bank.test'] }));
+    const scanHistory = vi.fn<FirewallApi['scanHistory']>((site) => Promise.resolve({ ok: true, items: site === 'bank.test' ? [{ t: bank.at, report: bank }] : [{ t: shop.at, report: shop }] }));
+    await mount(fakeApi({ scanNow, scanSites, scanHistory }));
+    await click(byId('scan-run'));
+    // While the scan runs, the person opens a saved scan of another site.
+    const select = byId('scan-sites') as HTMLSelectElement;
+    await act(async () => {
+      select.value = '0';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+    await click(all('scan-history-item')[0]!);
+    expect(rowOf('bank_tool')).toBeDefined();
+    release(okScan(shop));
+    await flush();
+    // The saved scan stays open, and the history beside it is still bank.test's, still marked as shown.
+    expect(rowOf('bank_tool')).toBeDefined();
+    expect(scanHistory).not.toHaveBeenCalledWith('shop.test');
+    expect(all('scan-history-item').map((b) => b.textContent)).toEqual([SCAN_TEXT.historyItem(scanTimeText(bank.at), 'bank.test')]);
+    expect(all('scan-history-item')[0]!.getAttribute('aria-current')).toBe('true');
+    // Showing the newer scan brings its own site's history.
+    await click(byId('scan-show-newer'));
+    expect(rowOf('shop_tool')).toBeDefined();
+    expect(scanHistory).toHaveBeenLastCalledWith('shop.test');
+    expect(all('scan-history-item').map((b) => b.textContent)).toEqual([SCAN_TEXT.historyItem(scanTimeText(shop.at), 'shop.test')]);
+  });
+
+  it('the shown marker survives a history reload (matched by site and time)', async () => {
+    const latest = lv04Report();
+    const old = report([tool({ name: 'old_tool' })], { at: AT - 60_000 });
+    const newer = report([tool({ name: 'newer_tool' })], { at: AT + 60_000 });
+    let release!: (a: ScanNowAnswer) => void;
+    let calls = 0;
+    const scanNow = vi.fn<FirewallApi['scanNow']>(() => (calls++ === 0 ? Promise.resolve(okScan(latest)) : new Promise<ScanNowAnswer>((r) => (release = r))));
+    // Each read gives fresh objects, as the worker's answers do.
+    const items = () => [newer, latest, old].filter((r) => r !== newer || calls > 1).map((r) => ({ t: r.at, report: structuredClone(r) }));
+    const scanHistory = vi.fn<FirewallApi['scanHistory']>(() => Promise.resolve({ ok: true, items: items() }));
+    await mount(fakeApi({ scanNow, scanHistory }));
+    await click(byId('scan-run'));
+    await click(byId('scan-run'));
+    const oldItem = () => all('scan-history-item').find((b) => b.textContent === SCAN_TEXT.historyItem(scanTimeText(old.at), String(old.site)))!;
+    await click(oldItem());
+    expect(oldItem().getAttribute('aria-current')).toBe('true');
+    release(okScan(newer));
+    await flush();
+    expect(all('scan-history-item')).toHaveLength(3);
+    expect(oldItem().getAttribute('aria-current')).toBe('true');
+    expect(oldItem().parentElement!.textContent).toContain(SCAN_TEXT.historyShown);
+  });
+
+  it('the site picker shows a 10,000-character and a bidi site key as cut, visible text and asks for the exact key', async () => {
+    const rlo = String.fromCodePoint(0x202e);
+    const long = `${'a'.repeat(10_000)}.test`;
+    const bidi = `shop${rlo}tset.evil`;
+    const scanSites = vi.fn<FirewallApi['scanSites']>(() => Promise.resolve({ ok: true, items: [long, bidi] }));
+    const scanHistory = vi.fn<FirewallApi['scanHistory']>(() => Promise.resolve({ ok: true, items: [] }));
+    await mount(fakeApi({ scanSites, scanHistory }), { scanTab: null });
+    const select = byId('scan-sites') as HTMLSelectElement;
+    const [longOption, bidiOption] = [...select.options].slice(1);
+    expect(longOption!.textContent!.length).toBeLessThan(1_000);
+    expect(longOption!.textContent).toContain(CUT_MARK);
+    expect(bidiOption!.textContent).not.toContain(rlo);
+    expect(bidiOption!.textContent).toContain('U+202E');
+    for (const [value, key] of [['0', long], ['1', bidi]] as const) {
+      await act(async () => {
+        select.value = value;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flush();
+      expect(scanHistory).toHaveBeenLastCalledWith(key);
+    }
   });
 
   it('a report that was not saved says so', async () => {

@@ -51,7 +51,7 @@ export const SCAN_TEXT = Object.freeze({
   noPage: 'This tab has no WebMCP tools the firewall has seen.',
   inactive: 'The firewall is not checking this tab right now, so a scan of it would be incomplete. It was not scanned.',
   inactiveBlocking: 'The firewall is not working normally on this tab, so a scan would be incomplete. It was not scanned.',
-  inactiveUnknown: 'The firewall is not checking this tab normally right now, so a scan would be incomplete.',
+  inactiveUnknown: 'The firewall is not checking this tab normally right now, so a scan would be incomplete. It was not scanned.',
   settings: 'The firewall could not read its settings, so it cannot scan. Tool calls may be running without its checks right now.',
   storage: "The firewall could not read what it has saved about this site's tools, so it cannot scan. Try again.",
   failed: 'The scan report could not be built. Try again.',
@@ -359,6 +359,8 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
   const runningRef = useRef(false);
   const mounted = useRef(true);
   const historyToken = useRef(0);
+  /** The site whose history was last asked for (the list beside the report is that site's). */
+  const historyOf = useRef<string | null>(null);
   /** Bumped each time the person opens or closes a saved scan. */
   const openRound = useRef(0);
   const savedRef = useRef<HistoryItem | null>(null);
@@ -390,6 +392,7 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
 
   const loadHistory = async (site: string): Promise<void> => {
     const mine = ++historyToken.current;
+    historyOf.current = site;
     setHistory({ phase: 'loading' });
     const a = await ask(() => api.scanHistory(site));
     if (!mounted.current || mine !== historyToken.current) return;
@@ -424,15 +427,20 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
       setLatest(a.report);
       setStatus(a.stored === false ? `${T.done} ${T.notStored}` : T.done);
       // A saved scan opened while this one ran stays open; otherwise the new report is shown.
-      if (savedRef.current !== null && openRound.current !== round) setNewerReady(true);
+      const kept = savedRef.current !== null && openRound.current !== round ? savedRef.current : null;
+      if (kept !== null) setNewerReady(true);
       else {
         setSavedShown(null);
         setNewerReady(false);
         setDownloadFailed(false);
         setFocusRound((n) => n + 1);
       }
-      setPickedSite('');
-      void loadHistory(str(a.report.site));
+      // The history beside a saved scan of another site stays that site's until the new scan is shown.
+      const answered = str(a.report.site);
+      if (kept === null || str(kept.report.site) === answered) {
+        setPickedSite('');
+        void loadHistory(answered);
+      }
       return;
     }
     // A failure never clears what is shown: it says which scan is still there.
@@ -459,6 +467,11 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
     openRound.current++;
     setSavedShown(item);
     if (item === null) setNewerReady(false);
+    // Back to the latest scan: its own site's history, if another site's is shown.
+    if (item === null && latest !== null && historyOf.current !== str(latest.site)) {
+      setPickedSite('');
+      void loadHistory(str(latest.site));
+    }
     setError(null);
     setDownloadFailed(false);
     if (item !== null || latest !== null) setFocusRound((n) => n + 1);
@@ -475,7 +488,8 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
     } else void loadHistory(site);
   };
 
-  const historySite = latest !== null ? str(latest.site) : sites.phase === 'ok' && pickedSite !== '' ? (sites.items[Number(pickedSite)] ?? null) : null;
+  const historySite =
+    savedShown !== null ? str(savedShown.report.site) : latest !== null ? str(latest.site) : sites.phase === 'ok' && pickedSite !== '' ? (sites.items[Number(pickedSite)] ?? null) : null;
 
   return (
     <section aria-labelledby="section-title" data-testid="scan">
@@ -590,7 +604,8 @@ export function ScanView({ api, readOnly, scanTab, download }: SectionProps) {
             <>
               <ul class="plain">
                 {history.items.map((item, i) => {
-                  const current = savedShown !== null && savedShown.t === item.t && savedShown.report === item.report;
+                  // By site and time: a history read again gives new objects for the same saved scans.
+                  const current = savedShown !== null && savedShown.t === item.t && str(savedShown.report.site) === str(item.report.site);
                   return (
                     <li key={`${item.t}-${i}`}>
                       <button type="button" data-testid="scan-history-item" aria-current={current ? 'true' : undefined} onClick={() => open(item)}>

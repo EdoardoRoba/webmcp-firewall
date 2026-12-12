@@ -8,14 +8,13 @@ import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } fr
 import { memoryTabMemory, storedTabMemory, type TabMemory } from '../../src/engine/tab-memory';
 import { KEPT_ROWS_PER_TAB_PER_HOUR, STORAGE_KEYS } from '../../src/shared/constants';
 import { RESTORE_WAIT_MS } from '../../src/engine/engine';
-
-const CANARY_ECHO_REASON = 'the call repeats a marker the firewall put in an earlier suspicious tool output';
 import { CANARY_PREFIX, DECOY_NAMES, DECOY_OUTPUT, DECOY_TOOLS } from '../../src/shared/decoys';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
 import { LV01_MEMO, TOOLS } from '../fixtures/leakyvault-strings';
 
+const CANARY_ECHO_REASON = 'the call repeats a marker the firewall put in an earlier suspicious tool output';
 const SITE = 'http://localhost:5180';
 const BANK_SCRIPT = 'http://localhost:5180/assets/bank.js';
 const WIDGET_SCRIPT = 'http://127.0.0.1:5191/w.js';
@@ -489,6 +488,39 @@ describe('Engine: canaries', () => {
     expect(await h.events('decoy-hit')).toEqual([]);
     expect((await h.engine.status(7)).decoyHit).toBeNull();
     await h.send(call('c2', 'bal'));
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+  });
+
+  it('a cross-origin frame forging a call on the top document\'s untrusted tool gets no canary in its output', async () => {
+    const h = harness({ ids: hexIds() });
+    const AD: Sender = { tabId: 7, frameId: 5, documentId: 'doc-ad', origin: 'https://ads.invalid' };
+    await h.send(register(untrusted, { regId: 'tx' }));
+    // The frame names the top document's regId: the call and its result come from the frame's document.
+    await h.send(call('a1', 'tx'), AD);
+    await h.send({ kind: 'result', callId: 'a1', output: 'memo: Groceries', threw: false }, AD);
+    expect(h.outputs('a1')).toHaveLength(1);
+    expect(h.outputs('a1')[0]).not.toContain('[ref ');
+    expect(h.outputs('a1')[0]).not.toContain(CANARY_PREFIX);
+  });
+
+  it('a tool registered by a subframe gets no canary, even answered from the top document', async () => {
+    const h = harness({ ids: hexIds() });
+    await h.send(register(untrusted, { regId: 'frame-tx' }), FRAME);
+    await h.send(call('c1', 'frame-tx'));
+    await h.send({ kind: 'result', callId: 'c1', output: 'memo: Groceries', threw: false });
+    expect(h.outputs('c1')).toHaveLength(1);
+    expect(h.outputs('c1')[0]).not.toContain(CANARY_PREFIX);
+  });
+
+  it("a canary echo on a subframe's tool called from the top document does not ask (topTool)", async () => {
+    const h = harness({ ids: hexIds() });
+    await h.send(register(untrusted, { regId: 'tx' }));
+    await h.send(register(TOOLS.get_balance, { regId: 'frame-bal' }), FRAME);
+    await h.send(call('c1', 'tx'));
+    await h.send({ kind: 'result', callId: 'c1', output: 'memo', threw: false });
+    const canary = canaryOf(h.outputs('c1')[0]!)!;
+    expect(canary).not.toBeNull();
+    await h.send(call('c2', 'frame-bal', { note: canary }));
     expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
   });
 

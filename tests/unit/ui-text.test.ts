@@ -77,6 +77,10 @@ describe('Task 15 fix round 1 texts', () => {
   });
   it('explains a decoy hit restored late', () => {
     expect(inactiveText('engine-error', 'decoy-restore-late', { failOpen: true }).explain).toContain('trap tool');
+    // Softened (Task 16): the late window may have held no call at all.
+    expect(inactiveText('engine-error', 'decoy-restore-late', { failOpen: true }).explain).toBe(
+      'The firewall restarted and was slow to restore that a trap tool had been used on this page; tool calls made in that moment may not have been blocked for it.',
+    );
   });
 });
 
