@@ -190,3 +190,18 @@ main.dashboard nav a[aria-current='page'] {
   padding: 0;
   opacity: 0.6;
 }
+table.sites {
+  border-collapse: collapse;
+  width: 100%;
+}
+table.sites th,
+table.sites td {
+  text-align: left;
+  vertical-align: top;
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(127, 127, 127, 0.5);
+}
+table.sites th[scope='row'] {
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}

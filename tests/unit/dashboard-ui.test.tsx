@@ -103,7 +103,7 @@ describe('Dashboard', () => {
     expect((byId('mode-simple') as HTMLInputElement).checked).toBe(true);
     expect((byId('mode-advanced') as HTMLInputElement).checked).toBe(false);
     expect(heading()).toBe('Overview');
-    expect(text()).toContain('Coming in this milestone');
+    expect(byId('preset')).not.toBeNull();
     expect(byId('footer')!.textContent).toContain('tamper-evident');
   });
 
