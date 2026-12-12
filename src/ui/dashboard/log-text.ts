@@ -57,14 +57,32 @@ const CALLER_SHORT: Record<CallerKind, string> = Object.freeze({
 
 const own = <T extends object>(table: T, key: unknown): key is keyof T => typeof key === 'string' && Object.hasOwn(table, key);
 
-/** The label of a row type; an unknown (future) type is shown as its name. */
-export const typeLabel = (type: unknown): string => (own(TYPE_LABELS, type) ? TYPE_LABELS[type] : shownInline(String(type ?? ''), CELL_CHARS));
-export const outcomeLabel = (o: unknown): string => (own(OUTCOME_LABELS, o) ? OUTCOME_LABELS[o] : '');
+/** A row type that is not a string. */
+export const UNKNOWN_TYPE = 'Unknown entry type';
+/** A row that could not be read at all (shown in its place, with its time when readable). */
+export const UNSHOWN_ROW = 'This entry could not be shown.';
+
+/** `f()`, or `fallback` if it throws: every helper here is total for any input. */
+function total<T>(f: () => T, fallback: T): T {
+  try {
+    return f();
+  } catch {
+    return fallback;
+  }
+}
+
+/** The label of a row type; an unknown (future) type is shown as its name; a type that is not a string as UNKNOWN_TYPE. */
+export const typeLabel = (type: unknown): string =>
+  total(() => (typeof type !== 'string' ? UNKNOWN_TYPE : own(TYPE_LABELS, type) ? TYPE_LABELS[type] : shownInline(type, CELL_CHARS)), UNKNOWN_TYPE);
+export const outcomeLabel = (o: unknown): string => total(() => (own(OUTCOME_LABELS, o) ? OUTCOME_LABELS[o] : ''), '');
 
 const isTruncated = (v: unknown): v is { truncated: true; bytes: unknown; head: unknown } => typeof v === 'object' && v !== null && (v as { truncated?: unknown }).truncated === true;
 
 /** `… (cut, N bytes)`, or `… (cut)` when the size is unknown. */
 export function cutNote(bytes: unknown): string {
+  return total(() => cutNoteOf(bytes), '… (cut)');
+}
+function cutNoteOf(bytes: unknown): string {
   return typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes >= 0 ? `… (cut, ${bytes} bytes)` : '… (cut)';
 }
 
@@ -73,6 +91,9 @@ export function cutNote(bytes: unknown): string {
  * its head (cut the same way) and `… (cut, N bytes)`; a number or boolean as itself; anything else empty.
  */
 export function fieldText(v: unknown, max = CELL_CHARS): string {
+  return total(() => fieldTextOf(v, max), '');
+}
+function fieldTextOf(v: unknown, max: number): string {
   if (typeof v === 'string') return shownInline(v, max);
   if (isTruncated(v)) return `${visibleInline(headUnits(typeof v.head === 'string' ? v.head : '', max))}${cutNote(v.bytes)}`;
   if (typeof v === 'number' || typeof v === 'boolean') return String(v);
@@ -81,6 +102,9 @@ export function fieldText(v: unknown, max = CELL_CHARS): string {
 
 /** `fieldText` for a `<pre>`: newlines and tabs kept. */
 export function fieldBlock(v: unknown, max: number): string {
+  return total(() => fieldBlockOf(v, max), '');
+}
+function fieldBlockOf(v: unknown, max: number): string {
   if (typeof v === 'string') return v.length > max ? `${visible(headUnits(v, max))}${CUT_MARK}` : visible(v);
   if (isTruncated(v)) return `${visible(headUnits(typeof v.head === 'string' ? v.head : '', max))}${cutNote(v.bytes)}`;
   return fieldText(v, max);
@@ -144,7 +168,7 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
     case 'form-submit':
       return { tool: fieldText(e.toolName), outcome: e.agentInvoked === true ? 'By the assistant' : 'Not by the assistant' };
     case 'firewall_inactive':
-      return { tool: '', outcome: inactiveText(e.reason, e.detail).status };
+      return { tool: '', outcome: inactiveText(typeof e.reason === 'string' ? e.reason : '', typeof e.detail === 'string' ? e.detail : undefined).status };
     case 'kill-switch':
       return { tool: '', outcome: `${e.on === true ? 'Turned on' : 'Turned off'} for ${fieldText(e.site)}` };
     case 'log-throttled': {
@@ -183,6 +207,6 @@ export function rowSummary(e: LogEvent): RowSummary {
     }
     return { time: localTime(r.t), site, type: typeLabel(r.type), ...d };
   } catch {
-    return { time: '', site: '', type: '', tool: '', outcome: '' };
+    return { time: total(() => localTime((e as { t?: unknown }).t), ''), site: '', type: UNSHOWN_ROW, tool: '', outcome: '' };
   }
 }

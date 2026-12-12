@@ -5,9 +5,10 @@
  *
  * Bundled into the pages: only type imports from engine modules (the guard is self-contained).
  *
- * The worker answers only requests that come from this extension's own pages and pass
- * `isPageRequest`; anything else gets no answer at all (the page sees `undefined`), whatever it
- * was. A handler that fails answers its kind's failed form (`null`, `false`, `{ ok: false, ... }`),
+ * The worker handles only requests that come from this extension's own pages and pass
+ * `isPageRequest`. A request from anywhere else gets no answer at all (the sender sees
+ * `undefined`). From this extension's pages, a refused request of a known kind gets that kind's
+ * failed form at once, with no effect; one of no known kind gets no answer. A handler that fails answers its kind's failed form (`null`, `false`, `{ ok: false, ... }`),
  * never an exception. Every string in an answer that names a tool, an origin, a script or a log
  * row can come from a web page: pages render it as text only.
  */

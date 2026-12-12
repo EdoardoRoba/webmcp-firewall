@@ -322,14 +322,31 @@ describe('pageMessageListener: one door', () => {
     expect(calls).toEqual([]);
   });
 
-  it('an invalid request from the extension\'s own page is answered the same way (none, no effect)', () => {
+  it('an invalid request of an unknown kind from the extension\'s own page gets no answer and has no effect', () => {
     const { deps, calls } = spyDeps(() => Promise.resolve(undefined));
     const sendResponse = vi.fn();
-    for (const bad of [{ kind: 'status', tabId: 1, extra: 1 }, { kind: 'nope' }, null, { kind: 'grants-revoke', key: 7 }]) {
+    for (const bad of [{ kind: 'nope' }, null, 'status', { kind: 7 }, { kind: 'toString' }, { kind: '__proto__' }]) {
       expect(pageMessageListener(deps, SELF)(bad, POPUP, sendResponse)).toBe(false);
     }
     expect(sendResponse).not.toHaveBeenCalled();
     expect(calls).toEqual([]);
+  });
+
+  it('a refused request of a known kind from the extension\'s own page gets that kind\'s failed form at once, with no effect', () => {
+    const { deps, calls } = spyDeps(() => Promise.resolve(undefined));
+    const answers: unknown[] = [];
+    for (const bad of [{ kind: 'status', tabId: 1, extra: 1 }, { kind: 'grants-revoke', key: 7 }, { kind: 'log-page', query: { pageSize: 1, origin: 5 } }]) {
+      expect(pageMessageListener(deps, SELF)(bad, POPUP, (r) => answers.push(r))).toBe(false);
+    }
+    expect(answers).toEqual([null, { ok: false }, null]);
+    expect(calls).toEqual([]);
+  });
+
+  it('a refused request of a known kind from a web page still gets no answer', () => {
+    const { deps } = spyDeps(() => Promise.resolve(undefined));
+    const sendResponse = vi.fn();
+    expect(pageMessageListener(deps, SELF)({ kind: 'log-page', query: { pageSize: 1, origin: 5 } }, CONTENT_SCRIPT, sendResponse)).toBe(false);
+    expect(sendResponse).not.toHaveBeenCalled();
   });
 
   it('a valid request from the popup is handled and answered once', async () => {

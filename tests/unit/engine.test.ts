@@ -757,6 +757,19 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, killSwitchVia: null });
   });
 
+  it('when the switch cannot be re-read after a change, the tab keeps the state it had (nothing optimistic)', async () => {
+    const real = dnrKillSwitch(fakeDnr(), fakeStorageArea().area);
+    const broken = { value: false };
+    const h = harness({ killSwitch: { ...real, list: () => (broken.value ? Promise.reject(new Error('gone')) : real.list()) } });
+    const SHOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-shop', origin: 'https://shop.example.test' };
+    await h.send(register(TOOLS.get_balance), SHOP);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: false });
+    broken.value = true;
+    expect(await h.engine.setKillSwitch(7, true)).toBe(true);
+    expect(await real.isOn('shop.example.test')).toBe(true);
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: false, killSwitchVia: null });
+  });
+
   it('turning a subdomain off while its parent is still off leaves the tab off (re-read from the store)', async () => {
     const h = harness();
     const SHOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-shop', origin: 'https://shop.example.test' };

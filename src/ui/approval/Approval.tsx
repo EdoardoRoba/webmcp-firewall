@@ -11,7 +11,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ApprovalRequest, Choice } from '../../engine/approvals';
 import type { FirewallApi } from '../shared/api';
-import { lineDiff, type DiffLine } from '../shared/diff';
+import { descriptionDiff, type DescriptionDiff } from '../shared/diff';
+import { DiffView } from '../shared/DiffView';
 import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown, cut, DESCRIPTION_CHARS, EXPIRED, findingText, NOT_RESPONDING, shown as safe, shownInline as safeInline, visible } from '../shared/text';
 
 /** A defensive bound on the worker's rendering, which is already bounded (APPROVAL_ARGS_MAX_BYTES). */
@@ -44,7 +45,7 @@ interface Shown {
   /** The worker cut the arguments before sending them (`ApprovalRequest.argsTruncated`). */
   argsTruncated: boolean;
   why: string[];
-  diff: DiffLine[] | null;
+  diff: DescriptionDiff | null;
   standIn: boolean;
   /** No session grant possible (stand-in or sandboxed frame): no "Allow this tool on this site". */
   noGrant: boolean;
@@ -70,7 +71,7 @@ function shownOf(req: ApprovalRequest): Shown | null {
     const ownerScript = typeof req.ownerScript === 'string' ? safeInline(req.ownerScript) : null;
     const pinFinding = findings.some((f) => f.kind === 'pin-changed-first-party' || f.kind === 'pin-changed-third-party');
     const pinned = req.pinned;
-    const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? lineDiff(safe(str(pinned.description), DESCRIPTION_CHARS), safe(str(tool.description), DESCRIPTION_CHARS)) : null;
+    const diff = pinFinding && typeof pinned === 'object' && pinned !== null ? descriptionDiff(str(pinned.description), str(tool.description)) : null;
     // Rendered by the worker (shared argsText); shown again through `visible`, and anything else
     // in its place is shown as the sentence, never as data.
     const view = req.argsShown as Partial<ApprovalRequest['argsShown']> | undefined;
@@ -244,11 +245,7 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
       {s.diff !== null && (
         <>
           <h2>What changed in the description</h2>
-          <pre class="value diff" data-testid="pin-diff">
-            {s.diff.map((l, i) => (
-              <span key={i} class={l.op === '-' ? 'del' : l.op === '+' ? 'add' : 'same'}>{`${l.op} ${l.text}\n`}</span>
-            ))}
-          </pre>
+          <DiffView diff={s.diff} testId="pin-diff" />
         </>
       )}
       <p class="countdown">

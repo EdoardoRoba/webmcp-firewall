@@ -23,6 +23,9 @@ import type { download as saveFile } from '../shared/download';
 import { FOOTER_TEXT } from '../shared/text';
 import { LogView } from './LogView';
 import { Overview } from './Overview';
+import { READ_ONLY_NOTE } from './shell-text';
+
+export { READ_ONLY_NOTE };
 import { Sites } from './Sites';
 
 export type Section = 'overview' | 'sites' | 'log' | 'rules' | 'scan' | 'import-export' | 'settings';
@@ -58,7 +61,6 @@ export const WRITE_ERROR = 'The change could not be saved. Your sites keep worki
 export const WRITE_INVALID = 'That change was not accepted.';
 export const BACKUP_ERROR = 'The copy could not be saved. Nothing was changed.';
 export const RESET_ERROR = 'The settings could not be reset. Your sites keep working; try again in a moment.';
-export const READ_ONLY_NOTE = 'This section is part of Advanced mode. You can look at it here but not change anything. Switch to Advanced to use it.';
 export const BACKUP_FILE = 'webmcp-firewall-settings-backup.json';
 /** The shell's other visible strings (checked against the Simple-mode jargon list). */
 export const SHELL_TEXT = Object.freeze({

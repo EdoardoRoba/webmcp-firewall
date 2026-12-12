@@ -11,14 +11,16 @@
  * and made visible, the diff on those cut inputs (`lineDiff` is bounded). The panel is a labelled
  * region that takes focus when it opens (LogView returns focus to the row when it closes).
  */
+import { Fragment } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { TRACE_MAX, type LogEvent } from '../../engine/log';
 import { APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, TOO_MANY_PENDING } from '../../shared/constants';
 import type { CallerKind, DecidedBy, Finding } from '../../shared/types';
 import type { FirewallApi } from '../shared/api';
-import { lineDiff, type DiffLine } from '../shared/diff';
-import { argsText, ARGS_MAX_CHARS, DESCRIPTION_CHARS, findingText, SHORT_CHARS, shown } from '../shared/text';
-import { fieldBlock, fieldText, LOG_FAILED, outcomeLabel, rowSummary } from './log-text';
+import { descriptionDiff, type DescriptionDiff } from '../shared/diff';
+import { DiffView } from '../shared/DiffView';
+import { argsText, ARGS_MAX_CHARS, DESCRIPTION_CHARS, findingText, inactiveText, SHORT_CHARS, shown } from '../shared/text';
+import { fieldBlock, fieldText, LOG_FAILED, localTime, outcomeLabel, rowSummary, typeLabel, UNSHOWN_ROW } from './log-text';
 
 /** Output characters shown in the Result line. */
 const RESULT_CHARS = 2000;
@@ -48,6 +50,12 @@ export const TRACE_TEXT = Object.freeze({
   noFindings: 'No findings.',
   compactFindings: 'Not recorded: this decision was logged in short form.',
   noResult: 'No result was recorded.',
+  cancelled: "Asked. The page stopped waiting for the answer, so the call may have run without the firewall's checks.",
+  unanswered: 'Asked. No final decision was recorded.',
+  noFinal: 'No final decision',
+  afterwards: 'Afterwards',
+  lied: 'Afterwards: the tool said it only reads data but it changed something.',
+  fromFirst: ` (from the first ${TRACE_MAX} entries)`,
   argsIncomplete: 'Some of the input is not shown.',
   inline: 'Inline or bundled code',
   firstParty: 'first party',
@@ -64,7 +72,7 @@ export const TRACE_TEXT = Object.freeze({
     'managed-rule': "Rule (your organization's)",
     'session-grant': 'Earlier answer (allowed on this site)',
     person: 'Person',
-    timeout: 'Timeout (no answer in 2 minutes)',
+    timeout: 'No answer within 2 minutes',
     'first-party': 'First party (logged only)',
     'fail-open': 'Fail-open (the firewall could not check)',
     'site-list': 'Site setting',
@@ -99,6 +107,11 @@ function ownerText(call: Rec | undefined): string {
 }
 
 const descriptionOf = (tool: unknown): unknown => (typeof tool === 'object' && tool !== null ? (tool as Rec).description : undefined);
+const isCut = (v: unknown): v is { head?: unknown; bytes?: unknown } => typeof v === 'object' && v !== null && (v as Rec).truncated === true;
+/** A stored description as text: the string, a cut one's head, else empty. */
+const rawText = (v: unknown): string => (typeof v === 'string' ? v : isCut(v) && typeof v.head === 'string' ? v.head : '');
+/** Whether two stored descriptions are the same value (two cut ones: same head and size). */
+const sameStored = (a: unknown, b: unknown): boolean => a === b || (isCut(a) && isCut(b) && a.head === b.head && a.bytes === b.bytes);
 
 export interface TraceView {
   tool: string;
@@ -106,15 +119,17 @@ export interface TraceView {
   caller: string;
   args: { text: string; incomplete: boolean } | null;
   description: string | null;
-  diff: DiffLine[] | null;
+  diff: DescriptionDiff | null;
   why: string[];
+  /** A `tool-lied` row is in the trace. */
+  lied: boolean;
   verdict: string;
   decidedBy: string;
   result: string;
 }
 
 /** What the panel shows for a trace's rows (oldest first). Pure; rows are stored data of any shape. */
-export function traceView(items: readonly unknown[], clicked: Row): TraceView {
+export function traceView(items: readonly unknown[], clicked: Row, capped = false): TraceView {
   const rows = items.filter((e): e is Rec => typeof e === 'object' && e !== null);
   const call = typed(rows, 'call')[0];
   const verdicts = typed(rows, 'verdict', 'verdict-compact');
@@ -136,7 +151,12 @@ export function traceView(items: readonly unknown[], clicked: Row): TraceView {
   const current = call !== undefined && typeof call.definition === 'object' && call.definition !== null ? descriptionOf(call.definition) : undefined;
   const description = current === undefined ? null : fieldBlock(current, DESCRIPTION_CHARS);
   const pinned = [...verdicts].reverse().find((v) => typeof v.pinned === 'object' && v.pinned !== null)?.pinned;
-  const diff = pinned === undefined ? null : lineDiff(fieldBlock(descriptionOf(pinned), DESCRIPTION_CHARS), description ?? '');
+  let diff: DescriptionDiff | null = null;
+  if (pinned !== undefined) {
+    // Compared on the full stored values (before any cut), so a change padded past the cut is still told.
+    const before = descriptionOf(pinned);
+    diff = descriptionDiff(rawText(before), rawText(current), { differ: !sameStored(before, current), alreadyCut: isCut(before) || isCut(current) });
+  }
 
   let why: string[] = [TRACE_TEXT.noFindings];
   if (final?.type === 'verdict-compact') why = [TRACE_TEXT.compactFindings];
@@ -145,16 +165,29 @@ export function traceView(items: readonly unknown[], clicked: Row): TraceView {
     if (list.length > 0) why = list;
   }
 
+  const requested = typed(rows, 'approval-requested');
+  const words = (by: unknown): string => (own(TRACE_TEXT.decidedByWords, by) ? TRACE_TEXT.decidedByWords[by] : fieldText(by) || TRACE_TEXT.notRecorded);
   let verdict: string = TRACE_TEXT.notRecorded;
   let decidedBy: string = TRACE_TEXT.notRecorded;
-  if (final !== undefined) {
-    const asked = final.outcome !== 'ask' && verdicts.some((v) => v.outcome === 'ask');
+  // An ask is never the end state: with no later verdict, say what is known instead.
+  const pending = final === undefined ? requested.length > 0 : final.outcome === 'ask';
+  if (pending) {
+    const cancelledLast = approval !== undefined && approval.choice === 'cancelled' && (final === undefined || rows.indexOf(approval) > rows.indexOf(final));
+    verdict = cancelledLast ? TRACE_TEXT.cancelled : TRACE_TEXT.unanswered;
+    decidedBy = `${TRACE_TEXT.noFinal} (asked because of: ${final === undefined ? TRACE_TEXT.notRecorded : words(final.decidedBy)})`;
+  } else if (final !== undefined) {
+    const asked = verdicts.some((v) => v.outcome === 'ask');
     const label = outcomeLabel(final.outcome) || TRACE_TEXT.notRecorded;
     const reason = final.outcome === 'allow' ? '' : reasonText(final.reason);
     verdict = `${asked ? `Asked, then ${label}` : label}${reason === '' ? '' : `: ${reason}`}`;
-    decidedBy = own(TRACE_TEXT.decidedByWords, final.decidedBy) ? TRACE_TEXT.decidedByWords[final.decidedBy] : fieldText(final.decidedBy) || TRACE_TEXT.notRecorded;
+    decidedBy = words(final.decidedBy);
+    // The person's answer; a timeout already says itself.
+    if (final.decidedBy === 'person' && approval !== undefined && own(TRACE_TEXT.choices, approval.choice)) decidedBy = `${decidedBy} (${TRACE_TEXT.choices[approval.choice]})`;
   }
-  if (approval !== undefined && own(TRACE_TEXT.choices, approval.choice)) decidedBy = `${decidedBy} (${TRACE_TEXT.choices[approval.choice]})`;
+  if (capped) {
+    verdict += TRACE_TEXT.fromFirst;
+    decidedBy += TRACE_TEXT.fromFirst;
+  }
 
   let resultText: string = TRACE_TEXT.noResult;
   if (result !== undefined) {
@@ -170,6 +203,7 @@ export function traceView(items: readonly unknown[], clicked: Row): TraceView {
     description,
     diff,
     why,
+    lied: typed(rows, 'tool-lied').length > 0,
     verdict,
     decidedBy,
     result: resultText,
@@ -215,7 +249,7 @@ export function Trace({ api, row, onClose }: TraceProps) {
     void load();
   }, []);
 
-  const v = state.kind === 'ready' ? traceView(state.items, row) : null;
+  const v = state.kind === 'ready' ? traceView(state.items, row, state.capped) : null;
   return (
     <section class="trace" role="region" aria-labelledby="trace-title" tabIndex={-1} ref={ref} data-testid="trace">
       <div class="row">
@@ -260,6 +294,14 @@ export function Trace({ api, row, onClose }: TraceProps) {
             </dd>
             <dt>{TRACE_TEXT.decidedBy}</dt>
             <dd data-testid="trace-decided-by">{v.decidedBy}</dd>
+            {v.lied && (
+              <>
+                <dt>{TRACE_TEXT.afterwards}</dt>
+                <dd class="warn" data-testid="trace-lied">
+                  {TRACE_TEXT.lied}
+                </dd>
+              </>
+            )}
             <dt>{TRACE_TEXT.result}</dt>
             <dd>
               <pre class="value" data-testid="trace-result">
@@ -289,11 +331,7 @@ export function Trace({ api, row, onClose }: TraceProps) {
           {v.diff !== null && (
             <>
               <h4>{TRACE_TEXT.diff}</h4>
-              <pre class="value diff" data-testid="trace-diff">
-                {v.diff.map((l, i) => (
-                  <span key={i} class={l.op === '-' ? 'del' : l.op === '+' ? 'add' : 'same'}>{`${l.op} ${l.text}\n`}</span>
-                ))}
-              </pre>
+              <DiffView diff={v.diff} testId="trace-diff" />
             </>
           )}
           <h4>{TRACE_TEXT.why}</h4>
@@ -315,6 +353,114 @@ export function Trace({ api, row, onClose }: TraceProps) {
           </ol>
         </>
       )}
+    </section>
+  );
+}
+
+// ---- one entry that is not part of a call ----------------------------------------------------
+
+/** Fields listed at most for an entry, and characters per value. */
+const MAX_ENTRY_FIELDS = 30;
+const ENTRY_VALUE_CHARS = 2000;
+/** Fields every row has, shown in their own lines (or not at all). */
+const COMMON_FIELDS = new Set(['seq', 't', 'tabId', 'origin', 'keep', 'person', 'tid', 'type']);
+
+export const ENTRY_TEXT = Object.freeze({
+  title: 'Entry details',
+  close: 'Close',
+  type: 'Type',
+  time: 'Time',
+  site: 'Site',
+  tab: 'Tab',
+  status: 'Status',
+  explain: 'What it means',
+  detail: 'Detail',
+  host: 'Host',
+  state: 'Kill switch',
+  on: "Turned on: this site's tools are switched off",
+  off: "Turned off: this site's tools are back",
+  fields: 'Settings changed',
+  none: 'none',
+  unreadable: UNSHOWN_ROW,
+});
+
+/** `tid` usable as a trace key: the row is part of a call. */
+export const isTraced = (row: Row): boolean => {
+  try {
+    return tidOf(row) !== null;
+  } catch {
+    return false;
+  }
+};
+
+function valueText(v: unknown): string {
+  if (v === null) return ENTRY_TEXT.none;
+  if (typeof v === 'string' || isCut(v)) return fieldBlock(v, ENTRY_VALUE_CHARS);
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  if (typeof v === 'object') return argsText(v).text;
+  return '';
+}
+
+/** The lines of one entry's details, as [label, text] pairs. Total: an unreadable row gives one line saying so. */
+export function entryFacts(row: Row): [string, string][] {
+  try {
+    const r = row as unknown as Rec;
+    const facts: [string, string][] = [
+      [ENTRY_TEXT.type, typeLabel(r.type)],
+      [ENTRY_TEXT.time, localTime(r.t)],
+      [ENTRY_TEXT.site, fieldText(r.origin)],
+    ];
+    if (typeof r.tabId === 'number') facts.push([ENTRY_TEXT.tab, fieldText(r.tabId)]);
+    const shownKeys = new Set(COMMON_FIELDS);
+    if (r.type === 'firewall_inactive') {
+      const t = inactiveText(typeof r.reason === 'string' ? r.reason : '', typeof r.detail === 'string' ? r.detail : undefined);
+      facts.push([ENTRY_TEXT.status, t.status], [ENTRY_TEXT.explain, t.explain]);
+      if (typeof r.detail === 'string') facts.push([ENTRY_TEXT.detail, fieldBlock(r.detail, SHORT_CHARS)]);
+      shownKeys.add('reason').add('detail');
+    } else if (r.type === 'settings-write' || r.type === 'settings-reset') {
+      facts.push([ENTRY_TEXT.fields, rowSummary(row).outcome]);
+      shownKeys.add('fields');
+    } else if (r.type === 'kill-switch') {
+      facts.push([ENTRY_TEXT.host, fieldText(r.site)], [ENTRY_TEXT.state, r.on === true ? ENTRY_TEXT.on : ENTRY_TEXT.off]);
+      shownKeys.add('site').add('on');
+    }
+    let n = 0;
+    for (const k of Object.keys(r)) {
+      if (shownKeys.has(k)) continue;
+      if (n++ >= MAX_ENTRY_FIELDS) break;
+      facts.push([fieldText(k, 60), valueText(r[k])]);
+    }
+    return facts;
+  } catch {
+    return [[ENTRY_TEXT.type, ENTRY_TEXT.unreadable]];
+  }
+}
+
+export function EntryDetails({ row, onClose }: { row: Row; onClose(): void }) {
+  const ref = useRef<HTMLElement>(null);
+  useEffect(() => {
+    ref.current?.focus();
+  }, []);
+  const facts = entryFacts(row);
+  const ids: Record<string, string> = { [ENTRY_TEXT.type]: 'entry-type', [ENTRY_TEXT.time]: 'entry-time', [ENTRY_TEXT.site]: 'entry-site' };
+  return (
+    <section class="trace" role="region" aria-labelledby="entry-title" tabIndex={-1} ref={ref} data-testid="entry">
+      <div class="row">
+        <h3 id="entry-title">{ENTRY_TEXT.title}</h3>
+        <button type="button" data-testid="entry-close" onClick={onClose}>
+          {ENTRY_TEXT.close}
+        </button>
+      </div>
+      <dl class="facts">
+        {facts.map(([label, text], i) => (
+          <Fragment key={i}>
+            <dt>{label}</dt>
+            <dd class="value" data-testid={i < 3 ? ids[label] : undefined}>
+              {text}
+            </dd>
+          </Fragment>
+        ))}
+      </dl>
     </section>
   );
 }

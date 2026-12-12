@@ -1,0 +1,45 @@
+/**
+ * An error boundary for a part of a page that renders stored, page-shaped data (the log table, a
+ * trace, the fail-open list): if rendering it throws, the part is replaced by a notice and Try
+ * again, never a blank page or a "Loading…" that never ends. Try again mounts the part afresh (it
+ * reads its data again).
+ */
+import { Component, type ComponentChildren } from 'preact';
+
+export const BOUNDARY_TEXT = Object.freeze({
+  failed: 'This part of the log could not be shown. Try again.',
+  retry: 'Try again',
+});
+
+interface State {
+  failed: boolean;
+  /** Bumped by Try again, so the children mount afresh. */
+  round: number;
+}
+
+export class Boundary extends Component<{ children?: ComponentChildren }, State> {
+  state: State = { failed: false, round: 0 };
+
+  static getDerivedStateFromError(): Partial<State> {
+    return { failed: true };
+  }
+
+  componentDidCatch(): void {
+    // Nothing is logged: the error may hold page text.
+    this.setState({ failed: true });
+  }
+
+  render() {
+    if (this.state.failed) {
+      return (
+        <div class="row" role="alert" data-testid="boundary">
+          <p class="alert">{BOUNDARY_TEXT.failed}</p>
+          <button type="button" data-testid="boundary-retry" onClick={() => this.setState((s) => ({ failed: false, round: s.round + 1 }))}>
+            {BOUNDARY_TEXT.retry}
+          </button>
+        </div>
+      );
+    }
+    return <div key={this.state.round}>{this.props.children}</div>;
+  }
+}

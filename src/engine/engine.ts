@@ -1043,19 +1043,18 @@ export class Engine {
       return false;
     }
     const now = this.tabs.get(tabId);
-    if (now) {
-      // Re-derived from the store: turning a subdomain off leaves it off while a parent host's switch covers it.
-      try {
-        const ks = await this.readKillSwitch(host);
-        const latest = this.tabs.get(tabId);
-        if (latest) {
-          latest.killSwitch = ks.on;
-          latest.killSwitchVia = ks.via;
-        }
-      } catch {
-        now.killSwitch = on;
-        if (on) now.killSwitchVia = null;
+    // Re-derived from the store, onto the tab's record as it is after the read: turning a subdomain
+    // off leaves it off while a parent host's switch covers it. A read that fails changes nothing
+    // (no optimistic value); the next status read tries again.
+    try {
+      const ks = await this.readKillSwitch(host);
+      const latest = this.tabs.get(tabId);
+      if (latest) {
+        latest.killSwitch = ks.on;
+        latest.killSwitchVia = ks.via;
       }
+    } catch {
+      // the tab keeps the state it had
     }
     // Only a change is logged: a turn-off that removed nothing is no "turned off" row.
     if (changed && now) {

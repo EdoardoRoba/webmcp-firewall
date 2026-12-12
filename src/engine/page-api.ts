@@ -69,14 +69,32 @@ export function fromExtensionPage(sender: chrome.runtime.MessageSender | undefin
   }
 }
 
+/** The known kind a refused request names, or null (not an object, or no known kind). Never throws. */
+function knownKind(request: unknown): PageKind | null {
+  try {
+    if (typeof request !== 'object' || request === null) return null;
+    const kind = (request as { kind?: unknown }).kind;
+    return typeof kind === 'string' && Object.hasOwn(FAILED, kind) ? (kind as PageKind) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * The `chrome.runtime.onMessage` listener. A request from anything but this extension's pages, or
- * one that fails `isPageRequest`, gets no answer and has no effect (the same for both). Never throws.
+ * The `chrome.runtime.onMessage` listener. A request from anything but this extension's pages gets
+ * no answer and has no effect. From this extension's pages, a request that fails `isPageRequest`
+ * has no effect: if it names a known kind it gets that kind's failed form at once (so the page
+ * sees a failure, not a wait for a timeout), otherwise no answer. Never throws.
  */
 export function pageMessageListener(deps: PageApiDeps, self: ExtensionSelf) {
   return (request: unknown, sender: chrome.runtime.MessageSender, sendResponse: (r?: unknown) => void): boolean => {
     try {
-      if (!fromExtensionPage(sender, self) || !isPageRequest(request)) return false;
+      if (!fromExtensionPage(sender, self)) return false;
+      if (!isPageRequest(request)) {
+        const kind = knownKind(request);
+        if (kind !== null) sendResponse(FAILED[kind]());
+        return false;
+      }
       handlePageRequest(request, deps).then(
         (r) => sendResponse(r),
         () => sendResponse(undefined),

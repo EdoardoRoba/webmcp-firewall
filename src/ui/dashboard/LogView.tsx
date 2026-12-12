@@ -16,14 +16,15 @@
  * cannot match (From after To, an outcome on a type that has none) is not sent at all.
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { LogCursor, LogEvent, LogFilter, LogPage, LogPageQuery } from '../../engine/log';
+import { LOG_SCAN_MAX, type LogCursor, type LogEvent, type LogFilter, type LogPage, type LogPageQuery } from '../../engine/log';
 import { LOG_EVENT_TYPES, MAX_REQUEST_STRING } from '../../shared/page-api';
 import type { Outcome } from '../../shared/types';
+import { Boundary } from '../shared/Boundary';
 import type { SectionProps } from './Dashboard';
-import { READ_ONLY_NOTE } from './Dashboard';
 import { FailOpen } from './FailOpen';
-import { LOG_FAILED, OUTCOME_LABELS, rowSummary, TYPE_LABELS, typeLabel } from './log-text';
-import { Trace } from './Trace';
+import { LOG_FAILED, OUTCOME_LABELS, rowSummary, TYPE_LABELS, UNKNOWN_TYPE, UNSHOWN_ROW, type RowSummary } from './log-text';
+import { READ_ONLY_NOTE } from './shell-text';
+import { EntryDetails, isTraced, Trace } from './Trace';
 
 export { rowSummary } from './log-text';
 
@@ -52,7 +53,9 @@ export const LOG_TEXT = Object.freeze({
   empty: 'No log entries match.',
   noneYet: 'No matching entries in the part of the log searched so far.',
   failed: LOG_FAILED,
-  scanCapped: 'Searched 5,000 entries; load older to keep searching.',
+  scanCapped: `Searched ${LOG_SCAN_MAX.toLocaleString('en-US')} entries; load older to keep searching.`,
+  unknownType: UNKNOWN_TYPE,
+  unshown: UNSHOWN_ROW,
   dropped: `Only ${LOG_UI_MAX_ROWS.toLocaleString('en-US')} entries are kept on screen: the newest ones were taken off the top. Press Show to see the newest again.`,
   badSite: 'This is not a valid site (write it like https://shop.example), so it was left out.',
   badTab: 'A tab is a whole number of 0 or more, so this was left out.',
@@ -64,6 +67,26 @@ export const LOG_TEXT = Object.freeze({
 export const showing = (n: number): string => `Showing ${n.toLocaleString('en-US')} ${n === 1 ? 'entry' : 'entries'}.`;
 /** The row button's accessible name: time and type only (no page string beyond the treated type of an unknown row). */
 const openName = (time: string, type: string): string => `Show the call history of ${time}, ${type}`;
+/** A row that is not part of a call opens the details of that entry. */
+const detailsName = (time: string, type: string): string => `Show details of ${type} at ${time}`;
+
+interface Cells {
+  key: string | number;
+  seq: number | null;
+  s: RowSummary;
+  name: string;
+}
+
+/** One row's cells and button name. Total: a row that cannot be read is replaced by UNSHOWN_ROW. */
+function cellsOf(e: Row, i: number): Cells {
+  try {
+    const s = rowSummary(e);
+    const seq = typeof e.seq === 'number' && Number.isFinite(e.seq) ? e.seq : null;
+    return { key: seq ?? `i${i}`, seq, s, name: isTraced(e) ? openName(s.time, s.type) : detailsName(s.time, s.type) };
+  } catch {
+    return { key: `i${i}`, seq: null, s: { time: '', site: '', type: UNSHOWN_ROW, tool: '', outcome: '' }, name: detailsName('', UNSHOWN_ROW) };
+  }
+}
 
 /** A tab filter: a non-negative safe integer, or null. */
 export function parseTab(s: string): number | null {
@@ -298,7 +321,11 @@ export function LogView({ api, readOnly }: SectionProps) {
           {LOG_TEXT.filterInvalid}
         </p>
       )}
-      {open !== null && <Trace key={`${open.seq}|${open.t}`} api={api} row={open} onClose={() => setOpen(null)} />}
+      {open !== null && (
+        <Boundary key={`${open.seq}|${open.t}`}>
+          {isTraced(open) ? <Trace api={api} row={open} onClose={() => setOpen(null)} /> : <EntryDetails row={open} onClose={() => setOpen(null)} />}
+        </Boundary>
+      )}
       <p class="notice" role="status" aria-live="polite" data-testid="log-status">
         {status}
       </p>
@@ -318,7 +345,7 @@ export function LogView({ api, readOnly }: SectionProps) {
         </p>
       )}
       {list.rows.length > 0 && (
-        <>
+        <Boundary>
           <h3 id="log-entries">{LOG_TEXT.entries}</h3>
           <table class="log" aria-labelledby="log-entries">
             <thead>
@@ -332,14 +359,13 @@ export function LogView({ api, readOnly }: SectionProps) {
             </thead>
             <tbody>
               {list.rows.map((e, i) => {
-                const s = rowSummary(e);
-                const seq = typeof e.seq === 'number' && Number.isFinite(e.seq) ? e.seq : null;
+                const { key, seq, s, name } = cellsOf(e, i);
                 return (
-                  <tr key={seq ?? `i${i}`} data-testid="log-row" data-seq={seq === null ? undefined : String(seq)}>
+                  <tr key={key} data-testid="log-row" data-seq={seq === null ? undefined : String(seq)}>
                     <td>
                       <button
                         type="button"
-                        aria-label={openName(s.time, typeLabel(e.type))}
+                        aria-label={name}
                         onClick={(ev) => {
                           opener.current = ev.currentTarget;
                           setOpen(e);
@@ -357,7 +383,7 @@ export function LogView({ api, readOnly }: SectionProps) {
               })}
             </tbody>
           </table>
-        </>
+        </Boundary>
       )}
       {list.capped && (list.phase === 'ready' || list.phase === 'more' || list.phase === 'more-failed') && (
         <p class="notice" data-testid="log-scan-capped">
@@ -369,7 +395,9 @@ export function LogView({ api, readOnly }: SectionProps) {
           {LOG_TEXT.more}
         </button>
       )}
-      <FailOpen api={api} />
+      <Boundary>
+        <FailOpen api={api} />
+      </Boundary>
     </section>
   );
 }

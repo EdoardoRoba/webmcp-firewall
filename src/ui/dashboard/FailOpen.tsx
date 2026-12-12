@@ -5,9 +5,9 @@
  * Origins come from pages: shown as text through `shownInline`, never as links.
  */
 import { useEffect, useState } from 'preact/hooks';
-import { FAIL_OPEN_FLAG_COUNT, MAX_SITES_LISTED, type FailOpenSite } from '../../shared/page-api';
-import type { InactiveReason } from '../../shared/types';
+import { FAIL_OPEN_FLAG_COUNT, FAIL_OPEN_SCAN_MAX, MAX_SITES_LISTED, type FailOpenSite } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
+import { inactiveText } from '../shared/text';
 import { fieldText, LOG_FAILED, localTime } from './log-text';
 
 /** How far back the history looks. */
@@ -22,20 +22,16 @@ export const FAIL_OPEN_TEXT = Object.freeze({
   loading: 'Loading…',
   retry: 'Try again',
   empty: `The firewall did not fail open on any site in the last ${FAIL_OPEN_DAYS} days.`,
-  truncated: 'Only the latest 5,000 entries were checked; there may be more.',
+  truncated: `Only the latest ${FAIL_OPEN_SCAN_MAX.toLocaleString('en-US')} entries were checked; there may be more.`,
   flag: 'Keeps failing open',
   flagHint: `Keeps failing open: ${FAIL_OPEN_FLAG_COUNT} or more times in the last 24 hours.`,
-  reasons: Object.freeze({
-    timeout: 'the firewall did not answer in time',
-    channel: 'a frame could not reach the firewall',
-    rules: "the firewall's rules could not be read",
-    'hook-error': "the firewall's page script failed",
-    'stack-tampered': 'the page changed how scripts are traced',
-    'engine-error': 'an internal error',
-  }) as Readonly<Record<InactiveReason, string>>,
 });
 
-const reasonWords = (r: unknown): string => (typeof r === 'string' && Object.hasOwn(FAIL_OPEN_TEXT.reasons, r) ? FAIL_OPEN_TEXT.reasons[r as InactiveReason] : fieldText(r, 60));
+/** A fail-open reason in words: the popup's own explanation (`inactiveText`); an unknown reason is shown as text. */
+const reasonWords = (r: unknown): string => {
+  const t = inactiveText(typeof r === 'string' ? r : '', undefined, { failOpen: true });
+  return `${t.status}. ${t.explain}`;
+};
 
 type State = { kind: 'loading' } | { kind: 'failed' } | { kind: 'ready'; items: FailOpenSite[]; truncated: boolean };
 
@@ -107,7 +103,13 @@ export function FailOpen({ api, now = Date.now }: { api: FirewallApi; now?: () =
                   </th>
                   <td>{typeof s.count === 'number' && Number.isSafeInteger(s.count) && s.count >= 0 ? String(s.count) : ''}</td>
                   <td>{localTime(s.last)}</td>
-                  <td>{Array.isArray(s.reasons) ? (s.reasons as unknown[]).slice(0, MAX_REASONS).map(reasonWords).join('; ') : ''}</td>
+                  <td>
+                    <ul>
+                      {(Array.isArray(s.reasons) ? (s.reasons as unknown[]).slice(0, MAX_REASONS) : []).map((r, k) => (
+                        <li key={k}>{reasonWords(r)}</li>
+                      ))}
+                    </ul>
+                  </td>
                 </tr>
               ))}
             </tbody>
