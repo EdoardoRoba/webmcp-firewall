@@ -275,10 +275,12 @@ describe('UI colours, light and dark', () => {
     }
     expect(failing).toEqual([]);
     // The plan's 54 pairs, the 15 the components use (preflight P25), 2 found in ui.css (3a), and
-    // 4 for disabled and locked controls (3b, from the 3a review), 1 for a disabled link-style button (3b fix round 1).
-    expect(Object.keys(UI_PAIRS)).toHaveLength(76);
+    // 4 for disabled and locked controls (3b, from the 3a review), 1 for a disabled link-style button (3b fix round 1),
+    // 1 for a disabled radio in the chosen card (final wave A9).
+    expect(Object.keys(UI_PAIRS)).toHaveLength(77);
+    expect(UI_PAIRS['a disabled radio in the chosen card: --disabled-fg on --info-bg']).toEqual({ fg: '--disabled-fg', bg: '--info-bg', kind: 'graphic' });
     // UI_COLOURS is every pair in both themes, with the values of that theme.
-    expect(Object.keys(UI_COLOURS)).toHaveLength(76 * 2);
+    expect(Object.keys(UI_COLOURS)).toHaveLength(77 * 2);
     for (const theme of THEMES) for (const [key, p] of Object.entries(UI_PAIRS)) expect(UI_COLOURS[`${theme} ${key}`]).toEqual({ fg: UI_THEMES[theme][p.fg], bg: UI_THEMES[theme][p.bg], kind: p.kind });
   });
 

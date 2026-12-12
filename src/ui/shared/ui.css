@@ -1331,6 +1331,12 @@ main.approval .facts dt {
   font: 600 var(--text-sm) var(--font-sans);
   color: var(--muted);
 }
+/* At 200% zoom the window is about 220 px wide: each label goes above its value. */
+@media (max-width: 360px) {
+  main.approval .facts {
+    grid-template-columns: 1fr;
+  }
+}
 /* The site and the tool: large, monospace, left to right whatever the page wrote. A long name
    wraps inside its row; marks stacked on a letter are clipped to the row, so they cannot draw over
    the row above or the label beside it. */

@@ -210,6 +210,8 @@ const PAIRS: PairSpec[] = [
   ['a disabled checkbox or radio in a locked part', '--disabled-fg', '--locked-bg', 'graphic'],
   // Task 3b fix round 1: a disabled link-style button is text on the page, not in a grey box.
   ['a disabled link-style button', '--disabled-fg', '--bg', 'graphic'],
+  // Final wave A9: a protection-level radio while it cannot be changed, inside the chosen (info-tinted) card.
+  ['a disabled radio in the chosen card', '--disabled-fg', '--info-bg', 'graphic'],
   // Decorative (1.3:1), only --line-subtle.
   ['dividers, card outlines', '--line-subtle', '--bg', 'decorative'],
   ['dividers on a card', '--line-subtle', '--surface', 'decorative'],

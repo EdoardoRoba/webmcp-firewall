@@ -1730,6 +1730,12 @@ describe('the stylesheet', () => {
   const rules = rulesOf(parseCss(css).blocks);
   const value = (r: (typeof rules)[number], prop: string): string | undefined => r.decls.find(([p]) => p === prop)?.[1];
 
+  it('the approval window at 200% zoom (360 px or less): the facts stack, label above value (final wave A9)', () => {
+    const r = rules.find((x) => x.within.some((w) => /max-width:\s*360px/.test(w)) && x.selector.trim() === 'main.approval .facts');
+    expect(r, 'main.approval .facts under (max-width: 360px)').toBeDefined();
+    expect(value(r!, 'grid-template-columns')).toBe('1fr');
+  });
+
   it('the approval window, fix rounds 1 and 2: page-written addresses uncapped, a height guard for the bar, scroll padding above it, notes, the h1 size, the window size', () => {
     const at = (sel: string, media: RegExp | null) => rules.find((r) => (media === null ? r.within.length === 0 : r.within.some((w) => media.test(w))) && r.selector.split(',').map((x) => x.trim()).includes(sel));
     // Fix round 2 (N1): no scroll cap on page-written addresses (a two-line box could hide the real domain).
