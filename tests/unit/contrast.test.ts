@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { NAMED_COLOURS } from '../helpers/css-colours';
 import { contrastRatio, minimumFor, THEMES, UI_COLOURS, UI_PAIRS, UI_THEMES, type PairKind, type Theme, type UiVar } from '../../src/ui/shared/contrast';
 
 const CSS = readFileSync('src/ui/shared/ui.css', 'utf8');
@@ -54,26 +55,30 @@ export function parseCss(src: string): { blocks: CssBlock[]; topLevel: string; e
   return { blocks: top.children, topLevel: top.decls + buf, errors };
 }
 
-/** CSS named colours (CSS Color 4) and system colours. */
-const NAMED =
-  'aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen ' +
-  'accentcolor accentcolortext activetext buttonborder buttonface buttontext canvas canvastext field fieldtext graytext highlight highlighttext linktext mark marktext selecteditem selecteditemtext visitedtext';
-const COLOUR_TOKEN = new RegExp(`#[0-9a-f]+\\b|\\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\\(|\\b(?:${NAMED.split(' ').join('|')})\\b`, 'gi');
+const COLOUR_TOKEN = new RegExp(`#[0-9a-f]+\\b|\\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\\(|\\b(?:${NAMED_COLOURS.join('|')})\\b`, 'gi');
 const hasColour = (v: string): boolean => (v.match(COLOUR_TOKEN) ?? []).length > 0;
 /** The values a colour may take outside the two :root blocks. */
 const ALLOWED_OUTSIDE = /^(?:var\(--[\w-]+\)|inherit|currentcolor|transparent)$/i;
 const RRGGBB = /^#[0-9a-f]{6}$/i;
 const DARK_MEDIA = /^@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)$/i;
-/** Text drawn in these properties' colour: `transparent` there hides the words. */
-const TEXT_COLOUR = new Set(['color', '-webkit-text-fill-color']);
-/** Ways to change a colour after the pairs are checked, banned outright. */
-const BANNED_PROPS = new Set(['filter', 'backdrop-filter', '-webkit-backdrop-filter', 'box-shadow', 'text-shadow', 'mix-blend-mode', 'background-blend-mode']);
-/** Remote or extra assets, banned anywhere in the stylesheet. */
+/** Text and its marks drawn in these properties' colour: `transparent` there hides them. */
+const TEXT_COLOUR = new Set(['color', 'text-decoration-color', 'outline-color']);
+/** Ways to change a colour after the pairs are checked, banned unless `none` or `normal`. */
+const BANNED_PROPS = new Set(['filter', '-webkit-filter', 'backdrop-filter', '-webkit-backdrop-filter', 'box-shadow', 'text-shadow', 'mix-blend-mode', 'background-blend-mode', 'mask', '-webkit-mask']);
+/**
+ * Banned with any value: a text fill that bypasses `color`, and opting out of forced colours (a
+ * later task may allow one stated use, with its own self-test row).
+ */
+const BANNED_ALWAYS = new Set(['-webkit-text-fill-color', 'forced-color-adjust']);
+/** Remote or extra assets, painted colours, and escapes that hide either, banned anywhere in the stylesheet. */
 const BANNED_ANYWHERE: [RegExp, string][] = [
   [/@import\b/i, '@import'],
   [/@font-face\b/i, '@font-face'],
   [/\burl\(/i, 'url('],
   [/\bimage-set\(/i, 'image-set('],
+  [/-gradient\(/i, '-gradient('],
+  // `@\69mport`, `u\72l(`, `u\72 l(`: a backslash escape in an at-rule name or a function name.
+  [/@[\w-]*\\|\\[\w\\-]*\s?[\w\\-]*\(/, 'a CSS escape in an at-rule or function name'],
 ];
 
 /** Declarations `[property, value]` of a block body. */
@@ -110,13 +115,31 @@ export function themesOf(css: string): Record<Theme, Map<string, string>> {
  * holding exactly one `:root` (dark) and nothing else; the dark `:root` defines only `#rrggbb`
  * variables, the same names as the light `:root`'s colour variables; a token is a value, never
  * another token; no variable is defined anywhere else; a `var()` names a defined token; outside the
- * two `:root` blocks a colour is a variable, `inherit`, `currentColor` or `transparent`, and text is
- * never `transparent`; no color-mix, filter, backdrop-filter, shadow, blend mode, opacity below 1,
- * `url(`, `image-set(`, `@import` or `@font-face`.
+ * two `:root` blocks a colour is a variable, `inherit`, `currentColor` or `transparent`, and text
+ * (its colour, decoration or outline) is never `transparent`, nor `initial`/`unset`/`revert`;
+ * `color-scheme` only in the light `:root`, as `light dark`; no color-mix, filter, backdrop-filter,
+ * shadow, blend mode, mask, `-webkit-text-fill-color`, `forced-color-adjust`, opacity below 1,
+ * gradient, `url(`, `image-set(`, `@import`, `@font-face`, or CSS escape in an at-rule or function
+ * name. The light `:root`'s own properties follow the same rules as any rule body.
  */
 export function colourGuard(css: string): string[] {
   const src = stripComments(css);
   const out: string[] = [];
+  /** One declaration that is not a token: the same rules in the light :root and in every rule body. */
+  const checkDecl = (sel: string, prop: string, value: string, lightRoot: boolean): void => {
+    if (prop === 'color-scheme') {
+      // A keyword, not a colour: allowed once, in the light :root, as `light dark`.
+      if (!lightRoot || value !== 'light dark') out.push(`${sel} color-scheme: ${value}: only the light :root sets color-scheme, exactly "light dark"`);
+      return;
+    }
+    if (/color-mix\(/i.test(value)) out.push(`${sel} ${prop}: color-mix`);
+    if (BANNED_PROPS.has(prop) && !/^(?:none|normal)$/i.test(value)) out.push(`${sel} ${prop}: ${value}`);
+    if (BANNED_ALWAYS.has(prop)) out.push(`${sel} ${prop}: not allowed`);
+    if (prop === 'opacity' && belowOne(value)) out.push(`${sel} opacity: ${value}`);
+    if ((TEXT_COLOUR.has(prop) || BANNED_ALWAYS.has(prop)) && /^transparent$/i.test(value)) out.push(`${sel} ${prop}: transparent text`);
+    if (prop === 'color' && /^(?:initial|unset|revert|revert-layer)$/i.test(value)) out.push(`${sel} color: ${value}`);
+    for (const token of tokens(value)) if (hasColour(token) && !ALLOWED_OUTSIDE.test(token)) out.push(`${sel} ${prop}: ${token}`);
+  };
   for (const [re, name] of BANNED_ANYWHERE) if (re.test(src)) out.push(`${name}: not allowed in the stylesheet`);
   const { blocks, topLevel, errors } = parseCss(src);
   out.push(...errors);
@@ -131,9 +154,8 @@ export function colourGuard(css: string): string[] {
     if (light.children.length > 0) out.push(':root: a block nested in the light :root');
     for (const [prop, value] of declarations(light.decls)) {
       if (!prop.startsWith('--')) {
-        // Not a variable: a colour in it must still come from a variable (color-scheme is a keyword).
-        if (prop === 'color-scheme') continue;
-        for (const token of tokens(value)) if (hasColour(token) && !ALLOWED_OUTSIDE.test(token)) out.push(`:root ${prop}: ${token}`);
+        // Not a variable: every rule of a rule body applies (I1).
+        checkDecl(':root', prop, value, true);
         continue;
       }
       if (/var\(/i.test(value)) out.push(`:root ${prop}: a token defined from another token (${value})`);
@@ -175,11 +197,7 @@ export function colourGuard(css: string): string[] {
     if (/:root\b/.test(sel)) out.push(`${sel}: a :root block other than the light one and the dark one`);
     for (const [prop, value] of declarations(b.decls)) {
       if (prop.startsWith('--')) out.push(`${sel} ${prop}: a variable defined outside the two :root blocks`);
-      if (/color-mix\(/i.test(value)) out.push(`${sel} ${prop}: color-mix`);
-      if (BANNED_PROPS.has(prop) && !/^(?:none|normal)$/i.test(value)) out.push(`${sel} ${prop}: ${value}`);
-      if (prop === 'opacity' && belowOne(value)) out.push(`${sel} opacity: ${value}`);
-      if (TEXT_COLOUR.has(prop) && /^transparent$/i.test(value)) out.push(`${sel} ${prop}: transparent text`);
-      for (const token of tokens(value)) if (hasColour(token) && !ALLOWED_OUTSIDE.test(token)) out.push(`${sel} ${prop}: ${token}`);
+      checkDecl(sel, prop, value, false);
     }
     b.children.forEach(walk);
   };
@@ -374,6 +392,31 @@ describe('the colour guard', () => {
       [`${OK}@media (prefers-color-scheme: light) {\n  a { color: var(--fg); }\n}`, '@media (prefers-color-scheme: light): the only colour-scheme block'],
       [`${OK}@media (prefers-color-scheme: dark) and (max-width: 480px) {\n  a { color: var(--fg); }\n}`, 'and (max-width: 480px): the only colour-scheme block'],
       ['a { color: var(--fg); ', 'unbalanced braces'],
+      // Fix round 1: the light :root's own properties get every rule a rule body gets (I1).
+      [':root { --fg: #000000; filter: invert(1); }', ':root filter: invert(1)'],
+      [':root { --fg: #000000; opacity: .5; }', ':root opacity: .5'],
+      [':root { --fg: #000000; mix-blend-mode: difference; }', ':root mix-blend-mode: difference'],
+      [':root { --fg: #000000; box-shadow: 0 0 1px var(--fg); }', ':root box-shadow'],
+      [':root { --fg: #000000; color: transparent; }', ':root color: transparent text'],
+      // M2.
+      ['a { -webkit-filter: invert(1); }', 'a -webkit-filter: invert(1)'],
+      ['a { mask: var(--x); }', 'a mask: var(--x)'],
+      ['a { -webkit-mask: var(--x); }', 'a -webkit-mask: var(--x)'],
+      // M3.
+      ['a { text-decoration-color: transparent; }', 'a text-decoration-color: transparent text'],
+      ['a { outline-color: transparent; }', 'a outline-color: transparent text'],
+      ['a { -webkit-text-fill-color: var(--fg); }', 'a -webkit-text-fill-color: not allowed'],
+      ['a { background: linear-gradient(var(--fg), var(--bg)); }', '-gradient(: not allowed'],
+      ['a { background: repeating-radial-gradient(var(--fg), var(--bg)); }', '-gradient(: not allowed'],
+      ['a { color: initial; }', 'a color: initial'],
+      ['a { color: unset; }', 'a color: unset'],
+      ['a { color: revert; }', 'a color: revert'],
+      ['a { color-scheme: dark; }', 'a color-scheme: dark: only the light :root sets color-scheme'],
+      [':root { --fg: #000000; color-scheme: light; }', ':root color-scheme: light: only the light :root sets color-scheme, exactly "light dark"'],
+      ['a { forced-color-adjust: none; }', 'a forced-color-adjust: not allowed'],
+      ['@\\69mport "x.css";', 'a CSS escape in an at-rule or function name'],
+      ['a { background: u\\72l(x.png); }', 'a CSS escape in an at-rule or function name'],
+      ['a { background: u\\72 l(x.png); }', 'a CSS escape in an at-rule or function name'],
     ];
     for (const [css, expected] of bypasses) {
       const found = colourGuard(css);
