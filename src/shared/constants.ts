@@ -86,6 +86,12 @@ export const PINS_STORE_FULL_DETAIL = 'pins-full-store';
  */
 export const POLICY_NOT_READ_DETAIL = 'policy-not-read';
 /**
+ * `firewall_inactive` detail (engine-error) when a log row was stored but the trim after it failed
+ * (engine/log.ts `LogTrimError`): the log may stay over its size limit for a while. Calls are still
+ * checked; the row is not counted as dropped.
+ */
+export const LOG_TRIM_FAILED_DETAIL = 'log-trim-failed';
+/**
  * engine-error details where only some checks are off on the page: every other check still runs,
  * so the tab is greyed but not failing open (the popup says "Some checks are off on this page"),
  * and a scan still runs (its report says which checks are off).
@@ -93,7 +99,8 @@ export const POLICY_NOT_READ_DETAIL = 'policy-not-read';
 export const PARTIAL_CHECK_DETAILS: ReadonlySet<string> = new Set([PINS_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, PINS_DOMAIN_FULL_DETAIL, PINS_STORE_FULL_DETAIL, LIAR_STORE_FULL_DETAIL, POLICY_NOT_READ_DETAIL]);
 /**
  * engine-error details that grey the tab without failing open: calls are still blocked (approval
- * caps), the grey heals itself (stale frame, stale top), or only some checks are off (PARTIAL_CHECK_DETAILS).
+ * caps), the grey heals itself (stale frame, stale top), the log could not be trimmed, or only some
+ * checks are off (PARTIAL_CHECK_DETAILS).
  * The one set the engine and the UI both use.
  */
 export const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([
@@ -102,6 +109,7 @@ export const NOT_FAIL_OPEN_DETAILS: ReadonlySet<string> = new Set([
   APPROVALS_RATE_DETAIL,
   STALE_FRAME_DETAIL,
   STALE_TOP_DETAIL,
+  LOG_TRIM_FAILED_DETAIL,
   ...PARTIAL_CHECK_DETAILS,
 ]);
 /** `inactive.detail` the relay sends when its replay lost registrations past its caps. */

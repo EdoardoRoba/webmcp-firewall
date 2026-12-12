@@ -88,7 +88,7 @@ export interface KillSwitch {
    * (remove and add together, so a worker stopped in between leaves the old rule or the new one,
    * never none). Adding hosts is always done. A change that would take a host out of the installed
    * rule is done only when `mayShrink()` answers true; it is called synchronously right before the
-   * update call, after every await (task-5-contract.md); otherwise the hosts already installed stay
+   * update call, after every await (so its answer holds for the update); otherwise the hosts already installed stay
    * (`kept`) and only the new ones are added. Runs in turn with the person's changes. Never rejects.
    */
   setPolicyHosts(hosts: readonly string[], mayShrink: () => boolean): Promise<PolicyApplyResult>;

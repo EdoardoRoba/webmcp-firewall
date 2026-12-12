@@ -15,7 +15,7 @@ import type { ApprovalManager } from './approvals';
 import { cleanText, NOT_FAIL_OPEN_DETAILS, type Engine } from './engine';
 import { coveringHost, isHost, KillSwitchFullError, plainHost, plainHosts, type KillSwitch } from './killswitch';
 import { isPlainSiteKey, LOG_PAGE_MAX, MAX_SCAN_SITES, type LogCursor, type LogEvent, type LogStore, type ScanStore } from './log';
-import type { PinSiteSummary, PinStore } from './pins';
+import { PIN_HASHED_KEY_PREFIX, type PinSiteSummary, type PinStore } from './pins';
 import { applyPolicy, locksFrom, withKillSwitchInstalled, type PolicyState } from './policy';
 import { buildScanReport, type ScanReport } from './scan';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SettingsWriter } from './settings';
@@ -153,6 +153,17 @@ async function personRow(d: PageApiDeps, body: PersonBody): Promise<void> {
   }
 }
 
+/** The text a pin-reset row names for a hashed key: the pin's stored (cut) name, else a plain stand-in (never the hash). */
+export const PIN_LONG_NAME_TEXT = 'a tool with a long or unusual name';
+async function storedNameOf(d: PageApiDeps, site: string, key: string): Promise<string> {
+  try {
+    const found = (await d.pins.list(site, MAX_PINS_LISTED)).find((p) => p.key === key);
+    return found !== undefined && found.tool !== '' ? found.tool : PIN_LONG_NAME_TEXT;
+  } catch {
+    return PIN_LONG_NAME_TEXT;
+  }
+}
+
 /** The settings fields a page can write, in a fixed order (the order changed fields are logged in). */
 const SETTINGS_FIELDS = ['preset', 'userRules', 'siteActions', 'decoys', 'logRetentionDays', 'advanced'] as const satisfies readonly (keyof Settings)[];
 
@@ -182,8 +193,8 @@ async function locksOf(deps: PageApiDeps): Promise<Locks | null> {
 
 /**
  * The hosts the organization keeps switched off: as the locks say (the policy in force, its last
- * valid value included) together with what its installed rule holds (preflight P7: a rule that a
- * late, failed or broken read has not been allowed to shrink still counts). A host they cover
+ * valid value included) together with what its installed rule holds (a rule that a late, failed or
+ * broken read has not been allowed to shrink still counts). A host they cover
  * (`coveringHost`: the host or a parent host) cannot be turned off by the person, through any
  * request. `policy`: the locks cannot be read; `storage`: the installed rule cannot be read.
  */
@@ -297,7 +308,7 @@ const HANDLERS: Handlers = {
     } catch {
       return { ok: false, error: 'policy' };
     }
-    // The kill-switch sites as Chrome holds them (P7, P15): hosts the installed rule still holds are
+    // The kill-switch sites as Chrome holds them: hosts the installed rule still holds are
     // shown and locked, and a rule that could not be installed is an issue.
     let installed: string[] | null;
     try {
@@ -392,8 +403,10 @@ const HANDLERS: Handlers = {
     return { ok: true, items: items.slice(0, MAX_PINS_LISTED), ...(items.length > MAX_PINS_LISTED ? { truncated: true as const } : {}) };
   },
   'pins-reset': async (r, d) => {
+    // A hashed key (a long or unusual name) is logged as the tool's stored, cut name, not as the hash.
+    const named = r.tool !== undefined && r.tool.startsWith(PIN_HASHED_KEY_PREFIX) ? await storedNameOf(d, r.site, r.tool) : r.tool;
     const removed = await d.pins.remove(r.site, r.tool);
-    if (removed > 0) await personRow(d, { type: 'pins-reset', site: cleanText(r.site, SITE_LOG_CHARS), tool: r.tool === undefined ? null : cleanText(r.tool, NAME_LOG_CHARS), removed });
+    if (removed > 0) await personRow(d, { type: 'pins-reset', site: cleanText(r.site, SITE_LOG_CHARS), tool: named === undefined ? null : cleanText(named, NAME_LOG_CHARS), removed });
     return { ok: true, removed };
   },
   'pins-sites': async (r, d) => {

@@ -21,7 +21,7 @@
 import { markedCanonicalJson } from '../shared/canonical';
 import { STORAGE_KEYS } from '../shared/constants';
 import type { ToolSnapshot } from '../shared/types';
-import { utf8Length } from '../shared/utf8';
+import { utf8Length, wellFormed } from '../shared/utf8';
 import { headUnits } from '../shared/args-text';
 import { sha256Hex, utf16Bytes } from '../shared/sha256';
 import { LOG_FIELD_HEAD_CHARS } from './log';
@@ -242,12 +242,14 @@ export const PIN_HASHED_KEY_PREFIX = 'sha256:';
 
 /**
  * The key a tool's pin is stored under in its site's entry: the name when it is at most
- * PIN_NAME_MAX characters and does not start with PIN_HASHED_KEY_PREFIX, else the prefix and the
+ * PIN_NAME_MAX characters, well formed (no lone surrogate) and does not start with
+ * PIN_HASHED_KEY_PREFIX, else the prefix and the
  * SHA-256 hex of the name's UTF-16 units (so no two names share a key, lone surrogates included).
  * The comparison is on the definition hash, which covers the full name.
  */
 export function pinKey(name: string): string {
-  return name.length <= PIN_NAME_MAX && !name.startsWith(PIN_HASHED_KEY_PREFIX) ? name : PIN_HASHED_KEY_PREFIX + sha256Hex(utf16Bytes(name));
+  // A lone surrogate would be stored as U+FFFD (storage keeps UTF-8), so a later lookup would miss: hashed too.
+  return name.length <= PIN_NAME_MAX && !name.startsWith(PIN_HASHED_KEY_PREFIX) && wellFormed(name) ? name : PIN_HASHED_KEY_PREFIX + sha256Hex(utf16Bytes(name));
 }
 
 /**
@@ -402,13 +404,9 @@ class Ledger {
     return this.all.n;
   }
 
+  /** Cached only for the sites the ledger counts (`set`), so refused or forgotten sites leave nothing behind. */
   private domain(site: string): string {
-    let d = this.domainOf.get(site);
-    if (d === undefined) {
-      d = pinDomain(site);
-      this.domainOf.set(site, d);
-    }
-    return d;
+    return this.domainOf.get(site) ?? pinDomain(site);
   }
 
   admit(site: string, next: SiteCount): PutResult {
@@ -444,9 +442,12 @@ class Ledger {
       }
     };
     if (before !== undefined) add(before, -1);
-    if (next === null) this.bySite.delete(site);
-    else {
+    if (next === null) {
+      this.bySite.delete(site);
+      this.domainOf.delete(site);
+    } else {
       this.bySite.set(site, next);
+      this.domainOf.set(site, d);
       add(next, 1);
     }
     if (dom.sites === 0) this.domains.delete(d);

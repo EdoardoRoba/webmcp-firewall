@@ -30,13 +30,14 @@ import {
   PINS_STORE_FULL_DETAIL,
   PINS_THIRD_PARTY_FULL_DETAIL,
   POLICY_NOT_READ_DETAIL,
+  LOG_TRIM_FAILED_DETAIL,
   POLICY_CHANGED_REASON,
   DENIED_REASON,
   type EngineDeps,
   type Sender,
 } from '../../src/engine/engine';
 import { dnrKillSwitch, KillSwitchFullError } from '../../src/engine/killswitch';
-import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
+import { LogTrimError, memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
 import { END_MARKER } from '../../src/engine/output-filter';
 import { memoryPinStore, PIN_HEAD_CHARS, PIN_LIMITS, PIN_NAME_MAX, storagePinStore, type PinStore, type PutResult } from '../../src/engine/pins';
 import { managedPolicySource, POLICY_NEVER_MANAGED_WAIT_MS, POLICY_READ_WAIT_MS } from '../../src/engine/policy';
@@ -1691,6 +1692,25 @@ describe('Engine: failures fail open, visibly (E1, E11)', () => {
     expect((await h.engine.status(7)).status).toBe('inactive');
     // Each row the store refused is counted (the popup's "log entries dropped").
     expect((await h.engine.status(7)).logDropped).toBeGreaterThanOrEqual(3);
+  });
+
+  it('A-M1: a row stored before its trim failed is not counted as dropped, and greys without claiming calls run unchecked', async () => {
+    let seq = 0;
+    const h = harness({
+      log: {
+        append: () => Promise.reject(new LogTrimError(++seq, new Error('trim failed'))),
+        query: async () => [],
+        prune: async () => 0,
+        page: async () => ({ events: [], next: null, scanned: 0, scanCapped: false }),
+        trace: async () => [],
+      },
+    });
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    await h.send(call('c1', 'r'));
+    await flush();
+    const st = await h.engine.status(7);
+    expect(st.logDropped).toBe(0);
+    expect(st).toMatchObject({ status: 'inactive', detail: LOG_TRIM_FAILED_DETAIL, failOpen: null });
   });
 
   it('E11: rejecting session stores never throw and grey the tab', async () => {

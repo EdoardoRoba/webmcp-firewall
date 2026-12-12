@@ -1148,6 +1148,21 @@ describe('carried fixes (Task 8)', () => {
     ]);
   });
 
+  it('A-T1: forgetting a tool stored under a hashed key logs its stored, cut name, never the hash', async () => {
+    const w = world();
+    const name = 'n'.repeat(300);
+    const base = { hash: 'h', tool: { name, description: 'd', inputSchema: { type: 'object' } }, ownerOrigin: 'http://localhost:5180', pinnedAt: 1 };
+    await w.deps.pins.put('localhost:5180', name, base as never);
+    const [item] = await w.deps.pins.list('localhost:5180');
+    expect(item!.key.startsWith('sha256:')).toBe(true);
+    await w.ask({ kind: 'pins-reset', site: 'localhost:5180', tool: item!.key });
+    await flush();
+    const [row] = await w.log.query({ types: ['pins-reset'] });
+    expect(row).toMatchObject({ type: 'pins-reset', removed: 1 });
+    expect(String((row as { tool: string }).tool)).not.toContain('sha256:');
+    expect((row as { tool: string }).tool).toBe(item!.tool);
+  });
+
   it('pins-sites lists every site with its count and size; pins-reset-all forgets them all and logs a person row', async () => {
     const w = world();
     await w.send(register(TOOLS.get_balance, { regId: 'g' }));

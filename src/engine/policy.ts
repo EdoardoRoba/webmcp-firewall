@@ -486,8 +486,8 @@ const ignore = (): void => undefined;
  * A field the administrator removed is not set (never broken) and its last valid value goes.
  *
  * `lastValidFrom` and `confirmed` (see `PolicyState`) let a consumer tell a policy that is really
- * empty from one Chrome has not delivered yet; `confirm()` marks it delivered (3b: from
- * `chrome.storage.onChanged`, or a later second read). Never rejects, never throws.
+ * empty from one Chrome has not delivered yet; `confirm()` marks it delivered (policy-sync.ts:
+ * from `chrome.storage.onChanged`, or a later second read). Never rejects, never throws.
  */
 export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource {
   const wait = (ms: number): Promise<void> => {
@@ -635,9 +635,10 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
   };
   /**
    * Whether this profile has had a policy, read once per worker. The flag read is waited for up to
-   * POLICY_READ_WAIT_MS: it runs beside the decision's own read of the stored settings on the same
-   * chrome.storage.local and answers with it, so in a never-managed profile the wait is that read's
-   * (the call waits for it anyway), and no more. A non-empty last
+   * POLICY_READ_WAIT_MS. It runs beside the decision's own read of the stored settings on the same
+   * chrome.storage.local, so it usually answers when that read does (the call waits for that read
+   * anyway); in a never-managed profile the caller then waits at most POLICY_NEVER_MANAGED_WAIT_MS
+   * more for the managed read (see `start`). A non-empty last
    * valid policy of this browser session answers at once (a policy is in force). When the flag read
    * fails, or has not answered within the bound, the session copy decides: with none, the profile
    * counts as never managed (the case of nearly every browser: no long wait, no false grey). A
@@ -806,11 +807,11 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
 
 /**
  * Whether a consumer may undo an earlier effect of the policy because `state` no longer sets it
- * (Task 5: remove the policy's kill-switch rule; the log prune of an absent retention): the state is
+ * (policy-sync.ts: remove the policy's kill-switch rule; the log prune of an absent retention): the state is
  * of the source's current generation (not a read that started before the policy changed), it is
  * confirmed (Chrome has handed the policy over), and the managed area was read (`readError` null).
  * Call it immediately before the call that undoes the effect, with no await between the check and
- * that call; if the code awaits anything after the check, check again (task-5-contract.md).
+ * that call; if the code awaits anything after the check, check again.
  * Never throws.
  */
 export function mayUndoPolicyEffects(source: Pick<ManagedPolicySource, 'isCurrent'>, state: PolicyState): boolean {
@@ -839,8 +840,8 @@ export function killSwitchKeptWhileAbsent(state: PolicyState): boolean {
 export const KILL_SWITCH_NOT_APPLIED = 'could not be applied';
 
 /**
- * The policy state as the person is shown it, with the kill-switch rule as Chrome holds it
- * (preflight P7, P15). `installed`: the organization's hosts read back from the installed rule, or
+ * The policy state as the person is shown it, with the kill-switch rule as Chrome holds it.
+ * `installed`: the organization's hosts read back from the installed rule, or
  * null when they could not be read (then nothing is added). The rule persists across browser
  * restarts and is only shrunk after a confirmed read, so a host it holds that the state does not
  * name (a late, failed or broken read) is still set by the organization: it is added to
@@ -897,8 +898,8 @@ export function policySummary(s: PolicyState): PolicySummary {
  * broadcast): the summary plus a SHA-256 of the effective VALUES (canonical JSON), so a change of
  * value (strict to relaxed, one more rule) counts, while the row itself still names fields only.
  * `readAt`, `confirmed`, `lastValidFrom` and `everManaged` are left out: a re-read of the same
- * policy is no change. `extra`: other effects that belong to the policy's outcome (Task 5: whether
- * the kill-switch rule could be applied), so their failure is logged once per change, not per wake.
+ * policy is no change. `extra`: other effects that belong to the policy's outcome (policy-sync.ts:
+ * whether the kill-switch rule could be applied), so their failure is logged once per change, not per wake.
  */
 export function policyFingerprint(s: PolicyState, extra: Readonly<Record<string, string | number | boolean | null>> = {}): string {
   const values = sha256Hex(utf16Bytes(canonicalJson(s.policy)));

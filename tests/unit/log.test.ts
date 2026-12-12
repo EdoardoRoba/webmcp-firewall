@@ -651,6 +651,24 @@ describe('idbLogStore trims are bounded (Task 6 fix round 1)', () => {
     expect((await store.query({})).map((e) => e.seq)).toEqual([(err as LogTrimError).seq]);
   });
 
+  it('A-M1: a failed trim is reported by the append that started it, not by every append that joined it', async () => {
+    const store = idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, 50, 10, 20, 20);
+    // A count that fails late (a slow trim), so the other appends finish while it runs and join it.
+    const count = vi.spyOn(IDBObjectStore.prototype, 'count').mockImplementation(() => {
+      const req = { error: new Error('count failed') } as unknown as IDBRequest<number>;
+      setTimeout(() => (req.onerror as (() => void) | null)?.(), 20);
+      return req;
+    });
+    const results = await Promise.allSettled(Array.from({ length: 5 }, (_, i) => store.append(call(NOW + i))));
+    count.mockRestore();
+    const rejected = results.filter((r) => r.status === 'rejected');
+    expect(rejected.length).toBeGreaterThanOrEqual(1);
+    expect(rejected.length).toBeLessThan(results.length);
+    for (const r of rejected) expect((r as PromiseRejectedResult).reason).toBeInstanceOf(LogTrimError);
+    // Every row was stored.
+    expect((await store.query({})).length).toBe(5);
+  });
+
   it('one trim at a time: appends finishing while a trim runs do not queue more', async () => {
     const store = idbLogStore(`webmcp-firewall-log-test-${++dbCounter}`, 50, 10, 20, 20);
     const trims = countTrims();

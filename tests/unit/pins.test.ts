@@ -476,6 +476,16 @@ describe('pin store caps (both stores)', () => {
       expect(await store.get('a.test', name)).toBeNull();
     });
 
+    it('A-M4: a name with a lone surrogate is stored under a hashed key, so the change of its definition is noticed', async () => {
+      const store = make();
+      const name = `pay${String.fromCharCode(0xd800)}`;
+      expect(pinKey(name).startsWith(PIN_HASHED_KEY_PREFIX)).toBe(true);
+      expect(pinKey(`pay${String.fromCodePoint(0x1f600)}`)).toBe(`pay${String.fromCodePoint(0x1f600)}`);
+      const base = small();
+      expect(await store.put('a.test', name, { ...base, hash: 'h1', tool: { ...base.tool, name } })).toBe('stored');
+      expect((await store.get('a.test', name))!.hash).toBe('h1');
+    });
+
     it('two long names that differ only after the cut do not share a pin', async () => {
       const store = make();
       const a = `${'n'.repeat(500)}a`;

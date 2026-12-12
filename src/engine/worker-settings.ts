@@ -14,8 +14,8 @@
  * - `changed()`: the stored settings changed elsewhere (chrome.storage.onChanged): read again.
  * - `startPrune()`: the prune at worker start. It is destructive for an absent policy retention, so
  *   it waits for a `confirmed` policy state (see `PolicyState.confirmed`) and a known retention;
- *   until then it prunes nothing and answers false. Called again later (3b: once the policy is
- *   confirmed or changes), it prunes then.
+ *   until then it prunes nothing and answers false. Called again later (policy-sync.ts: once the
+ *   policy is confirmed or changes), it prunes then.
  * Nothing here throws or rejects.
  */
 import { retentionPruner } from './policy';

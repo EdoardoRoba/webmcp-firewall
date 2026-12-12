@@ -57,7 +57,7 @@
  * so a grey it caused clears on the current top document's next live message (A3). Any other
  * inactive report keeps the tab grey until the next top navigation.
  */
-import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL, STALE_TOP_DETAIL } from '../shared/constants';
+import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON, APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, LOG_TRIM_FAILED_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL, STALE_TOP_DETAIL } from '../shared/constants';
 import { canonicalJson } from '../shared/canonical';
 import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
@@ -68,7 +68,7 @@ import { badgeFor, type TabStatus } from './badge';
 import { formRegistration, runCallChecks, runFormChecks } from './checks';
 import { decide, loggedReason, type Decision, type DecisionInput } from './decide';
 import { coveringHost, KillSwitchFullError, plainHost, type KillSwitch } from './killswitch';
-import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogStore } from './log';
+import { capForLog, LogTrimError, type LogCategory, type LogEvent, type LoggedTool, type LogStore } from './log';
 import { canaryFrom, decoyCandidate, DECOY_EARLIER, DECOY_RESTORE_LATE_DETAIL, trapFindings } from './decoys';
 import { addCanary, filterOutput, needsSpotlight } from './output-filter';
 import { pinHash, type PinnedDef, type PinStore, type PutResult } from './pins';
@@ -304,7 +304,7 @@ export const DENIED_REASON = 'denied by the person using this browser';
 export const POLICY_CHANGED_REASON = "your organization's policy changed while you were asked and now blocks this call";
 export const OPAQUE_PREFIX = 'opaque:';
 // The engine-error details that do not fail open live in shared/constants (the popup reads them too).
-export { APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL, STALE_TOP_DETAIL };
+export { APPROVALS_CANCELLED_DETAIL, APPROVALS_CAPPED_DETAIL, APPROVALS_RATE_DETAIL, LIAR_STORE_FULL_DETAIL, LOG_TRIM_FAILED_DETAIL, NOT_FAIL_OPEN_DETAILS, PARTIAL_CHECK_DETAILS, PINS_DOMAIN_FULL_DETAIL, PINS_FULL_DETAIL, PINS_STORE_FULL_DETAIL, PINS_THIRD_PARTY_FULL_DETAIL, POLICY_NOT_READ_DETAIL, STALE_FRAME_DETAIL, STALE_TOP_DETAIL };
 
 /**
  * The never-throttled slot of a `firewall_inactive` row (its first per tab and top document, its
@@ -2790,10 +2790,12 @@ export class Engine {
       appended = Promise.reject(e);
     }
     appended.catch((e: unknown) => {
+      // Stored, but the trim after it failed: not a lost row, and calls are still checked.
+      const trimOnly = e instanceof LogTrimError;
       // Not stored: counted with the other dropped log entries (the popup shows them).
-      rec.logDropped++;
+      if (!trimOnly) rec.logDropped++;
       try {
-        this.markInactive(tabId, rec, origin, 'engine-error', `log store: ${describe(e)}`, entry.type !== 'firewall_inactive');
+        this.markInactive(tabId, rec, origin, 'engine-error', trimOnly ? LOG_TRIM_FAILED_DETAIL : `log store: ${describe(e)}`, entry.type !== 'firewall_inactive');
       } catch {
         // nothing more to do
       }

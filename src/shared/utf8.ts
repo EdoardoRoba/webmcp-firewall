@@ -12,3 +12,17 @@ export function utf8Length(s: string): number {
   }
   return n;
 }
+
+/** Whether `s` has no lone surrogate (`String.prototype.isWellFormed`, which the TypeScript lib in use does not declare). */
+export function wellFormed(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0xd800 || c > 0xdfff) continue;
+    if (c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      i++;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}

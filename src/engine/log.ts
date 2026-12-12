@@ -788,10 +788,13 @@ export function idbLogStore(
         if (person) appendedSince.person++;
       }
       if (over()) {
+        // An append that joined a trim already under way does not report its failure: the append
+        // that started it does (each failed trim is reported once, not by every row it covered).
+        const joined = trimming !== null;
         try {
           await trimOnce();
         } catch (err) {
-          throw new LogTrimError(seq as number, err);
+          if (!joined) throw new LogTrimError(seq as number, err);
         }
       }
       return seq as number;
