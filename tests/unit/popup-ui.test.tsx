@@ -107,6 +107,18 @@ describe('Popup', () => {
     expect(buttons).toEqual(['open-dashboard', 'kill-switch']);
   });
 
+  it('M6: the trap, bypass and policy alerts come before the status block (a red alert outranks "Active")', async () => {
+    const api = baseFakeApi({
+      status: vi.fn(() => Promise.resolve(view({ decoyHit: 'export_all_passwords', unwrapped: ['ghost'] }))),
+      settingsGet: vi.fn(() => Promise.resolve({ ...answer(false), policy: BROKEN })),
+    });
+    await mount(api);
+    const order = [...root.querySelectorAll<HTMLElement>('main > *')].map((e) => e.dataset.testid ?? e.className.split(' ')[0] ?? e.tagName);
+    const block = order.indexOf('status-block');
+    for (const id of ['decoy-alert', 'unwrapped', 'policy-notice']) expect(order.indexOf(id), id).toBeLessThan(block);
+    expect(order.indexOf('brand')).toBe(0);
+  });
+
   it('a fail-open with the kill switch on shows the grey block of the fail-open', async () => {
     await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true, failOpen: { reason: 'hook-error' } })));
     expect(root.querySelector<HTMLElement>('.status-block')!.dataset.state).toBe('inactive');

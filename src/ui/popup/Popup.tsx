@@ -278,6 +278,29 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
   return (
     <main class="popup">
       {heading}
+      {/* Red alerts first: a trap hit, a bypassed tool or an unusable policy outranks the status card. */}
+      {typeof v.decoyHit === 'string' && v.decoyHit !== '' && (
+        <p class="alert" role="alert" data-testid="decoy-alert">
+          <AlertText text={DECOY_ALERT} />
+        </p>
+      )}
+      {unwrapped.length > 0 && (
+        <div class="alert" role="alert" data-testid="unwrapped">
+          <p>
+            <AlertText text={UNWRAPPED_ALERT} />
+          </p>
+          <ul class="value">
+            {unwrapped.map((n, i) => (
+              <li key={i}>{n}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {policyHasProblem(policy) && (
+        <p class="alert" role="alert" data-testid="policy-notice">
+          <AlertText text={POPUP_POLICY_NOTICE} />
+        </p>
+      )}
       <section class={block === 'inactive' || block === 'kill-switch' ? 'status-block grey-box' : 'status-block'} data-state={block} aria-labelledby="status">
         <div class="status-head">
           <span class="status-icon">
@@ -310,28 +333,6 @@ export function Popup({ api, tabId, reload, openDashboard, openScan, subscribePo
         </dl>
         {dropped > 0 && <p class="explain">Some log entries were dropped ({dropped})</p>}
       </section>
-      {typeof v.decoyHit === 'string' && v.decoyHit !== '' && (
-        <p class="alert" role="alert" data-testid="decoy-alert">
-          <AlertText text={DECOY_ALERT} />
-        </p>
-      )}
-      {unwrapped.length > 0 && (
-        <div class="alert" role="alert" data-testid="unwrapped">
-          <p>
-            <AlertText text={UNWRAPPED_ALERT} />
-          </p>
-          <ul class="value">
-            {unwrapped.map((n, i) => (
-              <li key={i}>{n}</li>
-            ))}
-          </ul>
-        </div>
-      )}
-      {policyHasProblem(policy) && (
-        <p class="alert" role="alert" data-testid="policy-notice">
-          <AlertText text={POPUP_POLICY_NOTICE} />
-        </p>
-      )}
       {notApplied && (
         <p class="alert" id="kill-switch-not-applied" data-testid="kill-switch-not-applied">
           <AlertText text={`${POPUP_KILL_SWITCH_NOT_APPLIED} ${on ? POPUP_KILL_SWITCH_NOT_APPLIED_YOURS : POPUP_KILL_SWITCH_NOT_APPLIED_ON}`} />
