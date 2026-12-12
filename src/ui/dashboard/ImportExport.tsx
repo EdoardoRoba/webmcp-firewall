@@ -53,6 +53,7 @@ export const IMPORT_EXPORT_TEXT = Object.freeze({
   oneFile: 'Choose one file.',
   readFailed: 'The file could not be read.',
   replacePreview: (n: number) => `${rules(n)} will replace your rules`,
+  replaceRemoves: (n: number) => `Your ${count(n, 'saved rule', 'saved rules')} will be removed.`,
   appendPreview: (n: number) => `${rules(n)} will be added`,
   appendOrder: (existing: number) => `They go after your ${rules(existing)}, so yours are checked first.`,
   allowCount: (n: number) => `${count(n, 'is an Allow rule', 'are Allow rules')}.`,
@@ -68,13 +69,16 @@ export const IMPORT_EXPORT_TEXT = Object.freeze({
   imported: (n: number) => `Imported ${rules(n)}.`,
   notImported: 'Nothing was imported.',
   conflict: 'Your rules or settings changed elsewhere meanwhile, so nothing was imported. Check the counts above and press Import again.',
+  conflictReplace: 'Your rules or settings changed elsewhere meanwhile, so nothing was imported. Press Import again to replace them.',
   logTitle: 'Log',
   wholeLog: 'The log export saves the whole log.',
   filterUsed: (desc: string) => `The log export uses the filter shown in the Log section: ${desc}.`,
   exportJson: 'Export log as JSON',
   exportCsv: 'Export log as CSV',
   snapshot: 'The log keeps changing while it is read; the file says so, and says whether it was read to the end.',
+  exporting: 'Exporting the log…',
   progress: (n: number) => `${count(n, 'entry', 'entries')} read`,
+  searching: (n: number) => `${count(n, 'entry', 'entries')} read, still searching`,
   cancelExport: 'Cancel',
   saved: (n: number) => `Saved ${count(n, 'entry', 'entries')}.`,
   cut: (n: number) => `Saved ${count(n, 'entry', 'entries')}. The export was cut at 50 MiB: narrow the filter in the Log section to save the rest.`,
@@ -87,6 +91,9 @@ export const IMPORT_EXPORT_TEXT = Object.freeze({
   saveFailed: 'The file could not be saved.',
 });
 const T = IMPORT_EXPORT_TEXT;
+
+/** The live region announces the running count at most once per this many entries. */
+const ANNOUNCE_EVERY = 2000;
 
 /** A local date and time stamp of digits and hyphens, for file names. */
 function stamp(now = new Date()): string {
@@ -125,11 +132,12 @@ function storedRules(view: SectionProps['view']): Rule[] | null {
 }
 
 type Pending = { rules: Rule[]; summary: ImportSummary };
-type ImportStatus = { kind: 'imported'; n: number } | { kind: 'not-imported' } | { kind: 'conflict' } | null;
+type ImportStatus = { kind: 'imported'; n: number } | { kind: 'not-imported' } | { kind: 'conflict'; append: boolean } | null;
 type Format = 'json' | 'csv';
 type ExportState =
   | { phase: 'idle' }
-  | { phase: 'running'; n: number }
+  /** `searching`: the last page added no entries (the filter matched none there). */
+  | { phase: 'running'; n: number; searching: boolean }
   | { phase: 'done'; n: number; cut: boolean }
   | { phase: 'cancelled' }
   | { phase: 'failed'; n: number; result: LogExport; format: Format }
@@ -199,20 +207,25 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
     if (readOnly || locked) return;
     const files = (e.currentTarget as HTMLInputElement).files;
     if (files === null || files.length === 0) return;
-    if (files.length !== 1) return setErrors([T.oneFile]);
+    // Every refusal clears the input, so choosing the same (fixed) file again fires `change`.
+    const refuse = (errs: string[]): void => {
+      setErrors(errs);
+      clearFile();
+    };
+    if (files.length !== 1) return refuse([T.oneFile]);
     const file = files[0]!;
     // No read at all past the size limit.
-    if (typeof file.size !== 'number' || !(file.size <= IMPORT_MAX_BYTES)) return setErrors([IMPORT_TEXT.tooLarge]);
+    if (typeof file.size !== 'number' || !(file.size <= IMPORT_MAX_BYTES)) return refuse([IMPORT_TEXT.tooLarge]);
     let text: string;
     try {
       text = await file.text();
     } catch {
-      if (mine === readToken.current) setErrors([T.readFailed]);
+      if (mine === readToken.current) refuse([T.readFailed]);
       return;
     }
     if (mine !== readToken.current) return;
     const r = parseRulesImport(text, file.size);
-    if (!r.ok) return setErrors(r.errors);
+    if (!r.ok) return refuse(r.errors);
     setPending({ rules: r.rules.rules, summary: r.summary });
   };
 
@@ -246,7 +259,7 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
       setImportStatus({ kind: 'imported', n: pending.rules.length });
       return;
     }
-    if (r.error === 'conflict') return setImportStatus({ kind: 'conflict' });
+    if (r.error === 'conflict') return setImportStatus({ kind: 'conflict', append: appending });
     if (r.error === 'invalid') setErrors(Array.isArray(r.errors) ? r.errors.filter((x): x is string => typeof x === 'string').map((x) => shown(x)) : []);
     setImportStatus({ kind: 'not-imported' });
   };
@@ -267,10 +280,13 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
   const runExport = async (format: Format): Promise<void> => {
     if (running) return;
     cancelRef.current = false;
-    setExp({ phase: 'running', n: 0 });
+    setExp({ phase: 'running', n: 0, searching: false });
+    let last = 0;
     const r = await exportLog(api, filter, format, {
       onProgress: (n) => {
-        if (mounted.current && !cancelRef.current) setExp({ phase: 'running', n });
+        const searching = n === last;
+        last = n;
+        if (mounted.current && !cancelRef.current) setExp({ phase: 'running', n, searching });
       },
       isCancelled: () => cancelRef.current,
     });
@@ -295,9 +311,13 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
     }
   };
 
+  // The live region: while running it speaks only each ANNOUNCE_EVERY entries (the count beside it is not live).
+  const announced = exp.phase === 'running' ? Math.floor(exp.n / ANNOUNCE_EVERY) * ANNOUNCE_EVERY : 0;
   const progressText =
     exp.phase === 'running'
-      ? T.progress(exp.n)
+      ? announced === 0
+        ? T.exporting
+        : T.progress(announced)
       : exp.phase === 'done'
         ? exp.cut
           ? T.cut(exp.n)
@@ -362,6 +382,7 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
                 <div data-testid="import-review">
                   <div data-testid="import-preview">
                     <p>{appending ? T.appendPreview(s.rules) : T.replacePreview(s.rules)}</p>
+                    {!appending && stored !== null && stored.length > 0 && <p class="alert">{T.replaceRemoves(stored.length)}</p>}
                     <ul class="explain">
                       <li>{T.allowCount(s.allow)}</li>
                       {s.wide > 0 && <li class="alert">{T.wideCount(s.wide)}</li>}
@@ -380,7 +401,7 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
                   )}
                   {drafts && (
                     <div class="row">
-                      <p class="alert" data-testid="import-drafts">
+                      <p class="alert" role="alert" data-testid="import-drafts">
                         {T.draftsFirst}
                       </p>
                       <button type="button" data-testid="import-discard-drafts" onClick={() => rulesDraft?.set(null)}>
@@ -401,7 +422,7 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
             </fieldset>
           </Locked>
           <p class="notice" role="status" aria-live="polite" data-testid="import-status">
-            {importStatus === null ? '' : importStatus.kind === 'imported' ? T.imported(importStatus.n) : importStatus.kind === 'conflict' ? T.conflict : T.notImported}
+            {importStatus === null ? '' : importStatus.kind === 'imported' ? T.imported(importStatus.n) : importStatus.kind === 'conflict' ? (importStatus.append ? T.conflict : T.conflictReplace) : T.notImported}
           </p>
         </>
       )}
@@ -428,6 +449,11 @@ export function ImportExport({ api, view, write, readOnly, rulesDraft, logFilter
           </button>
         )}
       </div>
+      {exp.phase === 'running' && (
+        <p class="notice" data-testid="export-count">
+          {exp.searching ? T.searching(exp.n) : T.progress(exp.n)}
+        </p>
+      )}
       <p class="notice" role="status" aria-live="polite" data-testid="export-progress">
         {progressText}
       </p>

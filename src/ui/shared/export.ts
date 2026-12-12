@@ -5,8 +5,8 @@
  * the program it is meant for:
  *
  * - CSV (spreadsheets): every cell quoted, quotes doubled. A cell whose first character other than
- *   whitespace (spreadsheet apps trim it) is `=`, `+`, `-`, `@` or their full-width forms, or that
- *   starts with tab or CR, gets a leading `'`, so no formula or DDE call runs. Then every control
+ *   whitespace (spreadsheet apps trim it) is `=`, `+`, `-`, `@`, their full-width or small forms,
+ *   or the minus sign U+2212, or that starts with tab or CR, gets a leading `'`, so no formula or DDE call runs. Then every control
  *   character but LF (tab and CR included), every bidi, zero-width or other invisible character and
  *   every lone surrogate is written as a token like ⟨U+202E⟩, so a cell cannot hide or reorder its
  *   content; LF stays, inside the quotes. Rows end in CRLF (RFC 4180). The file starts with a UTF-8
@@ -83,8 +83,8 @@ const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object
 
 /** A tab or CR first. */
 const STARTS_TAB_CR = /^[\t\r]/;
-/** Whitespace (as spreadsheets trim it), then a sign that starts a formula, in ASCII or full width. */
-const FORMULA_SIGN = /^\s*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]/;
+/** Whitespace (as spreadsheets trim it), then a sign that starts a formula: ASCII, full width, small form, or the minus sign. */
+const FORMULA_SIGN = /^\s*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20\uFE66\uFE62\uFE63\u2212]/;
 /** Every invisible or control character. */
 const INVISIBLE = invisiblePattern();
 /** Every invisible or control character but LF. */
@@ -220,13 +220,14 @@ const MD_PUNCTUATION = /[!"#$%'()*+,\-./:;=?@[\\\]^_`{|}~]/g;
  * `>` become entities (no HTML, no `<…>` autolink); every other ASCII punctuation character is
  * backslash-escaped (no link, image, emphasis, heading, list, code span or fence, table border,
  * math). GFM also links bare `https://…`, `www.…` and `a@b.c` with no punctuation at all, so
- * those are defanged first, visibly: `://` → `[:]//`, `www.` → `www[.]`, `@` → `[@]`.
+ * those are defanged first, visibly: `://` → `[:]//`, every `www.` (any case, whatever is before
+ * it) → `www[.]`, `@` → `[@]`.
  */
 export function mdText(s: string): string {
   const text = typeof s === 'string' ? s : cellText(s);
   return withoutLoneSurrogates(visibleInline(text))
     .replace(/:\/\//g, '[:]//')
-    .replace(/\b(www)\./gi, '$1[.]')
+    .replace(/(www)\./gi, '$1[.]')
     .replace(/@/g, '[@]')
     .replace(MD_PUNCTUATION, '\\$&')
     .replace(/&/g, '&amp;')
@@ -295,12 +296,13 @@ export interface ExportOptions {
 
 const isCursor = (c: unknown): c is LogCursor => isObj(c) && Number.isFinite(c.t) && Number.isFinite(c.seq);
 const isPage = (p: unknown): p is LogPage => isObj(p) && Array.isArray(p.events) && (p.next === null || isCursor(p.next));
-const sameCursor = (a: LogCursor | undefined, b: LogCursor): boolean => a !== undefined && a.t === b.t && a.seq === b.seq;
+/** Whether `next` is strictly older than `before` (by time, then seq): the walk only ever moves back. */
+const olderThan = (next: LogCursor, before: LogCursor | undefined): boolean => before === undefined || next.t < before.t || (next.t === before.t && next.seq < before.seq);
 
 /**
  * Pulls the log, LOG_PAGE_MAX rows a page, newest first, until `next` is null, a page fails, the
- * next row would pass EXPORT_MAX_BYTES, or it is cancelled. A page that does not move the cursor
- * on counts as failed (never a loop).
+ * next row would pass EXPORT_MAX_BYTES, or it is cancelled. A page whose `next` cursor is not
+ * strictly older than the last `before` (time, then seq) counts as failed (never a loop).
  */
 export async function exportLog(api: FirewallApi, filter: LogFilter, format: 'json' | 'csv', opts: ExportOptions = {}): Promise<LogExport> {
   const cancelled = (): boolean => opts.isCancelled?.() === true;
@@ -335,7 +337,7 @@ export async function exportLog(api: FirewallApi, filter: LogFilter, format: 'js
     }
     opts.onProgress?.(events);
     if (page.next === null) break;
-    if (sameCursor(before, page.next)) {
+    if (!olderThan(page.next, before)) {
       end = 'read-failed';
       break;
     }

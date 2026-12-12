@@ -166,6 +166,7 @@ describe('import and export section', () => {
     await choose(file);
     const preview = byId('import-preview')!;
     expect(preview.textContent).toContain('2 rules will replace your rules');
+    expect(preview.textContent).toContain('Your 1 saved rule will be removed.');
     expect(preview.textContent).toContain(IMPORT_EXPORT_TEXT.allowCount(1));
     expect(preview.textContent).toContain(IMPORT_EXPORT_TEXT.wideCount(1));
     expect(write).not.toHaveBeenCalled();
@@ -277,6 +278,7 @@ describe('import and export section', () => {
     const m = await mount(viewOf([mine]), { draft });
     await choose(fileOf([a]).file);
     expect(byId('import-drafts')!.textContent).toBe(IMPORT_EXPORT_TEXT.draftsFirst);
+    expect(byId('import-drafts')!.getAttribute('role')).toBe('alert');
     expect(disabled('import-confirm')).toBe(true);
     await click(byId('import-confirm'));
     expect(m.write).not.toHaveBeenCalled();
@@ -302,6 +304,42 @@ describe('import and export section', () => {
     expect(byId('import-preview')!.textContent).toContain(IMPORT_EXPORT_TEXT.appendOrder(2));
     await click(byId('import-confirm'));
     expect(m.write.mock.calls[1]![0]).toEqual({ userRules: ruleSet([mine, b, a]) });
+  });
+
+  it('the Replace preview counts the saved rules it removes; its conflict message does not point at counts', async () => {
+    const many = Array.from({ length: 12 }, (_, i) => ({ site: `s${i}.test`, tool: 't', action: 'ask' }) as Rule);
+    const first = viewOf(many);
+    let calls = 0;
+    const write: Write = (patch) => (calls++ === 0 ? Promise.resolve({ ok: false, error: 'conflict' }) : okWrite(first)(patch));
+    await mount(first, { write });
+    await choose(fileOf([a]).file);
+    expect(byId('import-preview')!.textContent).toContain(IMPORT_EXPORT_TEXT.replaceRemoves(12));
+    expect(IMPORT_EXPORT_TEXT.replaceRemoves(12)).toBe('Your 12 saved rules will be removed.');
+    await click(byId('import-confirm'));
+    expect(byId('import-status')!.textContent).toBe(IMPORT_EXPORT_TEXT.conflictReplace);
+    expect(IMPORT_EXPORT_TEXT.conflictReplace).not.toContain('Check the counts');
+    // Append mode says nothing is removed.
+    await click(byId('import-append'));
+    expect(byId('import-preview')!.textContent).not.toContain('will be removed');
+  });
+
+  it('every refused file clears the input, so choosing the same file again is read', async () => {
+    await mount(viewOf([mine]));
+    const input = byId('import-rules-file') as HTMLInputElement;
+    const cleared = vi.fn();
+    Object.defineProperty(input, 'value', { configurable: true, get: () => 'C:\\fakepath\\rules.json', set: (v: string) => v === '' && cleared() });
+    const cases = [
+      [fakeFile('{}', 2_000_000).file],
+      [fileOf([a]).file, fileOf([b]).file],
+      [fakeFile('not json').file],
+      [{ name: 'rules.json', size: 10, type: 'application/json', text: () => Promise.reject(new Error('gone')) }],
+    ];
+    for (const files of cases) {
+      cleared.mockClear();
+      await choose(...files);
+      expect(byId('import-errors')).not.toBeNull();
+      expect(cleared).toHaveBeenCalled();
+    }
   });
 
   it('a write the worker refuses shows its errors and keeps the preview', async () => {
@@ -406,7 +444,9 @@ describe('log export', () => {
     await click(byId('export-log-json'));
     const progress = byId('export-progress')!;
     expect(progress.getAttribute('aria-live')).toBe('polite');
-    expect(progress.textContent).toBe(IMPORT_EXPORT_TEXT.progress(200));
+    expect(progress.textContent).toBe(IMPORT_EXPORT_TEXT.exporting);
+    expect(byId('export-count')!.textContent).toBe(IMPORT_EXPORT_TEXT.progress(200));
+    expect(byId('export-count')!.getAttribute('aria-live')).toBeNull();
     expect(disabled('export-log-csv')).toBe(true);
     await click(byId('export-cancel'));
     release();
@@ -415,6 +455,47 @@ describe('log export', () => {
     expect(byId('export-progress')!.textContent).toBe(IMPORT_EXPORT_TEXT.cancelled);
     expect(api.logPage).toHaveBeenCalledTimes(2);
     expect(disabled('export-log-csv')).toBe(false);
+  });
+
+  it('a page with no entries says the export is still searching; the live region speaks at most every 2,000 entries', async () => {
+    // Pages of 200 rows, then (call 1) a page with none, then rows again; `holdAt` stops the walk there.
+    const all = rows(2600);
+    const gates = new Map<number, () => void>();
+    const holds = new Map<number, Promise<void>>();
+    for (const at of [2, 12]) holds.set(at, new Promise<void>((r) => gates.set(at, r)));
+    let calls = 0;
+    let at = 0;
+    const logPage = vi.fn<FirewallApi['logPage']>(async () => {
+      const n = calls++;
+      await holds.get(n);
+      if (n === 1) return { events: [], next: { t: all[at - 1]!.t, seq: all[at - 1]!.seq - 0.5 }, scanned: 200, scanCapped: true };
+      const events = all.slice(at, at + 200);
+      at += events.length;
+      return { events, next: at < all.length ? { t: all[at - 1]!.t, seq: all[at - 1]!.seq } : null, scanned: events.length, scanCapped: false };
+    });
+    await mount(viewOf(), { api: fakeApi({ logPage }) });
+    await click(byId('export-log-json'));
+    expect(byId('export-count')!.textContent).toBe(IMPORT_EXPORT_TEXT.searching(200));
+    expect(byId('export-progress')!.textContent).toBe(IMPORT_EXPORT_TEXT.exporting);
+    gates.get(2)!();
+    await flush();
+    // 2,200 entries read (call 12 held): the live region has said 2,000 once, the count says 2,200.
+    expect(byId('export-count')!.textContent).toBe(IMPORT_EXPORT_TEXT.progress(2200));
+    expect(byId('export-progress')!.textContent).toBe(IMPORT_EXPORT_TEXT.progress(2000));
+    gates.get(12)!();
+    await flush();
+    expect(byId('export-progress')!.textContent).toBe(IMPORT_EXPORT_TEXT.saved(2600));
+    expect(byId('export-count')).toBeNull();
+  });
+
+  it('leaving the section drops a failed export: nothing is offered on return', async () => {
+    const m = await mount(viewOf(), { api: logApi(rows(450), { failAt: 1 }) });
+    await click(byId('export-log-json'));
+    expect(byId('export-partial-save')).not.toBeNull();
+    render(null, root);
+    await m.rerender(viewOf());
+    expect(byId('export-partial-save')).toBeNull();
+    expect(byId('export-error')).toBeNull();
   });
 
   it('a failed page mid-export saves nothing on its own and offers the partial file, marked', async () => {

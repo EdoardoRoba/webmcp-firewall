@@ -88,6 +88,10 @@ describe('csv', () => {
     for (const v of ['plain', '1', 'a=b', '']) expect(csvCell(v).startsWith(`"'`)).toBe(false);
   });
 
+  it('csv neutralises the small-form and minus signs', () => {
+    for (const v of ['\uFE661+1', '\uFE621', '\uFE631', '\u22121', ' \u22121']) expect(csvCell(v).startsWith(`"'`)).toBe(true);
+  });
+
   it('csv quotes and doubles quotes and keeps newlines inside quotes', () => {
     expect(csvCell('a"b')).toBe('"a""b"');
     expect(csvCell('line1\nline2')).toBe('"line1\nline2"');
@@ -298,6 +302,15 @@ describe('markdown', () => {
     expect(md).toContain('\\[ok\\]\\(javascript\\:alert\\(1\\)\\)');
   });
 
+  it('mdText defangs every www. whatever comes before it or its case', () => {
+    for (const s of ['_www.evil.invalid', 'xwww.evil.invalid', 'WwW.evil.invalid', '(www.evil.invalid', '*www.evil.invalid']) {
+      const out = mdText(s);
+      // Escapes do not stop GFM's www autolink (it runs on the unescaped text): only the defang does.
+      expect(out.replace(/\\/g, '').toLowerCase()).not.toContain('www.');
+      expect(out.replace(/\\/g, '').toLowerCase()).toContain('www[.]');
+    }
+  });
+
   it('markdown table cell cannot break the table', () => {
     const md = scanMarkdown(report([tool({ name: 'a|b\nc' })]));
     const rows = md.split('\n').filter((l) => l.startsWith('| 1 |'));
@@ -440,6 +453,33 @@ describe('exportLog', () => {
       const api = fakeApi({ logPage: vi.fn<FirewallApi['logPage']>(() => (answer instanceof Promise ? answer : Promise.resolve(answer as never))) });
       expect((await exportLog(api, {}, 'csv')).failed).toBe(true);
     }
+  });
+
+  it('a next cursor that is not older than the last one stops the walk as failed', async () => {
+    // Two cursors in turn (older, then newer again): a loop the same-cursor check alone misses.
+    const cursors = [
+      { t: 5, seq: 5 },
+      { t: 4, seq: 9 },
+      { t: 5, seq: 5 },
+    ];
+    let calls = 0;
+    const logPage = vi.fn<FirewallApi['logPage']>(() => {
+      const next = calls < 20 ? cursors[calls % cursors.length]! : null;
+      calls++;
+      return Promise.resolve({ events: [], next, scanned: 0, scanCapped: true });
+    });
+    const r = await exportLog(fakeApi({ logPage }), {}, 'json');
+    expect(r.failed).toBe(true);
+    expect(logPage.mock.calls.length).toBe(3);
+    // Same time, a seq that is not lower: also not older.
+    let n2 = 0;
+    const same = vi.fn<FirewallApi['logPage']>(() => Promise.resolve({ events: [], next: n2++ === 0 ? { t: 5, seq: 5 } : n2 < 20 ? { t: 5, seq: 6 } : null, scanned: 0, scanCapped: true }));
+    expect((await exportLog(fakeApi({ logPage: same }), {}, 'csv')).failed).toBe(true);
+    expect(same.mock.calls.length).toBe(2);
+    // Strictly older each time (t, then seq): read to the end.
+    let n3 = 0;
+    const older = vi.fn<FirewallApi['logPage']>(() => Promise.resolve({ events: [], next: n3 < 3 ? { t: 5, seq: 5 - n3++ } : null, scanned: 0, scanCapped: true }));
+    expect((await exportLog(fakeApi({ logPage: older }), {}, 'json')).complete).toBe(true);
   });
 
   it('cancel stops the walk and keeps nothing', async () => {

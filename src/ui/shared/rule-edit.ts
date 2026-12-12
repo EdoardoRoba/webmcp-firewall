@@ -119,12 +119,6 @@ function siteProblem(site: string): string | null {
 }
 
 /**
- * Whether a stored rule's site pattern can never match: it holds a space, a backslash, `#`, a
- * scheme, a path, user info, a query, a trailing dot, an empty or zero-led port or a non-ASCII
- * character, none of which a site key has. A default port can match (`host:443` is the key of an
- * http site on port 443): see `defaultPortNote`.
- */
-/**
  * For a site pattern ending in :443 or :80: what it matches (the other scheme on that port), and
  * how to write the usual site. The host is made visible (`shownInline`). Null for any other pattern.
  */
@@ -136,6 +130,12 @@ export function defaultPortNote(site: unknown): string | null {
   return m[2] === '443' ? `This matches only http://${host}:443. For https://${host} write ${host}.` : `This matches only https://${host}:80. For http://${host} write ${host}.`;
 }
 
+/**
+ * Whether a stored rule's site pattern can never match: it holds a space, a backslash, `#`, a
+ * scheme, a path, user info, a query, a trailing dot, an empty or zero-led port or a non-ASCII
+ * character, none of which a site key has. A default port can match (`host:443` is the key of an
+ * http site on port 443): see `defaultPortNote`.
+ */
 export function siteNeverMatches(site: unknown): boolean {
   return typeof site === 'string' && siteProblem(site) !== null;
 }

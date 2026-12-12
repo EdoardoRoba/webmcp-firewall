@@ -307,8 +307,13 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   const rulesLocked = state.kind === 'ready' && state.view.locks?.userRules === true;
 
   // Rules that the organization now sets: unsaved rule changes are dropped, wherever the person is, and that is said once.
+  // The notice is about that one drop: it is cleared when the lock turns off, so a later lock with nothing unsaved says nothing.
   useEffect(() => {
-    if (!rulesLocked || rulesDraft === null) return;
+    if (!rulesLocked) {
+      setRulesLockDropped(false);
+      return;
+    }
+    if (rulesDraft === null) return;
     setRulesDraft(null);
     setRulesLockDropped(true);
   }, [rulesLocked, rulesDraft]);

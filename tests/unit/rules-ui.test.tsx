@@ -765,6 +765,26 @@ describe('rules in the dashboard', () => {
     expect(unloadPrevented()).toBe(false);
   });
 
+  it('rules locked, unlocked, then locked again with no drafts: the drop notice is not repeated', async () => {
+    const { db, api } = store(settings([cap, reads]));
+    await mountDashboard(api);
+    await click(inRow(0, 'rule-delete'));
+    db.locks = { ...ALL_UNLOCKED, userRules: true };
+    db.settings = { ...db.settings, rev: 8 };
+    await click(byId('mode-simple'));
+    expect(all('rules-lock-dropped')).toHaveLength(1);
+    // Unlocked: the notice goes.
+    db.locks = ALL_UNLOCKED;
+    db.settings = { ...db.settings, rev: 9 };
+    await click(byId('mode-simple'));
+    expect(byId('rules-lock-dropped')).toBeNull();
+    // Locked again with nothing unsaved: nothing was dropped, so nothing is said.
+    db.locks = { ...ALL_UNLOCKED, userRules: true };
+    db.settings = { ...db.settings, rev: 10 };
+    await click(byId('mode-simple'));
+    expect(byId('rules-lock-dropped')).toBeNull();
+  });
+
   it('a part that throws is caught by a boundary that names the rules', async () => {
     expect(BOUNDARY_TEXT.rules).toBe('This part of the rules could not be shown. Try again.');
     const Thrower = (): null => {
