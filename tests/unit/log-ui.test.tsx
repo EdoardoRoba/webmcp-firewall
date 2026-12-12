@@ -585,6 +585,19 @@ describe('trace', () => {
     expect(note).toContain(DIFF_TEXT.storedPart(head.length));
   });
 
+  it('only one copy cut when stored: the note names that copy and its compared size', async () => {
+    const head = 'Returns the balance.';
+    const rows = lv07().map((e) => {
+      if (e.type === 'verdict') return { ...e, pinned: { ...tool(''), description: { truncated: true, bytes: 8000, head } } as unknown as LoggedTool };
+      return e;
+    });
+    await open(rows, { ok: true, items: rows }, 4);
+    const note = byId('trace-diff-cut')!.textContent!;
+    expect(note).toContain(DIFF_TEXT.oneStored('first-seen', head.length));
+    expect(DIFF_TEXT.oneStored('first-seen', 20)).toBe('The first-seen description was stored only in part, so only its first 20 characters were compared.');
+    expect(note).not.toContain('each description');
+  });
+
   it('a short unchanged-looking diff with no cut shows no cut note', async () => {
     const rows = lv07();
     await open(rows, { ok: true, items: rows }, 4);

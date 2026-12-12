@@ -9,7 +9,10 @@ import { CONFLICT_NOTICE, Dashboard, READ_ONLY_NOTE, SectionView } from '../../s
 import { ROW_TEXT_STATS, RULES_TEXT } from '../../src/ui/dashboard/Rules';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { Boundary, BOUNDARY_TEXT } from '../../src/ui/shared/Boundary';
+import { RULE_EDIT_TEXT } from '../../src/ui/shared/rule-edit';
 import { fakeApi } from '../helpers/fake-api';
+
+const W = RULE_EDIT_TEXT.warnings;
 
 const RLO = String.fromCodePoint(0x202e);
 const ruleSet = (rules: Rule[]): RuleSet => ({ format: 'webmcp-firewall.rules', version: 1, rules });
@@ -229,19 +232,34 @@ describe('rule editor', () => {
 
   it('an allow rule for every tool without conditions is warned about in the list and the editor', async () => {
     await mount(viewOf([{ site: 'localhost:5190', tool: '*', action: 'allow' }, reads]));
-    expect(all('rule-row')[0]!.querySelector('[data-testid="rule-warning"]')!.textContent).toBe('This rule allows every tool on this site without checks.');
+    expect(all('rule-row')[0]!.querySelector('[data-testid="rule-warning"]')!.textContent).toBe(W.everyToolOnSite);
     expect(all('rule-row')[1]!.querySelector('[data-testid="rule-warning"]')).toBeNull();
     await click(inRow(1, 'rule-edit'));
     expect(byId('rule-draft-warning')).toBeNull();
     await fillRule({ tool: '*' });
-    expect(byId('rule-draft-warning')!.textContent).toBe('This rule allows every tool on this site without checks.');
+    expect(byId('rule-draft-warning')!.textContent).toBe(W.everyToolOnSite);
+    expect(byId('rule-draft-warning')!.closest('[role="status"]')).not.toBeNull();
     await fillRule({ when: '{"amount":{"lt":10}}' });
     expect(byId('rule-draft-warning')).toBeNull();
   });
 
+  it('every-site patterns ?* ** *? and a one-tool rule for every site are warned about', async () => {
+    await mount(viewOf([
+      { site: '?*', tool: '*', action: 'allow' },
+      { site: '**', tool: '*', action: 'allow' },
+      { site: '*?', tool: '*', action: 'allow' },
+      { site: '*', tool: 'transfer_funds', action: 'allow' },
+    ]));
+    const warning = (i: number) => all('rule-row')[i]!.querySelector('[data-testid="rule-warning"]')!.textContent;
+    expect([0, 1, 2].map(warning)).toEqual([W.everyToolEverySite, W.everyToolEverySite, W.everyToolEverySite]);
+    expect(warning(3)).toBe(W.oneToolEverySite);
+    await click(inRow(3, 'rule-edit'));
+    expect(byId('rule-draft-warning')!.textContent).toBe(W.oneToolEverySite);
+  });
+
   it('an allow-everything rule for every site says so', async () => {
     await mount(viewOf([{ site: '*', tool: '*', action: 'allow' }]));
-    expect(all('rule-row')[0]!.querySelector('[data-testid="rule-warning"]')!.textContent).toBe(RULES_TEXT.allowsEverywhere);
+    expect(all('rule-row')[0]!.querySelector('[data-testid="rule-warning"]')!.textContent).toBe(W.everyToolEverySite);
   });
 
   it('Save rules is disabled while unchanged, and while a rule is open in the editor', async () => {
@@ -335,6 +353,145 @@ describe('rule editor', () => {
   });
 });
 
+describe('fix round 1', () => {
+  const A: Rule = { site: 'a.test', tool: 'a', action: 'block' };
+  const B: Rule = { site: 'b.test', tool: 'b', action: 'block', note: 'B' };
+  const X: Rule = { site: 'x.test', tool: 'x', action: 'allow' };
+  const C: Rule = { site: 'c.test', tool: 'c', action: 'ask' };
+
+  it('a site that can never match is refused in the editor, and its input is marked', async () => {
+    await mount(viewOf());
+    await click(byId('rule-add'));
+    await fillRule({ site: 'https://bank.test', tool: 'x' });
+    expect(byId('rule-errors')!.textContent).toContain(RULE_EDIT_TEXT.siteUrl);
+    expect(byId('rule-errors')!.id).toBe('rule-errors');
+    expect(byId('rule-site')!.getAttribute('aria-invalid')).toBe('true');
+    expect(byId('rule-site')!.getAttribute('aria-describedby')).toContain('rule-errors');
+    expect(byId('rule-tool')!.getAttribute('aria-invalid')).toBeNull();
+    await fillRule({ site: 'bank.test', when: '{' });
+    expect(byId('rule-site')!.getAttribute('aria-invalid')).toBeNull();
+    expect(byId('rule-when')!.getAttribute('aria-invalid')).toBe('true');
+  });
+
+  it('a stored rule whose site can never match is listed with a note', async () => {
+    await mount(viewOf([{ site: 'https://bank.test', tool: 'x', action: 'block' }, A]));
+    expect(all('rule-row')[0]!.querySelector('[data-testid="rule-never"]')!.textContent).toBe("This rule's site can never match.");
+    expect(all('rule-row')[1]!.querySelector('[data-testid="rule-never"]')).toBeNull();
+  });
+
+  it('an edit open while the stored list changes is kept by rule, never written over another rule', async () => {
+    const { write, rerender } = await mount(viewOf([A, B]));
+    await click(inRow(1, 'rule-edit'));
+    await rerender(viewOf([X, A, B], { rev: 8 }));
+    await fillRule({ note: 'B2' });
+    await click(byId('rule-save'));
+    expect(byId('rules-stale')!.textContent).toBe(RULES_TEXT.stale);
+    expect(all('rule-row').map((r) => r.querySelector('td')!.textContent)).toEqual(['a.test', 'b.test']);
+    expect(rowText(1)).toContain('B2');
+    await click(byId('rules-apply'));
+    expect(write).not.toHaveBeenCalled();
+    expect(byId('rules-status')!.textContent).toBe(RULES_TEXT.confirmReplace);
+    await click(byId('rules-apply'));
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]![0]).toEqual({ userRules: ruleSet([A, { ...B, note: 'B2' }]) });
+  });
+
+  it('after a move, focus stays on the moved rule', async () => {
+    await mount(viewOf([A, B, C]));
+    await click(inRow(0, 'rule-down'));
+    expect(document.activeElement).toBe(inRow(1, 'rule-down'));
+    await click(inRow(1, 'rule-down'));
+    // Now last: its Move down is disabled, so its Move up has the focus.
+    expect(document.activeElement).toBe(inRow(2, 'rule-up'));
+    await click(inRow(2, 'rule-up'));
+    expect(document.activeElement).toBe(inRow(1, 'rule-up'));
+  });
+
+  it("after a delete, focus goes to the next row's Edit, the previous one for the last row, and Add rule when none is left", async () => {
+    await mount(viewOf([A, B, C]));
+    await click(inRow(0, 'rule-delete'));
+    expect(document.activeElement).toBe(inRow(0, 'rule-edit'));
+    await click(inRow(1, 'rule-delete'));
+    expect(document.activeElement).toBe(inRow(0, 'rule-edit'));
+    await click(inRow(0, 'rule-delete'));
+    expect(document.activeElement).toBe(byId('rule-add'));
+  });
+
+  it('the editor takes focus on Site; Save rule and Cancel give it back to Edit or Add rule', async () => {
+    await mount(viewOf([A, B]));
+    await click(inRow(1, 'rule-edit'));
+    expect(document.activeElement).toBe(byId('rule-site'));
+    await click(byId('rule-cancel'));
+    expect(document.activeElement).toBe(inRow(1, 'rule-edit'));
+    await click(inRow(0, 'rule-edit'));
+    await fillRule({ note: 'n' });
+    await click(byId('rule-save'));
+    expect(document.activeElement).toBe(inRow(0, 'rule-edit'));
+    await click(byId('rule-add'));
+    expect(document.activeElement).toBe(byId('rule-site'));
+    await click(byId('rule-cancel'));
+    expect(document.activeElement).toBe(byId('rule-add'));
+    await click(byId('rule-add'));
+    await fillRule({ site: 'd.test', tool: 'd' });
+    await click(byId('rule-save'));
+    expect(document.activeElement).toBe(byId('rule-add'));
+  });
+
+  it('changing only a note is a change Save rules writes', async () => {
+    const { write } = await mount(viewOf([B]));
+    await click(inRow(0, 'rule-edit'));
+    await fillRule({ note: 'other' });
+    await click(byId('rule-save'));
+    expect(disabled('rules-apply')).toBe(false);
+    await click(byId('rules-apply'));
+    expect(write.mock.calls[0]![0]).toEqual({ userRules: ruleSet([{ ...B, note: 'other' }]) });
+  });
+
+  it('a stored empty note opened and saved unchanged is no change', async () => {
+    await mount(viewOf([{ ...A, note: '' }]));
+    await click(inRow(0, 'rule-edit'));
+    await click(byId('rule-save'));
+    expect(disabled('rules-apply')).toBe(true);
+  });
+
+  it('a change is refused while locked even when its button is reached', async () => {
+    const { write } = await mount(viewOf([A], { locks: { ...ALL_UNLOCKED, userRules: true } }));
+    for (const el of root.querySelectorAll('fieldset, button')) el.removeAttribute('disabled');
+    await click(inRow(0, 'rule-delete'));
+    await click(inRow(0, 'rule-edit'));
+    await click(byId('rule-add'));
+    expect(all('rule-row')).toHaveLength(1);
+    expect(byId('rule-site')).toBeNull();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('a lock that turns on mid-edit closes the editor, drops the drafts and says so', async () => {
+    const { rerender } = await mount(viewOf([A, B]));
+    await click(inRow(0, 'rule-delete'));
+    await click(inRow(0, 'rule-edit'));
+    await rerender(viewOf([A, B], { locks: { ...ALL_UNLOCKED, userRules: true }, rev: 8 }));
+    expect(byId('rule-site')).toBeNull();
+    expect(all('rule-row')).toHaveLength(2);
+    expect(byId('rules-lock-dropped')!.textContent).toBe('Your organization now sets the rules. Unsaved changes were not saved.');
+  });
+
+  it('the conflict note goes once the drafts equal the stored rules again', async () => {
+    const write: Write = () => Promise.resolve({ ok: false, error: 'conflict' });
+    await mount(viewOf([A, B]), { write });
+    await click(inRow(0, 'rule-down'));
+    await click(byId('rules-apply'));
+    expect(byId('rules-conflict')).not.toBeNull();
+    await click(inRow(1, 'rule-up'));
+    expect(byId('rules-conflict')).toBeNull();
+  });
+
+  it('the tester says tool names are matched exactly as registered', async () => {
+    await mount(viewOf());
+    expect(RULES_TEXT.testNotes).toContain('Tool names are matched exactly as the site registers them. A name copied from the log may have been shortened or had hidden characters made visible.');
+    expect(text()).toContain('Tool names are matched exactly as the site registers them.');
+  });
+});
+
 describe('rule tester', () => {
   it('tests the rules as shown, including unsaved changes, by the first match', async () => {
     await mount(viewOf([reads]));
@@ -352,7 +509,7 @@ describe('rule tester', () => {
     expect(result.textContent).toBe('Rule 2 matches: Block');
     await type('test-args', '{"amount":100}');
     await click(byId('test-run'));
-    expect(byId('test-result')!.textContent).toBe('No rule matches; the protection level decides.');
+    expect(byId('test-result')!.textContent).toBe('No rule matches; the protection level and your choice for the site decide.');
     await type('test-tool', 'get_balance');
     await click(byId('test-run'));
     expect(byId('test-result')!.textContent).toBe('Rule 1 matches: Allow');
@@ -446,6 +603,41 @@ describe('rules in the dashboard', () => {
     expect(all('rule-row')).toHaveLength(0);
     await click(byId('rules-apply'));
     expect(settingsWrite).toHaveBeenLastCalledWith(9, { userRules: ruleSet([]) });
+  });
+
+  it('unsaved drafts stay when leaving the section, are flagged in the nav and guard unloading', async () => {
+    const settingsGet = vi.fn<FirewallApi['settingsGet']>(() => Promise.resolve(ok([cap, reads], 7)));
+    const settingsWrite = vi.fn<FirewallApi['settingsWrite']>((rev, patch) => Promise.resolve({ ok: true, settings: { ...settings(), ...patch, rev: rev + 1 } as Settings }));
+    await mountDashboard(fakeApi({ settingsGet, settingsWrite }));
+    const unload = () => {
+      const e = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    expect(byId('rules-unsaved')).toBeNull();
+    expect(unload()).toBe(false);
+    await click(inRow(0, 'rule-delete'));
+    expect(byId('nav-rules')!.closest('li')!.querySelector('[data-testid="rules-unsaved"]')!.textContent).toBe('Unsaved rule changes');
+    expect(unload()).toBe(true);
+    await click(byId('nav-log'));
+    await click(byId('nav-rules'));
+    expect(all('rule-row')).toHaveLength(1);
+    expect(rowText(0)).toContain('get_*');
+    await click(byId('rules-apply'));
+    expect(byId('rules-unsaved')).toBeNull();
+    expect(unload()).toBe(false);
+  });
+
+  it('switching to Simple keeps the drafts and says they exist', async () => {
+    const settingsGet = vi.fn<FirewallApi['settingsGet']>(() => Promise.resolve(ok([cap, reads], 7)));
+    const settingsWrite = vi.fn<FirewallApi['settingsWrite']>((rev, patch) => Promise.resolve({ ok: true, settings: { ...settings([cap, reads]), ...patch, rev: rev + 1 } as Settings }));
+    await mountDashboard(fakeApi({ settingsGet, settingsWrite }));
+    await click(inRow(0, 'rule-delete'));
+    await click(byId('mode-simple'));
+    expect(byId('rules-unsaved')!.textContent).toBe('Unsaved rule changes: switch to Advanced to see and save them.');
+    await click(byId('mode-advanced'));
+    await click(byId('nav-rules'));
+    expect(all('rule-row')).toHaveLength(1);
   });
 
   it('a part that throws is caught by a boundary that names the rules', async () => {

@@ -155,7 +155,7 @@ export function traceView(items: readonly unknown[], clicked: Row, capped = fals
   if (pinned !== undefined) {
     // Compared on the full stored values (before any cut), so a change padded past the cut is still told.
     const before = descriptionOf(pinned);
-    diff = descriptionDiff(rawText(before), rawText(current), { differ: !sameStored(before, current), alreadyCut: isCut(before) || isCut(current), bothCut: isCut(before) && isCut(current) });
+    diff = descriptionDiff(rawText(before), rawText(current), { differ: !sameStored(before, current), alreadyCut: isCut(before) || isCut(current), bothCut: isCut(before) && isCut(current), beforeCut: isCut(before), afterCut: isCut(current) });
   }
 
   let why: string[] = [TRACE_TEXT.noFindings];

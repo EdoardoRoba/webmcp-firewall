@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { firstMatchingRule, RULESET_LIMITS, validateRuleSet, type Rule } from '../../src/engine/rules';
-import { allowsEverything, conditionsSummary, draftOf, moveRule, ruleOf, RULE_EDIT_TEXT, testRule, type RuleDraft } from '../../src/ui/shared/rule-edit';
+import { allowsEverything, conditionsSummary, draftOf, moveRule, ruleOf, ruleWarning, RULE_EDIT_TEXT, rulesKey, siteNeverMatches, testRule, type RuleDraft } from '../../src/ui/shared/rule-edit';
 
 const cap: RuleDraft = { site: 'localhost:5190', tool: 'transfer_test', when: '{"amount":{"gt":500}}', action: 'block', note: 'Amount cap 500' };
 const capRule: Rule = { site: 'localhost:5190', tool: 'transfer_test', when: { amount: { gt: 500 } }, action: 'block', note: 'Amount cap 500' };
@@ -185,5 +185,90 @@ describe('conditionsSummary', () => {
     for (let i = 0; i < RULESET_LIMITS.maxWhenKeys; i++) when[`${'k'.repeat(RULESET_LIMITS.maxStringChars - 3)}${i}`] = { in: Array.from({ length: 100 }, () => 'v'.repeat(990)) };
     expect(conditionsSummary(when as Rule['when']).length).toBeLessThanOrEqual(RULE_EDIT_TEXT.summaryChars + 20);
     expect(conditionsSummary('junk' as unknown as Rule['when'])).toBe(RULE_EDIT_TEXT.unreadable);
+  });
+});
+
+describe('ruleWarning (fix round 1)', () => {
+  const W = RULE_EDIT_TEXT.warnings;
+  const allow = (site: string, tool: string, when?: Rule['when']): Rule => ({ site, tool, action: 'allow', ...(when === undefined ? {} : { when }) });
+
+  it('one site, every tool', () => {
+    expect(ruleWarning(allow('bank.test', '*'))).toBe(W.everyToolOnSite);
+    expect(W.everyToolOnSite).toBe(
+      "This rule lets every call to any tool on this site through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called decoy tool, or a call whose input could not be read in full still stop it.",
+    );
+  });
+
+  it('every site, every tool: ?*, ** and *? sites count as every site', () => {
+    for (const site of ['*', '**', '?*', '*?']) expect(ruleWarning(allow(site, '*')), site).toBe(W.everyToolEverySite);
+    expect(W.everyToolEverySite).toBe(W.everyToolOnSite.replace('on this site', 'on every site'));
+  });
+
+  it('every site, one tool, no conditions', () => {
+    for (const site of ['*', '?*']) expect(ruleWarning(allow(site, 'transfer_funds')), site).toBe(W.oneToolEverySite);
+    expect(W.oneToolEverySite).toBe('This rule allows this tool on every site without asking. Any site can give a tool this name.');
+  });
+
+  it('no warning with conditions, for ask or block, or for one site and one tool', () => {
+    expect(ruleWarning(allow('*', 'transfer_funds', { amount: { lt: 10 } }))).toBeNull();
+    expect(ruleWarning(allow('*', '*', { amount: { lt: 10 } }))).toBeNull();
+    expect(ruleWarning({ site: '*', tool: '*', action: 'ask' })).toBeNull();
+    expect(ruleWarning(allow('bank.test', 'transfer_funds'))).toBeNull();
+    expect(ruleWarning(allow('?', '*'))).toBe(W.everyToolOnSite);
+    expect(ruleWarning(null as unknown as Rule)).toBeNull();
+  });
+});
+
+describe('site patterns that can never match (fix round 1)', () => {
+  const T = RULE_EDIT_TEXT;
+  const site = (s: string) => ruleOf({ ...cap, site: s });
+
+  it('a scheme, a path or user info is refused', () => {
+    for (const s of ['https://bank.test', 'bank.test/', 'http://bank.test:80', 'user@bank.test', 'bank.test/*']) expect(site(s), s).toEqual({ ok: false, errors: [T.siteUrl] });
+    expect(T.siteUrl).toBe('Write the site as bank.test, without https:// or a path.');
+  });
+
+  it('a query is refused; a glob ? is kept', () => {
+    expect(site('bank.test?a=1')).toEqual({ ok: false, errors: [T.siteUrl] });
+    expect(site('bank.tes?')).toMatchObject({ ok: true, rule: { site: 'bank.tes?' } });
+    expect(site('?ank.test:?443')).toMatchObject({ ok: true });
+  });
+
+  it('a default port is refused', () => {
+    for (const s of ['bank.test:443', 'bank.test:80', '*.bank.test:443']) expect(site(s), s).toEqual({ ok: false, errors: [T.sitePort] });
+    expect(T.sitePort).toBe('Leave out the default port.');
+    expect(site('bank.test:8443')).toMatchObject({ ok: true });
+  });
+
+  it('upper case is lower-cased', () => {
+    expect(site('Bank.TEST')).toMatchObject({ ok: true, rule: { site: 'bank.test' } });
+  });
+
+  it('non-ASCII names are refused with their xn-- form when it can be computed', () => {
+    expect(site('bücher.test')).toEqual({ ok: false, errors: [T.siteIdn('xn--bcher-kva.test')] });
+    expect(T.siteIdn('xn--bcher-kva.test')).toBe('Write international names in their xn-- form: xn--bcher-kva.test');
+    expect(site('*.bücher.test')).toEqual({ ok: false, errors: [T.siteIdn('*.xn--bcher-kva.test')] });
+    expect(site('bü*.test')).toEqual({ ok: false, errors: [T.siteIdn(null)] });
+    expect(T.siteIdn(null)).toBe('Write international names in their xn-- form.');
+  });
+
+  it('siteNeverMatches names stored sites the engine can never key', () => {
+    for (const s of ['https://bank.test', 'bank.test/', 'a@bank.test', 'bücher.test', 'bank.test?a=1', 'bank .test']) expect(siteNeverMatches(s), s).toBe(true);
+    for (const s of ['bank.test', '*', '*.bank.test', 'Bank.Test', 'localhost:5190', 'bank.test:443']) expect(siteNeverMatches(s), s).toBe(false);
+    expect(siteNeverMatches(5)).toBe(false);
+  });
+});
+
+describe('rulesKey (fix round 1)', () => {
+  it('an empty note is the same as none', () => {
+    expect(rulesKey([{ ...capRule, note: '' }])).toBe(rulesKey([{ site: capRule.site, tool: capRule.tool, when: capRule.when, action: 'block' }]));
+    expect(rulesKey([capRule])).not.toBe(rulesKey([{ ...capRule, note: 'other' }]));
+  });
+
+  it('field order does not matter; a cyclic list gets a key of its own', () => {
+    expect(rulesKey([{ action: 'block', tool: 't', site: 's' } as Rule])).toBe(rulesKey([{ site: 's', tool: 't', action: 'block' }]));
+    const c: Record<string, unknown> = { site: 's', tool: 't', action: 'block' };
+    c.when = c;
+    expect(rulesKey([c as unknown as Rule])).not.toBe(rulesKey([c as unknown as Rule]));
   });
 });

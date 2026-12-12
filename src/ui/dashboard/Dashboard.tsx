@@ -24,7 +24,7 @@ import { Boundary, BOUNDARY_TEXT } from '../shared/Boundary';
 import { FOOTER_TEXT } from '../shared/text';
 import { LogView } from './LogView';
 import { Overview } from './Overview';
-import { Rules } from './Rules';
+import { Rules, type RulesDraft, type RulesDraftSlot } from './Rules';
 import { READ_ONLY_NOTE } from './shell-text';
 import { Sites } from './Sites';
 
@@ -80,6 +80,8 @@ export const SHELL_TEXT = Object.freeze({
   reset: 'Reset settings',
   resetConfirm: 'Reset all settings to the defaults? This cannot be undone.',
   resetYes: 'Yes, reset',
+  unsavedRules: 'Unsaved rule changes',
+  unsavedRulesSimple: 'Unsaved rule changes: switch to Advanced to see and save them.',
   cancel: 'Cancel',
 });
 
@@ -105,6 +107,8 @@ export interface SectionProps {
   readOnly: boolean;
   /** The tab a scan deep link named, or null. */
   scanTab: number | null;
+  /** The Rules section's unsaved working copy, kept here so leaving the section keeps it. */
+  rulesDraft?: RulesDraftSlot;
 }
 
 const isSection = (x: string): x is Section => (ADVANCED_SECTIONS as readonly string[]).includes(x);
@@ -287,6 +291,19 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   const [section, setSection] = useState<Section>(initial.section ?? 'overview');
   const viewRef = useRef<SettingsView | null>(null);
   viewRef.current = state.kind === 'ready' ? state.view : null;
+  const [rulesDraft, setRulesDraft] = useState<RulesDraft | null>(null);
+  const unsavedRules = rulesDraft !== null;
+
+  // Unsaved rule changes: leaving the page asks first.
+  useEffect(() => {
+    if (!unsavedRules) return;
+    const guard = (e: BeforeUnloadEvent): void => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', guard);
+    return () => window.removeEventListener('beforeunload', guard);
+  }, [unsavedRules]);
 
   const refresh = async (): Promise<void> => {
     setState(stateOf(await ask(() => api.settingsGet())));
@@ -347,7 +364,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   // Without settings, a section that needs them is not shown at all; with them, one outside the mode is read-only.
   const showSection = view !== null || !NEEDS_SETTINGS[section];
   const readOnly = view !== null && !offered.includes(section);
-  const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab };
+  const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab, rulesDraft: { value: rulesDraft, set: setRulesDraft } };
 
   return (
     <main class="dashboard">
@@ -407,10 +424,20 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
                 >
                   {SECTION_LABELS[s]}
                 </a>
+                {s === 'rules' && unsavedRules && (
+                  <span class="badge" data-testid="rules-unsaved">
+                    {SHELL_TEXT.unsavedRules}
+                  </span>
+                )}
               </li>
             ))}
           </ul>
         </nav>
+      )}
+      {unsavedRules && !offered.includes('rules') && (
+        <p class="notice" data-testid="rules-unsaved">
+          {SHELL_TEXT.unsavedRulesSimple}
+        </p>
       )}
       {state.kind !== 'loading' && showSection && <SectionView section={section} {...props} />}
       <Footer />

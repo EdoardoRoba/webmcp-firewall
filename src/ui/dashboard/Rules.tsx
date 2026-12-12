@@ -6,10 +6,16 @@
  * Drafts: the list on screen is a working copy of the stored rules. Every rule enters it through
  * `ruleOf` (the engine's validator) or from the stored settings; Save rules writes the whole list
  * through the shell's `write`, where the worker validates it again. A refused save keeps the
- * working copy. When the stored rules change while there are unsaved changes (another tab, or a
- * write that raced this one: `conflict`), the working copy stays on screen with a note that saving
- * replaces the stored rules; nothing is discarded or overwritten without a click on Save rules.
- * With no unsaved changes, the list follows what is stored.
+ * working copy. When the stored rules change while there are unsaved changes or a rule is open in
+ * the editor (another tab, or a write that raced this one: `conflict`), the working copy stays on
+ * screen with a note that saving replaces the stored rules, and Save rules needs a second click;
+ * nothing is discarded or overwritten silently. With no unsaved changes, the list follows what is
+ * stored. The editor tracks the rule it edits by identity, never by index.
+ *
+ * The working copy lives in the shell (`SectionProps.rulesDraft`), so leaving the section or
+ * switching to Simple keeps it; the shell flags it in the nav and guards unloading the page. It is
+ * cleared by a save, by Discard changes, or when it equals the stored rules again. A policy lock
+ * that turns on drops it, visibly.
  *
  * Rendering: every rule field, the organization's too, is shown as text through `shownInline`;
  * stored rules may be malformed (settings edited by hand), so each row's text is built by a total
@@ -20,13 +26,13 @@
  * "Test a call" runs the engine's matcher (`testRule` → `firstMatchingRule`) on the working copy,
  * after the organization's rules, as the engine orders them. It tests rules only.
  */
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { RULESET_LIMITS, validateRuleSet, type Rule } from '../../engine/rules';
 import type { SettingsView } from '../../shared/page-api';
 import type { Outcome } from '../../shared/types';
 import { Boundary, BOUNDARY_TEXT } from '../shared/Boundary';
 import { Locked } from '../shared/Locked';
-import { allowsEverything, conditionsSummary, draftOf, everySite, moveRule, RULE_EDIT_TEXT, ruleOf, testRule, type RuleDraft } from '../shared/rule-edit';
+import { conditionsSummary, draftOf, moveRule, RULE_EDIT_TEXT, ruleOf, rulesKey, ruleWarning, siteNeverMatches, testRule, type RuleDraft } from '../shared/rule-edit';
 import { shown, shownInline } from '../shared/text';
 import type { SectionProps } from './Dashboard';
 import { READ_ONLY_NOTE } from './shell-text';
@@ -84,8 +90,11 @@ export const RULES_TEXT = Object.freeze({
   notSaved: 'Nothing was saved. Your changes are still here.',
   stale: 'The rules changed elsewhere. Your unsaved changes are still here; saving will replace the stored rules.',
   conflictOther: 'Other settings changed meanwhile, so nothing was saved. Your changes are still here; press Save rules again.',
-  allowsEverything: 'This rule allows every tool on this site without checks.',
-  allowsEverywhere: 'This rule allows every tool on every site without checks.',
+  confirmReplace: 'Press Save rules again to replace the stored rules.',
+  editGone: 'The rule you were editing is no longer in the list, so your edit was not applied.',
+  lockDropped: 'Your organization now sets the rules. Unsaved changes were not saved.',
+  unsavedElsewhere: 'You have unsaved rule changes. Switch to Advanced to see and save them.',
+  neverMatches: "This rule's site can never match.",
   unreadableRule: 'This rule could not be read.',
   storedUnreadable: 'Your stored rules could not be read, so none are shown.',
   testTitle: 'Test a call',
@@ -93,6 +102,7 @@ export const RULES_TEXT = Object.freeze({
   testNotes: Object.freeze([
     'A rule open in the editor counts once you press Save rule.',
     'It tests rules only: the protection level, your choice for the site and what the firewall finds in a real call are not simulated, so a real call can end differently.',
+    'Tool names are matched exactly as the site registers them. A name copied from the log may have been shortened or had hidden characters made visible.',
   ]) as readonly string[],
   testManagedIncluded: "Your organization's rules are tested first, as the firewall checks them.",
   testSite: 'Site',
@@ -103,7 +113,7 @@ export const RULES_TEXT = Object.freeze({
   testError: (e: string) => `Could not test: ${e}`,
   matchUser: (n: number, a: string) => `Rule ${n} matches: ${a}`,
   matchManaged: (n: number, a: string) => `Your organization's rule ${n} matches: ${a}`,
-  noMatch: 'No rule matches; the protection level decides.',
+  noMatch: 'No rule matches; the protection level and your choice for the site decide.',
 });
 
 // ---- row texts ---------------------------------------------------------------------------------
@@ -116,13 +126,14 @@ interface RowText {
   action: string;
   note: string;
   warning: string | null;
+  never: boolean;
 }
 
 /** Row texts built so far (a test counts them: an edit or a move must not rebuild the list's texts). */
 export const ROW_TEXT_STATS = { computed: 0 };
 const rowTexts = new WeakMap<object, RowText>();
 
-const UNREADABLE_ROW: RowText = { readable: false, site: '', tool: '', conditions: '', action: '', note: RULES_TEXT.unreadableRule, warning: null };
+const UNREADABLE_ROW: RowText = { readable: false, site: '', tool: '', conditions: '', action: '', note: RULES_TEXT.unreadableRule, warning: null, never: false };
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
 const isOutcome = (x: unknown): x is Outcome => (ACTIONS as readonly unknown[]).includes(x);
 
@@ -131,7 +142,6 @@ function buildRowText(r: unknown): RowText {
   try {
     if (!isObj(r) || typeof r.site !== 'string' || typeof r.tool !== 'string' || !isOutcome(r.action)) return UNREADABLE_ROW;
     const rule = r as unknown as Rule;
-    const warning = allowsEverything(rule) ? (everySite(rule.site) ? RULES_TEXT.allowsEverywhere : RULES_TEXT.allowsEverything) : null;
     return {
       readable: true,
       site: shownInline(rule.site),
@@ -139,7 +149,8 @@ function buildRowText(r: unknown): RowText {
       conditions: shownInline(conditionsSummary(rule.when), RULE_EDIT_TEXT.summaryChars + 20),
       action: ACTION_LABEL[rule.action],
       note: typeof r.note === 'string' ? shownInline(r.note) : '',
-      warning,
+      warning: ruleWarning(rule),
+      never: siteNeverMatches(rule.site),
     };
   } catch {
     return UNREADABLE_ROW;
@@ -154,16 +165,6 @@ function rowTextOf(r: unknown): RowText {
   const built = buildRowText(r);
   rowTexts.set(r, built);
   return built;
-}
-
-/** A comparable key of a rule list (field order fixed); a list that cannot be read gets a key of its own. */
-let unreadableKeys = 0;
-function listKey(rules: readonly unknown[]): string {
-  try {
-    return JSON.stringify(rules.map((r) => (isObj(r) ? [r.site, r.tool, r.when, r.action, r.note] : r)));
-  } catch {
-    return `\u0000${++unreadableKeys}`;
-  }
 }
 
 function storedRulesOf(view: SettingsView): { rules: Rule[]; readable: boolean } {
@@ -189,7 +190,14 @@ function RuleCells({ t, n }: { t: RowText; n: number }) {
   return (
     <>
       <th scope="row">{n}</th>
-      <td class="value">{t.site}</td>
+      <td class="value">
+        {t.site}
+        {t.never && (
+          <p class="alert" data-testid="rule-never">
+            {RULES_TEXT.neverMatches}
+          </p>
+        )}
+      </td>
       <td class="value">{t.tool}</td>
       <td class="value">{t.conditions}</td>
       <td>
@@ -222,101 +230,217 @@ function Head() {
 // ---- the section -------------------------------------------------------------------------------
 
 interface Editing {
-  /** The rule's index in the working list, or null for a new rule. */
-  index: number | null;
+  /** The rule being edited (by identity, in the working copy), or null for a new rule. */
+  target: Rule | null;
   draft: RuleDraft;
   touched: boolean;
 }
 
-const EMPTY_DRAFT: RuleDraft = { site: '', tool: '', when: '', action: 'ask', note: '' };
-type Status = 'saved' | 'not-saved' | null;
+/** The unsaved state of the section, kept by the shell while the person is elsewhere. */
+export interface RulesDraft {
+  working: Rule[];
+  /** The stored rules' key the working copy was last compared with. */
+  baseKey: string;
+  editing: Editing | null;
+  /** The stored rules changed under the working copy. */
+  stale: boolean;
+  /** Stale, and the person has been told: the next Save rules click replaces the stored rules. */
+  armed: boolean;
+  /** The last save was refused with `conflict`. */
+  conflicted: boolean;
+}
+export type RulesDraftUpdate = RulesDraft | null | ((prev: RulesDraft | null) => RulesDraft | null);
+export interface RulesDraftSlot {
+  value: RulesDraft | null;
+  set(next: RulesDraftUpdate): void;
+}
 
-export function Rules({ view, write, readOnly }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
+const EMPTY_DRAFT: RuleDraft = { site: '', tool: '', when: '', action: 'ask', note: '' };
+type Status = 'saved' | 'not-saved' | 'confirm' | 'edit-gone' | null;
+type Focus = { testid: 'rule-edit' | 'rule-up' | 'rule-down'; index: number } | { testid: 'rule-add' | 'rule-site' };
+type Field = keyof RuleDraft;
+
+const SITE_MESSAGES = new Set<string>([RULE_EDIT_TEXT.siteSpaces, RULE_EDIT_TEXT.siteUrl, RULE_EDIT_TEXT.sitePort]);
+/** The editor input an error is about, or null. */
+function fieldOf(error: string): Field | null {
+  if (SITE_MESSAGES.has(error) || error.startsWith('site') || error.startsWith('Write international')) return 'site';
+  if (error.startsWith('tool')) return 'tool';
+  if (error.startsWith('when') || error.startsWith('Conditions')) return 'when';
+  if (error.startsWith('action')) return 'action';
+  if (error.startsWith('note')) return 'note';
+  return null;
+}
+
+export function Rules({ view, write, readOnly, rulesDraft }: Omit<SectionProps, 'view'> & { view: SettingsView }) {
   const stored = storedRulesOf(view);
-  const storedKey = listKey(stored.rules);
+  const storedKey = rulesKey(stored.rules);
   const managed = managedRulesOf(view);
   const locked = view.locks?.userRules === true;
 
-  const [working, setWorking] = useState<Rule[]>(stored.rules);
-  const [base, setBase] = useState<{ key: string }>({ key: storedKey });
-  const [stale, setStale] = useState(false);
-  const [conflicted, setConflicted] = useState(false);
-  const [editing, setEditing] = useState<Editing | null>(null);
+  // Without a shell slot (a section rendered alone), the draft lives here.
+  const [localDraft, setLocalDraft] = useState<RulesDraft | null>(null);
+  const slot: RulesDraftSlot = rulesDraft ?? { value: localDraft, set: setLocalDraft };
+  const fresh: RulesDraft = { working: stored.rules, baseKey: storedKey, editing: null, stale: false, armed: false, conflicted: false };
+  // Read-only and locked show what is stored, never the drafts.
+  const d: RulesDraft = readOnly || locked || slot.value === null ? fresh : slot.value;
+  const { working, editing } = d;
+
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<Status>(null);
   const [saveErrors, setSaveErrors] = useState<string[]>([]);
+  const [lockDropped, setLockDropped] = useState(false);
   const [test, setTest] = useState({ site: '', tool: '', args: '' });
   const [testResult, setTestResult] = useState('');
+  const sectionRef = useRef<HTMLElement>(null);
+  const focusNext = useRef<Focus | null>(null);
+  /** A save is in flight, or its answer was a conflict: a stale state that arrives then was caused by the click itself. */
+  const writing = useRef(false);
+  const conflictSeen = useRef(false);
 
-  const workingKey = useMemo(() => listKey(working), [working]);
+  const workingKey = useMemo(() => rulesKey(working), [working]);
   const dirty = workingKey !== storedKey;
   const listCheck = useMemo(() => validateRuleSet({ format: 'webmcp-firewall.rules', version: 1, rules: working }), [working]);
   const check = useMemo(() => (editing === null ? null : ruleOf(editing.draft)), [editing]);
 
-  // The stored rules changed (a save, a refresh after a conflict, another tab): follow them unless
-  // there are unsaved changes, which stay on screen with the stale note.
+  /** The next draft state; none (null) once it holds nothing unsaved. */
+  const update = (next: RulesDraft): void => {
+    slot.set(next.editing === null && rulesKey(next.working) === storedKey ? null : next);
+  };
+
+  // The stored rules changed (a save, a refresh after a conflict, another tab).
   useEffect(() => {
-    if (workingKey === storedKey) {
-      setStale(false);
-    } else if (workingKey === base.key) {
-      setWorking(stored.rules);
-      setStale(false);
-    } else {
-      setStale(true);
-    }
-    setBase({ key: storedKey });
+    const v = slot.value;
+    if (v === null || readOnly || locked) return;
+    if (v.editing === null && rulesKey(v.working) === storedKey) return slot.set(null);
+    if (v.baseKey === storedKey) return;
+    const viaClick = writing.current || conflictSeen.current;
+    conflictSeen.current = false;
+    slot.set({ ...v, baseKey: storedKey, stale: true, armed: viaClick });
   }, [storedKey]);
 
+  // A lock that turns on drops the drafts, and says so.
+  useEffect(() => {
+    if (!locked || slot.value === null) return;
+    slot.set(null);
+    setLockDropped(true);
+  }, [locked]);
+
+  // Focus after a move, a delete or the editor opening or closing.
+  useEffect(() => {
+    const f = focusNext.current;
+    focusNext.current = null;
+    const root = sectionRef.current;
+    if (f === null || root === null) return;
+    const byTestId = (el: ParentNode | undefined, id: string) => el?.querySelector<HTMLElement>(`[data-testid="${id}"]`) ?? null;
+    const usable = (el: HTMLElement | null) => el !== null && !(el as HTMLButtonElement).disabled;
+    let el: HTMLElement | null;
+    if (!('index' in f)) el = byTestId(root, f.testid);
+    else {
+      const row = root.querySelectorAll<HTMLElement>('[data-testid="rule-row"]')[f.index];
+      el = byTestId(row, f.testid);
+      if (!usable(el) && f.testid !== 'rule-edit') el = byTestId(row, f.testid === 'rule-up' ? 'rule-down' : 'rule-up');
+      if (!usable(el)) el = byTestId(row, 'rule-edit');
+    }
+    if (!usable(el) && f.testid === 'rule-add') {
+      const rows = root.querySelectorAll<HTMLElement>('[data-testid="rule-row"]');
+      el = byTestId(rows[rows.length - 1], 'rule-edit');
+    }
+    el?.focus();
+  });
+
   const blocked = readOnly || locked || busy;
+  const rowsLocked = blocked || editing !== null;
   const edited = (): void => {
     setStatus(null);
     setSaveErrors([]);
   };
-  const change = (next: Rule[]): void => {
-    if (blocked) return;
-    setWorking(next);
+  /** A change of the list: refused while blocked or while a rule is open in the editor. */
+  const change = (next: Rule[], focus: Focus): void => {
+    if (rowsLocked) return;
+    focusNext.current = focus;
+    update({ ...d, working: next });
     edited();
   };
 
-  const startEdit = (index: number | null): void => {
-    if (blocked || editing !== null) return;
-    if (index === null && working.length >= MAX_RULES) return;
-    setEditing({ index, draft: index === null ? EMPTY_DRAFT : draftOf(working[index]!), touched: index !== null });
+  const startEdit = (target: Rule | null): void => {
+    if (rowsLocked) return;
+    if (target === null && working.length >= MAX_RULES) return;
+    focusNext.current = { testid: 'rule-site' };
+    slot.set({ ...d, editing: { target, draft: target === null ? EMPTY_DRAFT : draftOf(target), touched: target !== null } });
   };
-  const setDraft = (k: keyof RuleDraft) => (e: Event) => {
+  const setDraft = (k: Field) => (e: Event) => {
+    if (blocked) return;
     const v = (e.currentTarget as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement).value;
-    setEditing((ed) => (ed === null ? ed : { ...ed, touched: true, draft: { ...ed.draft, [k]: k === 'action' ? (isOutcome(v) ? v : ed.draft.action) : v } }));
+    slot.set((prev) => {
+      const ed = prev?.editing;
+      if (prev === null || ed === null || ed === undefined) return prev;
+      return { ...prev, editing: { ...ed, touched: true, draft: { ...ed.draft, [k]: k === 'action' ? (isOutcome(v) ? v : ed.draft.action) : v } } };
+    });
+  };
+  /** Back to the row's Edit button (by identity), or Add rule for a new rule. */
+  const focusAfterEdit = (list: Rule[], rule: Rule | null, isNew: boolean): void => {
+    const at = rule === null ? -1 : list.indexOf(rule);
+    focusNext.current = isNew || at < 0 ? { testid: 'rule-add' } : { testid: 'rule-edit', index: at };
   };
   const saveRule = (): void => {
     if (blocked || editing === null || check === null || !check.ok) return;
-    const { index } = editing;
-    change(index === null ? [...working, check.rule] : working.map((r, i) => (i === index ? check.rule : r)));
-    setEditing(null);
+    const { target } = editing;
+    if (target === null) {
+      const next = [...working, check.rule];
+      focusAfterEdit(next, check.rule, true);
+      update({ ...d, working: next, editing: null });
+      edited();
+      return;
+    }
+    const at = working.indexOf(target);
+    if (at < 0) {
+      // Never written over another rule: the edit is dropped, visibly.
+      focusAfterEdit(working, null, true);
+      update({ ...d, editing: null });
+      setStatus('edit-gone');
+      return;
+    }
+    const next = working.map((r, i) => (i === at ? check.rule : r));
+    focusAfterEdit(next, check.rule, false);
+    update({ ...d, working: next, editing: null });
+    edited();
+  };
+  const cancelEdit = (): void => {
+    if (editing === null) return;
+    focusAfterEdit(working, editing.target, editing.target === null);
+    update({ ...d, editing: null });
   };
 
   const apply = async (): Promise<void> => {
     if (blocked || editing !== null || !dirty || !listCheck.ok) return;
+    conflictSeen.current = false;
+    if (d.stale && !d.armed) {
+      update({ ...d, armed: true });
+      setStatus('confirm');
+      return;
+    }
     setBusy(true);
     edited();
+    writing.current = true;
     const r = await write({ userRules: { format: 'webmcp-firewall.rules', version: 1, rules: working } }, { handled: ['invalid', 'conflict'] });
+    writing.current = false;
     setBusy(false);
     if (r.ok) {
+      slot.set(null);
       setStatus('saved');
-      setStale(false);
-      setConflicted(false);
       return;
     }
     setStatus('not-saved');
-    setConflicted(r.error === 'conflict');
+    if (r.error === 'conflict') {
+      conflictSeen.current = true;
+      slot.set((prev) => (prev === null ? prev : { ...prev, conflicted: true, armed: true }));
+    }
     if (r.error === 'invalid') setSaveErrors(Array.isArray(r.errors) ? r.errors.filter((e): e is string => typeof e === 'string') : []);
   };
 
   const discard = (): void => {
-    if (blocked || !dirty) return;
-    setWorking(stored.rules);
-    setEditing(null);
-    setStale(false);
-    setConflicted(false);
+    if (blocked || (!dirty && editing === null)) return;
+    slot.set(null);
     edited();
   };
 
@@ -333,23 +457,27 @@ export function Rules({ view, write, readOnly }: Omit<SectionProps, 'view'> & { 
     setTestResult(u.match < 0 ? RULES_TEXT.noMatch : RULES_TEXT.matchUser(u.match + 1, ACTION_LABEL[u.action!]));
   };
 
-  const errors: string[] = [];
-  if (editing !== null && editing.touched && check !== null && !check.ok) errors.push(...check.errors);
-  errors.push(...saveErrors);
-  if (!listCheck.ok) errors.push(...listCheck.errors);
-  const shownErrors = errors.slice(0, MAX_ERRORS);
+  const draftErrors = editing !== null && editing.touched && check !== null && !check.ok ? check.errors : [];
+  const shownErrors = [...draftErrors, ...saveErrors, ...(listCheck.ok ? [] : listCheck.errors)].slice(0, MAX_ERRORS);
+  const invalid = new Set(draftErrors.map(fieldOf));
+  /** aria attributes of an editor input: invalid and described by the errors when an error is about it. */
+  const aria = (f: Field) => (invalid.has(f) ? { 'aria-invalid': 'true' as const, 'aria-describedby': f === 'when' ? 'rule-errors rule-when-help' : 'rule-errors' } : f === 'when' ? { 'aria-describedby': 'rule-when-help' } : {});
 
-  const draftRule = check?.ok === true ? check.rule : null;
-  const draftWarning = draftRule !== null && allowsEverything(draftRule) ? (everySite(draftRule.site) ? RULES_TEXT.allowsEverywhere : RULES_TEXT.allowsEverything) : null;
-  const rowsLocked = blocked || editing !== null;
+  const draftWarning = check?.ok === true ? ruleWarning(check.rule) : null;
   const full = working.length >= MAX_RULES;
+  const editingAt = editing?.target == null ? -1 : working.indexOf(editing.target);
 
   return (
-    <section aria-labelledby="section-title" data-testid="rules">
+    <section aria-labelledby="section-title" data-testid="rules" ref={sectionRef}>
       <h2 id="section-title">{RULES_TEXT.title}</h2>
       {readOnly && (
         <p class="notice" data-testid="read-only">
           {READ_ONLY_NOTE}
+        </p>
+      )}
+      {readOnly && slot.value !== null && (
+        <p class="notice" data-testid="rules-unsaved-elsewhere">
+          {RULES_TEXT.unsavedElsewhere}
         </p>
       )}
       <p data-testid="rules-help">{RULES_TEXT.help}</p>
@@ -386,6 +514,11 @@ export function Rules({ view, write, readOnly }: Omit<SectionProps, 'view'> & { 
           {RULES_TEXT.storedUnreadable}
         </p>
       )}
+      {lockDropped && locked && (
+        <p class="alert" role="alert" data-testid="rules-lock-dropped">
+          {RULES_TEXT.lockDropped}
+        </p>
+      )}
       <Locked locked={locked}>
         <fieldset class="plain" disabled={readOnly || busy}>
           {working.length === 0 ? (
@@ -399,13 +532,26 @@ export function Rules({ view, write, readOnly }: Omit<SectionProps, 'view'> & { 
                     <tr key={i} data-testid="rule-row">
                       <RuleCells t={rowTextOf(r)} n={i + 1} />
                       <td>
-                        <button type="button" data-testid="rule-edit" aria-label={`${RULES_TEXT.edit} rule ${i + 1}`} disabled={rowsLocked} onClick={() => startEdit(i)}>
+                        <button type="button" data-testid="rule-edit" aria-label={`${RULES_TEXT.edit} rule ${i + 1}`} disabled={rowsLocked} onClick={() => startEdit(r)}>
                           {RULES_TEXT.edit}
                         </button>{' '}
-                        <button type="button" data-testid="rule-delete" aria-label={`${RULES_TEXT.delete} rule ${i + 1}`} disabled={rowsLocked} onClick={() => !rowsLocked && change(working.filter((_, j) => j !== i))}>
+                        <button
+                          type="button"
+                          data-testid="rule-delete"
+                          aria-label={`${RULES_TEXT.delete} rule ${i + 1}`}
+                          disabled={rowsLocked}
+                          // Focus goes to an Edit button, never to the next Delete: holding Enter deletes one rule.
+                          onClick={() => change(working.filter((_, j) => j !== i), working.length === 1 ? { testid: 'rule-add' } : { testid: 'rule-edit', index: Math.min(i, working.length - 2) })}
+                        >
                           {RULES_TEXT.delete}
                         </button>{' '}
-                        <button type="button" data-testid="rule-up" aria-label={`${RULES_TEXT.up}: rule ${i + 1}`} disabled={rowsLocked || i === 0} onClick={() => !rowsLocked && change(moveRule(working, i, i - 1))}>
+                        <button
+                          type="button"
+                          data-testid="rule-up"
+                          aria-label={`${RULES_TEXT.up}: rule ${i + 1}`}
+                          disabled={rowsLocked || i === 0}
+                          onClick={() => change(moveRule(working, i, i - 1), { testid: 'rule-up', index: i - 1 })}
+                        >
                           {RULES_TEXT.up}
                         </button>{' '}
                         <button
@@ -413,7 +559,7 @@ export function Rules({ view, write, readOnly }: Omit<SectionProps, 'view'> & { 
                           data-testid="rule-down"
                           aria-label={`${RULES_TEXT.down}: rule ${i + 1}`}
                           disabled={rowsLocked || i === working.length - 1}
-                          onClick={() => !rowsLocked && change(moveRule(working, i, i + 1))}
+                          onClick={() => change(moveRule(working, i, i + 1), { testid: 'rule-down', index: i + 1 })}
                         >
                           {RULES_TEXT.down}
                         </button>
@@ -445,23 +591,22 @@ export function Rules({ view, write, readOnly }: Omit<SectionProps, 'view'> & { 
                 saveRule();
               }}
             >
-              <h4 id="rule-editor-title">{editing.index === null ? RULES_TEXT.newRule : RULES_TEXT.editRule(editing.index + 1)}</h4>
+              <h4 id="rule-editor-title">{editingAt < 0 ? RULES_TEXT.newRule : RULES_TEXT.editRule(editingAt + 1)}</h4>
               <label>
-                {RULES_TEXT.site} <input type="text" data-testid="rule-site" maxLength={MAX_CHARS} value={editing.draft.site} onInput={setDraft('site')} />
+                {RULES_TEXT.site} <input type="text" data-testid="rule-site" maxLength={MAX_CHARS} value={editing.draft.site} onInput={setDraft('site')} {...aria('site')} />
               </label>
               <label>
-                {RULES_TEXT.tool} <input type="text" data-testid="rule-tool" maxLength={MAX_CHARS} value={editing.draft.tool} onInput={setDraft('tool')} />
+                {RULES_TEXT.tool} <input type="text" data-testid="rule-tool" maxLength={MAX_CHARS} value={editing.draft.tool} onInput={setDraft('tool')} {...aria('tool')} />
               </label>
               <label>
-                {RULES_TEXT.when}{' '}
-                <textarea data-testid="rule-when" maxLength={RULE_EDIT_TEXT.whenMaxChars} rows={4} aria-describedby="rule-when-help" value={editing.draft.when} onInput={setDraft('when')} />
+                {RULES_TEXT.when} <textarea data-testid="rule-when" maxLength={RULE_EDIT_TEXT.whenMaxChars} rows={4} value={editing.draft.when} onInput={setDraft('when')} {...aria('when')} />
               </label>
               <p id="rule-when-help" class="explain">
                 {RULES_TEXT.conditionsHelp}
               </p>
               <label>
                 {RULES_TEXT.action}{' '}
-                <select data-testid="rule-action" value={editing.draft.action} onChange={setDraft('action')}>
+                <select data-testid="rule-action" value={editing.draft.action} onChange={setDraft('action')} {...aria('action')}>
                   {ACTIONS.map((a) => (
                     <option key={a} value={a}>
                       {ACTION_LABEL[a]}
@@ -470,18 +615,20 @@ export function Rules({ view, write, readOnly }: Omit<SectionProps, 'view'> & { 
                 </select>
               </label>
               <label>
-                {RULES_TEXT.note} <input type="text" data-testid="rule-note" maxLength={MAX_CHARS} value={editing.draft.note} onInput={setDraft('note')} />
+                {RULES_TEXT.note} <input type="text" data-testid="rule-note" maxLength={MAX_CHARS} value={editing.draft.note} onInput={setDraft('note')} {...aria('note')} />
               </label>
-              {draftWarning !== null && (
-                <p class="alert" data-testid="rule-draft-warning">
-                  {draftWarning}
-                </p>
-              )}
+              <p role="status" aria-live="polite" data-testid="rule-draft-live">
+                {draftWarning !== null && (
+                  <span class="alert" data-testid="rule-draft-warning">
+                    {draftWarning}
+                  </span>
+                )}
+              </p>
               <div class="row">
                 <button type="submit" data-testid="rule-save" disabled={blocked || check === null || !check.ok}>
                   {RULES_TEXT.saveRule}
                 </button>
-                <button type="button" data-testid="rule-cancel" onClick={() => setEditing(null)}>
+                <button type="button" data-testid="rule-cancel" onClick={cancelEdit}>
                   {RULES_TEXT.cancel}
                 </button>
               </div>
@@ -489,18 +636,18 @@ export function Rules({ view, write, readOnly }: Omit<SectionProps, 'view'> & { 
           )}
 
           {shownErrors.length > 0 && (
-            <ul class="alert" role="alert" data-testid="rule-errors">
+            <ul class="alert" role="alert" id="rule-errors" data-testid="rule-errors">
               {shownErrors.map((e, i) => (
                 <li key={i}>{shown(e)}</li>
               ))}
             </ul>
           )}
-          {stale && (
+          {d.stale && (
             <p class="alert" role="alert" data-testid="rules-stale">
               {RULES_TEXT.stale}
             </p>
           )}
-          {!stale && conflicted && (
+          {!d.stale && d.conflicted && (
             <p class="alert" role="alert" data-testid="rules-conflict">
               {RULES_TEXT.conflictOther}
             </p>
@@ -514,14 +661,22 @@ export function Rules({ view, write, readOnly }: Omit<SectionProps, 'view'> & { 
             <button type="button" data-testid="rules-apply" disabled={blocked || editing !== null || !dirty || !listCheck.ok} onClick={() => void apply()}>
               {RULES_TEXT.apply}
             </button>
-            <button type="button" data-testid="rules-discard" disabled={blocked || !dirty} onClick={discard}>
+            <button type="button" data-testid="rules-discard" disabled={blocked || (!dirty && editing === null)} onClick={discard}>
               {RULES_TEXT.discard}
             </button>
           </div>
         </fieldset>
       </Locked>
       <p class="notice" role="status" aria-live="polite" data-testid="rules-status">
-        {status === 'saved' ? RULES_TEXT.saved : status === 'not-saved' ? RULES_TEXT.notSaved : ''}
+        {status === 'saved'
+          ? RULES_TEXT.saved
+          : status === 'not-saved'
+            ? RULES_TEXT.notSaved
+            : status === 'confirm'
+              ? RULES_TEXT.confirmReplace
+              : status === 'edit-gone'
+                ? RULES_TEXT.editGone
+                : ''}
       </p>
 
       <section aria-labelledby="rule-test-title" data-testid="rule-test">

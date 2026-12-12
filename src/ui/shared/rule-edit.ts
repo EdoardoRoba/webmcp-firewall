@@ -37,6 +37,16 @@ export const RULE_EDIT_TEXT = Object.freeze({
   notJson: 'Conditions: not valid JSON',
   whenTooLong: `Conditions: at most ${WHEN_MAX_CHARS.toLocaleString('en-US')} characters`,
   siteSpaces: 'site: must not contain spaces (a site name has none, so it would never match)',
+  siteUrl: 'Write the site as bank.test, without https:// or a path.',
+  sitePort: 'Leave out the default port.',
+  siteIdn: (form: string | null): string => (form === null ? 'Write international names in their xn-- form.' : `Write international names in their xn-- form: ${form}`),
+  warnings: Object.freeze({
+    everyToolOnSite:
+      "This rule lets every call to any tool on this site through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called decoy tool, or a call whose input could not be read in full still stop it.",
+    everyToolEverySite:
+      "This rule lets every call to any tool on every site through without asking, even calls the protection level would ask about or block. Only your organization's rules, a called decoy tool, or a call whose input could not be read in full still stop it.",
+    oneToolEverySite: 'This rule allows this tool on every site without asking. Any site can give a tool this name.',
+  }),
   argsNotJson: 'Arguments: not valid JSON',
   argsTooLong: `Arguments: at most ${ARGS_MAX_CHARS.toLocaleString('en-US')} characters`,
   testSite: 'Site: write a site as the firewall sees it, such as example.test or localhost:5190 (lower case, no https://, no path).',
@@ -67,8 +77,47 @@ export function draftOf(r: Rule): RuleDraft {
  * prefix). Conditions: '' (or only spaces) means none; else plain `JSON.parse`. An empty note is
  * left out.
  */
+/** A site pattern that holds a scheme, a path, user info or a query: no site key has one. */
+const URL_PARTS = /[/@]|\?[^?*]*[=&]/;
+/** Anything but printable ASCII: no site key holds it (spaces and controls are refused before this). */
+const NON_ASCII = /[^ -~]/;
+
+/** The site pattern with each international label in its xn-- form, or null when a label also holds a wildcard. */
+function idnForm(site: string): string | null {
+  const m = /^(.*?)(:[0-9*?]+)?$/s.exec(site)!;
+  const labels = m[1]!.split('.').map((label) => {
+    if (!NON_ASCII.test(label)) return label;
+    if (/[*?]/.test(label)) return null;
+    try {
+      return new URL(`http://${label}/`).hostname;
+    } catch {
+      return null;
+    }
+  });
+  return labels.includes(null) ? null : `${labels.join('.')}${m[2] ?? ''}`;
+}
+
+/** Why a site pattern can never match a site key as the engine makes it, or null. Upper case is not a reason (matching ignores case). */
+function siteProblem(site: string): string | null {
+  if (/\s/.test(site)) return RULE_EDIT_TEXT.siteSpaces;
+  if (URL_PARTS.test(site)) return RULE_EDIT_TEXT.siteUrl;
+  if (NON_ASCII.test(site)) return RULE_EDIT_TEXT.siteIdn(idnForm(site));
+  return null;
+}
+
+/**
+ * Whether a stored rule's site pattern can never match: it holds a space, a scheme, a path, user
+ * info, a query or a non-ASCII character, none of which a site key has. (A default port is refused
+ * in the editor but is not listed here: `host:443` is the key of an http site on port 443.)
+ */
+export function siteNeverMatches(site: unknown): boolean {
+  return typeof site === 'string' && siteProblem(site) !== null;
+}
+
 export function ruleOf(d: RuleDraft): { ok: true; rule: Rule } | { ok: false; errors: string[] } {
-  if (/\s/.test(d.site)) return { ok: false, errors: [RULE_EDIT_TEXT.siteSpaces] };
+  const problem = siteProblem(d.site);
+  if (problem !== null) return { ok: false, errors: [problem] };
+  if (/:(443|80)$/.test(d.site)) return { ok: false, errors: [RULE_EDIT_TEXT.sitePort] };
   let when: unknown;
   if (d.when.length > WHEN_MAX_CHARS) return { ok: false, errors: [RULE_EDIT_TEXT.whenTooLong] };
   if (d.when.trim() !== '') {
@@ -78,7 +127,8 @@ export function ruleOf(d: RuleDraft): { ok: true; rule: Rule } | { ok: false; er
       return { ok: false, errors: [RULE_EDIT_TEXT.notJson] };
     }
   }
-  const rule: Record<string, unknown> = { site: d.site, tool: d.tool };
+  // Matching ignores case; the stored pattern is lower case, as site keys are.
+  const rule: Record<string, unknown> = { site: d.site.toLowerCase(), tool: d.tool };
   if (when !== undefined) rule.when = when;
   rule.action = d.action;
   if (d.note !== '') rule.note = d.note;
@@ -124,15 +174,36 @@ export function testRule(rules: Rule[], site: string, tool: string, argsText: st
   }
 }
 
-/** A tool glob made only of wildcards: it matches every tool name (`*`), or every one of a few characters or more. */
-const everyTool = (glob: unknown): boolean => typeof glob === 'string' && /^[*?]+$/.test(glob) && glob.includes('*');
-/** A site glob made only of `*`: every site. */
-export const everySite = (glob: unknown): boolean => typeof glob === 'string' && /^\*+$/.test(glob);
+/** A glob made only of wildcards with at least one `*`: it matches every value (`*`), or every one of a few characters or more. */
+const wildcardOnly = (glob: unknown): boolean => typeof glob === 'string' && /^[*?]+$/.test(glob) && glob.includes('*');
 
-/** An allow rule with no conditions for every tool: it lets every call to the site's tools through without the checks. */
-export function allowsEverything(r: Rule): boolean {
-  if (!isObj(r) || r.action !== 'allow' || !everyTool(r.tool)) return false;
-  return r.when === undefined || (isObj(r.when) && Object.keys(r.when).length === 0);
+/**
+ * The warning an allow rule with no conditions needs, or null: every tool on one site, every tool
+ * on every site, or one tool on every site (any site can give a tool that name).
+ */
+export function ruleWarning(r: Rule): string | null {
+  if (!isObj(r) || r.action !== 'allow') return null;
+  if (!(r.when === undefined || (isObj(r.when) && Object.keys(r.when).length === 0))) return null;
+  const W = RULE_EDIT_TEXT.warnings;
+  const everySite = wildcardOnly(r.site);
+  if (wildcardOnly(r.tool)) return everySite ? W.everyToolEverySite : W.everyToolOnSite;
+  return everySite ? W.oneToolEverySite : null;
+}
+
+/** An allow rule with no conditions for every tool. */
+export const allowsEverything = (r: Rule): boolean => {
+  const w = ruleWarning(r);
+  return w === RULE_EDIT_TEXT.warnings.everyToolOnSite || w === RULE_EDIT_TEXT.warnings.everyToolEverySite;
+};
+
+/** A comparable key of a rule list: field order fixed, an empty note the same as none. A list that cannot be read gets a key of its own. */
+let unreadableKeys = 0;
+export function rulesKey(rules: readonly unknown[]): string {
+  try {
+    return JSON.stringify(rules.map((r) => (isObj(r) ? [r.site, r.tool, r.when, r.action, r.note === '' ? undefined : r.note] : r)));
+  } catch {
+    return `\u0000${++unreadableKeys}`;
+  }
 }
 
 const valueText = (v: unknown): string => {
