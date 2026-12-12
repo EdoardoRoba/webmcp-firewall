@@ -14,6 +14,7 @@ import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { BrowserContext, Page } from '@playwright/test';
 import { FAIL_OPEN_MS } from '../src/shared/constants';
+import { EMPTY_HELP } from '../src/ui/shared/EmptyState';
 import { CdpAgent } from './support/agent';
 import { expect, fixtureUrl, test, type Approvals } from './support/fixtures';
 
@@ -359,13 +360,17 @@ test('screens: empty states @screens', async ({ dashboard }) => {
   const dash = await dashboard.open();
   await expect(dash.getByTestId('mode-simple')).toBeChecked();
   await expect(dash.getByTestId('preset')).toBeVisible();
+  await expect(dash.getByTestId('recent-blocks-empty')).toContainText(EMPTY_HELP.recentBlocks);
   await shot(dash, 'empty-overview');
   await section(dash, 'sites');
   await expect(dash.getByText('No sites yet.')).toBeVisible();
+  await expect(dash.getByTestId('sites-empty')).toContainText(EMPTY_HELP.sites);
   await shot(dash, 'empty-sites');
   await narrowShot(dash, 'empty-sites-320');
   await section(dash, 'settings');
   await expect(dash.getByText('Nothing is allowed for this session.')).toBeVisible();
+  await expect(dash.getByTestId('grants-empty')).toContainText(EMPTY_HELP.grants);
+  await expect(dash.getByTestId('pin-sites-empty')).toContainText(EMPTY_HELP.pinSites);
   await shot(dash, 'empty-settings');
   await advanced(dash);
   await section(dash, 'log');
@@ -373,13 +378,28 @@ test('screens: empty states @screens', async ({ dashboard }) => {
   await dash.getByTestId('log-filter-outcome').selectOption('block');
   await dash.getByTestId('log-apply').click();
   await expect(dash.getByTestId('log-status')).toHaveText('No log entries match.');
+  await expect(dash.getByTestId('log-empty-help')).toHaveText(EMPTY_HELP.logFiltered);
   await shot(dash, 'empty-log');
   await narrowShot(dash, 'empty-log-320');
   await section(dash, 'rules');
-  await expect(dash.getByTestId('rules-empty')).toBeVisible();
+  await expect(dash.getByTestId('rules-empty')).toContainText(EMPTY_HELP.rules);
   await shot(dash, 'empty-rules');
   await section(dash, 'scan');
-  await expect(dash.getByTestId('scan-no-tab')).toBeVisible();
+  await expect(dash.getByTestId('scan-no-tab')).toContainText(EMPTY_HELP.scanNoTab);
   await shot(dash, 'empty-scan');
   await narrowShot(dash, 'empty-scan-320');
+});
+
+/** The welcome page (Task 7): wide and at 320 px, then under a policy that sets the level. */
+test('screens: the welcome page, a person\'s own browser and a level set by the organization @screens', async ({ context, dashboard, engine }) => {
+  const dash = await dashboard.open();
+  const opened = context.waitForEvent('page');
+  await dash.getByTestId('open-welcome').click();
+  const welcome = await opened;
+  await expect(welcome.getByTestId('welcome-level')).toBeVisible();
+  await shot(welcome, 'welcome');
+  await narrowShot(welcome, 'welcome-320');
+  await engine.setManaged({ preset: 'strict' });
+  await expect(welcome.getByTestId('locked-note')).toBeVisible();
+  await shot(welcome, 'welcome-locked');
 });

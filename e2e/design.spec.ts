@@ -9,7 +9,8 @@
  * Widths (preflight P1): the dashboard and the approval window must reflow at 320 px. The toolbar
  * popup is the one fixed-width surface (Chrome sizes it to its content), so it is checked at its
  * own width (360 px), and no text inside it may be cut off (no element wider inside than it shows,
- * except `pre`, which scrolls on purpose). Tasks 4 to 7 add their surfaces through `checkSurface`.
+ * except `pre`, which scrolls on purpose). Tasks 4 to 7 add their surfaces through `checkSurface`;
+ * the welcome page (Task 7) is checked at 320 px like the dashboard.
  */
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -308,6 +309,18 @@ test('design: the Policy section and a locked level at 320 px, under a policy se
   // The section has no control of its own: the keyboard focus is put on its tab.
   await checkSurface(dash, 'advanced-policy', { focus: (p) => byKeyboard(p, 'nav-policy') });
   await engine.setManaged(undefined);
+  expect(dashboard.foreignRequests()).toEqual([]);
+});
+
+test('design: the welcome page at 320 px, opened from the dashboard footer link @design', async ({ context, dashboard, extensionId }) => {
+  const dash = await dashboard.open();
+  const opened = context.waitForEvent('page');
+  await dash.getByTestId('open-welcome').click();
+  const welcome = await opened;
+  await welcome.waitForLoadState('load');
+  expect(welcome.url()).toBe(`chrome-extension://${extensionId}/welcome.html`);
+  await expect(welcome.getByTestId('welcome-level')).toBeVisible();
+  await checkSurface(welcome, 'welcome', { focus: (p) => byKeyboard(p, 'welcome-open-dashboard') });
   expect(dashboard.foreignRequests()).toEqual([]);
 });
 

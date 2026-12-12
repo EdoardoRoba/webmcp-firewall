@@ -199,7 +199,7 @@ test('rules export then import round-trips @dashboard', async ({ context, engine
   // Delete the rule and save.
   await go(dash, 'rules', RULES_TEXT.title);
   await dash.getByTestId('rule-delete').click();
-  await expect(dash.getByTestId('rules-empty')).toHaveText(RULES_TEXT.empty);
+  await expect(dash.getByTestId('rules-empty').locator('.empty-title')).toHaveText(RULES_TEXT.empty);
   await dash.getByTestId('rules-apply').click();
   await expect(dash.getByTestId('rules-status')).toHaveText(RULES_TEXT.saved);
 
