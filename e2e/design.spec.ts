@@ -86,6 +86,24 @@ async function checkSurface(page: Page, name: string, opts: { width?: number; fo
       return { focusVisible: el.matches(':focus-visible'), style: s.outlineStyle, width: s.outlineWidth, colour: s.outlineColor, offset: s.outlineOffset };
     });
     expect(ring, `${name} ${colorScheme}: the focused control's ring`).toEqual({ focusVisible: true, style: 'solid', width: '2px', colour: FOCUS[colorScheme], offset: '2px' });
+    // Painted, not only styled: the ring's box (the control plus offset and width, 4 px each side),
+    // scrolled into view, lies inside the window and inside every ancestor that clips its content.
+    const clipped = await page.evaluate(() => {
+      const el = document.activeElement as HTMLElement;
+      el.scrollIntoView({ block: 'center', inline: 'nearest' });
+      const r = el.getBoundingClientRect();
+      const ring = { l: r.left - 4, t: r.top - 4, r: r.right + 4, b: r.bottom + 4 };
+      const out: string[] = [];
+      if (ring.l < 0 || ring.t < 0 || ring.r > window.innerWidth || ring.b > window.innerHeight) out.push('outside the window');
+      for (let a = el.parentElement; a !== null && a !== document.documentElement; a = a.parentElement) {
+        const s = getComputedStyle(a);
+        if (s.overflowX === 'visible' && s.overflowY === 'visible' && s.clipPath === 'none') continue;
+        const c = a.getBoundingClientRect();
+        if (ring.l < c.left || ring.t < c.top || ring.r > c.right || ring.b > c.bottom) out.push(`clipped by <${a.tagName.toLowerCase()} class="${a.className}">`);
+      }
+      return out;
+    });
+    expect(clipped, `${name} ${colorScheme}: the focus ring is cut off`).toEqual([]);
     await save(page, colorScheme === 'dark' ? `${name}-dark` : name);
   }
   await page.emulateMedia({ colorScheme: 'light' });
@@ -105,9 +123,24 @@ async function checkSurface(page: Page, name: string, opts: { width?: number; fo
   expect(await duration(), `${name}: button transition, reduced motion`).toBe('0s');
   await page.emulateMedia({ reducedMotion: 'no-preference' });
 
-  // Forced colours: every button keeps a solid border (its shape), and the render is saved.
+  // Forced colours. What this proves: under `forced-colors: active` our own rules hold, so every
+  // button keeps a solid border (its shape), and a checkbox or radio draws its mark (a border, which
+  // the system repaints) only when checked, so checked and unchecked never look alike. What it does
+  // not prove: how a real contrast theme paints. Chrome on macOS switches the media query under
+  // emulation but applies no system palette, so the saved render shows our colours, not Windows'.
   await page.emulateMedia({ forcedColors: 'active' });
   await settle(page);
+  const marks = await page.evaluate(() =>
+    [...document.querySelectorAll<HTMLInputElement>("input[type='checkbox'], input[type='radio']")]
+      .filter((i) => i.getClientRects().length > 0)
+      .map((i) => {
+        const m = getComputedStyle(i, '::before');
+        const drawn = ['Top', 'Right', 'Bottom', 'Left'].some((side) => parseFloat(m.getPropertyValue(`border-${side.toLowerCase()}-width`)) > 0);
+        return drawn === i.checked ? null : `${i.outerHTML.slice(0, 80)} checked=${i.checked} mark drawn=${drawn}`;
+      })
+      .filter((x) => x !== null),
+  );
+  expect(marks, `${name}: checkbox and radio marks in forced colours`).toEqual([]);
   const borders = await page.evaluate(() =>
     [...document.querySelectorAll<HTMLElement>('button:not(.link)')].filter((b) => b.getClientRects().length > 0).filter((b) => getComputedStyle(b).borderTopStyle !== 'solid' || parseFloat(getComputedStyle(b).borderTopWidth) < 1).map((b) => b.outerHTML.slice(0, 80)),
   );
@@ -176,6 +209,35 @@ test('design: the dashboard, Simple overview and Advanced rules, at 320 px @desi
   await dash.getByTestId('rule-add').click();
   await dash.getByTestId('rule-site').fill('localhost:5190');
   await checkSurface(dash, 'advanced-rules', { focus: (p) => p.getByTestId('rule-site').focus() });
+  expect(dashboard.foreignRequests()).toEqual([]);
+});
+
+test('design: the dashboard, Simple sites and the Advanced log (and a trace) at 320 px @design', async ({ context, dashboard }) => {
+  const tools = await context.newPage();
+  const agent = await CdpAgent.attach(tools);
+  await tools.goto(fixtureUrl('tools.html'));
+  await agent.waitForTool('echo_tool');
+  await agent.invoke('echo_tool', { x: 'a' });
+  const dash = await dashboard.open();
+  await dash.getByTestId('nav-sites').click();
+  await expect(dash.getByTestId('site-row').first()).toBeVisible();
+  // A checked checkbox (Tools on) and radios, for the forced-colours mark check.
+  await checkSurface(dash, 'simple-sites');
+  await dash.setViewportSize({ width: 1280, height: 720 });
+  await dash.getByTestId('mode-advanced').click();
+  await dash.getByTestId('nav-log').click();
+  await expect(dash.getByTestId('log-row').first()).toBeVisible();
+  // Fix I2: the Type select used to run past the window at 320 px.
+  await checkSurface(dash, 'advanced-log');
+  await dash.setViewportSize({ width: 1280, height: 720 });
+  await dash.getByTestId('log-row').filter({ hasText: 'echo_tool' }).first().getByRole('button').click();
+  await expect(dash.getByTestId('trace')).toBeVisible();
+  await checkSurface(dash, 'advanced-log-trace');
+  // An unchecked checkbox (Trap tools, off by default): fix C1, its mark must not show in forced colours.
+  await dash.setViewportSize({ width: 1280, height: 720 });
+  await dash.getByTestId('nav-settings').click();
+  await expect(dash.getByTestId('decoys-switch')).not.toBeChecked();
+  await checkSurface(dash, 'advanced-settings');
   expect(dashboard.foreignRequests()).toEqual([]);
 });
 
