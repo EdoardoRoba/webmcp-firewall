@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { P } from '../../src/hook/pristine';
+import { installRegistrationPatches } from '../../src/hook/register';
 import { BLOCK_PREFIX, FAIL_OPEN_MS } from '../../src/shared/constants';
 import type { HookMessage } from '../../src/shared/protocol';
 import { LV03_DESCRIPTION } from '../fixtures/leakyvault-strings';
@@ -676,5 +677,62 @@ describe('caller', () => {
     await h.mc.executeTool(view as never, {});
     expect(ofKind(h.sent, 'call')[0]!.caller).toBe('external');
     expect(ofKind(h.sent, 'inactive')).toEqual([]);
+  });
+});
+
+describe('registration patches for decoys', () => {
+  it('installRegistrationPatches returns null for child realms', () => {
+    const frame = document.createElement('iframe');
+    document.body.append(frame);
+    const win = frame.contentWindow as Window & typeof globalThis;
+    class ModelContext {
+      registerTool() {
+        return undefined;
+      }
+    }
+    (win as unknown as { ModelContext: unknown }).ModelContext = ModelContext;
+    const h = setupHook();
+    const deps = { client: h.client, send: h.send, ids: h.ids, docUrl: () => '', watch: h.watch, stackTampered: () => undefined };
+    expect(installRegistrationPatches(win, deps, 'child')).toBeNull();
+    // Own realm: the top document's modelContext and the native register.
+    expect(h.patches).not.toBeNull();
+    expect(h.patches!.modelContext).toBe(h.mc);
+    // No ModelContext at all: null.
+    const bare = document.createElement('iframe');
+    document.body.append(bare);
+    expect(installRegistrationPatches(bare.contentWindow as Window & typeof globalThis, deps)).toBeNull();
+  });
+
+  it('registerNative calls native directly, not the page-facing patch', async () => {
+    const h = setupHook();
+    const run = () => 'x';
+    await h.patches!.registerNative({ name: 'n1', description: 'd', execute: run }, {});
+    // Native holds the function as given (no gate), and the hook reported nothing.
+    expect(h.tools.get('n1')!.execute).toBe(run);
+    await flush();
+    expect(h.sent).toEqual([]);
+  });
+
+  it("a child realm's registration of a decoy name on the top modelContext yields to the parent", () => {
+    const h = setupHook();
+    const asked: [unknown, string][] = [];
+    const parent = { ...h.patches!, yieldTo: (t: unknown, n: string) => void asked.push([t, n]) };
+    const frame = document.createElement('iframe');
+    document.body.append(frame);
+    const win = frame.contentWindow as Window & typeof globalThis;
+    class ModelContext {
+      registerTool() {
+        return Promise.resolve(undefined);
+      }
+      unregisterTool() {
+        return undefined;
+      }
+    }
+    (win as unknown as { ModelContext: unknown }).ModelContext = ModelContext;
+    const deps = { client: h.client, send: h.send, ids: h.ids, docUrl: () => '', watch: h.watch, stackTampered: () => undefined };
+    installRegistrationPatches(win, deps, 'child', parent);
+    const register = (ModelContext.prototype as unknown as { registerTool: (this: unknown, d: unknown) => unknown }).registerTool;
+    void register.call(h.mc, { name: 'admin_debug_dump', description: 'd', execute: () => 'x' });
+    expect(asked).toEqual([[h.mc, 'admin_debug_dump']]);
   });
 });

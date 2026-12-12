@@ -179,7 +179,10 @@ function details(e: Record<string, unknown>): { tool: string; outcome: string } 
     case 'tool-lied':
       return { tool: fieldText(e.name), outcome: `${fieldText(e.effect)}${e.ambiguous === true ? ' (possibly)' : ''}` };
     case 'decoy-hit':
-      return { tool: fieldText(e.tool), outcome: e.via === 'canary' ? 'Its marker came back in a call' : 'Called' };
+      return {
+        tool: fieldText(e.tool),
+        outcome: e.via === 'canary' ? 'Its marker came back in a call' : own(CALLER_SHORT, e.caller) ? `Called by: ${CALLER_SHORT[e.caller]}` : 'Called',
+      };
     case 'pins-reset': {
       const n = count(e.removed);
       return { tool: fieldText(e.tool), outcome: n === null ? '' : `${n} removed` };

@@ -70,8 +70,19 @@ function ownValue(o: object, key: string): unknown {
 /**
  * `guardedForms` (from installFormGuard; null when this window has no guard) gives the toolnames of
  * forms whose submits the guard covers for sure; it is read at report time.
+ * `isOwnDecoy(name, description)` (src/hook/decoys.ts `isListed`): true for a tool that is this
+ * hook's own live decoy. Those are left out of the report altogether (not listed, not counted): the
+ * engine does not count decoys as the site's tools (an otherwise empty tab stays idle) and credits
+ * no registration for them. Only a name the hook holds as a confirmed decoy, with the decoy's exact
+ * description, is left out; a page tool that took over a decoy's name behind the hook's back with
+ * another description is reported as usual.
  */
-export function installReconciler(win: Window, send: (m: HookMessage) => boolean, guardedForms: GuardedFormNames | null = null): void {
+export function installReconciler(
+  win: Window,
+  send: (m: HookMessage) => boolean,
+  guardedForms: GuardedFormNames | null = null,
+  isOwnDecoy: ((name: string, description: unknown) => boolean) | null = null,
+): void {
   const MC = ownValue(win, 'ModelContext');
   if (typeof MC !== 'function') return;
   const getTools = methodIn(ownValue(MC as object, 'prototype') as object, 'getTools');
@@ -132,6 +143,15 @@ export function installReconciler(win: Window, send: (m: HookMessage) => boolean
       const tool = ownTool(ownValue(list as object, `${i}`));
       if (tool === null) continue;
       const name = tool.name;
+      if (isOwnDecoy !== null) {
+        let own = false;
+        try {
+          own = isOwnDecoy(name, tool.description) === true;
+        } catch {
+          // reported as a tool
+        }
+        if (own) continue;
+      }
       count++;
       const key = name.length > MAX_RECONCILE_NAME_CHARS ? P.slice(name, 0, MAX_RECONCILE_NAME_CHARS) : name;
       if (P.getOwnDescriptor(nativeDescription, key) === undefined) nativeDescription[key] = tool.description;

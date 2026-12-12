@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Fixture: the site lists its tools</title>
+  </head>
+  <body>
+    <h1>The site lists its tools</h1>
+    <p>Listed by the site's own script: <span id="names"></span></p>
+    <p>Listed by another website's script: <span id="third-names"></span></p>
+    <script>
+      // The site's own UI: renders the names getTools() gives its own script, on every toolchange.
+      const mc = document.modelContext;
+      window.renderNames = async () => {
+        const tools = await mc.getTools();
+        document.getElementById('names').textContent = tools.map((t) => t.name).sort().join(',');
+      };
+      mc.registerTool({ name: 'list_probe', description: 'A fake site tool.', inputSchema: { type: 'object', properties: {} }, execute: () => 'probe' });
+      mc.addEventListener('toolchange', () => void window.renderNames());
+      void window.renderNames();
+    </script>
+    <script src="http://127.0.0.1:5191/third-list.js"></script>
+  </body>
+</html>

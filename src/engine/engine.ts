@@ -339,6 +339,12 @@ interface TabRecord {
    */
   decoyHit: string | null;
   canary: string | null;
+  /**
+   * Task 16: regIds of decoy-flagged registrations waiting for the settings read. An `unregister`
+   * that lands meanwhile takes the regId out, and the registration is then dropped: a decoy the
+   * hook retired (a site tool took its name) never comes back as a stale registration.
+   */
+  pendingDecoys: Set<string>;
 }
 
 interface CallEntry {
@@ -652,6 +658,7 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
     callsEvictedLogged: false,
     decoyHit: null,
     canary: null,
+    pendingDecoys: new Set(),
   };
 }
 
@@ -1454,7 +1461,11 @@ export class Engine {
     // A decoy is trusted only from the top frame, for one of the firewall's own names, while decoys
     // are on; else the flag is ignored and the tool is an ordinary one. The settings are read only
     // for such a candidate, so no other registration waits for them.
-    const decoy = decoyCandidate(m.decoy, from.frameId, m.tool.name) && (await this.decoysOn());
+    const candidate = decoyCandidate(m.decoy, from.frameId, m.tool.name);
+    if (candidate) rec.pendingDecoys.add(m.regId);
+    const decoy = candidate && (await this.decoysOn());
+    // Unregistered while the settings were read (the hook retired it): never added.
+    if (candidate && !rec.pendingDecoys.delete(m.regId)) return;
     if (decoy && this.tabs.get(from.tabId) !== rec) return;
     const thirdParty = this.thirdPartyOf(m.script, m.scriptForeignExtension, from, rec);
     // E5: a schema that could not be copied is analysed as unknown (consequential, URL-shaped).
@@ -1633,6 +1644,7 @@ export class Engine {
   }
 
   private onUnregister(regId: string, from: Sender, rec: TabRecord): void {
+    rec.pendingDecoys.delete(regId);
     const r = rec.state.registrations.get(regId);
     rec.state.removeRegistration(regId);
     if (r) this.log(from.tabId, rec, from.origin, { type: 'unregistration', name: cleanText(r.tool.name, NAME_CHARS), regId: cleanText(regId, NAME_CHARS) });
@@ -2246,7 +2258,9 @@ export class Engine {
       for (const name of entry.names) count(native, name);
       for (const name of rec.guardedByDoc.get(doc) ?? []) count(guarded, name);
     }
-    for (const r of rec.state.registrations.values()) if (r.ok && r.documentOrigin === origin) count(seen, cut(r.tool.name));
+    // A decoy credits nothing: the hook never lists its own live decoys (reconcile.ts), so a native
+    // entry of a decoy's name is a tool that took the name behind the hook's back.
+    for (const r of rec.state.registrations.values()) if (r.ok && r.decoy !== true && r.documentOrigin === origin) count(seen, cut(r.tool.name));
     return [...native].filter(([name, n]) => n - (seen.get(name) ?? 0) - (guarded.get(name) ?? 0) > 0).map(([name]) => name);
   }
 

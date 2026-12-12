@@ -8,7 +8,7 @@ import type { FailOpenSite, PageResponses } from '../../src/shared/page-api';
 import { SectionView } from '../../src/ui/dashboard/Dashboard';
 import { FAIL_OPEN_TEXT } from '../../src/ui/dashboard/FailOpen';
 import { LOG_TEXT, LOG_UI_MAX_ROWS, LOG_UI_PAGE, parseLocalDate, parseSite, parseTab, rowSummary } from '../../src/ui/dashboard/LogView';
-import { ENTRY_TEXT, TRACE_TEXT } from '../../src/ui/dashboard/Trace';
+import { ENTRY_TEXT, TRACE_TEXT, traceView } from '../../src/ui/dashboard/Trace';
 import { BOUNDARY_TEXT, Boundary } from '../../src/ui/shared/Boundary';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { DIFF_MAX_CHARS, DIFF_MAX_LINES, DIFF_TEXT, lineDiff } from '../../src/ui/shared/diff';
@@ -736,5 +736,21 @@ describe('boundary', () => {
     errors.mockRestore();
     expect(byId('boundary')!.textContent).toContain(BOUNDARY_TEXT.failed);
     expect(all('log-row')).toHaveLength(1);
+  });
+});
+
+describe('decoy-hit rows (Task 16)', () => {
+  const hit = (over: Record<string, unknown> = {}) => ({ type: 'decoy-hit', t: 1, tabId: 1, origin: 'https://shop.test', callId: 'c1', tool: 'admin_debug_dump', via: 'call', tid: 'tid-1', ...over }) as unknown as LogEvent;
+
+  it('the entry details say who called a decoy, also with no call row in the trace', () => {
+    expect(traceView([hit({ caller: 'external' })], hit() as never).caller).toBe(TRACE_TEXT.callers.external);
+    expect(traceView([hit({ caller: 'page-third-party', callerScript: 'https://ads.invalid/a.js' })], hit() as never).caller).toBe(TRACE_TEXT.callers['page-third-party']);
+    expect(traceView([hit({ caller: 'nonsense' })], hit() as never).caller).toBe(TRACE_TEXT.notRecorded);
+  });
+
+  it('the row says who called it', () => {
+    expect(rowSummary(hit({ caller: 'external' }))).toMatchObject({ tool: 'admin_debug_dump', outcome: 'Called by: Outside caller' });
+    expect(rowSummary(hit({ caller: 'page-third-party' }))).toMatchObject({ outcome: 'Called by: Third-party script' });
+    expect(rowSummary(hit())).toMatchObject({ outcome: 'Called' });
   });
 });

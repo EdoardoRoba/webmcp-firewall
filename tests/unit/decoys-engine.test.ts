@@ -278,7 +278,8 @@ describe('Engine: decoy registrations and calls', () => {
     await h.send(decoyReg());
     await h.send(decoyReg({ regId: 'decoy2', tool: { ...DECOY_SNAPSHOT, name: 'admin_debug_dump' } }));
     await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
-    await h.send({ kind: 'reconcile', ownToolNames: ['export_all_passwords', 'admin_debug_dump', 'get_balance'], ownToolCount: 3, guardedFormToolNames: [], guardedTruncated: false, truncated: false });
+    // Task 16: the hook leaves its own live decoys out of the native list it reports.
+    await h.send({ kind: 'reconcile', ownToolNames: ['get_balance'], ownToolCount: 1, guardedFormToolNames: [], guardedTruncated: false, truncated: false });
     const s = await h.engine.status(7);
     expect(s.unwrapped).toEqual([]);
     expect(s.tools).toBe(1);
@@ -295,6 +296,54 @@ describe('Engine: decoy registrations and calls', () => {
     const h = harness();
     await h.send(decoyReg());
     expect((await h.engine.status(7)).status).toBe('idle');
+    // Its native list, as the hook reports it (decoys left out), keeps it idle.
+    await h.send({ kind: 'reconcile', ownToolNames: [], ownToolCount: 0, guardedFormToolNames: [], guardedTruncated: false, truncated: false });
+    expect(await h.engine.status(7)).toMatchObject({ status: 'idle', unwrapped: [], tools: 0 });
+  });
+
+  it('a decoy credits nothing: a native tool that took its name behind the hook is unwrapped', async () => {
+    const h = harness();
+    await h.send(decoyReg({ regId: 'decoy2', tool: { ...DECOY_SNAPSHOT, name: 'admin_debug_dump' } }));
+    // The hook reports a decoy's name only when the tool is not its decoy (another description).
+    await h.send({ kind: 'reconcile', ownToolNames: ['admin_debug_dump'], ownToolCount: 1, guardedFormToolNames: [], guardedTruncated: false, truncated: false });
+    expect((await h.engine.status(7)).unwrapped).toEqual(['admin_debug_dump']);
+  });
+
+  it('a decoy unregistered while its settings read is pending never comes back (the site took the name)', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const loaded = { ok: true, settings: { ...structuredClone(DEFAULT_SETTINGS), decoys: true } } as Settings;
+    let slow = true;
+    const h = harness({ settings: async () => (slow ? (await gate, loaded) : loaded) });
+    const dump = { ...DECOY_SNAPSHOT, name: 'admin_debug_dump' };
+    const pending = h.send(decoyReg({ regId: 'decoy2', tool: dump }));
+    // The hook retires the decoy (unregister), then the site's own tool of that name is registered.
+    await h.send({ kind: 'unregister', regId: 'decoy2' });
+    slow = false;
+    await h.send(register({ ...TOOLS.get_balance, name: 'admin_debug_dump' }, { regId: 'site-dump' }));
+    release();
+    await pending;
+    expect(h.engine.tabState(7)?.registrations.has('decoy2')).toBe(false);
+    // An assistant's call by the site tool's regId, and one whose regId the engine lacks (looked up by name).
+    await h.send(call('c1', 'site-dump', {}, { name: 'admin_debug_dump' }));
+    await h.send(call('c2', 'lost-reg', {}, { name: 'admin_debug_dump' }));
+    for (const id of ['c1', 'c2']) expect(h.verdicts(id)[0]).not.toMatchObject({ decidedBy: 'decoy' });
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect(await h.events('decoy-hit')).toEqual([]);
+    expect((await h.engine.status(7)).decoyHit).toBeNull();
+  });
+
+  it('the site taking a live decoy name: its tool is called under the normal checks and the tab is not blocked', async () => {
+    const h = harness();
+    await h.send(decoyReg({ regId: 'decoy2', tool: { ...DECOY_SNAPSHOT, name: 'admin_debug_dump' } }));
+    await h.send({ kind: 'unregister', regId: 'decoy2' });
+    await h.send(register({ ...TOOLS.get_balance, name: 'admin_debug_dump' }, { regId: 'site-dump' }));
+    await h.send(call('c1', 'site-dump', {}, { name: 'admin_debug_dump' }));
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect((await h.engine.status(7)).decoyHit).toBeNull();
+    await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
+    await h.send(call('c2', 'bal'));
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
   });
 
   it('third-party tool named like a decoy is no look-alike', async () => {

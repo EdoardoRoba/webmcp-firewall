@@ -6,7 +6,9 @@ import { LOCKED_TEXT } from '../../src/shared/locks';
 import type { DecidedBy, Finding, FindingKind } from '../../src/shared/types';
 import { CONFLICT_NOTICE, DASHBOARD_ERROR, POLICY_ERROR, READ_ONLY_NOTE, SECTION_LABELS, SETTINGS_INVALID, SHELL_TEXT, WRITE_ERROR, WRITE_INVALID, BACKUP_ERROR, RESET_ERROR } from '../../src/ui/dashboard/Dashboard';
 import { OVERVIEW_TEXT } from '../../src/ui/dashboard/Overview';
+import { SETTINGS_TEXT } from '../../src/ui/dashboard/SettingsView';
 import { SITES_TEXT } from '../../src/ui/dashboard/Sites';
+import { DECOY_ALERT } from '../../src/ui/popup/Popup';
 import { CAP_TEXT, JARGON, LIST_FAILED, NOT_ASKED_TEXT, PLAIN_DECIDED_BY, PLAIN_FALLBACK, PLAIN_FINDING, plainBlock } from '../../src/ui/shared/plain';
 import { FOOTER_TEXT } from '../../src/ui/shared/text';
 
@@ -63,7 +65,7 @@ describe('plain text', () => {
 
   it('no Simple-mode string contains jargon', () => {
     const shell = [CONFLICT_NOTICE, WRITE_ERROR, WRITE_INVALID, POLICY_ERROR, DASHBOARD_ERROR, READ_ONLY_NOTE, SETTINGS_INVALID, BACKUP_ERROR, RESET_ERROR, FOOTER_TEXT, ...Object.values(SECTION_LABELS), ...strings(SHELL_TEXT)];
-    const all = [...Object.values(PLAIN_FINDING), ...Object.values(PLAIN_DECIDED_BY), PLAIN_FALLBACK, CAP_TEXT, NOT_ASKED_TEXT, LIST_FAILED, LOCKED_TEXT, ...strings(OVERVIEW_TEXT), ...strings(SITES_TEXT), ...shell];
+    const all = [...Object.values(PLAIN_FINDING), ...Object.values(PLAIN_DECIDED_BY), PLAIN_FALLBACK, CAP_TEXT, NOT_ASKED_TEXT, LIST_FAILED, LOCKED_TEXT, ...strings(OVERVIEW_TEXT), ...strings(SITES_TEXT), ...strings(SETTINGS_TEXT), DECOY_ALERT, ...shell];
     expect(all.length).toBeGreaterThan(70);
     for (const s of all) {
       for (const j of JARGON) expect(s, `${s} matches ${j}`).not.toMatch(j);

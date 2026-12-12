@@ -273,3 +273,23 @@ export function hasOwnFrame(stack: string, name: string): boolean {
   });
   return hit;
 }
+
+/**
+ * True if a frame on `stack` comes from a script of `origin` (`<origin>/...`, inline code of a
+ * document of that origin included, or a `blob:<origin>/` URL that origin made). Frames of the
+ * hook's own files never count. False for an empty or opaque origin ('null') and for a stack with
+ * no URL frames (code run through CDP).
+ */
+export function hasOriginFrame(stack: string, origin: string): boolean {
+  if (origin === '' || origin === 'null') return false;
+  const plain = `${origin}/`;
+  const blob = `blob:${origin}/`;
+  let hit = false;
+  eachFrame(stack, (f) => {
+    const url = f.url;
+    if (url === null || startsWith(url, OWN_PREFIX)) return false;
+    hit = url === origin || startsWith(url, plain) || startsWith(url, blob);
+    return hit;
+  });
+  return hit;
+}

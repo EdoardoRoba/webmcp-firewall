@@ -11,6 +11,12 @@ import type { FirewallApi } from '../shared/api';
 import { FOOTER_TEXT, inactiveText, POPUP_NOT_RESPONDING, shown, shownInline } from '../shared/text';
 
 export const UNWRAPPED_ALERT = "A tool on this page bypassed the firewall. Use the kill switch to stop this site's tools.";
+/**
+ * A decoy (trap tool) was used on this tab (StatusView.decoyHit). Not "every tool call": the site's
+ * own calls still run. Fixed text: the decoy's name is the firewall's own, but it is not shown.
+ */
+export const DECOY_ALERT =
+  "A trap tool was used on this page. The firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it. If you did not expect this, use the kill switch.";
 /** A subdomain switched off by a parent host's switch: the popup cannot change that one. */
 export const killSwitchViaText = (host: string): string => `Off because ${shownInline(host)} is off. Change it in the dashboard.`;
 /** Unwrapped names listed at most (the engine keeps 50 plus a "(more)" entry). */
@@ -163,6 +169,11 @@ export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProp
       )}
       <p data-testid="counts">{counts}</p>
       {dropped > 0 && <p class="explain">Some log entries were dropped ({dropped})</p>}
+      {typeof v.decoyHit === 'string' && v.decoyHit !== '' && (
+        <p class="alert" role="alert" data-testid="decoy-alert">
+          {DECOY_ALERT}
+        </p>
+      )}
       {unwrapped.length > 0 && (
         <div class="alert" role="alert" data-testid="unwrapped">
           <p>{UNWRAPPED_ALERT}</p>

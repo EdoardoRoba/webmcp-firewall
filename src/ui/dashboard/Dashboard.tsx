@@ -29,6 +29,7 @@ import { Overview } from './Overview';
 import { Rules, RULES_TEXT, type RulesDraft, type RulesDraftSlot } from './Rules';
 import { ScanView } from './ScanView';
 import { READ_ONLY_NOTE } from './shell-text';
+import { SettingsView as SettingsSection } from './SettingsView';
 import { Sites } from './Sites';
 
 export { READ_ONLY_NOTE };
@@ -502,6 +503,13 @@ export function SectionView({ section, ...props }: { section: Section } & Sectio
     return view === null ? null : (
       <Boundary failedText={BOUNDARY_TEXT.section}>
         <ScanView {...props} />
+      </Boundary>
+    );
+  // Settings needs settings (NEEDS_SETTINGS); its lists are worker data, so a failure shows a notice.
+  if (section === 'settings')
+    return view === null ? null : (
+      <Boundary failedText={BOUNDARY_TEXT.section}>
+        <SettingsSection {...props} view={view} />
       </Boundary>
     );
   return <Placeholder section={section} readOnly={props.readOnly} />;

@@ -1,6 +1,7 @@
 import { openHookSide } from '../shared/channel';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
 import { installStackGuard } from './attribution';
+import { installDecoys, installDecoyToolFilter, type DecoyController } from './decoys';
 import { installFormGuard, type GuardedFormNames } from './forms';
 import { childRealmPatcher, installFrameGetterWrap } from './frames';
 import { P } from './pristine';
@@ -35,13 +36,49 @@ function start(): void {
     setTimeout: ((fn: () => void, ms: number) => P.setTimeout(fn, ms)) as typeof setTimeout,
     clearTimeout: ((t: ReturnType<typeof setTimeout> | undefined) => P.clearTimeout(t)) as typeof clearTimeout,
   });
-  if (channel !== null) channel.onMessage((m) => client.onEngineMessage(m as EngineMessage));
+  // Set below once the registration patches are in. `config` is handled in a microtask, so no page
+  // code (a toolchange listener) can run inside the channel listener.
+  let decoys: DecoyController | null = null;
+  if (channel !== null)
+    channel.onMessage((m) => {
+      let config: boolean | null = null;
+      try {
+        const d = P.getOwnDescriptor(m as object, 'kind');
+        if (d !== undefined && d.value === 'config') {
+          const v = P.getOwnDescriptor(m as object, 'decoys');
+          config = v !== undefined && v.value === true;
+        }
+      } catch {
+        config = null;
+      }
+      if (config === null) {
+        client.onEngineMessage(m as EngineMessage);
+        return;
+      }
+      const on = config;
+      P.queueMicrotask(() => {
+        try {
+          if (decoys !== null) decoys.onConfig(on);
+        } catch {
+          // no decoys
+        }
+      });
+    });
 
   let counter = 0;
   const prefix = `${P.now()}-${P.random()}-`;
   const ids = (): string => `${prefix}${++counter}`;
   const doc = document;
   const docUrl = (): string => P.documentUrl(doc);
+  // Captured at injection: decoys go in the top document only; the getTools filter knows the site by its origin.
+  let isTop = false;
+  let ownOrigin = '';
+  try {
+    isTop = window.top === window;
+    ownOrigin = `${window.location.origin}`;
+  } catch {
+    isTop = false;
+  }
 
   // Once per realm, from whichever sees the frozen stack limit first (registration, executeTool
   // or the side-effect watch).
@@ -59,7 +96,7 @@ function start(): void {
     stackTampered,
   );
   const hookDeps = { client, send, ids, docUrl, watch, stackTampered };
-  installRegistrationPatches(window, hookDeps);
+  const patches = installRegistrationPatches(window, hookDeps);
 
   // Each of these is independent: one failing (not expected at document_start) leaves the others.
   const guarded = (what: string, install: () => void): void => {
@@ -74,7 +111,16 @@ function start(): void {
   guarded('forms', () => {
     guardedForms = installFormGuard(window, { client, send, ids });
   });
-  guarded('reconcile', () => installReconciler(window, send, guardedForms));
+  guarded('decoys', () => {
+    if (patches === null) return;
+    const d = installDecoys(window, patches, { send, ids, isTop });
+    patches.setDecoyGate(d);
+    decoys = d;
+  });
+  const gate = decoys as DecoyController | null;
+  guarded('reconcile', () => installReconciler(window, send, guardedForms, gate === null ? null : (name, description) => gate.isListed(name, description)));
+  // After the reconciler, which keeps the native getTools it captured at installation.
+  guarded('decoy-filter', () => installDecoyToolFilter(window, gate, ownOrigin));
   // A fresh same-origin realm reached through a wrapped getter gets the registration patches and the
   // form guard (childRealmPatcher in ./frames: prototypes only), and frames.ts then wraps that realm's
   // own frame getters with the same function, recursively. Not the reconciler: its report would
@@ -82,7 +128,7 @@ function start(): void {
   // Attribution (Task 13 accounting): everything a child realm reports (registrations, calls, form
   // submits) goes through this document's channel, so the engine attributes it to this document's
   // sender (documentId, origin) and docUrl, not to the child's document.
-  const patchRealm = childRealmPatcher(hookDeps, { client, send, ids });
+  const patchRealm = childRealmPatcher(hookDeps, { client, send, ids }, { parent: patches, gate, top: window, ownOrigin });
   guarded('frames', () => installFrameGetterWrap(window, patchRealm));
 }
 

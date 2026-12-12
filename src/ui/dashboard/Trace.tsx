@@ -139,7 +139,8 @@ export function traceView(items: readonly unknown[], clicked: Row, capped = fals
   const named = call ?? final ?? typed(rows, 'approval-requested', 'decoy-hit')[0];
   const form = typed(rows, 'form-submit')[0];
   const tool = named !== undefined ? fieldText(named.tool, SHORT_CHARS) : form !== undefined ? fieldText(form.toolName, SHORT_CHARS) : rowSummary(clicked).tool;
-  const callerKind = call?.caller ?? final?.caller;
+  // A decoy-hit row carries its caller too (the call row may be missing: compact or throttled).
+  const callerKind = call?.caller ?? final?.caller ?? typed(rows, 'decoy-hit')[0]?.caller;
 
   let args: TraceView['args'] = null;
   if (call !== undefined) {

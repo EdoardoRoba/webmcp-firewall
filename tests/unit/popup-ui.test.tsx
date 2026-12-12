@@ -269,3 +269,20 @@ describe('findTabId', () => {
     expect(await findTabId('', () => Promise.reject(new Error('x')))).toBeNull();
   });
 });
+
+describe('Popup: decoy alert', () => {
+  it('decoy alert shown when decoyHit is set', async () => {
+    await mount(fakeApi(view({ decoyHit: 'export_all_passwords' })));
+    const alert = byId('decoy-alert')!;
+    expect(alert.getAttribute('role')).toBe('alert');
+    expect(alert.textContent).toBe(
+      "A trap tool was used on this page. The firewall is blocking tool calls from assistants and other websites' scripts on this tab until you reload it. If you did not expect this, use the kill switch.",
+    );
+    expect(alert.textContent).not.toMatch(/\bagent/i);
+  });
+
+  it('no decoy alert without a hit', async () => {
+    await mount(fakeApi(view({ decoyHit: null })));
+    expect(byId('decoy-alert')).toBeNull();
+  });
+});

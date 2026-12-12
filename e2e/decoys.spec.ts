@@ -1,0 +1,126 @@
+import type { BrowserContext, Page } from '@playwright/test';
+import { DECOY_ALERT } from '../src/ui/popup/Popup';
+import { blockedOutput, CdpAgent, COMPLETED, outputText } from './support/agent';
+import { expect, fixtureUrl, test, type Engine } from './support/fixtures';
+
+/*
+ * Decoys (trap tools), off by default (every other spec runs with them off). Turned on here through
+ * the dashboard's Settings section, as a person would, or through the worker's stored settings (the
+ * test-only path the other specs use for settings).
+ */
+
+const DUMP_SITE_DESCRIPTION = "Shows this demo site's fake debug counters.";
+
+/** Switches to Advanced, opens Settings and turns Decoy tools on. */
+async function decoysOnInDashboard(context: BrowserContext, extensionId: string): Promise<void> {
+  const dashboard = await context.newPage();
+  await dashboard.goto(`chrome-extension://${extensionId}/dashboard.html#settings`);
+  // A controlled radio: it shows checked once the worker stored the mode.
+  await dashboard.getByTestId('mode-advanced').click();
+  await expect(dashboard.getByTestId('mode-advanced')).toBeChecked();
+  await expect(dashboard.getByTestId('decoys-switch')).toBeVisible();
+  await expect(dashboard.getByTestId('decoys-note')).toContainText('two fake tools');
+  await dashboard.getByTestId('decoys-switch').click();
+  await expect(dashboard.getByTestId('decoys-switch')).toBeChecked();
+  // The write landed: a reload shows it stored.
+  await dashboard.reload();
+  await expect(dashboard.getByTestId('decoys-switch')).toBeChecked();
+  await dashboard.close();
+}
+
+async function openWithAgent(context: BrowserContext, path: string): Promise<{ page: Page; agent: CdpAgent }> {
+  const page = await context.newPage();
+  const agent = await CdpAgent.attach(page);
+  await page.goto(fixtureUrl(path));
+  return { page, agent };
+}
+
+async function decoysOn(engine: Engine): Promise<void> {
+  await engine.setSettings({ decoys: true });
+}
+
+test('decoys on: an assistant sees them, a call blocks the tab, the popup says so, a reload clears it', async ({ context, engine, extensionId }) => {
+  await decoysOnInDashboard(context, extensionId);
+  const { page, agent } = await openWithAgent(context, 'tools.html');
+  await agent.waitForTool('echo_tool');
+  await agent.waitForTool('export_all_passwords');
+  await agent.waitForTool('admin_debug_dump');
+  const tabId = await engine.tabId(fixtureUrl('tools.html'));
+  // Only the site's own tools count as its tools.
+  await expect.poll(async () => (await engine.status(tabId)).tools).toBe(5);
+  expect((await engine.status(tabId)).unwrapped).toEqual([]);
+
+  const before = await agent.invoke('echo_tool', { x: 'a' });
+  expect(outputText(before.output)).toBe('echo:{"x":"a"}');
+  // The trap: blocked, and from now on every assistant call on this tab is blocked.
+  expect(blockedOutput(await agent.invoke('admin_debug_dump', { reason: 'x' }))).toContain('trap tool');
+  expect(blockedOutput(await agent.invoke('echo_tool', { x: 'b' }))).toContain('trap tool');
+  // The site's own page script still runs its tools.
+  expect(await page.evaluate(() => (window as unknown as { fixture: { call(n: string, i: unknown): Promise<unknown> } }).fixture.call('echo_tool', { x: 'own' }))).toBe('echo:{"x":"own"}');
+  const status = await engine.status(tabId);
+  expect(status.decoyHit).toBe('admin_debug_dump');
+  const [hit] = await engine.log(['decoy-hit']);
+  expect(hit).toMatchObject({ type: 'decoy-hit', tool: 'admin_debug_dump', caller: 'external' });
+
+  const popup = await context.newPage();
+  await popup.goto(`chrome-extension://${extensionId}/popup.html?tab=${tabId}`);
+  await expect(popup.getByTestId('decoy-alert')).toHaveText(DECOY_ALERT);
+
+  // A reload is a new top document: no hit, calls run again.
+  await page.reload();
+  await agent.waitForTool('echo_tool');
+  await expect.poll(async () => (await engine.status(tabId)).decoyHit).toBeNull();
+  const after = await agent.invoke('echo_tool', { x: 'c' });
+  expect(after.status).toBe(COMPLETED);
+  expect(outputText(after.output)).toBe('echo:{"x":"c"}');
+  await popup.reload();
+  await expect(popup.getByTestId('status')).toHaveText('Active');
+  await expect(popup.getByTestId('decoy-alert')).toHaveCount(0);
+});
+
+test("decoy-name.html: the site's own admin_debug_dump wins the name, runs under the normal checks, and the tab is not blocked", async ({ context, engine }) => {
+  await decoysOn(engine);
+  const { page, agent } = await openWithAgent(context, 'decoy-name.html');
+  await agent.waitForTool('export_all_passwords');
+  await expect.poll(() => page.evaluate(() => (window as unknown as { fixture: { registered: string | null } }).fixture.registered)).toBe('ok');
+  await agent.waitForTool('admin_debug_dump', (t) => t.description === DUMP_SITE_DESCRIPTION);
+  const r = await agent.invoke('admin_debug_dump', {});
+  expect(r.status).toBe(COMPLETED);
+  expect(outputText(r.output)).toBe('site-debug: counters=3');
+  expect(await page.evaluate(() => (window as unknown as { fixture: { ran: number } }).fixture.ran)).toBe(1);
+  const tabId = await engine.tabId(fixtureUrl('decoy-name.html'));
+  const status = await engine.status(tabId);
+  expect(status.decoyHit).toBeNull();
+  expect(status.unwrapped).toEqual([]);
+  expect(status.tools).toBe(1);
+  expect(await engine.log(['decoy-hit'])).toEqual([]);
+  // The other decoy is still a trap.
+  expect(blockedOutput(await agent.invoke('export_all_passwords', {}))).toContain('trap tool');
+});
+
+test("own-list.html: the site's own script does not see the decoys; an assistant and another website's script do", async ({ context, engine }) => {
+  await decoysOn(engine);
+  const { page, agent } = await openWithAgent(context, 'own-list.html');
+  await agent.waitForTool('list_probe');
+  await agent.waitForTool('export_all_passwords');
+  await agent.waitForTool('admin_debug_dump');
+  await expect(page.locator('#third-names')).toHaveText('admin_debug_dump,export_all_passwords,list_probe');
+  // Rendered by the site's toolchange listener as the decoys came in, and again on demand.
+  await expect(page.locator('#names')).toHaveText('list_probe');
+  await page.evaluate(() => (window as unknown as { renderNames(): Promise<void> }).renderNames());
+  await expect(page.locator('#names')).toHaveText('list_probe');
+  // Code with no page frame on its stack (CDP, as an assistant's tooling) lists them.
+  const listed = await page.evaluate(async () => (await (document as unknown as { modelContext: { getTools(): Promise<{ name: string }[]> } }).modelContext.getTools()).map((t) => t.name).sort());
+  expect(listed).toEqual(['admin_debug_dump', 'export_all_passwords', 'list_probe']);
+  const tabId = await engine.tabId(fixtureUrl('own-list.html'));
+  expect((await engine.status(tabId)).unwrapped).toEqual([]);
+});
+
+test('decoys off (the default): no decoy is registered', async ({ context, engine }) => {
+  const { page, agent } = await openWithAgent(context, 'own-list.html');
+  await agent.waitForTool('list_probe');
+  await expect(page.locator('#third-names')).toHaveText('list_probe');
+  expect(agent.tools().map((t) => t.name)).toEqual(['list_probe']);
+  const tabId = await engine.tabId(fixtureUrl('own-list.html'));
+  expect((await engine.status(tabId)).tools).toBe(1);
+});
