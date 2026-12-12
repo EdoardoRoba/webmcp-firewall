@@ -144,9 +144,9 @@ describe('Engine: decoy registrations and calls', () => {
     await h.send(decoyReg());
     await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
     await h.send(call('c1', 'decoy'));
-    expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: 'an assistant used a trap tool', decidedBy: 'decoy' }]);
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: 'a trap tool was called', decidedBy: 'decoy' }]);
     await h.send(call('c2', 'bal'));
-    expect(h.verdicts('c2')).toEqual([{ outcome: 'block', reason: 'an earlier call on this tab used a trap tool', decidedBy: 'decoy' }]);
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'block', reason: 'a trap tool was called earlier on this tab', decidedBy: 'decoy' }]);
     const hits = await h.events('decoy-hit');
     expect(hits).toHaveLength(1);
     expect(hits[0]).toMatchObject({ type: 'decoy-hit', callId: 'c1', tool: 'export_all_passwords', via: 'call', caller: 'external', keep: true });
@@ -187,7 +187,7 @@ describe('Engine: decoy registrations and calls', () => {
     await h.send(decoyReg());
     await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
     await h.send(pageCall('c1', 'decoy', WIDGET_SCRIPT));
-    expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: 'an assistant used a trap tool', decidedBy: 'decoy' }]);
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'block', reason: 'a trap tool was called', decidedBy: 'decoy' }]);
     expect(await h.events('decoy-hit')).toMatchObject([{ caller: 'page-third-party', callerScript: WIDGET_SCRIPT, via: 'call' }]);
     await h.send(call('c2', 'bal'));
     expect(h.verdicts('c2')[0]).toMatchObject({ outcome: 'block', decidedBy: 'decoy' });
@@ -444,7 +444,7 @@ describe('Engine: decoy registrations and calls', () => {
     await h.send(decoyReg());
     await h.send(call('c1', 'decoy'));
     await h.send({ kind: 'form-submit', callId: 'f1', toolName: 'contact_form', toolDescription: '', agentInvoked: true, hidden: null, autosubmit: false, fieldNames: ['message'], truncated: false });
-    expect(h.verdicts('f1')).toEqual([{ outcome: 'block', reason: 'an earlier call on this tab used a trap tool', decidedBy: 'decoy' }]);
+    expect(h.verdicts('f1')).toEqual([{ outcome: 'block', reason: 'a trap tool was called earlier on this tab', decidedBy: 'decoy' }]);
   });
 });
 
@@ -682,7 +682,7 @@ describe('Engine: a decoy hit and the canary survive a worker restart (G8)', () 
     const h = w.restart();
     await h.send(register(TOOLS.get_balance, { regId: 'bal', replayed: true }));
     await h.send(call('c2', 'bal'));
-    expect(h.verdicts('c2')).toEqual([{ outcome: 'block', reason: 'an earlier call on this tab used a trap tool', decidedBy: 'decoy' }]);
+    expect(h.verdicts('c2')).toEqual([{ outcome: 'block', reason: 'a trap tool was called earlier on this tab', decidedBy: 'decoy' }]);
     expect((await h.engine.status(7)).decoyHit).toBe('export_all_passwords');
     await h.send(register(TOOLS.get_balance, { regId: 'bal-2' }), TOP2);
     await h.send(call('c3', 'bal-2'), TOP2);

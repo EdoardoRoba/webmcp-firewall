@@ -24,6 +24,7 @@ import type { SettingsGetAnswer, SiteSummary } from '../../src/shared/page-api';
 import type { Finding } from '../../src/shared/types';
 import { Approval } from '../../src/ui/approval/Approval';
 import { ADVANCED_SECTIONS, Dashboard, SECTION_LABELS, SIMPLE_SECTIONS, type Section } from '../../src/ui/dashboard/Dashboard';
+import { RULES_TEXT } from '../../src/ui/dashboard/Rules';
 import { Popup } from '../../src/ui/popup/Popup';
 import { JARGON } from '../../src/ui/shared/plain';
 import { argsText } from '../../src/ui/shared/text';
@@ -75,8 +76,8 @@ beforeEach(() => {
     for (const r of records) {
       for (const n of r.addedNodes) {
         if (!(n instanceof Element)) continue;
-        // A whole section or panel (it has a heading) mounting with its regions is not a status change.
-        if (n.matches('h1,h2,h3,h4,h5,h6') || n.querySelector('h1,h2,h3,h4,h5,h6') !== null) continue;
+        // A whole section (or the page) mounting with its regions is not a status change.
+        if (n.matches('section, main')) continue;
         for (const el of [n, ...n.querySelectorAll('[role],[aria-live]')]) {
           if (isStatusRegion(el) && (el.textContent ?? '').trim() !== '') lateStatus.push(`${describeEl(el)}: ${(el.textContent ?? '').trim()}`);
         }
@@ -217,8 +218,8 @@ function dashboardApi(answer: SettingsGetAnswer | (() => Promise<SettingsGetAnsw
   return api;
 }
 
-async function dashboard(api: Fake = dashboardApi(), section: Section | null = null, scanTab: number | null = null) {
-  await mount(<Dashboard api={api} initial={{ section, scanTab }} download={vi.fn()} />);
+async function dashboard(api: Fake = dashboardApi(), section: Section | null = null, scanTab: number | null = null, download: () => void = vi.fn()) {
+  await mount(<Dashboard api={api} initial={{ section, scanTab }} download={download} />);
   return api;
 }
 
@@ -482,6 +483,154 @@ const SCREENS: Screen[] = [
       await click(byId('preset-strict'));
       answer = undefined;
       await click(byId('dashboard-error')!.querySelector('button'));
+    },
+  },
+
+  // Error and notice states of their own.
+  {
+    name: 'shell: settings invalid, the backup could not be saved',
+    simple: true,
+    advancedParts: LOG_WITHOUT_SETTINGS,
+    regions: { 'backup-error': 'alert' },
+    setup: async () => {
+      await dashboard(dashboardApi({ ok: false, error: 'invalid', errors: ['bad'], rev: 3, raw: { preset: 9 }, locks: ALL_UNLOCKED, managedRules: [] }), null, null, () => {
+        throw new Error('blocked');
+      });
+      await click(byId('settings-backup'));
+    },
+  },
+  {
+    name: 'Advanced: Log, a part that cannot be shown',
+    simple: false,
+    regions: { boundary: 'alert' },
+    setup: async () => {
+      const bad = Object.defineProperty({}, 'origin', {
+        enumerable: true,
+        get() {
+          throw new Error('boom');
+        },
+      });
+      const api = dashboardApi(advanced());
+      api.failOpenHistory.mockImplementation(() => Promise.resolve({ ok: true, items: [bad as never] }));
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      await dashboard(api, 'log');
+      errors.mockRestore();
+    },
+  },
+  {
+    name: 'Advanced: Log, the call history could not be read',
+    simple: false,
+    regions: { 'trace-error': 'alert' },
+    setup: async () => {
+      const api = dashboardApi(advanced());
+      api.logTrace.mockImplementation(() => Promise.resolve(undefined as never));
+      await dashboard(api, 'log');
+      await click(all('log-row')[1]!.querySelector('button'));
+    },
+  },
+  {
+    name: 'Advanced: Import and export, unsaved rule changes first',
+    simple: false,
+    regions: { 'import-drafts': 'alert' },
+    shows: ['import-discard-drafts'],
+    setup: async () => {
+      await dashboard(dashboardApi(advanced()), 'rules');
+      await addRule('shop.test', 'transfer');
+      await click(byId('nav-import-export'));
+      await chooseFile(JSON.stringify({ format: 'webmcp-firewall.rules', version: 1, rules: [{ site: 'b.test', tool: 'y', action: 'block' }] }));
+    },
+  },
+  {
+    name: 'Advanced: Import and export, adding would pass the limit',
+    simple: false,
+    regions: { 'import-over-limit': 'alert' },
+    setup: async () => {
+      const many = Array.from({ length: 1000 }, (_, i) => ({ site: `s${i}.test`, tool: 'x', action: 'ask' as const }));
+      await dashboard(dashboardApi(advanced({ userRules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: 'a.test', tool: 'x', action: 'ask' }] } })), 'import-export');
+      await chooseFile(JSON.stringify({ format: 'webmcp-firewall.rules', version: 1, rules: many }));
+      await click(byId('import-append'));
+    },
+  },
+  {
+    name: 'Advanced: Rules, a save refused because other settings changed',
+    simple: false,
+    regions: { 'rules-conflict': 'alert' },
+    setup: async () => {
+      const api = dashboardApi(advanced());
+      await dashboard(api, 'rules');
+      await addRule('shop.test', 'transfer');
+      refuse(api, 'conflict');
+      await click(byId('rules-apply'));
+    },
+  },
+  {
+    name: 'Advanced: Rules, the stored rules changed under unsaved changes',
+    simple: false,
+    regions: { 'rules-stale': 'alert' },
+    setup: async () => {
+      let answer = advanced();
+      const api = dashboardApi(() => Promise.resolve(answer));
+      await dashboard(api, 'rules');
+      await addRule('shop.test', 'transfer');
+      answer = advanced({ userRules: { format: 'webmcp-firewall.rules', version: 1, rules: [{ site: 'other.test', tool: 'z', action: 'block' }] } });
+      refuse(api, 'conflict');
+      await click(byId('rules-apply'));
+    },
+  },
+  {
+    name: 'Advanced: Rules, the stored rules cannot be read',
+    simple: false,
+    regions: { 'rules-unreadable': 'alert' },
+    setup: () => dashboard(dashboardApi(advanced({ userRules: { format: 'webmcp-firewall.rules', version: 1, rules: 'broken' as never } })), 'rules').then(() => undefined),
+  },
+  {
+    name: 'Advanced: Rules, the organization now sets the rules',
+    simple: false,
+    regions: { 'rules-lock-dropped': 'alert' },
+    setup: async () => {
+      let answer = advanced();
+      const api = dashboardApi(() => Promise.resolve(answer));
+      await dashboard(api, 'rules');
+      await addRule('shop.test', 'transfer');
+      answer = advanced({}, { ...ALL_UNLOCKED, userRules: true });
+      refuse(api, 'conflict');
+      await click(byId('nav-overview'));
+      await click(byId('preset-strict'));
+      await click(byId('nav-rules'));
+    },
+  },
+  {
+    name: 'Advanced: Scan, the file could not be saved',
+    simple: false,
+    regions: { 'scan-download-error': 'alert' },
+    setup: async () => {
+      await dashboard(dashboardApi(advanced()), 'scan', 5, () => {
+        throw new Error('blocked');
+      });
+      await click(byId('scan-run'));
+      await click(byId('scan-export-json'));
+    },
+  },
+  {
+    name: 'Advanced: Scan, earlier scans could not be read',
+    simple: false,
+    regions: { 'scan-history-error': 'alert' },
+    shows: ['scan-history-retry'],
+    setup: async () => {
+      const api = dashboardApi(advanced());
+      api.scanHistory.mockImplementation(() => Promise.resolve(undefined as never));
+      await dashboard(api, 'scan', 5);
+      await click(byId('scan-run'));
+    },
+  },
+  {
+    name: 'Advanced: Scan, the sites with saved scans could not be listed',
+    simple: false,
+    regions: { 'scan-sites-error': 'alert' },
+    setup: async () => {
+      const api = dashboardApi(advanced());
+      api.scanSites.mockImplementation(() => Promise.resolve(undefined as never));
+      await dashboard(api, 'scan');
     },
   },
 
@@ -806,10 +955,13 @@ function blocks(advancedParts: Record<string, string> = {}): string[] {
     const owner = n.parentElement?.closest(BLOCK) ?? clone;
     groups.set(owner, `${groups.get(owner) ?? ''}${n.textContent ?? ''}`);
   }
-  return [...groups.values()].map((t) => t.replace(/\s+/g, ' ').trim()).filter((t) => t !== '');
+  // Names given by aria-label are read out too.
+  const labels = [...clone.querySelectorAll('[aria-label]')].map((el) => el.getAttribute('aria-label') ?? '');
+  return [...groups.values(), ...labels].map((t) => t.replace(/\s+/g, ' ').trim()).filter((t) => t !== '');
 }
 
-const sentences = (text: string): string[] => text.split(/(?<=[.!?])\s+/).filter((s) => s.trim() !== '');
+/** Sentences end at . ! or ?, but not after "e.g." or "i.e.". */
+const sentences = (text: string): string[] => text.split(/(?<!\b(?:e\.g|i\.e)\.)(?<=[.!?])\s+/i).filter((s) => s.trim() !== '');
 const words = (sentence: string): number => sentence.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
 export const MAX_WORDS = 25;
 
@@ -900,6 +1052,21 @@ describe('the checks catch what they look for', () => {
     expect(plain.some((p) => p.startsWith('"agent"'))).toBe(true);
   });
 
+  it('the sentence count keeps "e.g." and "i.e." inside a sentence, and reads aria-label names', async () => {
+    await mount(
+      <main>
+        <h1>A</h1>
+        <p>Use a short name, e.g. shop, or a host, i.e. the part before the path, and then press Save to keep it for every page you open.</p>
+        <button type="button" aria-label="The preset">
+          x
+        </button>
+      </main>,
+    );
+    const plain = plainProblems();
+    expect(plain.some((p) => /^2\d words/.test(p))).toBe(true);
+    expect(plain.some((p) => p.startsWith('jargon') && p.includes('The preset'))).toBe(true);
+  });
+
   it('a status region inserted with its text is caught; one that was there before is not', async () => {
     const { useState } = await import('preact/hooks');
     let show: (v: boolean) => void = () => undefined;
@@ -955,6 +1122,20 @@ describe('the shell without settings shows the Log', () => {
     expect(root.querySelector('nav a[aria-current="page"]')).toBeNull();
   });
 
+  it('a section the URL named, left by switching mode, no longer holds the page empty when the settings fail', async () => {
+    let answer: SettingsGetAnswer | undefined = advanced();
+    const api = dashboardApi(() => Promise.resolve(answer));
+    await dashboard(api, 'rules');
+    await click(byId('mode-simple'));
+    expect(textOf(root.querySelector('h2#section-title'))).toBe(SECTION_LABELS.overview);
+    answer = undefined;
+    refuse(api, 'no-answer');
+    await click(byId('preset-strict'));
+    await click(byId('dashboard-error')!.querySelector('button'));
+    expect(textOf(root.querySelector('h2#section-title'))).toBe(SECTION_LABELS.log);
+    expect(byId('nav-log')!.getAttribute('aria-current')).toBe('page');
+  });
+
   it('once the settings can be read, the Overview is shown again', async () => {
     const engine: { answer?: SettingsGetAnswer } = {};
     await dashboard(dashboardApi(() => Promise.resolve(engine.answer)));
@@ -968,14 +1149,14 @@ describe('the shell without settings shows the Log', () => {
 // ---- one vocabulary in every user-facing string ------------------------------------------------
 
 /** Every string literal and JSX text of the sources in `dir` (comments left out). */
-function sourceStrings(dir: string): { file: string; text: string }[] {
-  const out: { file: string; text: string }[] = [];
+function sourceStrings(dir: string): { file: string; text: string; before: string }[] {
+  const out: { file: string; text: string; before: string }[] = [];
   const files = readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((f) => /\.tsx?$/.test(f));
   for (const f of files) {
     const src = readFileSync(`${dir}/${f}`, 'utf8')
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/(^|\s)\/\/.*$/gm, '$1');
-    for (const m of src.matchAll(/'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`|>([^<>{}]*[A-Za-z][^<>{}]*)</g)) out.push({ file: f, text: m[1] ?? m[0] });
+    for (const m of src.matchAll(/'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`|>([^<>{}]*[A-Za-z][^<>{}]*)</g)) out.push({ file: f, text: m[1] ?? m[0], before: src.slice(Math.max(0, m.index - 20), m.index) });
   }
   return out;
 }
@@ -994,8 +1175,11 @@ describe('one vocabulary', () => {
   });
 
   it('the feature is "Trap tools" everywhere: "decoy" only in names the person never reads, and the Advanced switch label', () => {
-    // Test ids, settings keys and log types ('decoys-switch', 'decoy-hit', ...) are not shown.
-    const shown = strings.filter((s) => /decoy/i.test(s.text) && !/^['"`]?[a-z-]*decoys?[a-z-]*['"`]?$/.test(s.text) && s.text !== "'Trap tools (decoys)'");
+    // Test ids, settings keys and log types are not shown: hyphenated names ('decoys-switch', 'decoy-hit'),
+    // and a bare "decoy(s)" only as a test id. Anything else (a shown 'decoys' too) is caught.
+    const hidden = (x: { text: string; before: string }): boolean =>
+      /^['"`][a-z]*-[a-z-]*['"`]$/.test(x.text) || (/^['"`]decoys?['"`]$/.test(x.text) && /data-testid=$/.test(x.before));
+    const shown = strings.filter((x) => /decoy/i.test(x.text) && !hidden(x) && x.text !== "'Trap tools (decoys)'");
     expect(shown).toEqual([]);
   });
 
@@ -1005,6 +1189,8 @@ describe('one vocabulary', () => {
     render(null, root);
     await dashboard(dashboardApi(ok({ decoys: true })), 'settings');
     expect(textOf(byId('decoys-simple'))).toBe('Trap tools are on. Switch to Advanced to change this.');
+    // A trap tool blocks the calls of assistants and other websites' scripts, not the site's own.
+    expect(RULES_TEXT.facts).toContain("Once a trap tool has been called on a page, calls from assistants and other websites' scripts there are blocked, whatever a rule says.");
   });
 });
 

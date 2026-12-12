@@ -8,9 +8,9 @@ import type { CallerKind, Finding } from '../shared/types';
 import { hasCanary } from './output-filter';
 
 /** A non-first-party call used a decoy tool. */
-export const DECOY_CALLED: Finding = Object.freeze({ kind: 'decoy-called', reason: 'an assistant used a trap tool' });
+export const DECOY_CALLED: Finding = Object.freeze({ kind: 'decoy-called', reason: 'a trap tool was called' });
 /** A non-first-party call after a decoy hit on the same top document. */
-export const DECOY_EARLIER: Finding = Object.freeze({ kind: 'decoy-called', reason: 'an earlier call on this tab used a trap tool' });
+export const DECOY_EARLIER: Finding = Object.freeze({ kind: 'decoy-called', reason: 'a trap tool was called earlier on this tab' });
 /** The call's arguments repeat the top document's canary: that call asks (fix round 1 ruling). */
 export const CANARY_ECHO: Finding = Object.freeze({ kind: 'canary-echo', reason: 'the call repeats a marker the firewall put in an earlier suspicious tool output' });
 

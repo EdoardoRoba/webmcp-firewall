@@ -17,8 +17,12 @@ import { ARGS_INCOMPLETE, ARGS_NOT_SHOWN, ARGS_TRUNCATED_BY_FIREWALL, countdown,
 
 /** A defensive bound on the worker's rendering, which is already bounded (APPROVAL_ARGS_MAX_BYTES). */
 const ARGS_VIEW_CHARS = 262_144;
-/** The window's heading, in every phase. */
+/** The window's one heading: while the request waits (or is loading, or the worker is silent)... */
 export const APPROVAL_TITLE = 'A tool call needs your approval';
+/** ...once it was answered elsewhere or expired (EXPIRED says which may have happened)... */
+export const CLOSED_TITLE = 'This request is closed';
+/** ...and after this window's answer was taken. */
+export const ANSWERED_TITLE = 'Answer sent';
 /** Clicks this soon after the request is shown are ignored. */
 export const CLICK_GUARD_MS = 500;
 const TICK_MS = 250;
@@ -189,17 +193,17 @@ export function Approval({ id, api, now, close = () => window.close() }: Approva
     );
   };
 
-  // Every phase has the page's one h1.
+  // Every phase has the page's one h1, saying the phase.
   const title = <h1>{APPROVAL_TITLE}</h1>;
   if (phase.kind === 'loading') return <main class="approval">{title}<p>Loading…</p></main>;
-  if (phase.kind === 'expired') return <main class="approval">{title}<p class="notice" data-testid="notice">{EXPIRED}</p></main>;
+  if (phase.kind === 'expired') return <main class="approval"><h1>{CLOSED_TITLE}</h1><p class="notice" data-testid="notice">{EXPIRED}</p></main>;
   if (phase.kind === 'not-responding') return <main class="approval">{title}<p class="notice" data-testid="notice">{NOT_RESPONDING}</p></main>;
-  if (phase.kind === 'answered') return <main class="approval">{title}<p class="notice">Answer sent.</p></main>;
+  if (phase.kind === 'answered') return <main class="approval"><h1>{ANSWERED_TITLE}</h1></main>;
 
   const s = phase.shown;
   return (
     <main class="approval">
-      {title}
+      {expired ? <h1>{CLOSED_TITLE}</h1> : title}
       <dl class="facts">
         <dt>Site</dt>
         <dd class="value" data-testid="approval-site">{s.site}</dd>

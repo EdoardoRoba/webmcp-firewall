@@ -3,13 +3,65 @@ import { describe, expect, it } from 'vitest';
 import { contrastRatio, minimumFor, UI_COLOURS, UI_VARS } from '../../src/ui/shared/contrast';
 
 const CSS = readFileSync('src/ui/shared/ui.css', 'utf8');
-const NO_COMMENTS = CSS.replace(/\/\*[\s\S]*?\*\//g, '');
+const stripComments = (css: string): string => css.replace(/\/\*[\s\S]*?\*\//g, '');
+const NO_COMMENTS = stripComments(CSS);
 
 /** The `:root` block, and its custom properties. */
-const ROOT = /:root\s*\{([^}]*)\}/.exec(NO_COMMENTS)?.[1] ?? '';
+const rootOf = (css: string): string => /:root\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+const ROOT = rootOf(NO_COMMENTS);
 const rootVars = (): Map<string, string> => new Map([...ROOT.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1]!, m[2]!.trim().toLowerCase()]));
-/** Colour literals: hex, rgb()/hsl() and system colour keywords. */
-const COLOUR = /#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?)\(|\b(?:Highlight|HighlightText|Canvas|CanvasText|ButtonFace|ButtonText|GrayText|Field|FieldText|LinkText|Mark)\b/gi;
+
+/** CSS named colours (CSS Color 4) and system colours. */
+const NAMED =
+  'aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen ' +
+  'accentcolor accentcolortext activetext buttonborder buttonface buttontext canvas canvastext field fieldtext graytext highlight highlighttext linktext mark marktext selecteditem selecteditemtext visitedtext';
+const COLOUR_TOKEN = new RegExp(`#[0-9a-f]+\\b|\\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\\(|\\b(?:${NAMED.split(' ').join('|')})\\b`, 'gi');
+/** The values a colour may take outside :root. */
+const ALLOWED_OUTSIDE = /^(?:var\(--[\w-]+\)|inherit|currentcolor|transparent)$/i;
+
+/** Declarations `[property, value]` of a block body. */
+const declarations = (body: string): [string, string][] =>
+  body
+    .split(';')
+    .map((d) => d.split(/:(.*)/s).map((x) => x.trim()))
+    .filter((d) => d.length >= 2 && d[0] !== '' && d[1] !== '')
+    .map((d) => [d[0]!.toLowerCase(), d[1]!]);
+
+/** An opacity below 1, in any unit. */
+function belowOne(v: string): boolean {
+  const m = /^(-?[\d.]+)(%?)$/.exec(v.trim());
+  if (m === null) return true;
+  const n = Number(m[1]);
+  return m[2] === '%' ? n < 100 : n < 1;
+}
+
+/**
+ * Every way a colour could escape the pairs in UI_COLOURS: a :root colour that is not `#rrggbb`; a
+ * colour outside :root that is not a variable (or inherit, currentColor, transparent); color-mix;
+ * any filter; an opacity below 1.
+ */
+export function colourGuard(css: string): string[] {
+  const src = stripComments(css);
+  const out: string[] = [];
+  for (const [prop, value] of declarations(rootOf(src))) {
+    if (!prop.startsWith('--')) continue;
+    if ((value.match(COLOUR_TOKEN) ?? []).length > 0 && !/^#[0-9a-f]{6}$/i.test(value)) out.push(`:root ${prop}: ${value} is not #rrggbb`);
+  }
+  for (const m of src.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selector = m[1]!.trim();
+    if (selector === ':root') continue;
+    for (const [prop, value] of declarations(m[2]!)) {
+      if (/color-mix\(/i.test(value)) out.push(`${selector} ${prop}: color-mix`);
+      if (prop === 'filter' || prop === 'backdrop-filter') out.push(`${selector} ${prop}: ${value}`);
+      if (prop === 'opacity' && belowOne(value)) out.push(`${selector} opacity: ${value}`);
+      if (prop.startsWith('--')) out.push(`${selector} ${prop}: a variable defined outside :root`);
+      for (const token of value.split(/\s+(?![^(]*\))/)) {
+        if ((token.match(COLOUR_TOKEN) ?? []).length > 0 && !ALLOWED_OUTSIDE.test(token)) out.push(`${selector} ${prop}: ${token}`);
+      }
+    }
+  }
+  return out;
+}
 
 describe('contrastRatio', () => {
   it('black on white is 21:1, a colour on itself 1:1, and order does not matter', () => {
@@ -62,11 +114,33 @@ describe('UI colours', () => {
     for (const m of NO_COMMENTS.matchAll(/var\((--[\w-]+)\)/g)) expect(vars.has(m[1]!), m[1]).toBe(true);
   });
 
-  it('ui.css uses no colour outside its :root variables', () => {
-    const outside = NO_COMMENTS.replace(/:root\s*\{[^}]*\}/, '');
-    expect(outside.match(COLOUR) ?? []).toEqual([]);
-    // Text is never faded with opacity below 1 (that would lower its contrast below the pairs above).
-    expect(outside).not.toMatch(/opacity\s*:\s*(0|\.)/);
+  it('ui.css uses no colour outside its :root variables, no colour that is not #rrggbb, no filter, no faded text', () => {
+    expect(colourGuard(CSS)).toEqual([]);
+  });
+
+  it('the guard reports each way around it', () => {
+    const bypasses: [string, string][] = [
+      ['a { color: gray; }', 'a color: gray'],
+      ['a { border: 1px solid silver; }', 'a border: silver'],
+      ['a { background: #fff; }', 'a background: #fff'],
+      ['a { color: rgb(1, 2, 3); }', 'a color: rgb(1, 2, 3)'],
+      ['a { outline: 2px solid Highlight; }', 'a outline: Highlight'],
+      ['a { color: color-mix(in srgb, var(--fg) 40%, white); }', 'a color: color-mix'],
+      ['a { filter: opacity(0.5); }', 'a filter: opacity(0.5)'],
+      ['a { opacity: 40%; }', 'a opacity: 40%'],
+      ['a { opacity: .6; }', 'a opacity: .6'],
+      [':root { --x: #aaa; } a { color: var(--x); }', ':root --x: #aaa is not #rrggbb'],
+      [':root { --x: rgb(1, 2, 3); }', ':root --x: rgb(1, 2, 3) is not #rrggbb'],
+      [':root { --x: silver; }', ':root --x: silver is not #rrggbb'],
+      ['a { --x: #000000; }', 'a --x: a variable defined outside :root'],
+    ];
+    for (const [css, expected] of bypasses) {
+      const found = colourGuard(css);
+      expect(found.length, css).toBeGreaterThan(0);
+      expect(found.some((f) => f.startsWith(expected.split(':')[0]!) && f.includes(expected.split(': ').pop()!.split(' ')[0]!)), `${css} → ${found.join(' | ')}`).toBe(true);
+    }
+    // What is allowed: variables, inherit, currentColor, transparent, opacity 1 and 100%.
+    expect(colourGuard(':root { --fg: #000000; color-scheme: light; } a { color: var(--fg); border: 1px solid currentColor; background: transparent; color: inherit; opacity: 1; } b { opacity: 100%; }')).toEqual([]);
   });
 
   it('one light colour scheme: there is no dark theme, so the pairs above are what is shown', () => {

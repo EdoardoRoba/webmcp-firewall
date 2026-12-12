@@ -40,7 +40,7 @@ export const SITES_TEXT = Object.freeze({
   allowHelp:
     "An assistant can use this site's tools without asking you, even tools that look like they move money or change accounts. Anything your protection level blocks stays blocked. You are still asked when the firewall could not read a request in full or does not know the tool.",
   askHelp:
-    "You are asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you already allowed this site during this visit. The site's own page is not asked about.",
+    "You are usually asked before an assistant uses a tool here. You are not asked when the firewall blocks it, one of your rules allows it, or you already allowed this site during this visit. The site's own page is not asked about.",
   blockHelp:
     "Blocks every request from an assistant or another website to this site's tools, unless one of your own rules allows it. The site's own page can still use its tools; to switch them off completely, turn off Tools on.",
   killHelp: (host: string) =>

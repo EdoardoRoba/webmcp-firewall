@@ -377,6 +377,26 @@ describe('Approval', () => {
     expect(byId('owner-badge')!.className).not.toContain('third-party');
   });
 
+  it('the one h1 says the phase: waiting, closed, or the answer sent', async () => {
+    const h1 = () => [...root.querySelectorAll('h1')].map((h) => h.textContent);
+    await mount(fakeApi());
+    expect(h1()).toEqual(['A tool call needs your approval']);
+    await advance(120_000 + 5000);
+    expect(h1()).toEqual(['This request is closed']);
+    render(null, root);
+    await mount(fakeApi(null));
+    expect(h1()).toEqual(['This request is closed']);
+    render(null, root);
+    await mount(fakeApi(undefined));
+    expect(h1()).toEqual(['A tool call needs your approval']);
+    render(null, root);
+    // The clock moved on above: a request that expires two minutes from now.
+    await mount(fakeApi(request({ expiresAt: Date.now() + 120_000 })));
+    await advance(CLICK_GUARD_MS);
+    await click('deny');
+    expect(h1()).toEqual(['Answer sent']);
+  });
+
   it('unknown or expired id shows the expired text', async () => {
     await mount(fakeApi(null));
     expect(text()).toContain('This request has already been answered or has expired.');

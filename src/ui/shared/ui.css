@@ -18,7 +18,7 @@
   --disabled-fg: #767676;
   --disabled-bg: #f7f7f7;
   --placeholder: #6b6b6b;
-  --line: #888888;
+  --line: #858585;
   --focus: #0b57d0;
 }
 body {
@@ -118,6 +118,7 @@ button {
 button:hover:not(:disabled) {
   background: var(--tint-badge);
 }
+/* Text fields, selects, checkboxes and radios keep the browser's own borders and accent colour. */
 input,
 select,
 textarea {

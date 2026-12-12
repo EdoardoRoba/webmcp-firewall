@@ -35,8 +35,11 @@ export const UI_VARS = Object.freeze({
   '--disabled-fg': '#767676',
   '--disabled-bg': '#f7f7f7',
   '--placeholder': '#6b6b6b',
-  /** Borders of controls, boxes and tables. */
-  '--line': '#888888',
+  /**
+   * Borders of buttons, boxes and tables. Native controls' own borders and accent (checkboxes,
+   * radios, text fields, selects) are the browser's defaults, not set here.
+   */
+  '--line': '#858585',
   '--focus': '#0b57d0',
 });
 
@@ -83,6 +86,7 @@ export const UI_COLOURS: Record<string, ColourPair> = Object.freeze(
     pair('focus outline by a code box', '--focus', '--tint-code', { graphic: true }),
     pair('focus outline by a text box', '--focus', '--tint-box', { graphic: true }),
     pair('borders', '--line', '--bg', { graphic: true }),
+    pair('borders of a control in a locked part', '--line', '--tint-locked', { graphic: true }),
   ]),
 );
 

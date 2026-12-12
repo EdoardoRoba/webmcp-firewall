@@ -56,7 +56,7 @@ export const RULES_TEXT = Object.freeze({
     "When the firewall could not read all of a call's input, an Allow rule does not let it through: you are asked instead. Ask and Block rules still apply.",
     'If you chose "Allow this tool on this site" for a tool, an Ask rule for it does not ask again until the browser is closed or that choice is removed.',
     "Rules do not apply to the site's own page scripts: their calls are only logged.",
-    'Once a trap tool has been called on a page, every call there is blocked, whatever a rule says.',
+    "Once a trap tool has been called on a page, calls from assistants and other websites' scripts there are blocked, whatever a rule says.",
     'A form tool has no arguments to compare, so a rule with conditions never matches it.',
   ]) as readonly string[],
   syntax:

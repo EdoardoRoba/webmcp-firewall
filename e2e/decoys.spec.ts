@@ -11,7 +11,7 @@ import { expect, fixtureUrl, test, type Engine } from './support/fixtures';
 
 const DUMP_SITE_DESCRIPTION = "Shows this demo site's fake debug counters.";
 
-/** Switches to Advanced, opens Settings and turns Decoy tools on. */
+/** Switches to Advanced, opens Settings and turns Trap tools (decoys) on. */
 async function decoysOnInDashboard(context: BrowserContext, extensionId: string): Promise<void> {
   const dashboard = await context.newPage();
   await dashboard.goto(`chrome-extension://${extensionId}/dashboard.html#settings`);

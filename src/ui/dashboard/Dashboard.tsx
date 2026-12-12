@@ -375,7 +375,11 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
     setBusy(true);
     const r = await write({ advanced });
     setBusy(false);
-    if (r.ok && !advanced && !SIMPLE_SECTIONS.includes(section)) setSection('overview');
+    if (r.ok && !advanced && !SIMPLE_SECTIONS.includes(section)) {
+      // The shell chose this one, not the URL.
+      setSection('overview');
+      setFromUrl(false);
+    }
   };
 
   const go = (s: Section): void => {
