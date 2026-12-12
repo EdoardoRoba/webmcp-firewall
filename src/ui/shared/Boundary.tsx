@@ -9,6 +9,7 @@ import { Component, type ComponentChildren } from 'preact';
 export const BOUNDARY_TEXT = Object.freeze({
   failed: 'This part of the log could not be shown. Try again.',
   rules: 'This part of the rules could not be shown. Try again.',
+  section: 'This part of the page could not be shown. Try again.',
   retry: 'Try again',
 });
 

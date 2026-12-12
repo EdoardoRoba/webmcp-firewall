@@ -13,7 +13,8 @@
  * past it the newest rows are taken off the top, with a note. Filters are checked here before they
  * are sent: a site must be an http(s) origin, a tab a non-negative integer, a date one the input
  * can read; a value that is not is left out with a note beside its input, and a combination that
- * cannot match (From after To, an outcome on a type that has none) is not sent at all.
+ * cannot match (From after To, an outcome on a type that has none) is not sent at all. The filter
+ * shown is reported to the shell (`setLogFilter`), for the log export in Import and export.
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { LOG_SCAN_MAX, type LogCursor, type LogEvent, type LogFilter, type LogPage, type LogPageQuery } from '../../engine/log';
@@ -179,7 +180,7 @@ interface List {
 }
 const START: List = { phase: 'loading', rows: [], next: null, capped: false, dropped: false };
 
-export function LogView({ api, readOnly }: SectionProps) {
+export function LogView({ api, readOnly, setLogFilter }: SectionProps) {
   const [list, setList] = useState<List>(START);
   const [form, setForm] = useState<Form>(EMPTY_FORM);
   const [notes, setNotes] = useState<Notes>({});
@@ -207,6 +208,8 @@ export function LogView({ api, readOnly }: SectionProps) {
   const first = async (filter: LogFilter): Promise<void> => {
     const mine = ++token.current;
     filterRef.current = filter;
+    // The shell keeps the filter shown, for the log export.
+    setLogFilter?.(filter);
     setList(START);
     const p = await read({ ...filter, pageSize: LOG_UI_PAGE });
     if (mine !== token.current) return;

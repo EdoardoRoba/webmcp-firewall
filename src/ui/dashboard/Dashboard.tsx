@@ -15,6 +15,7 @@
  * `parseLocation` accepts only a known section and a tab id, and opening one only shows a section.
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
+import type { LogFilter } from '../../engine/log';
 import type { SettingsPatch, WriteResult } from '../../engine/settings';
 import { LOCKED_TEXT } from '../../shared/locks';
 import type { SettingsGetAnswer, SettingsView } from '../../shared/page-api';
@@ -22,6 +23,7 @@ import type { FirewallApi } from '../shared/api';
 import type { download as saveFile } from '../shared/download';
 import { Boundary, BOUNDARY_TEXT } from '../shared/Boundary';
 import { FOOTER_TEXT } from '../shared/text';
+import { ImportExport } from './ImportExport';
 import { LogView } from './LogView';
 import { Overview } from './Overview';
 import { Rules, RULES_TEXT, type RulesDraft, type RulesDraftSlot } from './Rules';
@@ -110,6 +112,12 @@ export interface SectionProps {
   scanTab: number | null;
   /** The Rules section's unsaved working copy, kept here so leaving the section keeps it. */
   rulesDraft?: RulesDraftSlot;
+  /** The filter the Log section shows now (the log export uses it); `{}` is the whole log. */
+  logFilter?: LogFilter;
+  /** The Log section reports the filter it shows. */
+  setLogFilter?(filter: LogFilter): void;
+  /** Saves a file (the shell's `download`). */
+  download?: typeof saveFile;
 }
 
 const isSection = (x: string): x is Section => (ADVANCED_SECTIONS as readonly string[]).includes(x);
@@ -294,6 +302,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   viewRef.current = state.kind === 'ready' ? state.view : null;
   const [rulesDraft, setRulesDraft] = useState<RulesDraft | null>(null);
   const [rulesLockDropped, setRulesLockDropped] = useState(false);
+  const [logFilter, setLogFilter] = useState<LogFilter>({});
   const unsavedRules = rulesDraft !== null;
   const rulesLocked = state.kind === 'ready' && state.view.locks?.userRules === true;
 
@@ -374,7 +383,7 @@ export function Dashboard({ api, initial, download }: DashboardProps) {
   // Without settings, a section that needs them is not shown at all; with them, one outside the mode is read-only.
   const showSection = view !== null || !NEEDS_SETTINGS[section];
   const readOnly = view !== null && !offered.includes(section);
-  const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab, rulesDraft: { value: rulesDraft, set: setRulesDraft } };
+  const props: SectionProps = { api, view, refresh, write, readOnly, scanTab: initial.scanTab, rulesDraft: { value: rulesDraft, set: setRulesDraft }, logFilter, setLogFilter, download };
 
   return (
     <main class="dashboard">
@@ -473,6 +482,13 @@ export function SectionView({ section, ...props }: { section: Section } & Sectio
     return view === null ? null : (
       <Boundary failedText={BOUNDARY_TEXT.rules}>
         <Rules {...props} view={view} />
+      </Boundary>
+    );
+  // Import and export needs no settings: with `view: null` only the log exports are offered.
+  if (section === 'import-export')
+    return (
+      <Boundary failedText={BOUNDARY_TEXT.section}>
+        <ImportExport {...props} />
       </Boundary>
     );
   return <Placeholder section={section} readOnly={props.readOnly} />;
