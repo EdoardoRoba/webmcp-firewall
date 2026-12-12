@@ -52,7 +52,10 @@
  * Stale frames (M9): after an active top document's connect resets the tab, earlier subframe
  * ports and other top documents' ports are stale. Their messages are not applied: the tab is
  * greyed and `firewall_inactive` (engine-error, stale-frame) logged once, and the port is closed
- * (`RECONNECT`), so a live frame's relay reconnects with a fresh epoch and replays.
+ * (`RECONNECT`). A subframe that is still live reconnects with a fresh epoch and replays; once
+ * every stale subframe has done so, the grey clears. A departed top document never comes back,
+ * so a grey it caused clears on the current top document's next live message (A3). Any other
+ * inactive report keeps the tab grey until the next top navigation.
  */
 import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON } from '../shared/constants';
 import { findDirectives } from '../shared/directives';
@@ -162,8 +165,9 @@ export interface StatusView {
 /**
  * What `Engine.scanInput` answers: the input of a scan report, or why there is none. `no-page`: no
  * record of the tab, no top origin yet, or an opaque top document (no site to scan or store under);
- * `inactive`: the firewall failed open on the tab (a report would look clean); `settings`: the
- * settings cannot be read (calls fail open); `storage`: a pin or liar read failed.
+ * `inactive`: the tab is grey, because the firewall failed open on it or could not tell what runs
+ * there (a report would look clean); `settings`: the settings cannot be read (calls fail open);
+ * `storage`: a pin or liar read failed.
  */
 export type ScanInputAnswer =
   | { ok: true; input: ScanInput }
@@ -226,6 +230,8 @@ const MAX_REMOVED_TABS = 256;
 const MAX_STRIPPED_LOGGED = 50;
 /** `firewall_inactive` detail (engine-error) logged once per tab when a stale frame first sends. */
 export const STALE_FRAME_DETAIL = 'stale-frame';
+/** `firewall_inactive` detail (engine-error) when a proven liar cannot be kept: the liar set is full (MAX_STORED_KEYS). */
+export const LIAR_STORE_FULL_DETAIL = 'liar store full';
 /** What `onHookMessage` resolves to when the port should be closed (its relay reconnects and replays). */
 export const RECONNECT = 'reconnect';
 /** Names a reconcile list keeps (the hook caps at the same number). */
@@ -314,8 +320,10 @@ interface TabRecord {
   demoted: number;
   /** A stale frame's message was seen (logged and greyed once). */
   staleSeen: boolean;
-  /** `${frameId}|${documentId}` of frames whose stale port was closed; healed on their next live message. */
+  /** `${frameId}|${documentId}` of subframes whose stale port was closed; healed on their next live message. */
   staleFrames: Set<string>;
+  /** A proven liar could not be kept because the liar set is full (greyed and logged once, A6). */
+  liarStoreFull: boolean;
   /** Some inactive report other than stale-frame was made (then the grey is never cleared on heal). */
   otherInactive: boolean;
   /** Approval windows opened, and approvals cancelled by the hook, on this tab (fix round 4). */
@@ -643,6 +651,7 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
     registrationsCapped: false,
     registrationsIncomplete: false,
     opaqueLiars: new Set(),
+    liarStoreFull: false,
     cancelled: 0,
     logBudget: { page: 0, 'third-party': 0, external: 0, 'tool-lied': 0, compact: 0 },
     logDropped: 0,
@@ -1231,16 +1240,19 @@ export class Engine {
       this.tabs.set(from.tabId, rec);
     }
     if (this.isStale(from, rec)) {
-      // M9: never silent. The subframe's port is closed so its relay reconnects (a new epoch) and
-      // replays: a live frame of the current page heals; a frame of a page that is gone stays gone.
+      // M9: never silent. The port is closed so a live subframe's relay reconnects (a new epoch)
+      // and replays, which clears its part of the grey; a frame of a page that is gone stays gone.
       if (!rec.staleSeen) {
         rec.staleSeen = true;
         this.markInactive(from.tabId, rec, from.origin, 'engine-error', STALE_FRAME_DETAIL);
       }
-      if (rec.staleFrames.size < MAX_DOCS_PER_TAB) rec.staleFrames.add(`${from.frameId}|${from.documentId}`);
+      // A3: a departed top document never comes back live, so only subframes wait to heal. The
+      // grey from a top document's late message clears on the current top's next live message.
+      if (from.frameId !== 0 && rec.staleFrames.size < MAX_DOCS_PER_TAB) rec.staleFrames.add(`${from.frameId}|${from.documentId}`);
       return 'stale';
     }
-    if (rec.staleFrames.delete(`${from.frameId}|${from.documentId}`)) this.healStale(from.tabId, rec);
+    const currentTop = from.frameId === 0 && from.documentId === rec.topDocumentId;
+    if (rec.staleFrames.delete(`${from.frameId}|${from.documentId}`) || currentTop) this.healStale(from.tabId, rec);
     // Decision 4: a document that is not active (prerendering, cached, being unloaded) never
     // navigates the tab, whatever its frameId. Like a subframe, its registrations are kept under
     // its own documentId and its calls are decided; its activation reconnects (relay) and resets
@@ -1276,8 +1288,10 @@ export class Engine {
   }
 
   /**
-   * Fix round 4: once every frame whose stale port was closed has come back live, the stale-frame
-   * grey is cleared, unless anything else made the tab inactive.
+   * Fix round 4: once every subframe whose stale port was closed has come back live, the
+   * stale-frame grey is cleared, unless anything else made the tab inactive. Also tried on every
+   * live message of the current top document (A3), which clears a grey caused only by a departed
+   * top document's late message.
    */
   private healStale(tabId: number, rec: TabRecord): void {
     if (rec.staleFrames.size > 0 || rec.otherInactive) return;
@@ -1406,12 +1420,15 @@ export class Engine {
       regDocumentId: c.reg.documentId,
       opaque: isOpaque(c.reg.documentOrigin),
       site: c.site,
-      toolName: c.reg.tool.name,
+      toolName: cut(c.reg.tool.name),
       untrusted: c.reg.tool.annotations?.untrustedContentHint === true,
       readOnly: isReadOnlyClaim(c.reg.tool),
       running: c.running,
       ...(c.lied ? { lied: c.lied } : {}),
     };
+    // A8: a page can reuse a callId: a tombstone replaced under its key is not counted again.
+    const old = this.tombstones.get(key);
+    if (old !== undefined) this.unbury(key, old);
     this.tombstones.set(key, t);
     const n = (this.tombstonesPerTab.get(t.tabId) ?? 0) + 1;
     this.tombstonesPerTab.set(t.tabId, n);
@@ -2195,7 +2212,11 @@ export class Engine {
       return;
     }
     try {
-      await this.deps.liars.add(`${c.site}|${name}`);
+      // A6: a full set keeps no new liar, so its later calls are trusted as read-only: never silent.
+      if (!(await this.deps.liars.add(`${c.site}|${name}`)) && !rec.liarStoreFull) {
+        rec.liarStoreFull = true;
+        this.markInactive(from.tabId, rec, from.origin, 'engine-error', LIAR_STORE_FULL_DETAIL);
+      }
     } catch (e) {
       this.markInactive(from.tabId, rec, from.origin, 'engine-error', `liar store: ${describe(e)}`);
     }

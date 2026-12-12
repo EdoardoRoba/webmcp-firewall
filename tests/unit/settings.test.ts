@@ -463,6 +463,16 @@ describe('storedKeySet', () => {
     expect(await set.has('a')).toBe(true);
   });
 
+  it('A6: add answers whether the key is in the set: false only when the set is full', async () => {
+    const s = fakeStorageArea();
+    const set = storedKeySet(s.area, STORAGE_KEYS.lying, 2);
+    expect(await set.add('a')).toBe(true);
+    expect(await set.add('a')).toBe(true);
+    expect(await set.add('b')).toBe(true);
+    expect(await set.add('c')).toBe(false);
+    expect(await set.add('a')).toBe(true);
+  });
+
   it('list gives the keys in the order added, at most limit; remove removes one', async () => {
     const s = fakeStorageArea();
     const set = storedKeySet(s.area, STORAGE_KEYS.grants);

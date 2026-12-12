@@ -23,6 +23,7 @@ import {
   MAX_UNWRAPPED,
   senderFrom,
   STALE_FRAME_DETAIL,
+  LIAR_STORE_FULL_DETAIL,
   type EngineDeps,
   type Sender,
 } from '../../src/engine/engine';
@@ -1665,6 +1666,20 @@ describe('Engine: fix round 3 (log budgets a page cannot exhaust)', () => {
     expect(await h.deps.liars.has('localhost:5180|get_balance')).toBe(true);
   });
 
+  it('A6: a proven liar the full liar set cannot hold greys the tab and is logged once', async () => {
+    const session = fakeStorageArea();
+    const h = harness({ liars: storedKeySet(session.area, STORAGE_KEYS.lying, 1) });
+    await h.deps.liars.add('other.test|filler');
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }));
+    for (const c of ['c1', 'c2']) {
+      await h.send(call(c, 'r', {}, { name: 'get_balance', caller: 'page', callerScript: BANK_SCRIPT }));
+      await h.send({ kind: 'side-effect', regId: 'r', callId: c, effect: 'storage', ambiguous: false });
+    }
+    expect(await h.deps.liars.has('localhost:5180|get_balance')).toBe(false);
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'engine-error', detail: LIAR_STORE_FULL_DETAIL });
+    expect((await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === LIAR_STORE_FULL_DETAIL)).toHaveLength(1);
+  });
+
   it('markers and the first firewall_inactive per reason are never dropped once budgets are spent', async () => {
     const h = harness();
     for (let i = 0; i <= LOG_BUDGET_PER_TAB; i++) await h.send(register(TOOLS.get_balance, { regId: 'e', ok: false, error: 'InvalidStateError' }));
@@ -1927,6 +1942,34 @@ describe('Engine: fix round 5 (approval rate across navigations, stale heal keyi
     await b.h.send({ kind: 'inactive', reason: 'engine-error', detail: STALE_FRAME_DETAIL }, b.top2);
     await b.h.send(register(TOOLS.get_balance, { regId: 'r', replayed: true }), b.healed);
     expect((await b.h.engine.status(7)).status).toBe('inactive');
+  });
+
+  it('A3: a late message from a departed top document greys once; the new page\'s next live message clears it and scan works', async () => {
+    const h = harness();
+    const top: Sender = { ...TOP, documentLifecycle: 'active' };
+    top.epoch = h.engine.onConnect(top, 'active');
+    await h.send(register(TOOLS.get_balance, { regId: 'r' }), top);
+    const top2: Sender = { ...TOP, documentId: 'doc-2', documentLifecycle: 'active' };
+    top2.epoch = h.engine.onConnect(top2, 'active'); // connect-driven navigation
+    await h.send(register(TOOLS.get_balance, { regId: 'p' }), top2);
+    expect(await h.send({ kind: 'cancel', callId: 'old' }, top)).toBe(RECONNECT); // one late message from the old top
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'engine-error', detail: STALE_FRAME_DETAIL });
+    expect(await staleLogs(h)).toBe(1);
+    await h.send(reconcile(['get_balance']), top2);
+    await h.send(call('c1', 'p', {}, { name: 'get_balance' }), top2);
+    expect(h.verdicts('c1')).toEqual([{ outcome: 'allow', decidedBy: 'preset' }]);
+    expect((await h.engine.status(7)).status).toBe('active');
+    expect(h.badges.at(-1)?.[1].text).not.toBe('!');
+    const scan = await h.engine.scanInput(7);
+    expect(scan.ok).toBe(true);
+    // The row stays in the log: the grey was shown and recorded, then cleared.
+    expect(await staleLogs(h)).toBe(1);
+  });
+
+  it('A3: a departed top document\'s stale message does not clear a stale subframe\'s grey', async () => {
+    const { h, top2 } = await staleThenHeal();
+    await h.send(reconcile(['get_balance']), top2);
+    expect((await h.engine.status(7)).status).toBe('inactive');
   });
 
   it('3: after a heal, a further stale frame greys and logs once again', async () => {
@@ -2502,6 +2545,27 @@ describe('Engine: M2 task 1 (hardening from the M1 backlog)', () => {
     expect(h.engine.tabState(7)?.outputs).toEqual([{ kind: 'output', tool: 'list_transactions', text: LV01_MEMO, untrusted: true }]);
   });
 
+  it('A2: a truncated output (its head, too long to send whole) is still filtered and kept as a taint source', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.list_transactions, { regId: 'list' }));
+    await h.send(call('x', 'list', { limit: 5 }));
+    await h.send({ kind: 'result', callId: 'x', output: LV01_MEMO, threw: false, truncated: true });
+    const out = h.replies.find((r) => r.kind === 'output' && r.callId === 'x');
+    expect(out?.kind === 'output' && out.output.startsWith('[tool output from list_transactions;')).toBe(true);
+    expect(h.engine.tabState(7)?.outputs).toEqual([{ kind: 'output', tool: 'list_transactions', text: LV01_MEMO, untrusted: true }]);
+  });
+
+  it('A2: the inactive timeout the hook sends when an output wait expires greys the tab and logs firewall_inactive', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.list_transactions, { regId: 'list' }));
+    await h.send(call('x', 'list', { limit: 5 }));
+    // The hook's output wait expired (no output reply in FAIL_OPEN_MS): it reports as for a call.
+    await h.send({ kind: 'inactive', reason: 'timeout' });
+    expect(await h.engine.status(7)).toMatchObject({ status: 'inactive', reason: 'timeout' });
+    expect(await h.events('firewall_inactive')).toMatchObject([{ reason: 'timeout' }]);
+    expect(h.badges.at(-1)).toEqual([7, { text: '!', color: '#777777', grey: true }]);
+  });
+
   it('LV-08: 500 never-returning third-party calls from a sandboxed frame cannot evict an agent\'s call', async () => {
     const h = harness();
     await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
@@ -2594,6 +2658,18 @@ describe('Engine: M2 task 1 (hardening from the M1 backlog)', () => {
     expect(status).toMatchObject({ status: 'inactive', reason: 'engine-error', failOpen: { reason: 'engine-error', detail: CALLS_EVICTED_DETAIL } });
     const rows = (await h.events('firewall_inactive')).filter((e) => e.type === 'firewall_inactive' && e.detail === CALLS_EVICTED_DETAIL);
     expect(rows).toHaveLength(1);
+  });
+
+  it('A8: a page reusing evicted callIds does not drift the per-tab tombstone count; tombstone names are cut', async () => {
+    const h = harness();
+    const long = `t${'n'.repeat(300)}`;
+    await h.send(register({ ...TOOLS.get_balance, name: long }, { regId: 'bal' }));
+    for (let round = 0; round < 3; round++) for (let i = 0; i < MAX_CALLS_PER_DOCUMENT + 10; i++) await h.send(call(`e${i}`, 'bal', {}, { name: long.slice(0, 128) }));
+    const engine = h.engine as unknown as { tombstones: Map<string, { tabId: number; toolName: string }>; tombstonesPerTab: Map<number, number> };
+    const mine = [...engine.tombstones.values()].filter((t) => t.tabId === 7);
+    expect(mine.length).toBeGreaterThan(0);
+    expect(engine.tombstonesPerTab.get(7)).toBe(mine.length);
+    for (const t of mine) expect(t.toolName.length).toBeLessThanOrEqual(128);
   });
 
   it('top navigation and tab removal clear tombstones', async () => {

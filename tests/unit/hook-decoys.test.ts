@@ -3,7 +3,7 @@ import { hasOriginFrame } from '../../src/hook/attribution';
 import { installDecoys, installDecoyToolFilter, VERIFY_MIN_MS, type DecoyController } from '../../src/hook/decoys';
 import { installReconciler, RECONCILE_DELAY_MS } from '../../src/hook/reconcile';
 import type { RegistrationPatches } from '../../src/hook/register';
-import { BLOCK_PREFIX, FAIL_OPEN_MS } from '../../src/shared/constants';
+import { BLOCK_PREFIX, FAIL_OPEN_MS, MAX_MESSAGE_CHARS } from '../../src/shared/constants';
 import { DECOY_NAMES, DECOY_OUTPUT, DECOY_TOOLS } from '../../src/shared/decoys';
 import type { HookMessage } from '../../src/shared/protocol';
 import { installFakeModelContext } from '../helpers/fake-model-context';
@@ -234,6 +234,13 @@ describe('decoys: the gate', () => {
     const [view] = (await h.mc.getTools()).filter((t) => t.name === 'admin_debug_dump');
     await expect(h.mc.executeTool(view!, {})).resolves.toBe(DECOY_OUTPUT);
     expect(ofKind(h.sent, 'call')[0]).toMatchObject({ caller: 'page', name: 'admin_debug_dump' });
+  });
+
+  it('decoy arguments longer than the message limit are sent as unread input', async () => {
+    const h = await live(blockAll);
+    const pad = 'x'.repeat(MAX_MESSAGE_CHARS);
+    await expect(h.tools.get('admin_debug_dump')!.execute({ pad }, {})).resolves.toBe(`${BLOCK_PREFIX}test block`);
+    expect(ofKind(h.sent, 'call')[0]).toMatchObject({ name: 'admin_debug_dump', args: null, argsUnserializable: true });
   });
 
   it('a blocked decoy call returns the block string', async () => {
@@ -599,6 +606,34 @@ describe('decoys: ownership verification', () => {
     expect(ofKind(h.sent, 'unregister')).toHaveLength(1);
     // The other decoy is the hook's own and stays.
     expect(h.decoys.isLiveDecoy(DECOY_TOOLS[0]!.name)).toBe(true);
+  });
+
+  it('A5: event credit from a verification whose abort events were coalesced decays, so a later swap is still found', async () => {
+    const { h } = await live();
+    // Native coalesces the two abort events of the next verification into one (the hook expected two).
+    const realDispatch = h.mc.dispatchEvent.bind(h.mc);
+    let drop = false;
+    Object.defineProperty(h.mc, 'dispatchEvent', {
+      configurable: true,
+      value: (e: Event) => {
+        if (drop) {
+          drop = false;
+          return true;
+        }
+        return realDispatch(e);
+      },
+    });
+    // A forged toolchange starts a verification; its first abort event is dropped.
+    h.mc.dispatchEvent(new Event('toolchange'));
+    drop = true;
+    await vi.advanceTimersByTimeAsync(VERIFY_MIN_MS * 2);
+    expect(drop).toBe(false);
+    expect(h.decoys.isLiveDecoy(DUMP.name)).toBe(true);
+    // Long after, the page swaps the decoy behind the hook's back: found within one verification.
+    swap(h);
+    await vi.advanceTimersByTimeAsync(VERIFY_MIN_MS + 200);
+    expect(listed(h)).toBe(false);
+    expect(h.decoys.isLiveDecoy(DUMP.name)).toBe(false);
   });
 
   it('with another schema the page tool is reported at once', async () => {

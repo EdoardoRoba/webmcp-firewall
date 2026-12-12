@@ -226,6 +226,23 @@ describe('capForLog', () => {
     expect(cut.head).toBe(JSON.stringify(obj).slice(0, LOG_FIELD_HEAD_CHARS));
     expect(capForLog('x'.repeat(LOG_FIELD_MAX_BYTES))).toBe('x'.repeat(LOG_FIELD_MAX_BYTES));
   });
+
+  it('A7: a text longer than the cap is cut without encoding it; an encoder that throws gives a marker, never a throw', () => {
+    const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+    try {
+      const big = 'é'.repeat(LOG_FIELD_MAX_BYTES + 1);
+      expect(capForLog(big)).toEqual({ truncated: true, bytes: 2 * (LOG_FIELD_MAX_BYTES + 1), head: big.slice(0, LOG_FIELD_HEAD_CHARS) });
+      const astral = String.fromCodePoint(0x1f600).repeat(LOG_FIELD_MAX_BYTES);
+      expect(capForLog(astral)).toMatchObject({ truncated: true, bytes: 4 * LOG_FIELD_MAX_BYTES });
+      expect(encode).not.toHaveBeenCalled();
+      encode.mockImplementation(() => {
+        throw new RangeError('out of memory');
+      });
+      expect(capForLog('é'.repeat(LOG_FIELD_MAX_BYTES - 1))).toEqual({ truncated: true, bytes: -1, head: '' });
+    } finally {
+      encode.mockRestore();
+    }
+  });
 });
 
 describe('idbLogStore trim slack (M4)', () => {

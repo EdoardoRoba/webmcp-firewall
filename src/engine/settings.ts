@@ -310,14 +310,15 @@ export const noManagedPolicy: PolicySource = {
 /** A set of string keys in one storage entry. Store failures reject. */
 export interface KeySet {
   has(k: string): Promise<boolean>;
-  add(k: string): Promise<void>;
+  /** Resolves true when `k` is in the set after the call, false when the set was full and `k` was not added. */
+  add(k: string): Promise<boolean>;
   /** The keys, at most `limit` (default: all), in the order they were added. */
   list(limit?: number): Promise<string[]>;
   /** Removes `k` (and its pre-trailing-dot form, see `legacySiteToolKey`); a missing key is no error. */
   remove(k: string): Promise<void>;
 }
 
-/** Most keys one set holds; past it `add` keeps the set as it is. */
+/** Most keys one set holds; past it `add` keeps the set as it is and answers false. */
 export const MAX_STORED_KEYS = 5000;
 
 /**
@@ -356,7 +357,7 @@ export function storedKeySet(area: chrome.storage.StorageArea, storageKey: strin
   };
   // Read-modify-write of one entry: one at a time, so no add or remove is lost.
   let writes: Promise<unknown> = Promise.resolve();
-  const serial = (op: () => Promise<void>): Promise<void> => {
+  const serial = <T>(op: () => Promise<T>): Promise<T> => {
     const next = writes.then(op);
     writes = next.catch(() => undefined);
     return next;
@@ -371,9 +372,11 @@ export function storedKeySet(area: chrome.storage.StorageArea, storageKey: strin
     add(k) {
       return serial(async () => {
         const map = await read();
-        if (Object.hasOwn(map, k) || Object.keys(map).length >= max) return;
+        if (Object.hasOwn(map, k)) return true;
+        if (Object.keys(map).length >= max) return false;
         Object.defineProperty(map, k, { value: true, enumerable: true, writable: true, configurable: true });
         await area.set({ [storageKey]: map });
+        return true;
       });
     },
     async list(limit = max) {

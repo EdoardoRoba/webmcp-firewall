@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { VerdictClient, type ClientResult, type VerdictClientDeps } from '../../src/hook/verdict-client';
-import { APPROVAL_TIMEOUT_MS, FAIL_OPEN_MS, TIMEOUT_REASON } from '../../src/shared/constants';
+import { APPROVAL_TIMEOUT_MS, FAIL_OPEN_MS, MAX_MESSAGE_CHARS, TIMEOUT_REASON } from '../../src/shared/constants';
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 
 const CALL = { kind: 'call', callId: 'c-1', regId: 'r-1', name: 'search', args: { q: 'x' }, caller: 'external', callerScript: null } as const;
@@ -254,6 +254,35 @@ describe('VerdictClient', () => {
     await tick(1);
     expect(r.value).toBe('raw text');
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('requestOutput tells the hook why it gave the original back: timeout after 3 s, channel with none', async () => {
+    const reasons: string[] = [];
+    const { client } = harness();
+    const r = track(client.requestOutput('c-1', 'raw text', (reason) => reasons.push(reason)));
+    await tick(FAIL_OPEN_MS);
+    expect(r.value).toBe('raw text');
+    expect(reasons).toEqual(['timeout']);
+    const answered = track(client.requestOutput('c-2', 'raw', (reason) => reasons.push(reason)));
+    client.onEngineMessage({ kind: 'output', callId: 'c-2', output: 'filtered' });
+    await tick(FAIL_OPEN_MS);
+    expect(answered.value).toBe('filtered');
+    expect(reasons).toEqual(['timeout']);
+    const closed = harness(false);
+    expect(await closed.client.requestOutput('c-3', 'raw', (reason) => reasons.push(reason))).toBe('raw');
+    expect(reasons).toEqual(['timeout', 'channel']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('requestOutput sends an output longer than the message limit as its head, flagged truncated', async () => {
+    const { client, sent } = harness();
+    const long = 'z'.repeat(MAX_MESSAGE_CHARS + 1);
+    const p = client.requestOutput('c-1', long);
+    const [m] = sent as Extract<HookMessage, { kind: 'result' }>[];
+    expect(m!.truncated).toBe(true);
+    expect((m!.output as string).length).toBe(MAX_MESSAGE_CHARS);
+    client.onEngineMessage({ kind: 'output', callId: 'c-1', output: 'filtered head' });
+    expect(await p).toBe('filtered head');
   });
 
   it('requestOutput with no channel returns the original at once', async () => {

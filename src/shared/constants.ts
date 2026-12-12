@@ -61,3 +61,11 @@ export const KEPT_WINDOW_MS = 3_600_000;
 export const MAX_KEPT_SITES = 500;
 /** Of LOG_MAX_EVENTS, a person's own actions (`person`) kept at most; the oldest of them go first past it. */
 export const LOG_MAX_PERSON_EVENTS = 10_000;
+/**
+ * Hook messages are kept under Chrome's extension-message limit (64 MiB of JSON text): arguments
+ * whose JSON text is longer than this are sent as unread input (`argsUnserializable`), and an
+ * output longer than this is sent as its first MAX_MESSAGE_CHARS characters with `truncated`.
+ * Chrome writes a character in at most 6 bytes (as a six-character escape), so 8 Mi characters stay
+ * under 48 MiB with room for the message around them. A message over the limit is not delivered.
+ */
+export const MAX_MESSAGE_CHARS = 8 * 1024 * 1024;

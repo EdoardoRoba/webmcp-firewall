@@ -37,7 +37,11 @@ export type HookMessage =
       /** True: the arguments could not be copied (cycle, throwing getter, BigInt...), so `args` is null; the engine asks. */
       argsUnserializable?: boolean;
     }
-  | { kind: 'result'; callId: string; output: unknown; threw: boolean }
+  /**
+   * `truncated`: the output was too long to send (MAX_MESSAGE_CHARS), so `output` is its first
+   * MAX_MESSAGE_CHARS characters (of its JSON text, for an output that is not text).
+   */
+  | { kind: 'result'; callId: string; output: unknown; threw: boolean; truncated?: boolean }
   /** The hook stopped waiting for this call (it failed open by timer); the engine can drop a pending approval. */
   | { kind: 'cancel'; callId: string }
   | {
@@ -146,7 +150,7 @@ export function isHookMessage(x: unknown): x is HookMessage {
         isOptBool(x.argsUnserializable)
       );
     case 'result':
-      return isStr(x.callId) && isBool(x.threw);
+      return isStr(x.callId) && isBool(x.threw) && isOptBool(x.truncated);
     case 'cancel':
       return isStr(x.callId);
     case 'side-effect':

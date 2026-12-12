@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { P } from '../../src/hook/pristine';
 import { installRegistrationPatches } from '../../src/hook/register';
-import { BLOCK_PREFIX, FAIL_OPEN_MS } from '../../src/shared/constants';
+import { BLOCK_PREFIX, FAIL_OPEN_MS, MAX_MESSAGE_CHARS } from '../../src/shared/constants';
 import type { HookMessage } from '../../src/shared/protocol';
 import { LV03_DESCRIPTION } from '../fixtures/leakyvault-strings';
 import { allowAll, blockAll, flush, ofKind, setupHook, silent } from '../helpers/hook-harness';
@@ -473,6 +473,60 @@ describe('execute wrapper', () => {
     await expect(h.mc.executeTool('t', args)).resolves.toBe(`${BLOCK_PREFIX}test block`);
     expect(page).not.toHaveBeenCalled();
     expect(ofKind(h.sent, 'call')[0]).toMatchObject({ args: null, argsUnserializable: true });
+  });
+
+  it('arguments longer than the message limit are sent as unread input, so the engine never allows them by a rule', async () => {
+    const h = setupHook(blockAll);
+    const page = vi.fn(() => 'x');
+    await h.mc.registerTool(tool('transfer_funds', page));
+    const pad = 'x'.repeat(MAX_MESSAGE_CHARS);
+    await expect(h.mc.executeTool('transfer_funds', { payeeId: 'p-mallory', pad })).resolves.toBe(`${BLOCK_PREFIX}test block`);
+    expect(page).not.toHaveBeenCalled();
+    expect(ofKind(h.sent, 'call')[0]).toMatchObject({ args: null, argsUnserializable: true });
+    expect(ofKind(h.sent, 'inactive')).toEqual([]);
+  });
+
+  it('a text output longer than the message limit is sent as its head with a truncation flag, and filtered', async () => {
+    const h = setupHook(allowAll);
+    const long = 'a'.repeat(MAX_MESSAGE_CHARS + 10);
+    await h.mc.registerTool(tool('read_inbox', () => long));
+    const out = (await h.mc.executeTool('read_inbox', {})) as string;
+    const [result] = ofKind(h.sent, 'result');
+    expect(result).toMatchObject({ threw: false, truncated: true });
+    expect((result!.output as string).length).toBe(MAX_MESSAGE_CHARS);
+    expect(out.startsWith('filtered:a')).toBe(true);
+    expect(out.length).toBe('filtered:'.length + MAX_MESSAGE_CHARS);
+    expect(ofKind(h.sent, 'inactive')).toEqual([]);
+  });
+
+  it('a non-text output too long to send is sent as the head of its JSON text with a truncation flag', async () => {
+    const h = setupHook(allowAll);
+    const value = { body: 'b'.repeat(MAX_MESSAGE_CHARS) };
+    await h.mc.registerTool(tool('read_inbox', () => value));
+    await expect(h.mc.executeTool('read_inbox', {})).resolves.toBe(value);
+    const [result] = ofKind(h.sent, 'result');
+    expect(result).toMatchObject({ threw: false, truncated: true });
+    expect(typeof result!.output).toBe('string');
+    expect((result!.output as string).startsWith('{"body":"bbb')).toBe(true);
+    expect((result!.output as string).length).toBe(MAX_MESSAGE_CHARS);
+  });
+
+  it('an output wait that expires reports inactive timeout, as a call timeout does', async () => {
+    vi.useFakeTimers();
+    // Allows the call, never answers the output.
+    const h = setupHook((m) => (m.kind === 'call' ? [{ kind: 'verdict', callId: m.callId, verdict: { outcome: 'allow', decidedBy: 'preset' } }] : []));
+    await h.mc.registerTool(tool('read_inbox', () => 'raw text'));
+    const stored = h.tools.get('read_inbox')!;
+    let out: unknown;
+    void P.promiseThen(Reflect.apply(stored.execute, stored.def, [{}, {}]) as Promise<unknown>, (v) => {
+      out = v;
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ofKind(h.sent, 'result')).toHaveLength(1);
+    expect(ofKind(h.sent, 'inactive')).toEqual([]);
+    await vi.advanceTimersByTimeAsync(FAIL_OPEN_MS);
+    expect(out).toBe('raw text');
+    expect(ofKind(h.sent, 'inactive')).toEqual([{ kind: 'inactive', reason: 'timeout' }]);
   });
 
   it('the wrapper exposes nothing to the page', async () => {

@@ -186,6 +186,7 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
   let pending = 0;
   let unverified = false;
   let timerSet = false;
+  let decaySet = false;
   let lastVerify = -Infinity;
 
   const anyLive = (): boolean => {
@@ -225,6 +226,22 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
     }
   };
 
+  /**
+   * A5: a credit (balance below zero) is right only until the events of the hook's own changes
+   * arrive. Native may coalesce them or fire none, and a credit left over would hide that many
+   * later page changes for good. VERIFY_DELAY_MS after the hook's last change, with none of its
+   * registrations pending, a leftover credit is dropped.
+   */
+  const decay = (): void => {
+    if (decaySet) return;
+    decaySet = true;
+    timers.setTimeout(() => {
+      decaySet = false;
+      // A registration still pending calls decay again when it settles.
+      if (pending === 0 && balance < 0) balance = 0;
+    }, VERIFY_DELAY_MS);
+  };
+
   /** A decoy registration settled: a change seen while decoys were pending is verified now that they are live. */
   const settled = (): void => {
     if (unverified && !anyPending() && anyLive()) arm();
@@ -240,10 +257,12 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
         pending--;
         balance--;
         check();
+        decay();
       },
       () => {
         pending--;
         check();
+        decay();
       },
     );
   };
@@ -252,6 +271,7 @@ export function installDecoys(win: Window, patches: RegistrationPatches, deps: D
     try {
       P.abort(e.controller);
       balance--;
+      decay();
     } catch {
       // native keeps it until the page unloads
     }

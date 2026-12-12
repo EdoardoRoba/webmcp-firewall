@@ -57,16 +57,33 @@ export const LOG_FIELD_HEAD_CHARS = 2000;
 
 /** `v` itself, or a TruncatedField when its JSON (a string: the string) is over LOG_FIELD_MAX_BYTES. */
 export function capForLog<T>(v: T): T | TruncatedField {
-  let text: string;
   try {
-    text = typeof v === 'string' ? v : (JSON.stringify(v) ?? '');
+    const text = typeof v === 'string' ? v : (JSON.stringify(v) ?? '');
+    // Every UTF-16 unit is at most 3 UTF-8 bytes: short texts need no encoding.
+    if (text.length * 3 <= LOG_FIELD_MAX_BYTES) return v;
+    const head = text.slice(0, LOG_FIELD_HEAD_CHARS);
+    // ...and at least 1: a longer text is cut without encoding it (A7), its size counted in place.
+    if (text.length > LOG_FIELD_MAX_BYTES) return { truncated: true, bytes: utf8Length(text), head };
+    const bytes = new TextEncoder().encode(text).length;
+    return bytes <= LOG_FIELD_MAX_BYTES ? v : { truncated: true, bytes, head };
   } catch {
     return { truncated: true, bytes: -1, head: '' };
   }
-  // Every UTF-16 unit is at most 3 UTF-8 bytes: short texts need no encoding.
-  if (text.length * 3 <= LOG_FIELD_MAX_BYTES) return v;
-  const bytes = new TextEncoder().encode(text).length;
-  return bytes <= LOG_FIELD_MAX_BYTES ? v : { truncated: true, bytes, head: text.slice(0, LOG_FIELD_HEAD_CHARS) };
+}
+
+/** UTF-8 length of `s` (a lone surrogate counts 3, as TextEncoder writes U+FFFD), with no copy. */
+function utf8Length(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      n += 4;
+      i++;
+    } else n += 3;
+  }
+  return n;
 }
 
 /**

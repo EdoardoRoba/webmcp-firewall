@@ -1,4 +1,4 @@
-import { BLOCK_PREFIX } from '../shared/constants';
+import { BLOCK_PREFIX, MAX_MESSAGE_CHARS } from '../shared/constants';
 import { DECOY_OUTPUT } from '../shared/decoys';
 import { stripDirectives } from '../shared/directives';
 import { push } from '../shared/intrinsics';
@@ -144,6 +144,15 @@ function snapshot(v: unknown): { ok: boolean; wire: string | null; value: unknow
   } catch {
     return { ok: false, wire: null, value: null };
   }
+}
+
+/**
+ * Arguments that were copied and fit in a message. Longer ones would never reach the engine (the
+ * message is refused) and the call would fail open on the hook's timer, so they are sent as
+ * unread input instead: the engine then asks or blocks, and never allows them by a rule.
+ */
+function sendable(copy: { ok: boolean; wire: string | null }): boolean {
+  return copy.ok && (copy.wire === null || copy.wire.length <= MAX_MESSAGE_CHARS);
 }
 
 /**
@@ -413,13 +422,19 @@ export function installRegistrationPatches(
             try {
               if (typeof out === 'string') {
                 P.promiseThen(
-                  client.requestOutput(callId, out),
+                  client.requestOutput(callId, out, (reason) => inactive(reason)),
                   (filtered) => resolve(filtered),
                   () => resolve(out),
                 );
                 return;
               }
-              send({ kind: 'result', callId, output: snapshot(out).value, threw: false });
+              const copy = snapshot(out);
+              // Too long to send whole (it would never arrive): the head of its JSON text, flagged.
+              send(
+                copy.wire !== null && copy.wire.length > MAX_MESSAGE_CHARS
+                  ? { kind: 'result', callId, output: P.slice(copy.wire, 0, MAX_MESSAGE_CHARS), threw: false, truncated: true }
+                  : { kind: 'result', callId, output: copy.value, threw: false },
+              );
             } catch {
               // the output goes back unfiltered
             }
@@ -467,7 +482,7 @@ export function installRegistrationPatches(
         const entry = claim(reg.name);
         const copy = args === undefined ? { ok: true, wire: null, value: null } : snapshot(args);
         const name = reg.name.length > MAX_CALL_NAME_CHARS ? P.slice(reg.name, 0, MAX_CALL_NAME_CHARS) : reg.name;
-        const call: Extract<HookMessage, { kind: 'call' }> = copy.ok
+        const call: Extract<HookMessage, { kind: 'call' }> = sendable(copy)
           ? {
               kind: 'call',
               callId,
@@ -536,7 +551,7 @@ export function installRegistrationPatches(
         const caller = entry === null ? 'external' : 'page';
         const callerScript = entry === null ? null : entry.script;
         // Two literals, no assignment after creation: a setter on Object.prototype is never reached.
-        const call: Extract<HookMessage, { kind: 'call' }> = copy.ok
+        const call: Extract<HookMessage, { kind: 'call' }> = sendable(copy)
           ? { kind: 'call', callId, regId, name, args: copy.value, caller, callerScript }
           : { kind: 'call', callId, regId, name, args: null, caller, callerScript, argsUnserializable: true };
         P.promiseThen(client.request(call), onResult, () => finish(DECOY_OUTPUT));
