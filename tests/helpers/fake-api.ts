@@ -32,5 +32,5 @@ export function fakeApi<O extends Partial<Fakes>>(over: O = {} as O): Omit<Fakes
 
 /** A full StatusView for an active tab, with `over` on top. */
 export function statusView(over: Partial<StatusView> = {}): StatusView {
-  return { status: 'active', tools: 3, allowed: 2, asked: 1, blocked: 4, cancelled: 0, unwrapped: [], killSwitch: false, logDropped: 0, decoyHit: null, failOpen: null, ...over };
+  return { status: 'active', tools: 3, allowed: 2, asked: 1, blocked: 4, cancelled: 0, unwrapped: [], killSwitch: false, killSwitchVia: null, logDropped: 0, decoyHit: null, failOpen: null, ...over };
 }

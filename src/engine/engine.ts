@@ -63,7 +63,7 @@ import { approvalArgs, type ApprovalManager, type Choice } from './approvals';
 import { badgeFor, type TabStatus } from './badge';
 import { formRegistration, runCallChecks, runFormChecks } from './checks';
 import { decide, type Decision } from './decide';
-import { plainHost, type KillSwitch } from './killswitch';
+import { coveringHost, plainHost, type KillSwitch } from './killswitch';
 import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogStore } from './log';
 import { filterOutput } from './output-filter';
 import { pinHash, type PinnedDef, type PinStore } from './pins';
@@ -147,6 +147,11 @@ export interface StatusView {
   cancelled: number;
   unwrapped: string[];
   killSwitch: boolean;
+  /**
+   * The parent host whose switch turns this tab's host off (the switch covers subdomains), or null:
+   * off by its own switch, or on. The popup cannot turn a parent's switch off; the dashboard can.
+   */
+  killSwitchVia: string | null;
   /** Decisions on this tab not logged in any form (past every log budget). */
   logDropped: number;
   /** The decoy tool called on this tab, if one was (Task 15 fills it; null until then). Text from the page. */
@@ -287,6 +292,8 @@ interface TabRecord {
   /** Documents that reported `inactive: stack-tampered` (their null scripts are not first party). */
   tamperedDocs: Set<string>;
   killSwitch: boolean;
+  /** See StatusView.killSwitchVia. */
+  killSwitchVia: string | null;
   inactiveLogs: number;
   /** Slots (`inactiveSlot`) already logged as `firewall_inactive` (the first of each is never throttled). */
   inactiveLogged: Set<string>;
@@ -617,6 +624,7 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
     truncatedDocs: new Set(),
     tamperedDocs: new Set(),
     killSwitch: false,
+    killSwitchVia: null,
     inactiveLogs: 0,
     inactiveLogged: new Set(),
     registrationsCapped: false,
@@ -926,10 +934,13 @@ export class Engine {
     const host = killSwitchHost(before);
     if (before && host !== null) {
       try {
-        const on = await this.deps.killSwitch.isOn(host);
-        if (this.tabs.get(tabId) === before && before.killSwitch !== on) {
-          before.killSwitch = on;
-          this.badge(tabId);
+        const ks = await this.readKillSwitch(host);
+        if (this.tabs.get(tabId) === before) {
+          before.killSwitchVia = ks.via;
+          if (before.killSwitch !== ks.on) {
+            before.killSwitch = ks.on;
+            this.badge(tabId);
+          }
         }
       } catch {
         // keep the last known state
@@ -947,6 +958,7 @@ export class Engine {
       cancelled: rec?.cancelled ?? 0,
       unwrapped: rec ? [...rec.unwrapped] : [],
       killSwitch: rec?.killSwitch ?? false,
+      killSwitchVia: rec?.killSwitch === true ? rec.killSwitchVia : null,
       logDropped: rec?.logDropped ?? 0,
       decoyHit: null,
       failOpen: rec?.state.failOpen ? { ...rec.state.failOpen } : null,
@@ -1031,7 +1043,20 @@ export class Engine {
       return false;
     }
     const now = this.tabs.get(tabId);
-    if (now) now.killSwitch = on;
+    if (now) {
+      // Re-derived from the store: turning a subdomain off leaves it off while a parent host's switch covers it.
+      try {
+        const ks = await this.readKillSwitch(host);
+        const latest = this.tabs.get(tabId);
+        if (latest) {
+          latest.killSwitch = ks.on;
+          latest.killSwitchVia = ks.via;
+        }
+      } catch {
+        now.killSwitch = on;
+        if (on) now.killSwitchVia = null;
+      }
+    }
     // Only a change is logged: a turn-off that removed nothing is no "turned off" row.
     if (changed && now) {
       this.log(tabId, now, now.topOrigin, { type: 'kill-switch', site: host, on }, 'person');
@@ -1257,13 +1282,21 @@ export class Engine {
     });
   }
 
+  /** Whether the host's tools are switched off, and the parent host whose switch does it (null: its own switch, or on). */
+  private async readKillSwitch(host: string): Promise<{ on: boolean; via: string | null }> {
+    const covering = coveringHost(host, await this.deps.killSwitch.list());
+    return { on: covering !== null, via: covering !== null && covering !== plainHost(host) ? covering : null };
+  }
+
   private async refreshKillSwitch(tabId: number, rec: TabRecord): Promise<void> {
     const host = killSwitchHost(rec);
     if (host === null) return;
     try {
-      const on = await this.deps.killSwitch.isOn(host);
-      if (this.tabs.get(tabId) !== rec || rec.killSwitch === on) return;
-      rec.killSwitch = on;
+      const ks = await this.readKillSwitch(host);
+      if (this.tabs.get(tabId) !== rec) return;
+      rec.killSwitchVia = ks.via;
+      if (rec.killSwitch === ks.on) return;
+      rec.killSwitch = ks.on;
       this.badge(tabId);
     } catch {
       // unknown: leave it off

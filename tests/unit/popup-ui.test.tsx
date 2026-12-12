@@ -134,6 +134,26 @@ describe('Popup', () => {
     expect(byId('kill-switch')!.textContent).toBe('Turn kill switch off');
   });
 
+  it('a subdomain switched off by its parent host shows the switch on, disabled, and where to change it', async () => {
+    const parent = `example${String.fromCodePoint(0x202e)}.test`;
+    const api = fakeApi(view({ status: 'kill-switch', killSwitch: true, killSwitchVia: parent }));
+    const reload = await mount(api);
+    const button = byId('kill-switch') as HTMLButtonElement;
+    expect(button.textContent).toBe('Turn kill switch off');
+    expect(button.disabled).toBe(true);
+    expect(byId('kill-switch-via')!.textContent).toBe('Off because example⟨U+202E⟩.test is off. Change it in the dashboard.');
+    await act(async () => button.click());
+    await flush();
+    expect(api.killSwitch).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('a host off by its own switch names no parent and can be turned back on', async () => {
+    await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true, killSwitchVia: null })));
+    expect(byId('kill-switch-via')).toBeNull();
+    expect((byId('kill-switch') as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('kill-switch click with killSwitch false calls killSwitch(tabId, true) then reloads the tab', async () => {
     const api = fakeApi();
     const reload = await mount(api);

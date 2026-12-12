@@ -1,14 +1,18 @@
 /**
  * The toolbar popup: the tab's firewall status, call counts, unwrapped-tool alert and the
  * per-site kill switch, and buttons to the dashboard (and, in Advanced mode, a scan of this tab).
- * Tool names come from the page: rendered as Preact text nodes only.
+ * Tool names and hosts come from the page: rendered as Preact text nodes only. A subdomain switched
+ * off by a parent host's switch (`StatusView.killSwitchVia`) shows the switch on and disabled: only
+ * the dashboard changes the parent's switch.
  */
 import { useEffect, useState } from 'preact/hooks';
 import type { StatusView } from '../../engine/engine';
 import type { FirewallApi } from '../shared/api';
-import { FOOTER_TEXT, inactiveText, POPUP_NOT_RESPONDING, shown } from '../shared/text';
+import { FOOTER_TEXT, inactiveText, POPUP_NOT_RESPONDING, shown, shownInline } from '../shared/text';
 
 export const UNWRAPPED_ALERT = "A tool on this page bypassed the firewall. Use the kill switch to stop this site's tools.";
+/** A subdomain switched off by a parent host's switch: the popup cannot change that one. */
+export const killSwitchViaText = (host: string): string => `Off because ${shownInline(host)} is off. Change it in the dashboard.`;
 /** Unwrapped names listed at most (the engine keeps 50 plus a "(more)" entry). */
 const MAX_NAMES = 51;
 
@@ -58,6 +62,9 @@ function statusLine(v: StatusView): { text: string; explain?: string; bang: bool
   return { text: 'Active', bang: false };
 }
 
+/** The parent host whose switch covers this tab's host, or null. */
+const viaOf = (v: StatusView): string | null => (v.killSwitch === true && typeof v.killSwitchVia === 'string' && v.killSwitchVia !== '' ? v.killSwitchVia : null);
+
 type State = { kind: 'loading' } | { kind: 'no-tab' } | { kind: 'not-responding' } | { kind: 'ready'; view: StatusView };
 
 export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProps) {
@@ -92,7 +99,7 @@ export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProp
   }, []);
 
   const toggle = async (): Promise<void> => {
-    if (busy || tabId === null || state.kind !== 'ready') return;
+    if (busy || tabId === null || state.kind !== 'ready' || viaOf(state.view) !== null) return;
     setBusy(true);
     try {
       await api.killSwitch(tabId, !state.view.killSwitch);
@@ -138,6 +145,7 @@ export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProp
   const dropped = count(v.logDropped);
   const counts = `${count(v.tools)} tools / ${count(v.allowed)} allowed / ${count(v.asked)} asked / ${count(v.blocked)} blocked${cancelled > 0 ? ` / ${cancelled} cancelled` : ''}`;
   const on = v.killSwitch === true;
+  const via = viaOf(v);
 
   return (
     <main class="popup">
@@ -165,9 +173,14 @@ export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProp
           </ul>
         </div>
       )}
-      <button type="button" data-testid="kill-switch" disabled={busy} onClick={() => void toggle()}>
+      <button type="button" data-testid="kill-switch" disabled={busy || via !== null} onClick={() => void toggle()}>
         {on ? 'Turn kill switch off' : 'Kill switch for this site'}
       </button>
+      {via !== null && (
+        <p class="explain" data-testid="kill-switch-via">
+          {killSwitchViaText(via)}
+        </p>
+      )}
       {footer}
     </main>
   );
