@@ -109,3 +109,18 @@ describe('decidedBy guards', () => {
     }
   });
 });
+
+describe('Task 15: decoy messages', () => {
+  it('config message accepted without callId', () => {
+    expect(isEngineMessage({ kind: 'config', decoys: true })).toBe(true);
+    expect(isEngineMessage({ kind: 'config', decoys: false })).toBe(true);
+    expect(isEngineMessage({ kind: 'config' })).toBe(false);
+    expect(isEngineMessage({ kind: 'config', decoys: 'yes' })).toBe(false);
+  });
+
+  it('register with decoy accepted', () => {
+    expect(isHookMessage({ kind: 'register', regId: 'r1', tool, stripped: [], script: null, ok: true, decoy: true })).toBe(true);
+    expect(isHookMessage({ kind: 'register', regId: 'r1', tool, stripped: [], script: null, ok: true, decoy: false })).toBe(true);
+    expect(isHookMessage({ kind: 'register', regId: 'r1', tool, stripped: [], script: null, ok: true, decoy: 1 })).toBe(false);
+  });
+});

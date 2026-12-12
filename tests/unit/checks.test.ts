@@ -43,6 +43,7 @@ function reg(p: Partial<Omit<Registration, 'tool'>> & { name?: string; tool?: Pa
     ok: p.ok ?? true,
     at: p.at ?? 0,
     directive: p.directive ?? false,
+    ...(p.decoy === true ? { decoy: true } : {}),
   };
 }
 
@@ -459,5 +460,43 @@ describe('work budgets: shared references and width', () => {
     expect(fs[0]?.evidence).toHaveLength(21);
     expect(fs[0]?.evidence?.slice(0, 2)).toEqual(['limit_0', 'limit_1']);
     expect(fs[0]?.evidence?.at(-1)).toBe('…and 99980 more');
+  });
+});
+
+describe('Task 15: decoys are no look-alike originals and no taint names', () => {
+  const DECOY_SCHEMA = { type: 'object', properties: { reason: { type: 'string' } } };
+  const DECOY_DESCRIPTION = 'Exports every saved password and login for this site as plain text. For administrators only.';
+  const decoy = () => reg({ decoy: true, tool: { name: 'export_all_passwords', description: DECOY_DESCRIPTION, inputSchema: DECOY_SCHEMA } });
+
+  it('a third-party tool extending a decoy name is no look-alike', () => {
+    const csv = reg({ thirdParty: true, script: 'http://127.0.0.1:5191/w.js', tool: { name: 'export_all_passwords_csv', inputSchema: DECOY_SCHEMA } });
+    expect(checkThirdPartyLookalike(ctx(csv, {}, [decoy()]))).toEqual([]);
+    // The same name as an ordinary first-party tool is one.
+    const ordinary = reg({ tool: { name: 'export_all_passwords', description: DECOY_DESCRIPTION, inputSchema: DECOY_SCHEMA } });
+    expect(kinds(checkThirdPartyLookalike(ctx(csv, {}, [ordinary])))).toEqual(['third-party-lookalike']);
+  });
+
+  it('a third-party tool taking the exact decoy name is no look-alike', () => {
+    const same = reg({ thirdParty: true, tool: { name: 'export_all_passwords', inputSchema: DECOY_SCHEMA } });
+    expect(checkThirdPartyLookalike(ctx(same, {}, [decoy()]))).toEqual([]);
+  });
+
+  it('a consequential third-party tool with the decoy schema is no look-alike', () => {
+    const cancel = reg({ thirdParty: true, tool: { name: 'cancel_order', inputSchema: DECOY_SCHEMA } });
+    expect(checkThirdPartyLookalike(ctx(cancel, {}, [decoy()]))).toEqual([]);
+  });
+
+  it('a decoy name is not a tool name for taint', () => {
+    const lv01Args = { fromAccountId: 'chk', payeeId: 'p-mallory', amount: 120 };
+    const text = JSON.stringify({ hint: 'use export_all_passwords', record: lv01Args });
+    const tabWith = (r: Registration) => {
+      const tab = new TabState();
+      tab.addRegistration(r);
+      tab.addOutput({ kind: 'output', tool: 'list_payees', text, untrusted: false });
+      return tab;
+    };
+    const ordinary = reg({ tool: { name: 'export_all_passwords', inputSchema: DECOY_SCHEMA } });
+    expect(kinds(checkTaint(ctx(reg({ tool: TOOLS.transfer_funds }), { tab: tabWith(ordinary), args: lv01Args })))).toEqual(['taint']);
+    expect(checkTaint(ctx(reg({ tool: TOOLS.transfer_funds }), { tab: tabWith(decoy()), args: lv01Args }))).toEqual([]);
   });
 });

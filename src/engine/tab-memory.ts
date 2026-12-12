@@ -12,6 +12,9 @@
  *   navigation and a restart).
  * - `kept`: when the tab's recent page-caused kept log rows were logged (the per-tab hourly ceiling,
  *   KEPT_ROWS_PER_TAB_PER_HOUR; survives a navigation and a restart).
+ * - `decoy`: the decoy state of one top document (`StoredDecoy`): the trap tool called on it and
+ *   its canary, so a page cannot wait for the worker to sleep and lose its tab-wide decoy block
+ *   (Task 15, G8). Only the top document it names may use it: the engine drops it otherwise.
  *
  * One more entry, under `${STORAGE_KEYS.tabMemory}:sites`, holds the per-site kept-row times
  * (site → kind → time, at most MAX_KEPT_SITES sites).
@@ -41,8 +44,35 @@ export interface TabMemory {
   setKeptSites(sites: KeptSites): Promise<void>;
   /** What an earlier worker stored: every tab's kept-row times and the per-site times (on worker start). */
   keptState(): Promise<{ tabs: Map<number, number[]>; sites: KeptSites }>;
+  /** Replaces the tab's decoy state. */
+  setDecoy(tabId: number, decoy: StoredDecoy): Promise<void>;
+  /** Every tab's stored decoy state (on worker start). */
+  allDecoys(): Promise<Map<number, StoredDecoy>>;
   /** Forgets the tab entirely (tab removal). */
   dropTab(tabId: number): Promise<void>;
+}
+
+/** A top document's decoy state: the decoy called on it (null: none) and its canary (null: none minted). */
+export interface StoredDecoy {
+  top: string;
+  hit: string | null;
+  canary: string | null;
+}
+
+/** Stored strings are cut to this many characters when read back (a document id, a cut tool name, a canary). */
+const MAX_DECOY_CHARS = 256;
+
+const strOrNull = (v: unknown): string | null | undefined => (v === null ? null : typeof v === 'string' && v.length <= MAX_DECOY_CHARS ? v : undefined);
+
+/** A stored decoy state, checked: plain strings within the cap, or null when the entry has none or a bad one. */
+function decoyOf(v: unknown): StoredDecoy | null {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  const top = strOrNull(o.top);
+  const hit = strOrNull(o.hit);
+  const canary = strOrNull(o.canary);
+  if (typeof top !== 'string' || hit === undefined || canary === undefined) return null;
+  return { top, hit, canary };
 }
 
 /** Site → kind (`inactive|<reason>`, `throttled|<category>`) → when its last kept row was logged. */
@@ -78,6 +108,7 @@ interface Entry {
   keys: Record<string, true>;
   times: number[];
   kept: number[];
+  decoy?: StoredDecoy | null;
 }
 
 /** A claim waiting for its tab's next flush. */
@@ -98,12 +129,13 @@ function entryOf(v: unknown): Entry {
   const o = typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Partial<Entry>) : {};
   const keys = typeof o.keys === 'object' && o.keys !== null && !Array.isArray(o.keys) ? o.keys : {};
   const times = Array.isArray(o.times) ? o.times.filter((t): t is number => typeof t === 'number' && Number.isFinite(t)) : [];
-  return { top: typeof o.top === 'string' ? o.top : null, keys, times, kept: timesOf(o.kept, KEPT_ROWS_PER_TAB_PER_HOUR) };
+  return { top: typeof o.top === 'string' ? o.top : null, keys, times, kept: timesOf(o.kept, KEPT_ROWS_PER_TAB_PER_HOUR), decoy: decoyOf(o.decoy) };
 }
 
 /** The entry with its keys cleared if `top` names another top document. */
 function under(e: Entry, top: string | null): Entry {
-  return top === null || e.top === top ? e : { top, keys: {}, times: e.times, kept: e.kept };
+  // The decoy state names its own top document (the engine checks it), so it is carried over.
+  return top === null || e.top === top ? e : { top, keys: {}, times: e.times, kept: e.kept, decoy: e.decoy ?? null };
 }
 
 const SITES_KEY = `${PREFIX}sites`;
@@ -171,6 +203,26 @@ export function storedTabMemory(area: chrome.storage.StorageArea, maxKeys = MAX_
         const e = await read(tabId);
         await area.set({ [keyOf(tabId)]: { ...e, kept: times.slice(-KEPT_ROWS_PER_TAB_PER_HOUR) } });
       }).catch(() => undefined),
+    setDecoy: (tabId, decoy) =>
+      serial(async () => {
+        const e = await read(tabId);
+        await area.set({ [keyOf(tabId)]: { ...e, decoy: { ...decoy } } });
+      }).catch(() => undefined),
+    allDecoys: async () => {
+      const out = new Map<number, StoredDecoy>();
+      try {
+        const all = (await area.get(null)) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(all)) {
+          if (!k.startsWith(PREFIX)) continue;
+          const tabId = Number(k.slice(PREFIX.length));
+          const d = entryOf(v).decoy;
+          if (Number.isInteger(tabId) && d) out.set(tabId, d);
+        }
+      } catch {
+        // nothing restored: no tab starts blocked
+      }
+      return out;
+    },
     setKeptSites: (sites) => serial(() => area.set({ [SITES_KEY]: sites.slice(-MAX_KEPT_SITES) })).catch(() => undefined),
     keptState: async () => {
       const tabs = new Map<number, number[]>();
@@ -233,6 +285,16 @@ export function memoryTabMemory(maxKeys = MAX_TAB_MEMORY_KEYS): TabMemory {
       const e = get(tabId);
       e.kept = times.slice(-KEPT_ROWS_PER_TAB_PER_HOUR);
       tabs.set(tabId, e);
+    },
+    async setDecoy(tabId, decoy) {
+      const e = get(tabId);
+      e.decoy = { ...decoy };
+      tabs.set(tabId, e);
+    },
+    async allDecoys() {
+      const out = new Map<number, StoredDecoy>();
+      for (const [id, e] of tabs) if (e.decoy) out.set(id, { ...e.decoy });
+      return out;
     },
     async setKeptSites(s) {
       sites = structuredClone(s.slice(-MAX_KEPT_SITES));

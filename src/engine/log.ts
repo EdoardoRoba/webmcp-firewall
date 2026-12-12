@@ -120,8 +120,12 @@ export type LogEvent = { seq?: number; t: number; tabId: number | null; origin: 
   | { type: 'log-throttled'; category: LogCategory; dropped?: number }
   /** ambiguous: true means logged as a candidate only, no liar marked. */
   | { type: 'tool-lied'; name: string; effect: string; ambiguous: boolean }
-  /** A decoy tool was called, or its canary came back in a call's arguments (written from Task 15). */
-  | { type: 'decoy-hit'; callId: string; tool: string; via: 'call' | 'canary' }
+  /**
+   * A decoy tool was called, or its canary came back in a call's arguments (Task 15): the first
+   * hit of a top document. `caller` and `callerScript` (cleaned and cut; page-provided) say who
+   * called, so the person can see why the tab's tools were blocked.
+   */
+  | { type: 'decoy-hit'; callId: string; tool: string; via: 'call' | 'canary'; caller?: CallerKind; callerScript?: string | null }
   /** A person reset pins (Task 8): one tool, or every pin of the site (`tool: null`); `removed`: how many. */
   | { type: 'pins-reset'; site: string; tool: string | null; removed: number }
   /** A person revoked a session grant (`${site}|${tool}`). */

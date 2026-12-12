@@ -321,6 +321,8 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
   }
 
   function settle(m: EngineMessage): void {
+    // `config` belongs to no call: it settles nothing and is never kept.
+    if (m.kind === 'config') return;
     const kept = outstanding.get(m.callId);
     if (kept === undefined) return;
     const final = m.kind === 'verdict' && m.verdict.outcome !== 'ask';

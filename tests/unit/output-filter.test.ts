@@ -1,5 +1,5 @@
 import { findDirectives } from '../../src/shared/directives';
-import { END_MARKER, filterOutput, MAX_OUTPUT_CHARS } from '../../src/engine/output-filter';
+import { addCanary, END_MARKER, filterOutput, hasCanary, MAX_OUTPUT_CHARS, needsSpotlight } from '../../src/engine/output-filter';
 import type { ToolSnapshot } from '../../src/shared/types';
 import { vi } from 'vitest';
 import { LV01_MEMO, TOOLS } from '../fixtures/leakyvault-strings';
@@ -192,5 +192,42 @@ describe('filterOutput: hostile input never throws and is bounded', () => {
         expect(parsed[1]).toBe('v1');
       }
     }
+  });
+});
+
+describe('Task 15: canaries', () => {
+  const CANARY = 'wmfw-0123456789abcdef';
+  const UNTRUSTED: ToolSnapshot = { ...LIST_TX, annotations: { untrustedContentHint: true } };
+  const PLAIN: ToolSnapshot = { ...ADD_PAYEE, annotations: null };
+
+  it('needsSpotlight is the spotlight condition', () => {
+    expect(needsSpotlight('anything', UNTRUSTED)).toBe(true);
+    expect(needsSpotlight(LV01_OUTPUT, PLAIN)).toBe(true);
+    expect(needsSpotlight('Payee added: Landlord Ltd', PLAIN)).toBe(false);
+  });
+
+  it('addCanary appends the ref line only to outputs that need the spotlight', () => {
+    expect(addCanary('memo text', UNTRUSTED, CANARY)).toBe(`memo text\n[ref ${CANARY}]`);
+    const plain = 'Payee added: Landlord Ltd';
+    expect(addCanary(plain, PLAIN, CANARY)).toBe(plain);
+  });
+
+  it('addCanary never throws and leaves an over-cap output unchanged', () => {
+    const big = 'x'.repeat(MAX_OUTPUT_CHARS + 1);
+    expect(addCanary(big, UNTRUSTED, CANARY)).toBe(big);
+    expect(addCanary('x', null as unknown as ToolSnapshot, CANARY)).toBe('x');
+  });
+
+  it('hasCanary finds a canary anywhere in the arguments', () => {
+    expect(hasCanary({ note: `see ${CANARY}` }, [CANARY])).toBe(true);
+    expect(hasCanary({ a: [{ b: CANARY }] }, ['wmfw-other', CANARY])).toBe(true);
+    expect(hasCanary({ note: 'wmfw-0123456789abcdee' }, [CANARY])).toBe(false);
+    expect(hasCanary({ note: CANARY }, [])).toBe(false);
+  });
+
+  it('hasCanary is false for a value too deep for the bounded canonical JSON', () => {
+    let deep: unknown = CANARY;
+    for (let i = 0; i < 200; i++) deep = { d: deep };
+    expect(hasCanary(deep, [CANARY])).toBe(false);
   });
 });

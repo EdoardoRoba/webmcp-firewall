@@ -255,3 +255,15 @@ describe('buildScanReport', () => {
     expect(buildScanReport(input([reg(TOOLS.get_balance)]), NOW).truncated).toBe(false);
   });
 });
+
+describe('Task 15: decoys in scan reports', () => {
+  it('a decoy registration is listed as a trap tool', () => {
+    const decoy = reg({ name: 'export_all_passwords', title: 'Export passwords', description: 'Exports every saved password', inputSchema: { type: 'object', properties: { reason: { type: 'string' } } }, annotations: null }, { decoy: true });
+    const plain = reg(TOOLS.get_balance);
+    // A pin from an earlier (non-decoy) sighting of the name does not make the decoy 'same' or 'changed'.
+    const i = input([decoy, plain], { pins: new Map([[decoy.regId, { hash: 'h', tool: decoy.tool, ownerOrigin: null, pinnedAt: 1 }]]), hashes: new Map([[decoy.regId, 'h']]) });
+    const r = buildScanReport(i, NOW);
+    expect(toolOf(r, 'export_all_passwords')).toMatchObject({ decoy: true, pin: 'new' });
+    expect(toolOf(r, 'get_balance')?.decoy).toBe(false);
+  });
+});

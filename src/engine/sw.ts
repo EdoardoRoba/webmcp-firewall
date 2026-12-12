@@ -189,6 +189,11 @@ chrome.runtime.onConnect.addListener((port) => {
       connected = false;
       void chrome.runtime.lastError; // read, so Chrome does not report it as unchecked
     });
+    // Decoys (Task 15): the top frame's hook learns whether to register them. A failure sends nothing (no decoys).
+    engine
+      .configFor(from)
+      .then((m) => void (m && reply(m)))
+      .catch(ignore);
     port.onMessage.addListener((msg: unknown) => {
       try {
         if (!isHookMessage(msg)) return;

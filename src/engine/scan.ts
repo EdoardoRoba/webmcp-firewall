@@ -40,7 +40,7 @@ export interface ScanTool {
   schemaFlags: SchemaFlag[];
   findings: Finding[];
   pin: 'same' | 'changed' | 'new';
-  /** False until Task 15 sets it from Registration.decoy. */
+  /** The firewall's own trap tool (Registration.decoy); its pin is always 'new' (never pinned). */
   decoy: boolean;
 }
 
@@ -211,7 +211,8 @@ function flagsOf(r: Registration): SchemaFlag[] {
 /** One tool's entry; a registration that cannot be read gives none. */
 function scanTool(i: ScanInput, r: Registration): { tool: ScanTool; at: number; regId: string } | null {
   try {
-    const pin = i.pins.get(r.regId) ?? null;
+    const decoy = r.decoy === true;
+    const pin = decoy ? null : (i.pins.get(r.regId) ?? null);
     const current = i.hashes.get(r.regId);
     // A hash the engine did not get counts as a change, never as the same definition.
     const c: CallContext = { reg: r, args: undefined, caller: 'external', tab: i.tab, pin, currentHash: current ?? '', site: i.site, liar: i.liars.has(r.regId) };
@@ -228,7 +229,7 @@ function scanTool(i: ScanInput, r: Registration): { tool: ScanTool; at: number; 
       schemaFlags: flagsOf(r),
       findings: cleanFindings(findings),
       pin: pin === null ? 'new' : current === pin.hash ? 'same' : 'changed',
-      decoy: false,
+      decoy,
     };
     return { tool, at: r.at, regId: r.regId };
   } catch {

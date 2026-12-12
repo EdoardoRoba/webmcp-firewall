@@ -660,3 +660,16 @@ describe('relay', () => {
     expect(port().posted).toEqual([]);
   });
 });
+
+describe('Task 15: config', () => {
+  it('config is forwarded to the hook and never kept as outstanding', async () => {
+    const { hook, port, atHook } = setup();
+    hook.send(CALL);
+    port().deliver({ kind: 'config', decoys: true });
+    await flush();
+    expect(atHook).toEqual([{ kind: 'config', decoys: true }]);
+    // The call is still outstanding (config settles nothing) and config itself is never re-sent.
+    port().disconnect();
+    expect(port().posted).toEqual([CALL]);
+  });
+});

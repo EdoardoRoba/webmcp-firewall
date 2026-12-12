@@ -55,6 +55,7 @@
  * (`RECONNECT`), so a live frame's relay reconnects with a fresh epoch and replays.
  */
 import { APPROVAL_RATE_WINDOW_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, KEPT_WINDOW_MS, MAX_KEPT_SITES, MAX_INPUT_DEPTH, MAX_INPUT_NODES, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, TIMEOUT_REASON, TOO_MANY_PENDING, APPROVALS_CANCELLED_REASON, APPROVALS_CAPPED_REASON, APPROVALS_RATE_REASON, APPROVAL_FAILED_REASON } from '../shared/constants';
+import { CANARY_PREFIX, DECOY_NAMES } from '../shared/decoys';
 import { findDirectives } from '../shared/directives';
 import { invisiblePattern } from '../shared/invisible';
 import type { EngineMessage, HookMessage } from '../shared/protocol';
@@ -65,7 +66,7 @@ import { formRegistration, runCallChecks, runFormChecks } from './checks';
 import { decide, type Decision } from './decide';
 import { coveringHost, plainHost, type KillSwitch } from './killswitch';
 import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogStore } from './log';
-import { filterOutput } from './output-filter';
+import { addCanary, filterOutput, hasCanary, needsSpotlight } from './output-filter';
 import { pinHash, type PinnedDef, type PinStore } from './pins';
 import { PRESETS, type Preset } from './presets';
 import { siteKey, type Rule } from './rules';
@@ -73,7 +74,7 @@ import type { KeySet, LoadedSettings, PolicySource, Settings, SiteAction } from 
 import type { ScanInput } from './scan';
 import { isReadOnlyClaim, UNKNOWN_SCHEMA } from './shapes';
 import { isThirdParty } from './site';
-import { memoryTabMemory, type KeptSites, type TabMemory } from './tab-memory';
+import { memoryTabMemory, type KeptSites, type StoredDecoy, type TabMemory } from './tab-memory';
 import { TabState, type Registration } from './tab-state';
 
 export interface EngineDeps {
@@ -154,7 +155,7 @@ export interface StatusView {
   killSwitchVia: string | null;
   /** Decisions on this tab not logged in any form (past every log budget). */
   logDropped: number;
-  /** The decoy tool called on this tab, if one was (Task 15 fills it; null until then). Text from the page. */
+  /** The decoy tool called on this tab's top document (or the tool whose call echoed its canary), or null. Text from the page. */
   decoyHit: string | null;
 }
 
@@ -264,6 +265,11 @@ export function inactiveSlot(reason: InactiveReason, detail: string | undefined)
   return reason === 'engine-error' && detail !== undefined && NOT_FAIL_OPEN_DETAILS.has(detail) ? `${reason}|not-fail-open` : reason;
 }
 
+/** A non-first-party call used a trap tool (a decoy, or the canary of a spotlighted output). */
+export const DECOY_CALLED: Finding = Object.freeze({ kind: 'decoy-called', reason: 'an agent used a trap tool' });
+/** A non-first-party call after a hit on the same top document. */
+export const DECOY_EARLIER: Finding = Object.freeze({ kind: 'decoy-called', reason: 'an earlier call on this tab used a trap tool' });
+
 const ARGS_UNREADABLE: Finding = { kind: 'incomplete-input', reason: 'the arguments could not be read, so they were not checked' };
 const FORM_TRUNCATED: Finding = { kind: 'incomplete-input', reason: 'the form was too large to read whole, so part of it was not checked' };
 
@@ -332,6 +338,12 @@ interface TabRecord {
   resetOnConnect: boolean;
   /** `calls-evicted` was logged for this navigation (tombstones dropped: the tab lost track of calls). */
   callsEvictedLogged: boolean;
+  /**
+   * Decoys (Task 15): the trap tool a non-first-party caller used on this top document (cleaned,
+   * cut), and the top document's canary; both null until then. Kept in tab memory (G8).
+   */
+  decoyHit: string | null;
+  canary: string | null;
 }
 
 interface CallEntry {
@@ -643,6 +655,8 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
     epoch: ++epochs,
     resetOnConnect: false,
     callsEvictedLogged: false,
+    decoyHit: null,
+    canary: null,
   };
 }
 
@@ -703,6 +717,8 @@ export class Engine {
   /** Kept-row state changed before the restore settled: written when it does. */
   private readonly keptUnsaved = new Set<number>();
   private keptSitesUnsaved = false;
+  /** An earlier worker's decoy state per tab, until the tab's record takes it (`adoptDecoy`). */
+  private readonly restoredDecoys = new Map<number, StoredDecoy>();
 
   constructor(deps: EngineDeps) {
     this.deps = deps;
@@ -720,7 +736,13 @@ export class Engine {
       .keptState()
       .then(({ tabs, sites }) => this.mergeKept(tabs, sites))
       .catch(() => undefined);
-    this.restored = Promise.all([approvalTimes, kept])
+    const decoys = this.memory
+      .allDecoys()
+      .then((all) => {
+        for (const [tabId, d] of all) if (!this.removedTabs.has(tabId)) this.restoredDecoys.set(tabId, d);
+      })
+      .catch(() => undefined);
+    this.restored = Promise.all([approvalTimes, kept, decoys])
       .then(() => undefined)
       .finally(() => {
         this.restoreSettled = true;
@@ -776,7 +798,14 @@ export class Engine {
    */
   private claimKept(tabId: number, rec: TabRecord, origin: string | null, body: LogBody): boolean {
     const now = this.deps.now();
-    const kind = body.type === 'firewall_inactive' ? `inactive|${inactiveSlot(body.reason, body.detail)}` : body.type === 'log-throttled' ? `throttled|${body.category}` : null;
+    const kind =
+      body.type === 'firewall_inactive'
+        ? `inactive|${inactiveSlot(body.reason, body.detail)}`
+        : body.type === 'log-throttled'
+          ? `throttled|${body.category}`
+          : body.type === 'decoy-hit'
+            ? 'decoy-hit'
+            : null;
     const site = siteKey(rec.topOrigin ?? origin ?? 'null').slice(0, 300);
     if (kind !== null) {
       const last = this.keptSites.get(site)?.[kind];
@@ -947,11 +976,12 @@ export class Engine {
       }
     }
     const rec = this.tabs.get(tabId);
+    if (rec) this.adoptDecoy(tabId, rec);
     const pending = this.pendingFor(tabId);
     const status = this.statusOf(rec, pending);
     const view: StatusView = {
       status,
-      tools: rec ? [...rec.state.registrations.values()].filter((r) => r.ok).length : 0,
+      tools: rec ? [...rec.state.registrations.values()].filter((r) => r.ok && r.decoy !== true).length : 0,
       allowed: rec?.state.counts.allowed ?? 0,
       asked: rec?.state.counts.asked ?? 0,
       blocked: rec?.state.counts.blocked ?? 0,
@@ -960,7 +990,7 @@ export class Engine {
       killSwitch: rec?.killSwitch ?? false,
       killSwitchVia: rec?.killSwitch === true ? rec.killSwitchVia : null,
       logDropped: rec?.logDropped ?? 0,
-      decoyHit: null,
+      decoyHit: rec?.decoyHit ?? null,
       failOpen: rec?.state.failOpen ? { ...rec.state.failOpen } : null,
     };
     if (status === 'inactive' && rec?.state.inactive) {
@@ -1072,6 +1102,23 @@ export class Engine {
   }
 
   /**
+   * The `config` message for a frame's hook, sent when its port connects: top frame only (decoys
+   * are registered there), `decoys` from the settings as they are now. A later change of the
+   * setting takes effect on the next page load (nothing is pushed to live pages). Null for a
+   * subframe and on any failure (fail open: no decoys, nothing blocked). Never rejects.
+   */
+  async configFor(from: Sender): Promise<Extract<EngineMessage, { kind: 'config' }> | null> {
+    try {
+      if (from.frameId !== 0) return null;
+      const loaded = await this.loadSettings();
+      if (!loaded.ok || typeof loaded.settings.decoys !== 'boolean') return null;
+      return { kind: 'config', decoys: loaded.settings.decoys };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * A frame's port connected; returns the epoch to keep in its `Sender`. An active top-frame
    * document that is not the tab's current one is a top navigation (its relay connects at
    * document_start, before any of its subframes exist), so subframe ports opened before it are
@@ -1121,6 +1168,7 @@ export class Engine {
     this.timesUnsaved.delete(tabId);
     this.keptTimes.delete(tabId);
     this.keptUnsaved.delete(tabId);
+    this.restoredDecoys.delete(tabId);
     void this.memory.dropTab(tabId);
     this.approvalRateLogged.delete(tabId);
     this.stashed.delete(tabId);
@@ -1391,6 +1439,11 @@ export class Engine {
     const regs = rec.state.registrations;
     // A replay of a registration this worker already holds changes nothing.
     if (m.replayed === true && regs.has(m.regId)) return;
+    // A decoy is trusted only from the top frame, for one of the firewall's own names, while decoys
+    // are on; else the flag is ignored and the tool is an ordinary one. The settings are read only
+    // for such a candidate, so no other registration waits for them.
+    const decoy = m.decoy === true && from.frameId === 0 && DECOY_NAMES.includes(m.tool.name) && (await this.decoysOn());
+    if (decoy && this.tabs.get(from.tabId) !== rec) return;
     const thirdParty = this.thirdPartyOf(m.script, m.scriptForeignExtension, from, rec);
     // E5: a schema that could not be copied is analysed as unknown (consequential, URL-shaped).
     const tool: ToolSnapshot = m.schemaUnserializable === true ? { ...m.tool, inputSchema: UNKNOWN_SCHEMA } : m.tool;
@@ -1406,6 +1459,7 @@ export class Engine {
       at: this.deps.now(),
       // E3: from the original description; the hook's `stripped` list is not trusted for this.
       directive: hasDirective(m.tool.description),
+      ...(decoy ? { decoy: true } : {}),
     };
     if (regs.has(reg.regId) || regs.size < MAX_REGISTRATIONS_PER_TAB) rec.state.addRegistration(reg);
     else {
@@ -1439,7 +1493,105 @@ export class Engine {
     const stripped = m.stripped.slice(0, MAX_STRIPPED_LOGGED).map((x) => cleanText(x));
     this.log(from.tabId, rec, from.origin, { type: 'registration', tool: loggedTool(tool), regId: cleanText(m.regId, NAME_CHARS), script: loggedScript(m.script), thirdParty, stripped });
     // Only a definition the engine could see whole is a trustworthy first sighting.
-    if (m.schemaUnserializable !== true && !isOpaque(from.origin)) await this.pinFirst(reg, from, rec);
+    // A decoy is no tool of the site: never pinned.
+    if (m.schemaUnserializable !== true && !isOpaque(from.origin) && !decoy) await this.pinFirst(reg, from, rec);
+  }
+
+  /** Whether decoys are on; false when the settings cannot be read. Never rejects. */
+  private async decoysOn(): Promise<boolean> {
+    const loaded = await this.loadSettings();
+    return loaded.ok && loaded.settings.decoys === true;
+  }
+
+  /**
+   * Takes an earlier worker's decoy state for the tab, once its top document is known: only when it
+   * names that document (a top navigation, also one the worker slept through, drops it). Never throws.
+   */
+  private adoptDecoy(tabId: number, rec: TabRecord): void {
+    try {
+      const d = this.restoredDecoys.get(tabId);
+      if (d === undefined || rec.topDocumentId === null || this.tabs.get(tabId) !== rec) return;
+      this.restoredDecoys.delete(tabId);
+      if (d.top !== rec.topDocumentId) return;
+      rec.decoyHit ??= d.hit;
+      rec.canary ??= d.canary;
+    } catch {
+      // nothing restored: the tab is decided as if no decoy was used
+    }
+  }
+
+  /** Writes the tab's decoy state (G8); a failing store keeps it in memory only. Never throws. */
+  private saveDecoy(tabId: number, rec: TabRecord): void {
+    try {
+      if (rec.topDocumentId === null) return;
+      this.memory.setDecoy(tabId, { top: rec.topDocumentId, hit: rec.decoyHit, canary: rec.canary }).catch(() => undefined);
+    } catch {
+      // kept in memory only
+    }
+  }
+
+  /**
+   * The decoy finding of a call (Task 15), or null; records the tab's first hit. Only the engine's
+   * own knowledge counts: a registration it accepted as a decoy, or its canary for the tab's current
+   * top document. First-party page calls get none (the page calling its own decoy is no hit). A hit
+   * blocks the tab only when it is the visible page's: a call from the decoy's own (top, active)
+   * document, or a canary echoed by an active frame. Fail open: an error gives no finding, greys the
+   * tab, and the call goes on under the other checks.
+   */
+  private decoyFinding(m: CallMsg, from: Sender, rec: TabRecord, reg: Registration, standIn: boolean, caller: CallerKind, tid: string): Finding | null {
+    try {
+      if (caller === 'page-first-party') return null;
+      this.adoptDecoy(from.tabId, rec);
+      const visible = !notActive(from) && this.tabs.get(from.tabId) === rec;
+      let via: 'call' | 'canary' | null = null;
+      let finding: Finding | null = null;
+      if (!standIn && reg.decoy === true) {
+        finding = DECOY_CALLED;
+        if (visible && from.documentId === reg.documentId && from.documentId === rec.topDocumentId) via = 'call';
+      } else if (rec.canary !== null && visible && hasCanary(m.args, [rec.canary])) {
+        finding = DECOY_CALLED;
+        via = 'canary';
+      } else if (rec.decoyHit !== null) finding = DECOY_EARLIER;
+      if (via !== null && rec.decoyHit === null) {
+        rec.decoyHit = cleanText(reg.tool.name, NAME_CHARS);
+        this.saveDecoy(from.tabId, rec);
+        // Page-caused: kept once per site and hour (claimKept), else an unmarked row, then counted.
+        this.log(
+          from.tabId,
+          rec,
+          from.origin,
+          { type: 'decoy-hit', callId: m.callId, tool: rec.decoyHit, via, caller, ...(caller === 'external' ? {} : { callerScript: loggedScript(m.callerScript) }), tid },
+          'always',
+        );
+      }
+      return finding;
+    } catch (e) {
+      this.markInactive(from.tabId, rec, from.origin, 'engine-error', `decoys: ${describe(e)}`);
+      return null;
+    }
+  }
+
+  /**
+   * `output` with the tab's canary when decoys are on and it needs the spotlight (Task 15). The
+   * canary is minted once per top document from `ids()` (16 hex digits); none is minted before an
+   * earlier worker's state is restored, or when `ids()` gives too few hex digits. Never throws:
+   * any failure gives `output` unchanged.
+   */
+  private withCanary(from: Sender, rec: TabRecord, output: string, tool: ToolSnapshot): string {
+    try {
+      if (notActive(from) || this.tabs.get(from.tabId) !== rec || !needsSpotlight(output, tool)) return output;
+      this.adoptDecoy(from.tabId, rec);
+      if (rec.canary === null) {
+        if (!this.restoreSettled) return output;
+        const hex = String(this.deps.ids()).replace(/[^0-9a-f]/gi, '').toLowerCase();
+        if (hex.length < 16) return output;
+        rec.canary = `${CANARY_PREFIX}${hex.slice(0, 16)}`;
+        this.saveDecoy(from.tabId, rec);
+      }
+      return addCanary(output, tool, rec.canary);
+    } catch {
+      return output;
+    }
   }
 
   /** Trust on first use per (site, name). A failed pin read never counts as "first use". */
@@ -1572,6 +1724,8 @@ export class Engine {
 
     const { findings, errors } = runCallChecks({ reg, args: m.args, caller, tab: rec.state, pin, currentHash, site, liar });
     if (m.argsUnserializable === true) findings.push(ARGS_UNREADABLE);
+    const trap = this.decoyFinding(m, from, rec, reg, standIn, caller, tid);
+    if (trap !== null) findings.push(trap);
     // A stand-in is not the site's tool: like a session grant, the person's allow for the site does
     // not answer for it (their ask or block for the site still applies: it never loosens a call).
     const action = isOpaque(reg.documentOrigin) ? null : siteActionFor(settings.settings, site);
@@ -1608,6 +1762,11 @@ export class Engine {
     ]);
     const { findings, errors } = runFormChecks(m, reg);
     if (m.truncated) findings.push(FORM_TRUNCATED);
+    // After a decoy hit, an agent's form submit is blocked like its calls.
+    if (caller !== 'page-first-party') {
+      this.adoptDecoy(from.tabId, rec);
+      if (rec.decoyHit !== null) findings.push(DECOY_EARLIER);
+    }
     const args = {};
     const siteAction = isOpaque(from.origin) ? null : siteActionFor(settings.settings, site);
     const decision = this.decideOn(findings, errors, preset, reg, site, args, caller, managed, settings.settings.userRules.rules, siteAction, granted, grantKey, from, rec);
@@ -1974,6 +2133,7 @@ export class Engine {
     if (settings.ok) {
       const filtered = filterOutput(m.output, tool, PRESETS[settings.settings.preset].outputFilter);
       if (typeof filtered === 'string') output = filtered;
+      if (settings.settings.decoys === true) output = this.withCanary(from, rec, output, tool);
     }
     send({ kind: 'output', callId: m.callId, output });
   }
@@ -2218,7 +2378,7 @@ export class Engine {
     if (rec?.state.inactive) return 'inactive';
     if (pending > 0) return 'active';
     if (!rec) return 'idle';
-    for (const r of rec.state.registrations.values()) if (r.ok) return 'active';
+    for (const r of rec.state.registrations.values()) if (r.ok && r.decoy !== true) return 'active';
     for (const d of rec.state.nativeByDoc.values()) if (d.names.length > 0) return 'active';
     return 'idle';
   }

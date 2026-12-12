@@ -17,6 +17,11 @@ export type HookMessage =
       scriptForeignExtension?: boolean;
       /** True: re-sent by the relay after a reconnect or a bfcache restore (not a new registration). */
       replayed?: boolean;
+      /**
+       * True: the hook's own decoy (src/shared/decoys.ts). The engine trusts it only from frame 0, for
+       * a name in DECOY_NAMES, while decoys are on; otherwise the tool is an ordinary one.
+       */
+      decoy?: boolean;
     }
   | { kind: 'unregister'; regId: string }
   /** The engine resolves 'page' to page-first-party / page-third-party. */
@@ -83,7 +88,9 @@ export type HookMessage =
 export type EngineMessage =
   | { kind: 'verdict'; callId: string; verdict: Verdict }
   | { kind: 'pending'; callId: string }
-  | { kind: 'output'; callId: string; output: string };
+  | { kind: 'output'; callId: string; output: string }
+  /** Sent once per top-frame connect: whether the hook registers decoys on this page. No callId. */
+  | { kind: 'config'; decoys: boolean };
 
 type Obj = Record<string, unknown>;
 
@@ -124,7 +131,8 @@ export function isHookMessage(x: unknown): x is HookMessage {
         isOptStr(x.error) &&
         isOptBool(x.schemaUnserializable) &&
         isOptBool(x.scriptForeignExtension) &&
-        isOptBool(x.replayed)
+        isOptBool(x.replayed) &&
+        isOptBool(x.decoy)
       );
     case 'unregister':
       return isStr(x.regId);
@@ -203,7 +211,10 @@ function isVerdict(x: unknown): x is Verdict {
 
 /** Structural guard for messages arriving from the worker; the relay forwards only these to the hook. */
 export function isEngineMessage(x: unknown): x is EngineMessage {
-  if (!isObj(x) || !isStr(x.callId)) return false;
+  if (!isObj(x)) return false;
+  // The one message without a callId.
+  if (x.kind === 'config') return isBool(x.decoys);
+  if (!isStr(x.callId)) return false;
   switch (x.kind) {
     case 'verdict':
       return isVerdict(x.verdict);
