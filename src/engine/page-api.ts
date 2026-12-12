@@ -12,11 +12,11 @@ import type { FailOpenSite, PageKind, PageRequest, PageResponses, SettingsGetAns
 import type { Locks } from '../shared/locks';
 import type { InactiveReason } from '../shared/types';
 import type { ApprovalManager } from './approvals';
-import { cleanText, NOT_FAIL_OPEN_DETAILS, plainHost, sameHost, type Engine } from './engine';
-import type { KillSwitch } from './killswitch';
-import { LOG_PAGE_MAX, type LogCursor, type LogEvent, type LogStore, type ScanStore } from './log';
+import { cleanText, NOT_FAIL_OPEN_DETAILS, sameHost, type Engine } from './engine';
+import { plainHost, type KillSwitch } from './killswitch';
+import { isPlainSiteKey, LOG_PAGE_MAX, type LogCursor, type LogEvent, type LogStore, type ScanStore } from './log';
 import type { PinStore, PinView } from './pins';
-import { tryBuildScanReport, type ScanReport } from './scan';
+import { buildScanReport, type ScanReport } from './scan';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SettingsWriter } from './settings';
 
 export interface PageApiDeps {
@@ -226,13 +226,15 @@ const HANDLERS: Handlers = {
       if (locks === null) return { ok: false, error: 'policy' };
       if (isLocked(locks, host)) return { ok: false, error: 'locked' };
     }
+    let changed: boolean;
     try {
-      await d.killSwitch.set(host, r.on);
+      changed = await d.killSwitch.set(host, r.on);
     } catch {
       return { ok: false, error: 'storage' };
     }
-    // A person's change, never throttled (spec §7: every kill-switch change is logged).
-    await personRow(d, { type: 'kill-switch', site: host, on: r.on });
+    // A person's change, never throttled (spec §7: every kill-switch change is logged). A set that
+    // changed nothing (already on, or a turn-off that removed nothing) answers ok and logs no row.
+    if (changed) await personRow(d, { type: 'kill-switch', site: host, on: r.on });
     return { ok: true };
   },
   'settings-get': async (_r, d): Promise<SettingsGetAnswer> => {
@@ -318,7 +320,7 @@ const HANDLERS: Handlers = {
   },
   'pins-reset': async (r, d) => {
     const removed = await d.pins.remove(r.site, r.tool);
-    await personRow(d, { type: 'pins-reset', site: cleanText(r.site, SITE_LOG_CHARS), tool: r.tool === undefined ? null : cleanText(r.tool, NAME_LOG_CHARS), removed });
+    if (removed > 0) await personRow(d, { type: 'pins-reset', site: cleanText(r.site, SITE_LOG_CHARS), tool: r.tool === undefined ? null : cleanText(r.tool, NAME_LOG_CHARS), removed });
     return { ok: true, removed };
   },
   'grants-list': async (_r, d) => {
@@ -326,8 +328,9 @@ const HANDLERS: Handlers = {
     return { ok: true, items: items.slice(0, MAX_GRANTS_LISTED), ...(items.length > MAX_GRANTS_LISTED ? { truncated: true as const } : {}) };
   },
   'grants-revoke': async (r, d) => {
+    const existed = await d.grants.has(r.key);
     await d.grants.remove(r.key);
-    await personRow(d, { type: 'grants-revoke', key: cleanText(r.key, SITE_LOG_CHARS + NAME_LOG_CHARS) });
+    if (existed) await personRow(d, { type: 'grants-revoke', key: cleanText(r.key, SITE_LOG_CHARS + NAME_LOG_CHARS) });
     return { ok: true };
   },
   'log-page': async (r, d) => d.log.page(r.query),
@@ -352,7 +355,7 @@ const HANDLERS: Handlers = {
   'scan-now': async (r, d) => {
     const got = await d.engine.scanInput(r.tabId);
     if (!got.ok) return got;
-    const report = tryBuildScanReport(got.input, d.now());
+    const report = buildScanReport(got.input, d.now());
     if (report === null) return { ok: false, error: 'failed' };
     let stored = true;
     try {
@@ -362,7 +365,7 @@ const HANDLERS: Handlers = {
     }
     return { ok: true, report, stored };
   },
-  'scan-history': async (r, d) => ({ ok: true, items: await d.scans.list(r.site) }),
+  'scan-history': async (r, d) => (isPlainSiteKey(r.site) ? { ok: true, items: await d.scans.list(r.site) } : { ok: false, error: 'invalid' }),
 };
 
 function written(d: PageApiDeps, s: Settings): void {

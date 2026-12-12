@@ -28,6 +28,12 @@ export interface PinView {
 
 export interface PinStore {
   get(site: string, tool: string): Promise<PinnedDef | null>;
+  /**
+   * Every pin, read once: a lookup answering as `get` would at the time of the read (a malformed
+   * pin throws PIN_STORE_CORRUPTED when it is looked up). For work over many tools (a scan), so
+   * the store's one entry is not read once per tool.
+   */
+  snapshot(): Promise<(site: string, tool: string) => PinnedDef | null>;
   put(site: string, tool: string, p: PinnedDef): Promise<void>;
   /** The pins of `site` (every site when not given), sorted by site then tool, at most `limit`. */
   list(site?: string, limit?: number): Promise<PinView[]>;
@@ -80,6 +86,16 @@ export async function pinHash(tool: ToolSnapshot, ownerOrigin: string | null): P
   );
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** The pin of (site, tool) in a stored map, its legacy key as a fallback; throws on a malformed pin. */
+function lookup(map: PinMap, site: string, tool: string): PinnedDef | null {
+  const legacy = legacySiteKey(site);
+  const key = [pinKey(site, tool), ...(legacy === null ? [] : [pinKey(legacy, tool)])].find((k) => Object.hasOwn(map, k));
+  if (key === undefined) return null;
+  const p = map[key];
+  if (!isPinnedDef(p)) throw new Error(PIN_STORE_CORRUPTED);
+  return p;
 }
 
 function pinKey(site: string, tool: string): string {
@@ -176,13 +192,11 @@ export function storagePinStore(area: chrome.storage.StorageArea): PinStore {
   let writes: Promise<unknown> = Promise.resolve();
   return {
     async get(site, tool) {
+      return lookup(await read(), site, tool);
+    },
+    async snapshot() {
       const map = await read();
-      const legacy = legacySiteKey(site);
-      const key = [pinKey(site, tool), ...(legacy === null ? [] : [pinKey(legacy, tool)])].find((k) => Object.hasOwn(map, k));
-      if (key === undefined) return null;
-      const p = map[key];
-      if (!isPinnedDef(p)) throw new Error(PIN_STORE_CORRUPTED);
-      return p;
+      return (site, tool) => lookup(map, site, tool);
     },
     put(site, tool, p) {
       const next = writes.then(async () => {
@@ -217,6 +231,10 @@ export function memoryPinStore(): PinStore {
     async get(site, tool) {
       const p = map.get(pinKey(site, tool));
       return p ? structuredClone(p) : null;
+    },
+    async snapshot() {
+      const copy = new Map(structuredClone([...map]));
+      return (site, tool) => copy.get(pinKey(site, tool)) ?? null;
     },
     async put(site, tool, p) {
       map.set(pinKey(site, tool), structuredClone(normalised(p)));

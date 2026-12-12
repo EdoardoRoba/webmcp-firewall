@@ -14,6 +14,7 @@
  * report holds the site and the top origin only, and owner scripts as origin + path: never a page
  * path, a query or a fragment (they can hold personal data).
  */
+import { headUnits } from '../shared/args-text';
 import type { Finding, PresetName } from '../shared/types';
 import type { TabStatus } from './badge';
 import { checkConsequential, checkDirective, checkLiar, checkPin, checkThirdPartyLookalike, type CallContext } from './checks';
@@ -82,6 +83,8 @@ export interface ScanInput {
   liars: Set<string>;
   unwrapped: string[];
   guardedForms: string[];
+  /** A document's last tool or form list was cut or inconsistent: `unwrapped` and `guardedForms` may be incomplete. */
+  listsIncomplete: boolean;
   topFrameId: 0;
 }
 
@@ -216,7 +219,7 @@ function scanTool(i: ScanInput, r: Registration): { tool: ScanTool; at: number; 
     const tool: ScanTool = {
       name: cleanText(String(r.tool.name), NAME_CHARS),
       title: cleanText(String(r.tool.title), NAME_CHARS),
-      description: String(r.tool.description).slice(0, SCAN_DESCRIPTION_CHARS),
+      description: headUnits(String(r.tool.description), SCAN_DESCRIPTION_CHARS),
       directiveStripped: r.directive === true,
       ownerScript: scriptOriginPath(r.script),
       party: r.thirdParty ? 'third' : 'first',
@@ -253,7 +256,7 @@ function fit(report: ScanReport): void {
   let cap = SCAN_DESCRIPTION_CHARS;
   while (cap > MIN_DESCRIPTION_CHARS) {
     cap = Math.max(MIN_DESCRIPTION_CHARS, Math.floor(cap / 2));
-    report.tools.forEach((t, k) => (t.description = full[k]!.slice(0, cap)));
+    report.tools.forEach((t, k) => (t.description = headUnits(full[k]!, cap)));
     if (fits(report)) break;
   }
   report.truncated = true;
@@ -283,9 +286,10 @@ function fit(report: ScanReport): void {
  * The report for one tab: findings from the five definition checks (look-alike, pin, directive,
  * consequential, proven liar) as for an external call with no arguments. At most SCAN_MAX_TOOLS
  * tools (findings first) and SCAN_MAX_JSON_BYTES of JSON; anything left out or cut sets
- * `truncated` and says so in `notes`. Pure and deterministic; null when it could not be built.
+ * `truncated` and says so in `notes`. Pure and deterministic. Null when it could not be built:
+ * there is no empty stand-in, so an empty report always means no tools.
  */
-export function tryBuildScanReport(i: ScanInput, now: number): ScanReport | null {
+export function buildScanReport(i: ScanInput, now: number): ScanReport | null {
   try {
     const report: ScanReport = {
       format: 'webmcp-firewall.scan',
@@ -303,6 +307,10 @@ export function tryBuildScanReport(i: ScanInput, now: number): ScanReport | null
       truncated: false,
     };
     if (i.status === 'kill-switch') report.notes.push('The kill switch is on for this site: its tools are switched off from the next page load.');
+    if (i.listsIncomplete) {
+      report.truncated = true;
+      report.notes.push("A page's tool or form list was cut or inconsistent: the unwrapped tools and guarded forms listed may be incomplete.");
+    }
     const entries = i.regs.flatMap((r) => {
       const e = scanTool(i, r);
       return e === null ? [] : [e];
@@ -325,36 +333,4 @@ export function tryBuildScanReport(i: ScanInput, now: number): ScanReport | null
   } catch {
     return null;
   }
-}
-
-/**
- * `tryBuildScanReport`, never null: a report that could not be built lists nothing, is marked
- * `truncated` and says why in `notes` (the page API answers such a scan as failed instead).
- */
-export function buildScanReport(i: ScanInput, now: number): ScanReport {
-  const r = tryBuildScanReport(i, now);
-  if (r !== null) return r;
-  let site = '';
-  let origin = '';
-  try {
-    site = cleanText(String(i.site), SCRIPT_CHARS);
-    origin = originOnly(String(i.origin));
-  } catch {
-    // left empty
-  }
-  return {
-    format: 'webmcp-firewall.scan',
-    version: 1,
-    untrusted: true,
-    site,
-    origin,
-    at: now,
-    preset: i.preset,
-    status: i.status,
-    tools: [],
-    unwrapped: [],
-    forms: [],
-    notes: ['The report could not be built: nothing is listed, which does not mean the site has no tools.'],
-    truncated: true,
-  };
 }

@@ -125,7 +125,8 @@ export interface PageResponses {
   'log-trace': ListAnswer<LogEvent>;
   'fail-open-history': ListAnswer<FailOpenSite>;
   'scan-now': ScanNowAnswer;
-  'scan-history': ListAnswer<{ t: number; report: ScanReport }>;
+  /** `invalid`: the site is not a plain site key (`siteKey` form), so no report can be stored under it. */
+  'scan-history': ListAnswer<{ t: number; report: ScanReport }, 'storage' | 'invalid'>;
 }
 
 export const MAX_SITES_LISTED = 1000;

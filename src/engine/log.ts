@@ -956,7 +956,7 @@ export const SCAN_REPORT_MAX_BYTES = 1_048_576;
 const MAX_SITE_KEY_CHARS = 300;
 
 /** A site key as `siteKey` makes it from an http(s) origin: lower-case host, optional port, no scheme, credentials, path, query or fragment. */
-function isPlainSiteKey(site: unknown): site is string {
+export function isPlainSiteKey(site: unknown): site is string {
   if (typeof site !== 'string' || site.length === 0 || site.length > MAX_SITE_KEY_CHARS) return false;
   return siteKey(`http://${site}`) === site && siteKey(`http://${site}/`) === site;
 }

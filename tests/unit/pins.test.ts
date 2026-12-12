@@ -370,3 +370,32 @@ describe('pinHash on a deep chain of wide arrays', () => {
     expect(counted.exceeded()).toBe(false);
   });
 });
+
+describe('snapshot (Task 8 fix round 1)', () => {
+  const pin = (hash: string): PinnedDef => ({ hash, tool: tool(), ownerOrigin: OWNER, pinnedAt: 1 });
+
+  it.each([['storage'], ['memory']])('%s: one read answers every lookup as get does', async (kind) => {
+    const s = fakeStorageArea();
+    const store: PinStore = kind === 'storage' ? storagePinStore(s.area) : memoryPinStore();
+    await store.put('a.test', 'x', pin('h1'));
+    await store.put('b.test:8080', 'y', pin('h2'));
+    const look = await store.snapshot();
+    expect(look('a.test', 'x')?.hash).toBe('h1');
+    expect(look('b.test:8080', 'y')?.hash).toBe('h2');
+    expect(look('a.test', 'y')).toBeNull();
+    // A later write does not change a snapshot already taken.
+    await store.put('a.test', 'y', pin('h3'));
+    expect(look('a.test', 'y')).toBeNull();
+  });
+
+  it('storage: a legacy dotted key is found; a malformed pin throws on lookup; a failed read rejects', async () => {
+    const s = fakeStorageArea();
+    s.data.set(STORAGE_KEYS.pins, { 'a.test.|x': pin('old'), 'a.test|bad': { nope: 1 } });
+    const store = storagePinStore(s.area);
+    const look = await store.snapshot();
+    expect(look('a.test', 'x')?.hash).toBe('old');
+    expect(() => look('a.test', 'bad')).toThrow(PIN_STORE_CORRUPTED);
+    s.failWith = new Error('gone');
+    await expect(store.snapshot()).rejects.toThrow('gone');
+  });
+});

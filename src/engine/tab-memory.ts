@@ -5,7 +5,8 @@
  *
  * - `keys`: what was already logged under the tab's top document `top`: `reg|${documentId}|${regId}`
  *   for a registration (one log row and one pin attempt per document and regId), and
- *   `inactive|${reason}` for the first `firewall_inactive` of a reason. A claim naming another top
+ *   `inactive|<slot>` for the first `firewall_inactive` of a slot (`inactiveSlot` in engine.ts:
+ *   the reason, with a non-fail-open engine-error apart). A claim naming another top
  *   document clears them first (a top navigation, also one the worker slept through).
  * - `times`: when the tab's recent approval windows opened (the per-minute rate survives both a
  *   navigation and a restart).

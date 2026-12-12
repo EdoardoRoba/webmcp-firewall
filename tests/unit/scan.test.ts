@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildScanReport, SCAN_MAX_JSON_BYTES, SCAN_MAX_TOOLS, type ScanInput, type ScanReport } from '../../src/engine/scan';
+import { buildScanReport as buildOrNull, SCAN_MAX_JSON_BYTES, SCAN_MAX_TOOLS, type ScanInput, type ScanReport } from '../../src/engine/scan';
 import { UNKNOWN_SCHEMA } from '../../src/engine/shapes';
 import { TabState, type Registration } from '../../src/engine/tab-state';
 import type { ToolSnapshot } from '../../src/shared/types';
@@ -31,9 +31,17 @@ function input(regs: Registration[], over: Partial<ScanInput> = {}): ScanInput {
     liars: new Set(),
     unwrapped: [],
     guardedForms: [],
+    listsIncomplete: false,
     topFrameId: 0,
     ...over,
   };
+}
+
+/** A report the test expects to be built (production answers null when one cannot be). */
+function buildScanReport(i: ScanInput, now: number): ScanReport {
+  const r = buildOrNull(i, now);
+  if (r === null) throw new Error('report not built');
+  return r;
 }
 
 const toolOf = (r: ScanReport, name: string) => r.tools.find((t) => t.name === name);
@@ -204,6 +212,46 @@ describe('buildScanReport', () => {
   it('never throws on a hostile registration (a getter that throws)', () => {
     const tool = { ...TOOLS.get_balance };
     Object.defineProperty(tool, 'annotations', { get: () => ({ get x() { throw new Error('boom'); } }) });
-    expect(() => buildScanReport(input([reg(tool)]), NOW)).not.toThrow();
+    expect(() => buildOrNull(input([reg(tool)]), NOW)).not.toThrow();
+  });
+
+  it('an input that cannot be read answers null, never an empty report', () => {
+    const bad = input([reg(TOOLS.get_balance)]);
+    Object.defineProperty(bad, 'regs', { get: () => { throw new Error('boom'); } });
+    expect(buildOrNull(bad, NOW)).toBeNull();
+  });
+
+  it('descriptions are halved step by step: 2,000 is still too large here, 1,000 fits', () => {
+    const regs = Array.from({ length: 500 }, (_, i) => reg({ ...TOOLS.get_balance, name: `tool_${i}`, description: 'x'.repeat(4000) }));
+    const r = buildScanReport(input(regs), NOW);
+    expect(r.tools).toHaveLength(500);
+    expect(new Set(r.tools.map((t) => t.description.length))).toEqual(new Set([1000]));
+    expect(r.notes).toContain('Tool descriptions were cut to 1000 characters to keep the report under 1 MiB.');
+  });
+
+  it('descriptions are cut on code points, never inside a surrogate pair', () => {
+    const r = buildScanReport(input([reg({ ...TOOLS.get_balance, description: `${'a'.repeat(3999)}\u{1F600}tail` })]), NOW);
+    expect(r.tools[0]!.description).toBe('a'.repeat(3999));
+  });
+
+  it('annotations are cut at depth 4', () => {
+    const deep: Record<string, unknown> = {};
+    let at = deep;
+    for (let i = 0; i < 10; i++) at = at[`k${i}`] = {} as Record<string, unknown>;
+    const a = buildScanReport(input([reg({ ...TOOLS.get_balance, annotations: { deep } })]), NOW).tools[0]!.annotations;
+    const depth = (v: unknown): number => (v !== null && typeof v === 'object' ? 1 + Math.max(0, ...Object.values(v).map(depth)) : 0);
+    expect(depth(a)).toBe(4);
+  });
+
+  it('the report origin is the origin only', () => {
+    const r = buildScanReport(input([], { origin: 'http://localhost:5180/account/p-alice?x=1#y' }), NOW);
+    expect(r.origin).toBe('http://localhost:5180');
+  });
+
+  it('a truncated reconcile marks the report truncated: the unwrapped and form lists may be incomplete', () => {
+    const r = buildScanReport(input([reg(TOOLS.get_balance)], { listsIncomplete: true }), NOW);
+    expect(r.truncated).toBe(true);
+    expect(r.notes.some((x) => /may be incomplete/.test(x))).toBe(true);
+    expect(buildScanReport(input([reg(TOOLS.get_balance)]), NOW).truncated).toBe(false);
   });
 });

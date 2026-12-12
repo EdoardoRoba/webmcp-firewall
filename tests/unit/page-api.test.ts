@@ -301,7 +301,7 @@ function spyDeps(answer: () => unknown) {
     settings: spy('settings'),
     writer: { write: spy('writer.write'), reset: spy('writer.reset'), read: spy('writer.read') },
     policy: { getManaged: spy('policy.getManaged'), getLocks: spy('policy.getLocks') },
-    pins: { get: spy('pins.get'), put: spy('pins.put'), list: spy('pins.list'), remove: spy('pins.remove') },
+    pins: { get: spy('pins.get'), snapshot: spy('pins.snapshot'), put: spy('pins.put'), list: spy('pins.list'), remove: spy('pins.remove') },
     killSwitch: { isOn: spy('killSwitch.isOn'), set: spy('killSwitch.set'), list: spy('killSwitch.list') },
     grants: { has: spy('grants.has'), add: spy('grants.add'), list: spy('grants.list'), remove: spy('grants.remove') },
     log: { append: spy('log.append'), query: spy('log.query'), prune: spy('log.prune'), page: spy('log.page'), trace: spy('log.trace') },
@@ -853,5 +853,46 @@ describe('carried fixes (Task 8)', () => {
     await w.ask({ kind: 'kill-switch', tabId: 12, on: true });
     await flush();
     expect(await w.log.query({ types: ['kill-switch'] })).toEqual([expect.objectContaining({ tabId: 12, site: 'fresh.test', on: true, person: true })]);
+  });
+});
+
+describe('Task 8 fix round 1: dotted kill-switch hosts from milestone 1', () => {
+  it('a stored dotted host is listed plain, turned off by either form, and a turn-off that changed nothing logs nothing', async () => {
+    const w = world();
+    w.local.data.set(STORAGE_KEYS.killSwitch, { 'example.test.': 1 });
+    expect(await w.ask({ kind: 'sites-list' })).toMatchObject({ ok: true, items: [{ site: 'example.test', host: 'example.test', killSwitch: true }] });
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'example.test.', on: false })).toEqual({ ok: true });
+    expect(await w.deps.killSwitch.list()).toEqual([]);
+    expect(await w.ask({ kind: 'kill-switch-host', host: 'example.test', on: false })).toEqual({ ok: true });
+    expect((await w.log.query({ types: ['kill-switch'] })).map((e) => e.type === 'kill-switch' && [e.site, e.on])).toEqual([['example.test', false]]);
+  });
+});
+
+describe('Task 8 fix round 1: answers and person rows', () => {
+  it('scan-history of a string that is not a site key answers invalid', async () => {
+    const w = world();
+    for (const site of ['http://a.test', 'a.test/x', 'A.TEST', 'a.test.', 'u@a.test']) expect(await w.ask({ kind: 'scan-history', site })).toEqual({ ok: false, error: 'invalid' });
+    expect(await w.ask({ kind: 'scan-history', site: 'a.test:8080' })).toEqual({ ok: true, items: [] });
+  });
+
+  it('pins-reset that removed nothing and grants-revoke of a missing key log no person row', async () => {
+    const w = world();
+    expect(await w.ask({ kind: 'pins-reset', site: 'nothing.test' })).toEqual({ ok: true, removed: 0 });
+    expect(await w.ask({ kind: 'grants-revoke', key: 'nothing.test|x' })).toEqual({ ok: true });
+    await flush();
+    expect(await w.log.query({ types: ['pins-reset', 'grants-revoke'] })).toEqual([]);
+  });
+
+  it('settings-write compares with what it replaced only when the read was at its baseRev', async () => {
+    const w = world();
+    // X (baseRev 0) and Y (baseRev 1) race: Y reads rev 0, then X lands (rev 1), then Y lands (rev 2).
+    const x = w.ask({ kind: 'settings-write', baseRev: 0, patch: { preset: 'strict' } });
+    const y = w.ask({ kind: 'settings-write', baseRev: 1, patch: { preset: 'balanced' } });
+    expect((await x).ok).toBe(true);
+    expect((await y).ok).toBe(true);
+    await flush();
+    const rows = (await w.log.query({ types: ['settings-write'] })).reverse();
+    // Y changed the preset (strict → balanced); compared with the rev-0 read it would look unchanged.
+    expect(rows.map((e) => e.type === 'settings-write' && e.fields)).toEqual([['preset'], ['preset']]);
   });
 });

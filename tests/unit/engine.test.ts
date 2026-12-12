@@ -29,7 +29,7 @@ import {
 import { dnrKillSwitch } from '../../src/engine/killswitch';
 import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
 import { END_MARKER } from '../../src/engine/output-filter';
-import { memoryPinStore, type PinStore } from '../../src/engine/pins';
+import { memoryPinStore, storagePinStore, type PinStore } from '../../src/engine/pins';
 import { memoryTabMemory, storedTabMemory } from '../../src/engine/tab-memory';
 import { DEFAULT_SETTINGS, noManagedPolicy, storedKeySet, type loadSettings } from '../../src/engine/settings';
 import { APPROVAL_RATE_WINDOW_MS, APPROVAL_TIMEOUT_MS, APPROVAL_WINDOWS_PER_TAB_PER_MINUTE, HEARTBEAT_MS, KEPT_ROWS_PER_TAB_PER_HOUR, MAX_APPROVAL_WINDOWS_PER_TAB, MAX_CANCELLED_APPROVALS_PER_TAB, REPLAY_TRUNCATED_DETAIL, STORAGE_KEYS, TIMEOUT_REASON } from '../../src/shared/constants';
@@ -855,6 +855,7 @@ describe('Engine: failures fail open, visibly (E1, E11)', () => {
         put: (s, t, p) => pins.put(s, t, p),
         list: (s, n) => pins.list(s, n),
         remove: (s, t) => pins.remove(s, t),
+        snapshot: () => pins.snapshot(),
       },
     });
     await h.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
@@ -1197,6 +1198,7 @@ describe('Engine: fix round 1', () => {
           throw new Error('sync');
         },
         put: async () => undefined,
+        snapshot: async () => () => null,
         list: async () => [],
         remove: async () => 0,
       },
@@ -2055,6 +2057,7 @@ describe('Engine: final review 1 (deep input never allows silently)', () => {
           throw new Error('sync');
         },
         put: async () => undefined,
+        snapshot: async () => () => null,
         list: async () => [],
         remove: async () => 0,
       },
@@ -2898,7 +2901,13 @@ describe('Engine: M2 task 8 (scan input is a read)', () => {
     const before = await snapshot(h);
     const store = memoryPinStore();
     const failing = { on: false };
-    const broken = harness({ pins: { ...store, get: (site, tool) => (failing.on ? Promise.reject(new Error('gone')) : store.get(site, tool)) } });
+    const broken = harness({
+      pins: {
+        ...store,
+        get: (site, tool) => (failing.on ? Promise.reject(new Error('gone')) : store.get(site, tool)),
+        snapshot: () => (failing.on ? Promise.reject(new Error('gone')) : store.snapshot()),
+      },
+    });
     await broken.send(register(TOOLS.get_balance));
     await flush();
     failing.on = true;
@@ -2961,5 +2970,59 @@ describe('Engine: M2 task 8 carried fixes', () => {
     expect(await h.deps.killSwitch.isOn('fresh.test')).toBe(true);
     await flush();
     expect(await h.events('kill-switch')).toMatchObject([{ tabId: 42, origin: 'https://fresh.test', site: 'fresh.test', on: true, person: true }]);
+  });
+});
+
+describe('Engine: M2 task 8 fix round 1', () => {
+  it('a kill-switch change that changed nothing is not logged', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    expect(await h.engine.setKillSwitch(7, false)).toBe(true);
+    expect(await h.engine.setKillSwitch(7, true)).toBe(true);
+    expect(await h.engine.setKillSwitch(7, true)).toBe(true);
+    expect((await h.events('kill-switch')).map((e) => e.type === 'kill-switch' && e.on)).toEqual([true]);
+  });
+
+  it('a 2,000-tool scan reads the pin store once and the liar marks once', async () => {
+    const local = fakeStorageArea();
+    const session = fakeStorageArea();
+    const reads = { n: 0 };
+    const counted = (a: chrome.storage.StorageArea): chrome.storage.StorageArea =>
+      ({ ...a, get: (k?: unknown) => (reads.n++, (a.get as (k?: unknown) => Promise<unknown>)(k)) }) as unknown as chrome.storage.StorageArea;
+    const h = harness({ pins: storagePinStore(counted(local.area)), liars: storedKeySet(counted(session.area), STORAGE_KEYS.lying) });
+    for (let i = 0; i < MAX_REGISTRATIONS_PER_TAB; i++) await h.send(register({ ...TOOLS.get_balance, name: `tool_${i}`, description: 'd'.repeat(200) }, { regId: `t${i}` }));
+    await flush();
+    expect(Object.keys(local.data.get(STORAGE_KEYS.pins) as object)).toHaveLength(MAX_REGISTRATIONS_PER_TAB);
+    reads.n = 0;
+    const got = await h.engine.scanInput(7);
+    expect(got.ok && got.input.regs.length).toBe(MAX_REGISTRATIONS_PER_TAB);
+    expect(got.ok && got.input.pins.get('t1999')).toMatchObject({ tool: { name: 'tool_1999' } });
+    // Exactly two storage reads: the pins entry and the liar entry.
+    expect(reads.n).toBe(2);
+  }, 60_000);
+
+  it('a cross-site subframe tool is looked up under its own site for its pin and its liar mark', async () => {
+    const h = harness();
+    const PARTNER: Sender = { tabId: 7, frameId: 5, documentId: 'doc-partner', origin: 'http://127.0.0.1:5181' };
+    await h.send(register(TOOLS.add_payee, { regId: 'top' }));
+    await h.send(register(TOOLS.add_payee, { regId: 'sub', script: PARTNER_SCRIPT }), PARTNER);
+    await flush();
+    await h.deps.liars.add('127.0.0.1:5181|add_payee');
+    const got = await h.engine.scanInput(7);
+    if (!got.ok) throw new Error('scan failed');
+    expect(got.input.pins.get('sub')).toEqual(await h.pins.get('127.0.0.1:5181', 'add_payee'));
+    expect(got.input.pins.get('top')).toEqual(await h.pins.get('localhost:5180', 'add_payee'));
+    expect(got.input.pins.get('sub')).not.toEqual(got.input.pins.get('top'));
+    expect([...got.input.liars]).toEqual(['sub']);
+  });
+
+  it('a truncated reconcile makes the scan input say its lists are incomplete', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    let got = await h.engine.scanInput(7);
+    expect(got.ok && got.input.listsIncomplete).toBe(false);
+    await h.send(reconcile(['get_balance'], { truncated: true }));
+    got = await h.engine.scanInput(7);
+    expect(got.ok && got.input.listsIncomplete).toBe(true);
   });
 });

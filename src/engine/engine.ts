@@ -63,7 +63,7 @@ import { approvalArgs, type ApprovalManager, type Choice } from './approvals';
 import { badgeFor, type TabStatus } from './badge';
 import { formRegistration, runCallChecks, runFormChecks } from './checks';
 import { decide, type Decision } from './decide';
-import type { KillSwitch } from './killswitch';
+import { plainHost, type KillSwitch } from './killswitch';
 import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogStore } from './log';
 import { filterOutput } from './output-filter';
 import { pinHash, type PinnedDef, type PinStore } from './pins';
@@ -583,11 +583,6 @@ function killSwitchHost(rec: TabRecord | undefined, fallback: string | null = nu
   return h === null ? null : plainHost(h);
 }
 
-/** A host as the kill switch stores it: lower-cased, one trailing dot dropped (`example.test.` is `example.test`). */
-export function plainHost(h: string): string {
-  const l = h.toLowerCase();
-  return l.length > 1 && l.endsWith('.') ? l.slice(0, -1) : l;
-}
 
 /** Hosts compared as the kill switch compares them: lower-cased, one trailing dot ignored. */
 export function sameHost(a: string, b: string): boolean {
@@ -985,28 +980,18 @@ export class Engine {
       const pins = new Map<string, PinnedDef | null>();
       const hashes = new Map<string, string>();
       const liars = new Set<string>();
-      // One read per (site, name), whatever the number of registrations sharing it.
-      const pinReads = new Map<string, Promise<PinnedDef | null>>();
-      const liarReads = new Map<string, Promise<boolean>>();
-      await Promise.all(
-        regs.map(async (r) => {
-          const opaque = isOpaque(r.documentOrigin);
-          const key = `${siteOf(r.documentOrigin)}|${r.tool.name}`;
-          const once = <T>(m: Map<string, Promise<T>>, read: () => Promise<T>): Promise<T> => {
-            let p = m.get(key);
-            if (p === undefined) m.set(key, (p = read()));
-            return p;
-          };
-          const [pin, liar, hash] = await Promise.all([
-            opaque ? Promise.resolve(null) : once(pinReads, () => this.deps.pins.get(siteOf(r.documentOrigin), r.tool.name)),
-            opaque ? Promise.resolve(rec.opaqueLiars.has(`${r.documentId}|${r.tool.name}`)) : once(liarReads, () => this.deps.liars.has(key)),
-            pinHash(r.tool, r.script),
-          ]);
-          pins.set(r.regId, pin);
-          hashes.set(r.regId, hash);
-          if (liar) liars.add(r.regId);
-        }),
-      );
+      // Two storage reads in all, whatever the number of tools: every pin, then every liar mark
+      // (`list` answers the stored keys in today's form, as `has` matches them).
+      const pinOf = await this.deps.pins.snapshot();
+      const liarKeys = new Set(await this.deps.liars.list());
+      for (const r of regs) {
+        const opaque = isOpaque(r.documentOrigin);
+        const site = siteOf(r.documentOrigin);
+        pins.set(r.regId, opaque ? null : pinOf(site, r.tool.name));
+        if (opaque ? rec.opaqueLiars.has(`${r.documentId}|${r.tool.name}`) : liarKeys.has(`${site}|${r.tool.name}`)) liars.add(r.regId);
+        // One at a time: hashing is CPU work; this keeps the worker answering other messages between tools.
+        hashes.set(r.regId, await pinHash(r.tool, r.script));
+      }
       const guarded = new Set<string>();
       for (const names of rec.guardedByDoc.values()) for (const n of names) guarded.add(n);
       return {
@@ -1023,6 +1008,7 @@ export class Engine {
           liars,
           unwrapped: [...rec.unwrapped],
           guardedForms: [...guarded],
+          listsIncomplete: rec.truncatedDocs.size > 0,
           topFrameId: 0,
         },
       };
@@ -1041,16 +1027,18 @@ export class Engine {
     const host = killSwitchHost(rec, origin ?? null);
     if (host === null) return false;
     if (!on && locked.some((l) => sameHost(l, host))) return false;
+    let changed: boolean;
     try {
-      await this.deps.killSwitch.set(host, on);
+      changed = await this.deps.killSwitch.set(host, on);
     } catch {
       return false;
     }
     const now = this.tabs.get(tabId);
-    if (now) {
-      now.killSwitch = on;
+    if (now) now.killSwitch = on;
+    // Only a change is logged: a turn-off that removed nothing is no "turned off" row.
+    if (changed && now) {
       this.log(tabId, now, now.topOrigin, { type: 'kill-switch', site: host, on }, 'person');
-    } else {
+    } else if (changed) {
       // A person's change on a tab the engine has no record of yet: logged all the same (spec §7).
       try {
         void this.deps.log.append({ t: this.deps.now(), tabId, origin: origin ?? null, type: 'kill-switch', site: host, on, person: true }).catch(() => undefined);
