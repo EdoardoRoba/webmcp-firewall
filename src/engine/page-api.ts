@@ -12,11 +12,11 @@ import type { FailOpenSite, PageKind, PageRequest, PageResponses, SettingsGetAns
 import type { Locks } from '../shared/locks';
 import type { InactiveReason } from '../shared/types';
 import type { ApprovalManager } from './approvals';
-import { cleanText, NOT_FAIL_OPEN_DETAILS, sameHost, type Engine } from './engine';
-import { coveringHost, isHost, plainHost, type KillSwitch } from './killswitch';
+import { cleanText, NOT_FAIL_OPEN_DETAILS, type Engine } from './engine';
+import { coveringHost, isHost, KillSwitchFullError, plainHost, plainHosts, type KillSwitch } from './killswitch';
 import { isPlainSiteKey, LOG_PAGE_MAX, MAX_SCAN_SITES, type LogCursor, type LogEvent, type LogStore, type ScanStore } from './log';
 import type { PinSiteSummary, PinStore } from './pins';
-import { applyPolicy, locksFrom, type PolicyState } from './policy';
+import { applyPolicy, locksFrom, withKillSwitchInstalled, type PolicyState } from './policy';
 import { buildScanReport, type ScanReport } from './scan';
 import type { KeySet, LoadedSettings, PolicySource, Settings, SettingsWriter } from './settings';
 
@@ -116,7 +116,7 @@ const FAILED: { [K in PageKind]: () => PageResponses[K] } = {
   status: () => null,
   'approval-get': () => null,
   'approval-answer': () => false,
-  'kill-switch': () => undefined,
+  'kill-switch': () => ({ ok: false, error: 'storage' }),
   'kill-switch-host': () => ({ ok: false, error: 'storage' }),
   'settings-get': () => ({ ...STORAGE }),
   'settings-write': () => ({ ...STORAGE }),
@@ -180,9 +180,24 @@ async function locksOf(deps: PageApiDeps): Promise<Locks | null> {
   }
 }
 
-const isLocked = (locks: Locks, host: string): boolean => locks.killSwitchHosts.some((l) => sameHost(l, host));
-/** Policy keeps the host's switch on, or a parent host's (which covers it). */
-const isCoveredByLock = (locks: Locks, host: string): boolean => coveringHost(host, locks.killSwitchHosts) !== null;
+/**
+ * The hosts the organization keeps switched off: as the locks say (the policy in force, its last
+ * valid value included) together with what its installed rule holds (preflight P7: a rule that a
+ * late, failed or broken read has not been allowed to shrink still counts). A host they cover
+ * (`coveringHost`: the host or a parent host) cannot be turned off by the person, through any
+ * request. `policy`: the locks cannot be read; `storage`: the installed rule cannot be read.
+ */
+async function organizationHosts(d: PageApiDeps): Promise<{ ok: true; hosts: string[] } | { ok: false; error: 'policy' | 'storage' }> {
+  const locks = await locksOf(d);
+  if (locks === null) return { ok: false, error: 'policy' };
+  let installed: string[];
+  try {
+    installed = await d.killSwitch.policyHosts();
+  } catch {
+    return { ok: false, error: 'storage' };
+  }
+  return { ok: true, hosts: plainHosts([...locks.killSwitchHosts, ...installed]) };
+}
 
 /** The JSON text's UTF-8 size, without encoding a text that is short enough. */
 function jsonBytes(text: string): number {
@@ -213,34 +228,42 @@ const SITE_LOG_CHARS = 300;
 const NAME_LOG_CHARS = 256;
 
 const HANDLERS: Handlers = {
-  status: async (r, d) => d.engine.status(r.tabId),
+  status: async (r, d) => {
+    // killSwitchLocked: the engine uses the host setKillSwitch would use, with these locks (null:
+    // unreadable; the installed rule still counts there).
+    const [locks, origin] = await Promise.all([locksOf(d), d.tabOrigin(r.tabId).catch(() => undefined)]);
+    const locked = locks === null ? null : locks.killSwitchHosts;
+    return d.engine.status(r.tabId, origin === undefined ? { locked } : { origin, locked });
+  },
   'approval-get': async (r, d) => d.approvals.get(r.id),
   'approval-answer': async (r, d) => d.approvals.answer(r.id, r.choice),
   'kill-switch': async (r, d) => {
     let locked: readonly string[] = [];
     if (!r.on) {
-      // Turning off needs the locks; a policy that cannot be read refuses it.
-      const locks = await locksOf(d);
-      if (locks === null) return;
-      locked = locks.killSwitchHosts;
+      // Turning off needs the organization's hosts; when they cannot be read it is refused.
+      const org = await organizationHosts(d);
+      if (!org.ok) return org;
+      locked = org.hosts;
     }
     const origin = await d.tabOrigin(r.tabId);
-    await d.engine.setKillSwitch(r.tabId, r.on, origin, locked);
+    return d.engine.setKillSwitch(r.tabId, r.on, origin, locked);
   },
   'kill-switch-host': async (r, d) => {
     // `example.test.` and `example.test` are one host to the kill switch.
     const host = plainHost(r.host);
     if (!isHost(host)) return { ok: false, error: 'invalid' };
     if (!r.on) {
-      const locks = await locksOf(d);
-      if (locks === null) return { ok: false, error: 'policy' };
-      if (isLocked(locks, host)) return { ok: false, error: 'locked' };
+      // A subdomain of a host the organization switched off is covered by it: refused too. A parent
+      // of one is not: its own switch goes, the organization's rule stays.
+      const org = await organizationHosts(d);
+      if (!org.ok) return { ok: false, error: org.error };
+      if (coveringHost(host, org.hosts) !== null) return { ok: false, error: 'locked' };
     }
     let changed: boolean;
     try {
       changed = await d.killSwitch.set(host, r.on);
-    } catch {
-      return { ok: false, error: 'storage' };
+    } catch (e) {
+      return { ok: false, error: e instanceof KillSwitchFullError ? 'full' : 'storage' };
     }
     // A person's change, never throttled (spec §7: every kill-switch change is logged). A set that
     // changed nothing (already on, or a turn-off that removed nothing) answers ok and logs no row.
@@ -257,6 +280,15 @@ const HANDLERS: Handlers = {
     } catch {
       return { ok: false, error: 'policy' };
     }
+    // The kill-switch sites as Chrome holds them (P7, P15): hosts the installed rule still holds are
+    // shown and locked, and a rule that could not be installed is an issue.
+    let installed: string[] | null;
+    try {
+      installed = await d.killSwitch.policyHosts();
+    } catch {
+      installed = null;
+    }
+    policy = withKillSwitchInstalled(policy, installed, d.killSwitch.policyApplyFailed());
     const locks = locksFrom(policy.policy);
     const managedRules = policy.policy.rules?.rules ?? [];
     // The settings calls are decided with: the policy's values over the stored ones (`rev` stays the stored one).
@@ -289,12 +321,16 @@ const HANDLERS: Handlers = {
     if (locks === null) return { ok: false, error: 'policy' };
     // Pin counts come from the pin index (one small entry), never from the pins themselves.
     let pinSites: PinSiteSummary[];
-    let hosts: string[];
+    let off: { person: string[]; policy: string[] };
     try {
-      [pinSites, hosts] = await Promise.all([d.pins.sites(), d.killSwitch.list()]);
+      [pinSites, off] = await Promise.all([d.pins.sites(), d.killSwitch.hosts()]);
     } catch {
       return { ok: false, error: 'storage' };
     }
+    // Off: by the person's switches or the organization's INSTALLED rule (never the policy alone).
+    const hosts = plainHosts([...off.person, ...off.policy]);
+    // Locked: what the organization keeps off, as its policy sets it or its rule holds it.
+    const locked = plainHosts([...locks.killSwitchHosts, ...off.policy]);
     // Settings that cannot be read list no site actions (the dashboard says so from settings-get).
     let actions: Settings['siteActions'] = [];
     try {
@@ -308,7 +344,7 @@ const HANDLERS: Handlers = {
       let e = sites.get(site);
       if (e === undefined) {
         const host = hostOfSite(site);
-        e = { site, host, killSwitch: false, killSwitchVia: null, killSwitchLocked: isCoveredByLock(locks, host), action: null, pins: 0, lastSeen: null };
+        e = { site, host, killSwitch: false, killSwitchVia: null, killSwitchLocked: coveringHost(host, locked) !== null, killSwitchBy: null, action: null, pins: 0, lastSeen: null };
         sites.set(site, e);
       }
       return e;
@@ -326,6 +362,9 @@ const HANDLERS: Handlers = {
       const via = coveringHost(e.host, hosts);
       e.killSwitch = via !== null;
       e.killSwitchVia = via !== null && via !== plainHost(e.host) ? via : null;
+      const byPerson = coveringHost(e.host, off.person) !== null;
+      const byPolicy = coveringHost(e.host, off.policy) !== null;
+      e.killSwitchBy = byPerson && byPolicy ? 'both' : byPolicy ? 'organization' : byPerson ? 'person' : null;
     }
     const all = [...sites.values()].sort((a, b) => (a.site < b.site ? -1 : a.site > b.site ? 1 : 0));
     const truncated = all.length > MAX_SITES_LISTED;

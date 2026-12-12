@@ -9,11 +9,12 @@
  * shell's `write` (the worker validates them); the select shows what the settings view holds, so a
  * refused write leaves the stored choice on screen. Kill-switch changes go to `killSwitchHost`; the
  * list is read again after each one. A row switched off through a parent host (`killSwitchVia`)
- * shows off and cannot be turned on here. Fails open, visibly: a failed read says so (never "No
+ * shows off and cannot be turned on here; nor can a row the organization keeps off
+ * (`killSwitchLocked`: "Set by your organization"; the worker refuses it anyway). Fails open, visibly: a failed read says so (never "No
  * sites yet"), and nothing here can block a site.
  */
 import { useEffect, useState } from 'preact/hooks';
-import { coveringHost } from '../../engine/killswitch';
+import { coveringHost, MAX_PERSON_KILL_SWITCHES } from '../../engine/killswitch';
 import { MAX_SITE_ACTIONS, type SiteAction, type SiteSetting } from '../../engine/settings';
 import { headUnits } from '../../shared/args-text';
 import { LOCKED_TEXT } from '../../shared/locks';
@@ -57,6 +58,8 @@ export const SITES_TEXT = Object.freeze({
   killLocked: LOCKED_TEXT,
   killInvalid: 'This site name could not be used, so nothing was changed.',
   killStorage: 'The change could not be saved. Your sites keep working; try again in a moment.',
+  killFull: `You have switched off tools on ${MAX_PERSON_KILL_SWITCHES.toLocaleString('en-US')} sites, the most allowed. Turn one back on to add another.`,
+  alsoYours: 'You switched it off yourself too.',
   killPolicy: 'Some settings could not be read, so changes are paused. Your sites keep working; try again in a moment.',
   killNoAnswer: 'The firewall is not responding. Your sites keep working; try again in a moment.',
 });
@@ -74,7 +77,16 @@ function killMessage(host: string, r: KillAnswer): string {
   const shown = shownInline(host);
   if (typeof r !== 'object' || r === null) return `${shown}: ${SITES_TEXT.killNoAnswer}`;
   if (r.ok === true) return `${shown}: ${SITES_TEXT.saved}`;
-  const text = r.error === 'locked' ? SITES_TEXT.killLocked : r.error === 'invalid' ? SITES_TEXT.killInvalid : r.error === 'policy' ? SITES_TEXT.killPolicy : SITES_TEXT.killStorage;
+  const text =
+    r.error === 'locked'
+      ? SITES_TEXT.killLocked
+      : r.error === 'invalid'
+        ? SITES_TEXT.killInvalid
+        : r.error === 'policy'
+          ? SITES_TEXT.killPolicy
+          : r.error === 'full'
+            ? SITES_TEXT.killFull
+            : SITES_TEXT.killStorage;
   return `${shown}: ${text}`;
 }
 
@@ -216,6 +228,11 @@ export function Sites({ api, view, write, readOnly }: Omit<SectionProps, 'view'>
                       {via !== null && (
                         <p id={`kill-via-${i}`} class="explain" data-testid="site-inherited">
                           {SITES_TEXT.inherited(shownInline(via))}
+                        </p>
+                      )}
+                      {s.killSwitchBy === 'both' && (
+                        <p class="explain" data-testid="site-also-yours">
+                          {SITES_TEXT.alsoYours}
                         </p>
                       )}
                     </Locked>

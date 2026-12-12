@@ -15,7 +15,7 @@ import { fakeApi } from '../helpers/fake-api';
 
 const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClone(DEFAULT_SETTINGS), rev: 7, ...over });
 const ok = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks, managedRules: [], policy: UNMANAGED });
-const site = (s: string, over: Partial<SiteSummary> = {}): SiteSummary => ({ site: s, host: s.replace(/:\d+$/, ''), killSwitch: false, killSwitchVia: null, killSwitchLocked: false, action: null, pins: 2, lastSeen: 5, ...over });
+const site = (s: string, over: Partial<SiteSummary> = {}): SiteSummary => ({ site: s, host: s.replace(/:\d+$/, ''), killSwitch: false, killSwitchVia: null, killSwitchLocked: false, killSwitchBy: null, action: null, pins: 2, lastSeen: 5, ...over });
 const sites = (...items: SiteSummary[]): PageResponses['sites-list'] => ({ ok: true, items });
 const page = (...events: LogEvent[]): LogPage => ({ events: events.map((e, i) => ({ seq: i + 1, ...e })), next: null, scanned: events.length, scanCapped: false });
 const compactBlock = (over: Partial<Extract<LogEvent, { type: 'verdict-compact' }>> = {}): LogEvent => ({ type: 'verdict-compact', t: 2, tabId: 1, origin: null, callId: 'c2', tool: 'refund', caller: 'external', outcome: 'block', decidedBy: 'timeout', tid: 't2', ...over });
@@ -573,6 +573,7 @@ describe('Sites', () => {
       [{ ok: false, error: 'invalid' }, SITES_TEXT.killInvalid],
       [{ ok: false, error: 'storage' }, SITES_TEXT.killStorage],
       [{ ok: false, error: 'policy' }, SITES_TEXT.killPolicy],
+      [{ ok: false, error: 'full' }, SITES_TEXT.killFull],
       [undefined, SITES_TEXT.killNoAnswer],
     ];
     for (const [answer, message] of cases) {
@@ -596,6 +597,20 @@ describe('Sites', () => {
     await click(box);
     expect(killSwitchHost).not.toHaveBeenCalled();
     expect(inRow<HTMLInputElement>('b.test', 'site-tools-on').matches(':disabled')).toBe(false);
+  });
+
+  it('a site the organization switched off, through a parent host and with the person\'s own switch too, says so and is locked', async () => {
+    await mount(
+      { sitesList: vi.fn<FirewallApi['sitesList']>(() => Promise.resolve(sites(site('shop.org.test', { killSwitch: true, killSwitchVia: 'org.test', killSwitchBy: 'both', killSwitchLocked: true })))) },
+      'sites',
+    );
+    const box = inRow<HTMLInputElement>('shop.org.test', 'site-tools-on');
+    expect(box.checked).toBe(false);
+    expect(box.matches(':disabled')).toBe(true);
+    const cell = box.closest('.locked')!;
+    expect(cell.querySelector('[data-testid="locked-note"]')!.textContent).toBe('Set by your organization');
+    expect(cell.querySelector('[data-testid="site-inherited"]')!.textContent).toBe(SITES_TEXT.inherited('org.test'));
+    expect(cell.querySelector('[data-testid="site-also-yours"]')!.textContent).toBe(SITES_TEXT.alsoYours);
   });
 
   it('a host locked in view.locks is locked too', async () => {

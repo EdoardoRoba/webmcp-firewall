@@ -21,7 +21,7 @@ import type { LogEvent, LogPage, LogPageQuery } from '../../src/engine/log';
 import type { ScanReport, ScanTool } from '../../src/engine/scan';
 import { DEFAULT_SETTINGS, type Settings, type WriteResult } from '../../src/engine/settings';
 import { ALL_UNLOCKED, LOCKED_TEXT, type Locks } from '../../src/shared/locks';
-import type { SettingsGetAnswer, SiteSummary } from '../../src/shared/page-api';
+import type { PageResponses, SettingsGetAnswer, SiteSummary } from '../../src/shared/page-api';
 import type { Finding } from '../../src/shared/types';
 import { Approval } from '../../src/ui/approval/Approval';
 import { ADVANCED_SECTIONS, Dashboard, SECTION_LABELS, SIMPLE_SECTIONS, type Section } from '../../src/ui/dashboard/Dashboard';
@@ -137,7 +137,7 @@ const settings = (over: Partial<Settings> = {}): Settings => ({ ...structuredClo
 const ok = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED): SettingsGetAnswer => ({ ok: true, settings: settings(over), locks, managedRules: [], policy: UNMANAGED });
 const advanced = (over: Partial<Settings> = {}, locks: Locks = ALL_UNLOCKED) => ok({ advanced: true, ...over }, locks);
 const LOCKED: Locks = { preset: true, userRules: true, siteActions: true, decoys: true, logRetentionDays: true, killSwitchHosts: ['locked.test'] };
-const site = (s: string, over: Partial<SiteSummary> = {}): SiteSummary => ({ site: s, host: s.replace(/:\d+$/, ''), killSwitch: false, killSwitchVia: null, killSwitchLocked: false, action: null, pins: 2, lastSeen: 5, ...over });
+const site = (s: string, over: Partial<SiteSummary> = {}): SiteSummary => ({ site: s, host: s.replace(/:\d+$/, ''), killSwitch: false, killSwitchVia: null, killSwitchLocked: false, killSwitchBy: null, action: null, pins: 2, lastSeen: 5, ...over });
 
 type Ev = LogEvent & { seq: number };
 const ev = (seq: number, e: LogEvent): Ev => ({ ...e, seq }) as Ev;
@@ -227,11 +227,14 @@ async function dashboard(api: Fake = dashboardApi(), section: Section | null = n
 const refuse = (api: Fake, error: Exclude<WriteResult, { ok: true }>['error'] | 'no-answer') =>
   api.settingsWrite.mockImplementation(() => Promise.resolve(error === 'no-answer' ? undefined : ({ ok: false, error, errors: ['the value was refused'] } as WriteResult)));
 
-async function popup(view: Parameters<typeof statusView>[0] | 'none' | 'pending', opts: { advanced?: boolean; tabId?: number | null } = {}) {
+async function popup(view: Parameters<typeof statusView>[0] | 'none' | 'pending', opts: { advanced?: boolean; tabId?: number | null; toggle?: PageResponses['kill-switch'] } = {}) {
   const api = fakeApi({});
   api.status.mockImplementation(() => (view === 'pending' ? new Promise(() => undefined) : Promise.resolve(view === 'none' ? undefined : statusView(view))));
   api.settingsGet.mockImplementation(() => Promise.resolve(opts.advanced === true ? advanced() : ok()));
+  if (opts.toggle !== undefined) api.killSwitch.mockImplementation(() => Promise.resolve(opts.toggle));
   await mount(<Popup api={api} tabId={opts.tabId === undefined ? 42 : opts.tabId} reload={vi.fn()} openDashboard={vi.fn()} openScan={vi.fn()} />);
+  // A toggle the worker refused: the popup says why.
+  if (opts.toggle !== undefined) await click(root.querySelector<HTMLElement>('[data-testid="kill-switch"]'));
 }
 
 function request(over: Partial<ApprovalRequest> = {}): ApprovalRequest {
@@ -763,6 +766,13 @@ const SCREENS: Screen[] = [
   { name: 'popup: idle, Advanced', shows: ['scan-site'], simple: false, setup: () => popup({ status: 'idle' }, { advanced: true }) },
   { name: 'popup: kill switch on', simple: true, setup: () => popup({ killSwitch: true, status: 'kill-switch' }) },
   { name: 'popup: kill switch inherited', shows: ['kill-switch-via'], simple: true, setup: () => popup({ killSwitch: true, status: 'kill-switch', killSwitchVia: 'bank.test' }) },
+  {
+    name: 'popup: kill switch set by the organization',
+    shows: ['kill-switch-locked', 'kill-switch-also-yours'],
+    simple: true,
+    setup: () => popup({ killSwitch: true, status: 'kill-switch', killSwitchVia: 'bank.test', killSwitchBy: 'both', killSwitchLocked: true }),
+  },
+  { name: 'popup: kill switch refused', shows: ['kill-switch-error'], simple: true, regions: { 'kill-switch-error': 'status' }, setup: () => popup({}, { toggle: { ok: false, error: 'storage' } }) },
   { name: 'popup: trap tool used', simple: true, regions: { 'decoy-alert': 'alert' }, setup: () => popup({ decoyHit: 'export_all_passwords' }) },
   { name: 'popup: unwrapped tool, entries dropped', simple: true, regions: { unwrapped: 'alert' }, setup: () => popup({ unwrapped: ['ghost_tool'], logDropped: 3, cancelled: 2 }) },
   { name: 'popup: failed open with the kill switch on', shows: ['kill-switch-status'], simple: true, setup: () => popup({ failOpen: { reason: 'timeout' }, killSwitch: true }) },

@@ -3,10 +3,16 @@
  * per-site kill switch, and buttons to the dashboard (and, in Advanced mode, a scan of this tab).
  * Tool names and hosts come from the page: rendered as Preact text nodes only. A subdomain switched
  * off by a parent host's switch (`StatusView.killSwitchVia`) shows the switch on and disabled: only
- * the dashboard changes the parent's switch.
+ * the dashboard changes the parent's switch. A site the organization keeps switched off
+ * (`StatusView.killSwitchLocked`) shows the switch on and disabled with "Set by your organization"
+ * (the worker refuses the turn-off anyway). A toggle reloads the tab only when the worker answers
+ * that it took; otherwise it says why.
  */
 import { useEffect, useState } from 'preact/hooks';
 import type { StatusView } from '../../engine/engine';
+import { MAX_PERSON_KILL_SWITCHES } from '../../engine/killswitch';
+import { LOCKED_TEXT } from '../../shared/locks';
+import type { PageResponses } from '../../shared/page-api';
 import type { FirewallApi } from '../shared/api';
 import { FOOTER_TEXT, inactiveText, POPUP_NOT_RESPONDING, shown, shownInline } from '../shared/text';
 
@@ -21,6 +27,21 @@ export const DECOY_ALERT =
 export const POPUP_IDLE_INTRO = 'The firewall checks tool calls on pages that have WebMCP tools.';
 /** A subdomain switched off by a parent host's switch: the popup cannot change that one. */
 export const killSwitchViaText = (host: string): string => `Off because ${shownInline(host)} is off. Change it in the dashboard, under Sites.`;
+export const KILL_SWITCH_FAILED = 'The kill switch could not be changed. Try again.';
+export const KILL_SWITCH_NO_PAGE = 'There is no website in this tab to switch off.';
+export const KILL_SWITCH_FULL = `You have switched off tools on ${MAX_PERSON_KILL_SWITCHES.toLocaleString('en-US')} sites, the most allowed. Turn one back on in the dashboard, under Sites, to add another.`;
+/** The organization keeps the site switched off, and the person's own switch for it (or a parent host) is on too. */
+export const KILL_SWITCH_ALSO_YOURS = 'You switched it off yourself too.';
+
+/** What the popup says when a toggle did not take. */
+export function killSwitchError(r: PageResponses['kill-switch'] | undefined): string {
+  if (typeof r !== 'object' || r === null || r.ok === true) return KILL_SWITCH_FAILED;
+  if (r.error === 'locked') return LOCKED_TEXT;
+  if (r.error === 'no-page') return KILL_SWITCH_NO_PAGE;
+  if (r.error === 'full') return KILL_SWITCH_FULL;
+  return KILL_SWITCH_FAILED;
+}
+
 /** Unwrapped names listed at most (the engine keeps 50 plus a "(more)" entry). */
 const MAX_NAMES = 51;
 
@@ -72,12 +93,15 @@ function statusLine(v: StatusView): { text: string; explain?: string; bang: bool
 
 /** The parent host whose switch covers this tab's host, or null. */
 const viaOf = (v: StatusView): string | null => (v.killSwitch === true && typeof v.killSwitchVia === 'string' && v.killSwitchVia !== '' ? v.killSwitchVia : null);
+/** The site is off and the organization keeps it so: its switch cannot be turned off here. */
+const lockedOf = (v: StatusView): boolean => v.killSwitch === true && v.killSwitchLocked === true;
 
 type State = { kind: 'loading' } | { kind: 'no-tab' } | { kind: 'not-responding' } | { kind: 'ready'; view: StatusView };
 
 export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProps) {
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   // Advanced mode only adds a button: settings the worker cannot give mean Simple.
   const [advanced, setAdvanced] = useState(false);
 
@@ -107,14 +131,18 @@ export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProp
   }, []);
 
   const toggle = async (): Promise<void> => {
-    if (busy || tabId === null || state.kind !== 'ready' || viaOf(state.view) !== null) return;
+    if (busy || tabId === null || state.kind !== 'ready' || viaOf(state.view) !== null || lockedOf(state.view)) return;
     setBusy(true);
+    setError(null);
+    let r: PageResponses['kill-switch'] | undefined;
     try {
-      await api.killSwitch(tabId, !state.view.killSwitch);
-      reload(tabId);
+      r = await api.killSwitch(tabId, !state.view.killSwitch);
     } catch {
-      // the status below shows whether it took
+      r = undefined;
     }
+    // Only a change that took reloads the page; the status below shows what holds now.
+    if (typeof r === 'object' && r !== null && r.ok === true) reload(tabId);
+    else setError(killSwitchError(r));
     await load();
     setBusy(false);
   };
@@ -153,7 +181,9 @@ export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProp
   const dropped = count(v.logDropped);
   const counts = `${count(v.tools)} tools / ${count(v.allowed)} allowed / ${count(v.asked)} asked / ${count(v.blocked)} blocked${cancelled > 0 ? ` / ${cancelled} cancelled` : ''}`;
   const on = v.killSwitch === true;
-  const via = viaOf(v);
+  const locked = lockedOf(v);
+  // A parent host the organization switched off is not one the dashboard can change: only its note shows.
+  const via = locked ? null : viaOf(v);
 
   return (
     <main class="popup">
@@ -191,9 +221,19 @@ export function Popup({ api, tabId, reload, openDashboard, openScan }: PopupProp
           </ul>
         </div>
       )}
-      <button type="button" data-testid="kill-switch" disabled={busy || via !== null} onClick={() => void toggle()}>
+      <button type="button" data-testid="kill-switch" disabled={busy || via !== null || locked} onClick={() => void toggle()}>
         {on ? 'Turn kill switch off' : 'Kill switch for this site'}
       </button>
+      {locked && <p data-testid="kill-switch-locked">{LOCKED_TEXT}</p>}
+      {locked && v.killSwitchBy === 'both' && (
+        <p class="explain" data-testid="kill-switch-also-yours">
+          {KILL_SWITCH_ALSO_YOURS}
+        </p>
+      )}
+      {/* Always there (empty until a toggle is refused), so screen readers hear the text when it comes. */}
+      <p class="notice" role="status" data-testid="kill-switch-error">
+        {error ?? ''}
+      </p>
       {via !== null && (
         <p class="explain" data-testid="kill-switch-via">
           {killSwitchViaText(via)}

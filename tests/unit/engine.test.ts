@@ -33,7 +33,7 @@ import {
   type EngineDeps,
   type Sender,
 } from '../../src/engine/engine';
-import { dnrKillSwitch } from '../../src/engine/killswitch';
+import { dnrKillSwitch, KillSwitchFullError } from '../../src/engine/killswitch';
 import { memoryLogStore, type LogEvent, type LogStore } from '../../src/engine/log';
 import { END_MARKER } from '../../src/engine/output-filter';
 import { memoryPinStore, PIN_HEAD_CHARS, PIN_LIMITS, PIN_NAME_MAX, storagePinStore, type PinStore, type PutResult } from '../../src/engine/pins';
@@ -1303,7 +1303,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send(reconcile(['get_balance', 'x']));
     await h.deps.killSwitch.set('localhost', true);
     const s = await h.engine.status(7);
-    expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: ['x'], killSwitch: true, killSwitchVia: null, logDropped: 0, decoyHit: null, failOpen: null });
+    expect(s).toEqual({ status: 'kill-switch', tools: 1, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: ['x'], killSwitch: true, killSwitchVia: null, killSwitchBy: 'person', killSwitchLocked: false, logDropped: 0, decoyHit: null, failOpen: null });
   });
 
   it('status reports the kill switch on for a subdomain of a switched-off host', async () => {
@@ -1329,12 +1329,12 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
   it('when the switch cannot be re-read after a change, the tab keeps the state it had (nothing optimistic)', async () => {
     const real = dnrKillSwitch(fakeDnr(), fakeStorageArea().area);
     const broken = { value: false };
-    const h = harness({ killSwitch: { ...real, list: () => (broken.value ? Promise.reject(new Error('gone')) : real.list()) } });
+    const h = harness({ killSwitch: { ...real, hosts: () => (broken.value ? Promise.reject(new Error('gone')) : real.hosts()) } });
     const SHOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-shop', origin: 'https://shop.example.test' };
     await h.send(register(TOOLS.get_balance), SHOP);
     expect(await h.engine.status(7)).toMatchObject({ killSwitch: false });
     broken.value = true;
-    expect(await h.engine.setKillSwitch(7, true)).toBe(true);
+    expect(await h.engine.setKillSwitch(7, true)).toEqual({ ok: true });
     expect(await real.isOn('shop.example.test')).toBe(true);
     expect(await h.engine.status(7)).toMatchObject({ killSwitch: false, killSwitchVia: null });
   });
@@ -1345,7 +1345,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send(register(TOOLS.get_balance), SHOP);
     await h.deps.killSwitch.set('example.test', true);
     await h.deps.killSwitch.set('shop.example.test', true);
-    expect(await h.engine.setKillSwitch(7, false)).toBe(true);
+    expect(await h.engine.setKillSwitch(7, false)).toEqual({ ok: true });
     const badge = h.badges.at(-1);
     expect(badge).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
     expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, killSwitchVia: 'example.test', status: 'kill-switch' });
@@ -1375,13 +1375,52 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
   it('setKillSwitch refuses to turn off a host policy keeps on (case and a trailing dot ignored), and says whether it set', async () => {
     const h = harness();
     await h.send(register(TOOLS.get_balance));
-    expect(await h.engine.setKillSwitch(7, true, undefined, ['LOCALHOST.'])).toBe(true);
-    expect(await h.engine.setKillSwitch(7, false, undefined, ['LOCALHOST.'])).toBe(false);
+    expect(await h.engine.setKillSwitch(7, true, undefined, ['LOCALHOST.'])).toEqual({ ok: true });
+    expect(await h.engine.setKillSwitch(7, false, undefined, ['LOCALHOST.'])).toEqual({ ok: false, error: 'locked' });
     expect(await h.deps.killSwitch.isOn('localhost')).toBe(true);
     expect(await h.events('kill-switch')).toMatchObject([{ site: 'localhost', on: true }]);
-    expect(await h.engine.setKillSwitch(7, false, undefined, ['other.test'])).toBe(true);
+    expect(await h.engine.setKillSwitch(7, false, undefined, ['other.test'])).toEqual({ ok: true });
     expect(await h.deps.killSwitch.isOn('localhost')).toBe(false);
-    expect(await h.engine.setKillSwitch(99, true)).toBe(false);
+    expect(await h.engine.setKillSwitch(99, true)).toEqual({ ok: false, error: 'no-page' });
+  });
+
+  it('setKillSwitch answers no-page for a tab with no site', async () => {
+    const h = harness();
+    expect(await h.engine.setKillSwitch(5, true)).toEqual({ ok: false, error: 'no-page' });
+    expect(await h.engine.setKillSwitch(5, false, 'opaque:doc-x')).toEqual({ ok: false, error: 'no-page' });
+    expect(await h.events('kill-switch')).toEqual([]);
+  });
+
+  it('setKillSwitch answers storage when the store fails, full at the cap; nothing is logged', async () => {
+    const real = dnrKillSwitch(fakeDnr(), fakeStorageArea().area);
+    const fail = { value: new Error('rule limit') as Error };
+    const h = harness({ killSwitch: { ...real, set: () => Promise.reject(fail.value) } });
+    await h.send(register(TOOLS.get_balance));
+    expect(await h.engine.setKillSwitch(7, true)).toEqual({ ok: false, error: 'storage' });
+    fail.value = new KillSwitchFullError();
+    expect(await h.engine.setKillSwitch(7, true)).toEqual({ ok: false, error: 'full' });
+    expect(await h.events('kill-switch')).toEqual([]);
+  });
+
+  it("a subdomain under a parent host the organization keeps off is refused; the organization's rule covers the tab", async () => {
+    const h = harness();
+    const SHOP: Sender = { tabId: 7, frameId: 0, documentId: 'doc-shop', origin: 'https://shop.example.test' };
+    await h.send(register(TOOLS.get_balance), SHOP);
+    await h.deps.killSwitch.set('shop.example.test', true);
+    await h.deps.killSwitch.setPolicyHosts(['example.test']);
+    expect(await h.engine.setKillSwitch(7, false, undefined, ['example.test'])).toEqual({ ok: false, error: 'locked' });
+    expect(await h.engine.status(7)).toMatchObject({ killSwitch: true, killSwitchBy: 'both', killSwitchLocked: true, killSwitchVia: null });
+  });
+
+  it('status: off only by the installed rule, never by a lock alone (a rule that failed to install)', async () => {
+    const h = harness();
+    await h.send(register(TOOLS.get_balance));
+    expect(await h.engine.status(7, { locked: ['localhost'] })).toMatchObject({ status: 'active', killSwitch: false, killSwitchBy: null, killSwitchLocked: true });
+    await h.deps.killSwitch.setPolicyHosts(['localhost']);
+    expect(await h.engine.status(7)).toMatchObject({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'organization', killSwitchLocked: true });
+    expect(h.badges.at(-1)).toEqual([7, { text: 'off', color: '#777777', grey: true }]);
+    await h.deps.killSwitch.setPolicyHosts([]);
+    expect(await h.engine.status(7)).toMatchObject({ status: 'active', killSwitch: false, killSwitchBy: null, killSwitchLocked: false });
   });
 
   it('E9: inactive from the relay greys the tab and logs a cleaned detail', async () => {
@@ -1406,7 +1445,7 @@ describe('Engine: status, inactive, kill switch, navigation', () => {
     await h.send({ kind: 'inactive', reason: 'hook-error', detail: 'register' });
     await h.send(reconcile(['get_balance', 'x']));
     h.engine.onTopNavigation(7, 'doc-2');
-    expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false, killSwitchVia: null, logDropped: 0, decoyHit: null, failOpen: null });
+    expect(await h.engine.status(7)).toEqual({ status: 'idle', tools: 0, allowed: 0, asked: 0, blocked: 0, cancelled: 0, unwrapped: [], killSwitch: false, killSwitchVia: null, killSwitchBy: null, killSwitchLocked: false, logDropped: 0, decoyHit: null, failOpen: null });
     expect(h.badges.at(-1)).toEqual([7, { text: '', color: '#b3261e', grey: false }]);
   });
 
@@ -3634,7 +3673,7 @@ describe('Engine: M2 task 8 carried fixes', () => {
   it('a: the kill switch treats a trailing-dot host as the same host', async () => {
     const h = harness();
     await h.send(register(TOOLS.get_balance), { ...TOP, origin: 'http://example.test.' });
-    expect(await h.engine.setKillSwitch(7, true)).toBe(true);
+    expect(await h.engine.setKillSwitch(7, true)).toEqual({ ok: true });
     expect(await h.deps.killSwitch.list()).toEqual(['example.test']);
     expect(await h.events('kill-switch')).toMatchObject([{ site: 'example.test', on: true }]);
     expect(await h.engine.status(7)).toMatchObject({ killSwitch: true });
@@ -3676,7 +3715,7 @@ describe('Engine: M2 task 8 carried fixes', () => {
 
   it('e: a popup kill-switch change is logged as a person row even with no engine record', async () => {
     const h = harness();
-    expect(await h.engine.setKillSwitch(42, true, 'https://fresh.test')).toBe(true);
+    expect(await h.engine.setKillSwitch(42, true, 'https://fresh.test')).toEqual({ ok: true });
     expect(await h.deps.killSwitch.isOn('fresh.test')).toBe(true);
     await flush();
     expect(await h.events('kill-switch')).toMatchObject([{ tabId: 42, origin: 'https://fresh.test', site: 'fresh.test', on: true, person: true }]);
@@ -3902,9 +3941,9 @@ describe('Engine: M2 task 8 fix round 1', () => {
   it('a kill-switch change that changed nothing is not logged', async () => {
     const h = harness();
     await h.send(register(TOOLS.get_balance));
-    expect(await h.engine.setKillSwitch(7, false)).toBe(true);
-    expect(await h.engine.setKillSwitch(7, true)).toBe(true);
-    expect(await h.engine.setKillSwitch(7, true)).toBe(true);
+    expect(await h.engine.setKillSwitch(7, false)).toEqual({ ok: true });
+    expect(await h.engine.setKillSwitch(7, true)).toEqual({ ok: true });
+    expect(await h.engine.setKillSwitch(7, true)).toEqual({ ok: true });
     expect((await h.events('kill-switch')).map((e) => e.type === 'kill-switch' && e.on)).toEqual([true]);
   });
 

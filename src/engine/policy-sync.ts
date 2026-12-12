@@ -14,7 +14,13 @@
  *   1. a state not read yet (`POLICY_READ_TEXT.notReadYet`) is not acted on: it is synced again a
  *      little later (at most MAX_NOT_READ_RESYNCS times);
  *   2. confirmation (see below), then the gated log prune (`startPrune`: only for a confirmed,
- *      readable policy, with the effective retention);
+ *      readable policy, with the effective retention), then the organization's kill-switch rule
+ *      (`applyKillSwitch`): hosts the policy adds are installed at once; a host is taken out of the
+ *      installed rule only when `mayUndoPolicyEffects` holds for this state (current generation,
+ *      confirmed, read) and `killSwitchSites` is not broken without a last valid value (a broken
+ *      list never removes hosts), checked right before the rule update with no await between.
+ *      Every sync applies again, so a failed apply is retried; its outcome is part of the
+ *      fingerprint (`killSwitchApplied`), so a lasting failure is logged once per change;
  *   3. the `policy` log row, written only when the effective policy changed: its fingerprint
  *      (`policyFingerprint`, values included) is kept in `chrome.storage.session`
  *      (`STORAGE_KEYS.policyLogged`), so a worker start with the same policy writes nothing. The first
@@ -42,11 +48,22 @@
  */
 import { STORAGE_KEYS } from '../shared/constants';
 import type { LogStore } from './log';
-import { POLICY_READ_TEXT, POLICY_READ_WAIT_MS, policyFingerprint, policySummary, type ManagedPolicySource, type PolicyState } from './policy';
+import type { KillSwitch } from './killswitch';
+import {
+  KILL_SWITCH_NOT_APPLIED_ISSUE,
+  mayUndoPolicyEffects,
+  POLICY_LIMITS,
+  POLICY_READ_TEXT,
+  POLICY_READ_WAIT_MS,
+  policyFingerprint,
+  policySummary,
+  type ManagedPolicySource,
+  type PolicyState,
+} from './policy';
+import type { WorkerSettings } from './worker-settings';
 
 /** Syncs in a row that found the generation moved during their read (a change came meanwhile) and went again. */
 const MAX_STALE_RESYNCS = 3;
-import type { WorkerSettings } from './worker-settings';
 
 /** How long after this browser session's first worker start a policy read counts as delivered. */
 export const POLICY_CONFIRM_AFTER_MS = 60_000;
@@ -63,6 +80,8 @@ export interface PolicySyncDeps {
   policy: ManagedPolicySource;
   stored: Pick<WorkerSettings, 'changed' | 'startPrune'>;
   log: Pick<LogStore, 'append'>;
+  /** The organization's kill-switch rule (sw.ts: the worker's `dnrKillSwitch`); absent: none is kept (tests of other parts). */
+  killSwitch?: Pick<KillSwitch, 'setPolicyHosts'>;
   /** `chrome.storage.session`. */
   session: chrome.storage.StorageArea;
   /** Tells open extension pages the policy changed (sw.ts: `chrome.runtime.sendMessage(POLICY_CHANGED)`, its rejection ignored). */
@@ -179,6 +198,32 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
     }
   };
 
+  /**
+   * Makes the organization's kill-switch rule hold `state`'s `killSwitchSites` (task-5-contract.md,
+   * preflight P7): called only for a current state that was read (a sync returns earlier for one not
+   * read yet or of an older generation). Adding hosts needs no confirmation. Taking a host out needs
+   * `mayUndoPolicyEffects` (current generation, confirmed, the managed area read) and a list that is
+   * not broken without a last valid value (`kept: 'unset'`): `setPolicyHosts` asks it right before
+   * the rule update, with no await between. An `invalidate()` landing while the update is out needs
+   * nothing more: the trailing sync this module guarantees applies again. `confirmedHere`: this
+   * sync confirmed the source after `read` was produced, so the state is read again (the same
+   * generation answers a confirmed copy at once; a newer one is the newest policy, also fine to
+   * apply). Null: no kill switch is kept (deps without one); else whether the rule now holds what
+   * was meant. Never rejects.
+   */
+  const applyKillSwitch = async (read: PolicyState, confirmedHere: boolean): Promise<boolean | null> => {
+    const ks = deps.killSwitch;
+    if (ks === undefined) return null;
+    try {
+      const state = confirmedHere && !read.confirmed ? await deps.policy.getState() : read;
+      const broken = state.issues.some((i) => i.field === 'killSwitchSites' && i.kept === 'unset');
+      const r = await ks.setPolicyHosts(state.policy.killSwitchSites ?? [], () => !broken && mayUndoPolicyEffects(deps.policy, state));
+      return r.ok;
+    } catch {
+      return false;
+    }
+  };
+
   async function syncOnce(): Promise<void> {
     const event = fromEvent;
     fromEvent = false;
@@ -201,16 +246,18 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
     }
     staleResyncs = 0;
     await settleSessionStart(workerStart);
-    const fp = policyFingerprint(state);
+    const readFp = policyFingerprint(state);
     let confirmed = state.confirmed;
     if (state.readError === null) {
-      if (!confirmed && (late() || (against !== null && against === fp)) && deps.policy.isCurrent(state)) {
+      if (!confirmed && (late() || (against !== null && against === readFp)) && deps.policy.isCurrent(state)) {
         deps.policy.confirm();
         confirmed = true;
       }
-      lastReadable = fp;
+      lastReadable = readFp;
     }
     if (deps.policy.isCurrent(state)) await deps.stored.startPrune();
+    const applied = await applyKillSwitch(state, confirmed);
+    const fp = applied === null ? readFp : policyFingerprint(state, { killSwitchApplied: applied });
 
     const rel = relevant(state);
     const got = await sessionGet(STORAGE_KEYS.policyLogged);
@@ -226,7 +273,9 @@ export function policySync(deps: PolicySyncDeps): PolicySync {
     let logged = true;
     if (known && changed && (prev === null ? rel || removedMeanwhile : rel || prev.relevant)) {
       // A row that could not be written is tried again by the next sync (nothing is stored for it).
-      logged = await deps.log.append({ t: deps.now(), tabId: null, origin: null, person: true, type: 'policy', ...policySummary(state) }).then(
+      const summary = policySummary(state);
+      if (applied === false) summary.issues = [...summary.issues.slice(0, POLICY_LIMITS.maxIssues - 1), KILL_SWITCH_NOT_APPLIED_ISSUE];
+      logged = await deps.log.append({ t: deps.now(), tabId: null, origin: null, person: true, type: 'policy', ...summary }).then(
         () => true,
         () => false,
       );

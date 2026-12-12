@@ -16,7 +16,7 @@ export interface FirewallApi {
   approvalGet(id: string): Promise<ApprovalRequest | null | undefined>;
   approvalAnswer(id: string, choice: Choice): Promise<boolean | undefined>;
   /** sw.ts finds the tab's origin itself. */
-  killSwitch(tabId: number, on: boolean): Promise<void>;
+  killSwitch(tabId: number, on: boolean): Answer<'kill-switch'>;
   killSwitchHost(host: string, on: boolean): Answer<'kill-switch-host'>;
   settingsGet(): Answer<'settings-get'>;
   settingsWrite(baseRev: number, patch: SettingsPatch): Answer<'settings-write'>;
@@ -40,7 +40,7 @@ export const api: FirewallApi = {
   status: (tabId) => sendPage({ kind: 'status', tabId }),
   approvalGet: (id) => sendPage({ kind: 'approval-get', id }),
   approvalAnswer: (id, choice) => sendPage({ kind: 'approval-answer', id, choice }),
-  killSwitch: async (tabId, on) => void (await sendPage({ kind: 'kill-switch', tabId, on })),
+  killSwitch: (tabId, on) => sendPage({ kind: 'kill-switch', tabId, on }),
   killSwitchHost: (host, on) => sendPage({ kind: 'kill-switch-host', host, on }),
   settingsGet: () => sendPage({ kind: 'settings-get' }),
   settingsWrite: (baseRev, patch) => sendPage({ kind: 'settings-write', baseRev, patch }),

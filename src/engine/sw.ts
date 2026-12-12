@@ -178,6 +178,8 @@ const sync = policySync({
   policy,
   stored,
   log,
+  // The organization's kill-switch sites: one dynamic rule, applied by every sync (see applyKillSwitch).
+  killSwitch,
   session: chrome.storage.session,
   broadcast: () => {
     // Reaches this extension's own pages only (never a content script); no page open is no error.

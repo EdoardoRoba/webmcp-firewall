@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LogEvent } from '../../src/engine/log';
-import { managedPolicySource, POLICY_FIELDS, POLICY_READ_TEXT, UNMANAGED, type ManagedPolicySource, type PolicyState } from '../../src/engine/policy';
+import { KILL_SWITCH_NOT_APPLIED_ISSUE, managedPolicySource, POLICY_FIELDS, POLICY_READ_TEXT, UNMANAGED, type ManagedPolicySource, type PolicyState } from '../../src/engine/policy';
+import { dnrKillSwitch, policyKillSwitchRule, POLICY_KILL_SWITCH_RULE_ID } from '../../src/engine/killswitch';
 import { MAX_NOT_READ_RESYNCS, POLICY_CONFIRM_AFTER_MS, POLICY_RESYNC_MS, policySync, storageChangeListener } from '../../src/engine/policy-sync';
 import { loadSettings } from '../../src/engine/settings';
 import { workerSettings } from '../../src/engine/worker-settings';
@@ -17,19 +18,73 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-/** What the browser keeps between workers of one browser session (session) and across sessions (local). */
+type Rule = chrome.declarativeNetRequest.Rule;
+
+/**
+ * What the browser keeps between workers of one browser session (session) and across sessions
+ * (local, and the dynamic rules: `dnr`). The dynamic rules apply an update whole or not at all; a
+ * host `refuse` names makes Chrome refuse the update; while `holdUpdates`/`holdReads`, the
+ * calls wait until `releaseDnr()`.
+ */
 interface Browser {
   session: FakeStorageArea;
   local: FakeStorageArea;
   managed: FakeStorageArea;
   t: number;
+  rules: Rule[];
+  updates: chrome.declarativeNetRequest.UpdateRuleOptions[];
+  refuse: (host: string) => boolean;
+  holdUpdates: boolean;
+  holdReads: boolean;
+  held: (() => void)[];
+  dnr: typeof chrome.declarativeNetRequest;
 }
 
-function browser(managed: Record<string, unknown> = {}): Browser {
-  const b: Browser = { session: fakeStorageArea(), local: fakeStorageArea(), managed: fakeStorageArea({ readOnly: true }), t: T0 };
+function browser(managed: Record<string, unknown> = {}, rules: Rule[] = []): Browser {
+  const b = {
+    session: fakeStorageArea(),
+    local: fakeStorageArea(),
+    managed: fakeStorageArea({ readOnly: true }),
+    t: T0,
+    rules: structuredClone(rules),
+    updates: [],
+    refuse: () => false,
+    holdUpdates: false,
+    holdReads: false,
+    held: [],
+  } as unknown as Browser;
+  const hold = (on: boolean): Promise<void> => (on ? new Promise<void>((go) => b.held.push(go)) : Promise.resolve());
+  b.dnr = {
+    async getDynamicRules(f?: { ruleIds?: number[] }) {
+      await hold(b.holdReads);
+      const ids = f?.ruleIds;
+      return structuredClone(ids === undefined ? b.rules : b.rules.filter((r) => ids.includes(r.id)));
+    },
+    async updateDynamicRules(o: chrome.declarativeNetRequest.UpdateRuleOptions) {
+      await hold(b.holdUpdates);
+      b.updates.push(structuredClone(o));
+      const remove = new Set(o.removeRuleIds ?? []);
+      const next = b.rules.filter((r) => !remove.has(r.id));
+      for (const r of o.addRules ?? []) {
+        if ((r.condition.requestDomains ?? []).some((h) => b.refuse(h))) throw new Error('invalid requestDomains');
+        next.push(structuredClone(r));
+      }
+      b.rules = next;
+    },
+  } as unknown as typeof chrome.declarativeNetRequest;
   setManaged(b, managed);
   return b;
 }
+
+/** Lets held DNR calls go (and stops holding). */
+function releaseDnr(b: Browser): void {
+  b.holdReads = false;
+  b.holdUpdates = false;
+  for (const go of b.held.splice(0)) go();
+}
+
+/** The organization's hosts in the installed rule, or null when there is none. */
+const orgRule = (b: Browser): string[] | null => b.rules.find((r) => r.id === POLICY_KILL_SWITCH_RULE_ID)?.condition.requestDomains ?? null;
 
 /** The administrator's policy as Chrome hands it over. */
 function setManaged(b: Browser, p: Record<string, unknown>): void {
@@ -66,9 +121,11 @@ function worker(b: Browser, o: { failRead?: () => boolean; failAppend?: () => bo
   });
   const stored = workerSettings({ load: () => loadSettings(b.local.area), policy, prune, now: () => b.t });
   const changed = vi.spyOn(stored, 'changed');
+  const killSwitch = dnrKillSwitch(b.dnr, b.local.area);
   const sync = policySync({
     policy,
     stored,
+    killSwitch,
     log: {
       append: async (e: LogEvent) => {
         if (o.failAppend?.() === true) throw new Error('log full');
@@ -84,6 +141,7 @@ function worker(b: Browser, o: { failRead?: () => boolean; failAppend?: () => bo
   return {
     policy,
     sync,
+    killSwitch,
     rows,
     policyRows: () => rows.filter((r) => r.type === 'policy'),
     broadcast,
@@ -524,6 +582,182 @@ describe('policySync: a policy not read yet', () => {
     // Bounded: the first sync plus MAX_NOT_READ_RESYNCS retries, then it waits for the next change or start.
     expect(resyncs()).toHaveLength(0);
     expect(MAX_NOT_READ_RESYNCS).toBe(5);
+  });
+});
+
+describe("policySync: the organization's kill-switch sites (M3 task 5)", () => {
+  it('a policy with kill-switch sites installs one rule with them at the first sync', async () => {
+    const b = browser({ killSwitchSites: ['b.example.test', 'a.example.test'] });
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    expect(b.rules).toEqual([policyKillSwitchRule(['a.example.test', 'b.example.test'])]);
+    expect(w.policyRows()).toEqual([policyRow(true, ['killSwitchSites'])]);
+  });
+
+  it('adding needs no confirmation: a failed read still installs the last valid hosts', async () => {
+    const b = browser({ killSwitchSites: ['a.test'] });
+    await worker(b).sync.start();
+    await flush();
+    b.rules = [];
+    const w = worker(b, { failRead: () => true });
+    await w.sync.start();
+    await flush();
+    const state = await w.policy.getState();
+    expect(state.readError).not.toBeNull();
+    expect(state.policy.killSwitchSites).toEqual(['a.test']);
+    expect(orgRule(b)).toEqual(['a.test']);
+  });
+
+  it('an unreadable policy at start keeps the persisted policy rule', async () => {
+    // The rule an earlier browser session installed; this session's session storage is empty.
+    const b = browser({}, [policyKillSwitchRule(['kept.test'])]);
+    const w = worker(b, { failRead: () => true });
+    await w.sync.start();
+    await flush();
+    await w.fire();
+    expect(orgRule(b)).toEqual(['kept.test']);
+    expect(b.updates).toEqual([]);
+  });
+
+  it('a policy not read yet at start keeps the persisted rule', async () => {
+    const b = browser({}, [policyKillSwitchRule(['kept.test'])]);
+    const w = worker(b);
+    w.gate.held = true;
+    void w.sync.start();
+    await flush();
+    expect(orgRule(b)).toEqual(['kept.test']);
+    expect(b.updates).toEqual([]);
+  });
+
+  it('an empty read at start (Chrome may not have handed the policy over) keeps the rule until confirmed; the confirmed re-read removes it', async () => {
+    const b = browser({}, [policyKillSwitchRule(['kept.test'])]);
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    expect((await w.policy.getState()).confirmed).toBe(false);
+    expect(orgRule(b)).toEqual(['kept.test']);
+    // The 60 s re-read agrees: confirmed, so the organization's rule may go.
+    await w.fire();
+    expect((await w.policy.getState()).confirmed).toBe(true);
+    expect(orgRule(b)).toBeNull();
+  });
+
+  it('an empty read at start, then the policy arrives (onChanged) with more hosts: they are added, none removed', async () => {
+    const b = browser({}, [policyKillSwitchRule(['kept.test'])]);
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    setManaged(b, { killSwitchSites: ['kept.test', 'new.test'] });
+    await w.sync.managedChanged();
+    await flush();
+    expect(orgRule(b)).toEqual(['kept.test', 'new.test']);
+  });
+
+  it('the field removed live: the confirmed sync removes the rule, and one row says so', async () => {
+    const b = browser({ killSwitchSites: ['a.test'], preset: 'strict' });
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    expect(orgRule(b)).toEqual(['a.test']);
+    setManaged(b, { preset: 'strict' });
+    await w.sync.managedChanged();
+    await flush();
+    expect(orgRule(b)).toBeNull();
+    expect(w.policyRows()).toEqual([policyRow(true, ['preset', 'killSwitchSites']), policyRow(true, ['preset'])]);
+  });
+
+  it('a broken list (one bad entry) after a valid one keeps the hosts off', async () => {
+    const b = browser({ killSwitchSites: ['a.test', 'b.test'] });
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    setManaged(b, { killSwitchSites: ['a.test', 'http://bad.test/'] });
+    await w.sync.managedChanged();
+    await flush();
+    const state = await w.policy.getState();
+    expect(state.issues).toMatchObject([{ field: 'killSwitchSites', kept: 'last-valid' }]);
+    expect(orgRule(b)).toEqual(['a.test', 'b.test']);
+  });
+
+  it('a broken list with no last valid value (a new browser session) never removes hosts, even confirmed', async () => {
+    const b = browser({ killSwitchSites: ['a.test', 'http://bad.test/'] }, [policyKillSwitchRule(['a.test', 'b.test'])]);
+    const w = worker(b);
+    await w.sync.start();
+    await w.sync.managedChanged();
+    await flush();
+    const state = await w.policy.getState();
+    expect(state.confirmed).toBe(true);
+    expect(state.issues).toMatchObject([{ field: 'killSwitchSites', kept: 'unset' }]);
+    expect(orgRule(b)).toEqual(['a.test', 'b.test']);
+    expect(b.updates).toEqual([]);
+  });
+
+  it('an update Chrome refuses: one row with the issue, not one per wake; the next sync tries again', async () => {
+    const b = browser({ killSwitchSites: ['a.test'] });
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    b.refuse = (h) => h === 'refused.test';
+    setManaged(b, { killSwitchSites: ['a.test', 'refused.test'] });
+    await w.sync.managedChanged();
+    await flush();
+    // Chrome changed nothing: the earlier rule stays.
+    expect(orgRule(b)).toEqual(['a.test']);
+    expect(w.policyRows()).toEqual([policyRow(true, ['killSwitchSites']), policyRow(true, ['killSwitchSites'], [KILL_SWITCH_NOT_APPLIED_ISSUE])]);
+    expect(w.killSwitch.policyApplyFailed()).toBe(true);
+    // Later workers with the same outcome write nothing more.
+    for (let i = 0; i < 2; i++) {
+      const again = worker(b);
+      await again.sync.start();
+      await flush();
+      expect(again.rows).toEqual([]);
+      expect(again.killSwitch.policyApplyFailed()).toBe(true);
+    }
+    // Chrome takes it at the next sync: installed, and one row without the issue.
+    b.refuse = () => false;
+    const later = worker(b);
+    await later.sync.start();
+    await flush();
+    expect(orgRule(b)).toEqual(['a.test', 'refused.test']);
+    expect(later.policyRows()).toEqual([policyRow(true, ['killSwitchSites'])]);
+  });
+
+  it('a change while the installed rule is being read: the stale state removes nothing, and the trailing sync applies the newest policy', async () => {
+    const b = browser({ killSwitchSites: ['a.test'] });
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    setManaged(b, {});
+    b.holdReads = true;
+    const first = w.sync.managedChanged();
+    await flush();
+    // While the first sync waits for Chrome, the policy changes back.
+    setManaged(b, { killSwitchSites: ['a.test'] });
+    const second = w.sync.managedChanged();
+    releaseDnr(b);
+    await Promise.all([first, second]);
+    await flush();
+    expect(orgRule(b)).toEqual(['a.test']);
+    // No update ever left the rule without a.test.
+    expect(b.updates.every((u) => (u.addRules ?? []).some((r) => (r.condition.requestDomains ?? []).includes('a.test')))).toBe(true);
+  });
+
+  it('a change while the removal is out: nothing more is done, and the trailing sync adds the rule back', async () => {
+    const b = browser({ killSwitchSites: ['a.test'] });
+    const w = worker(b);
+    await w.sync.start();
+    await flush();
+    setManaged(b, {});
+    b.holdUpdates = true;
+    const first = w.sync.managedChanged();
+    await flush();
+    setManaged(b, { killSwitchSites: ['a.test'] });
+    const second = w.sync.managedChanged();
+    releaseDnr(b);
+    await Promise.all([first, second]);
+    await flush();
+    expect(orgRule(b)).toEqual(['a.test']);
   });
 });
 

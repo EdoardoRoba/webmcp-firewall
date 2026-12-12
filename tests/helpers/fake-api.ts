@@ -11,7 +11,7 @@ export function fakeApi<O extends Partial<Fakes>>(over: O = {} as O): Omit<Fakes
     status: vi.fn<FirewallApi['status']>(none),
     approvalGet: vi.fn<FirewallApi['approvalGet']>(none),
     approvalAnswer: vi.fn<FirewallApi['approvalAnswer']>(none),
-    killSwitch: vi.fn<FirewallApi['killSwitch']>(() => Promise.resolve()),
+    killSwitch: vi.fn<FirewallApi['killSwitch']>(() => Promise.resolve({ ok: true as const })),
     killSwitchHost: vi.fn<FirewallApi['killSwitchHost']>(none),
     settingsGet: vi.fn<FirewallApi['settingsGet']>(none),
     settingsWrite: vi.fn<FirewallApi['settingsWrite']>(none),
@@ -35,5 +35,5 @@ export function fakeApi<O extends Partial<Fakes>>(over: O = {} as O): Omit<Fakes
 
 /** A full StatusView for an active tab, with `over` on top. */
 export function statusView(over: Partial<StatusView> = {}): StatusView {
-  return { status: 'active', tools: 3, allowed: 2, asked: 1, blocked: 4, cancelled: 0, unwrapped: [], killSwitch: false, killSwitchVia: null, logDropped: 0, decoyHit: null, failOpen: null, ...over };
+  return { status: 'active', tools: 3, allowed: 2, asked: 1, blocked: 4, cancelled: 0, unwrapped: [], killSwitch: false, killSwitchVia: null, killSwitchBy: null, killSwitchLocked: false, logDropped: 0, decoyHit: null, failOpen: null, ...over };
 }

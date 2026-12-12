@@ -67,7 +67,7 @@ import { approvalArgs, type ApprovalManager, type Choice } from './approvals';
 import { badgeFor, type TabStatus } from './badge';
 import { formRegistration, runCallChecks, runFormChecks } from './checks';
 import { decide, type Decision, type DecisionInput } from './decide';
-import { coveringHost, plainHost, type KillSwitch } from './killswitch';
+import { coveringHost, KillSwitchFullError, plainHost, type KillSwitch } from './killswitch';
 import { capForLog, type LogCategory, type LogEvent, type LoggedTool, type LogStore } from './log';
 import { canaryFrom, decoyCandidate, DECOY_EARLIER, DECOY_RESTORE_LATE_DETAIL, trapFindings } from './decoys';
 import { addCanary, filterOutput, needsSpotlight } from './output-filter';
@@ -168,11 +168,41 @@ export interface StatusView {
    * off by its own switch, or on. The popup cannot turn a parent's switch off; the dashboard can.
    */
   killSwitchVia: string | null;
+  /**
+   * Who has this tab's host switched off (own host or a parent, see killSwitchVia): the person, the
+   * organization (its installed kill-switch rule; never the policy alone, so a rule that could not
+   * be installed never reads as off), both, or null (on).
+   */
+  killSwitchBy: KillSwitchBy;
+  /**
+   * The organization keeps this tab's host switched off (`coveringHost` over its installed hosts
+   * and the locks the page API passes): the kill switch cannot be turned off for it. Computed from
+   * the same host `setKillSwitch` uses, so the popup's disabled switch and the refusal agree.
+   */
+  killSwitchLocked: boolean;
   /** Decisions on this tab not logged in any form (past every log budget). */
   logDropped: number;
   /** The decoy tool called on this tab's top document (or the tool whose call echoed its canary), or null. Text from the page. */
   decoyHit: string | null;
 }
+
+/** Who has a host switched off (StatusView.killSwitchBy). */
+export type KillSwitchBy = 'person' | 'organization' | 'both' | null;
+
+interface KillSwitchRead {
+  on: boolean;
+  via: string | null;
+  by: KillSwitchBy;
+  /** The organization's installed rule covers the host. */
+  policyCovers: boolean;
+}
+
+/**
+ * What `Engine.setKillSwitch` answers. `locked`: the organization keeps the host switched off (a
+ * turn-off refused); `no-page`: the tab has no host to switch; `full`: the person has the most
+ * switches allowed (MAX_PERSON_KILL_SWITCHES); `storage`: the switch could not be changed.
+ */
+export type KillSwitchAnswer = { ok: true } | { ok: false; error: 'locked' | 'no-page' | 'full' | 'storage' };
 
 /**
  * What `Engine.scanInput` answers: the input of a scan report, or why there is none. `no-page`: no
@@ -313,6 +343,8 @@ interface TabRecord {
   killSwitch: boolean;
   /** See StatusView.killSwitchVia. */
   killSwitchVia: string | null;
+  /** See StatusView.killSwitchBy. */
+  killSwitchBy: KillSwitchBy;
   inactiveLogs: number;
   /** Slots (`inactiveSlot`) already logged as `firewall_inactive` (the first of each is never throttled). */
   inactiveLogged: Set<string>;
@@ -795,6 +827,7 @@ function newRecord(topDocumentId: string | null = null): TabRecord {
     tamperedDocs: new Set(),
     killSwitch: false,
     killSwitchVia: null,
+    killSwitchBy: null,
     inactiveLogs: 0,
     inactiveLogged: new Set(),
     registrationsCapped: false,
@@ -1140,14 +1173,22 @@ export class Engine {
     }
   }
 
-  async status(tabId: number): Promise<StatusView> {
+  /**
+   * The popup's view of the tab. `opts` (the page API's status handler): `origin`, the tab's origin
+   * for a tab that has sent nothing yet (the host `setKillSwitch` would use); `locked`, the hosts
+   * the organization keeps switched off as the locks say (null: the locks could not be read; the
+   * installed rule still counts). `killSwitchLocked` uses the same host as `setKillSwitch`.
+   */
+  async status(tabId: number, opts: { origin?: string; locked?: readonly string[] | null } = {}): Promise<StatusView> {
     const before = this.tabs.get(tabId);
-    const host = killSwitchHost(before);
-    if (before && host !== null) {
+    const host = killSwitchHost(before, opts.origin ?? null);
+    let ks: KillSwitchRead | null = null;
+    if (host !== null) {
       try {
-        const ks = await this.readKillSwitch(host);
-        if (this.tabs.get(tabId) === before) {
+        ks = await this.readKillSwitch(host);
+        if (before && this.tabs.get(tabId) === before) {
           before.killSwitchVia = ks.via;
+          before.killSwitchBy = ks.by;
           if (before.killSwitch !== ks.on) {
             before.killSwitch = ks.on;
             this.badge(tabId);
@@ -1169,8 +1210,11 @@ export class Engine {
       blocked: rec?.state.counts.blocked ?? 0,
       cancelled: rec?.cancelled ?? 0,
       unwrapped: rec ? [...rec.unwrapped] : [],
-      killSwitch: rec?.killSwitch ?? false,
-      killSwitchVia: rec?.killSwitch === true ? rec.killSwitchVia : null,
+      // A tab with no record yet: what the store says for the host `setKillSwitch` would use.
+      killSwitch: rec ? rec.killSwitch : ks?.on === true,
+      killSwitchVia: rec ? (rec.killSwitch === true ? rec.killSwitchVia : null) : (ks?.via ?? null),
+      killSwitchBy: rec ? (rec.killSwitch === true ? rec.killSwitchBy : null) : (ks?.by ?? null),
+      killSwitchLocked: host !== null && (ks?.policyCovers === true || coveringHost(host, opts.locked ?? []) !== null),
       logDropped: rec?.logDropped ?? 0,
       decoyHit: rec?.decoyHit ?? null,
       failOpen: rec?.state.failOpen ? { ...rec.state.failOpen } : null,
@@ -1243,20 +1287,20 @@ export class Engine {
   }
 
   /**
-   * Turns the kill switch for the tab's top host on or off (`origin` when the tab sent nothing yet).
-   * Turning off a host in `locked` (policy keeps its switch on; compared as `sameHost`) is refused.
-   * Resolves whether the switch was set. Never rejects.
+   * Turns the PERSON's kill switch for the tab's top host on or off (`origin` when the tab sent
+   * nothing yet). Turning off a host that `locked` covers (the organization keeps it or a parent
+   * host switched off: `coveringHost`) is refused with `locked`, and nothing is logged. Never rejects.
    */
-  async setKillSwitch(tabId: number, on: boolean, origin?: string, locked: readonly string[] = []): Promise<boolean> {
+  async setKillSwitch(tabId: number, on: boolean, origin?: string, locked: readonly string[] = []): Promise<KillSwitchAnswer> {
     const rec = this.tabs.get(tabId);
     const host = killSwitchHost(rec, origin ?? null);
-    if (host === null) return false;
-    if (!on && locked.some((l) => sameHost(l, host))) return false;
+    if (host === null) return { ok: false, error: 'no-page' };
+    if (!on && coveringHost(host, locked) !== null) return { ok: false, error: 'locked' };
     let changed: boolean;
     try {
       changed = await this.deps.killSwitch.set(host, on);
-    } catch {
-      return false;
+    } catch (e) {
+      return { ok: false, error: e instanceof KillSwitchFullError ? 'full' : 'storage' };
     }
     const now = this.tabs.get(tabId);
     // Re-derived from the store, onto the tab's record as it is after the read: turning a subdomain
@@ -1268,6 +1312,7 @@ export class Engine {
       if (latest) {
         latest.killSwitch = ks.on;
         latest.killSwitchVia = ks.via;
+        latest.killSwitchBy = ks.by;
       }
     } catch {
       // the tab keeps the state it had
@@ -1284,7 +1329,7 @@ export class Engine {
       }
     }
     this.badge(tabId);
-    return true;
+    return { ok: true };
   }
 
   /**
@@ -1522,10 +1567,22 @@ export class Engine {
     });
   }
 
-  /** Whether the host's tools are switched off, and the parent host whose switch does it (null: its own switch, or on). */
-  private async readKillSwitch(host: string): Promise<{ on: boolean; via: string | null }> {
-    const covering = coveringHost(host, await this.deps.killSwitch.list());
-    return { on: covering !== null, via: covering !== null && covering !== plainHost(host) ? covering : null };
+  /**
+   * Whether the host's tools are switched off (by the person's switches or the organization's
+   * installed rule), the parent host that does it (null: its own host, or on), who, and whether the
+   * organization's installed rule covers it.
+   */
+  private async readKillSwitch(host: string): Promise<KillSwitchRead> {
+    const { person, policy } = await this.deps.killSwitch.hosts();
+    const covering = coveringHost(host, [...person, ...policy]);
+    const byPerson = coveringHost(host, person) !== null;
+    const policyCovers = coveringHost(host, policy) !== null;
+    return {
+      on: covering !== null,
+      via: covering !== null && covering !== plainHost(host) ? covering : null,
+      by: byPerson && policyCovers ? 'both' : policyCovers ? 'organization' : byPerson ? 'person' : null,
+      policyCovers,
+    };
   }
 
   private async refreshKillSwitch(tabId: number, rec: TabRecord): Promise<void> {
@@ -1535,6 +1592,7 @@ export class Engine {
       const ks = await this.readKillSwitch(host);
       if (this.tabs.get(tabId) !== rec) return;
       rec.killSwitchVia = ks.via;
+      rec.killSwitchBy = ks.by;
       if (rec.killSwitch === ks.on) return;
       rec.killSwitch = ks.on;
       this.badge(tabId);

@@ -13,7 +13,7 @@
  * row can come from a web page: pages render it as text only.
  */
 import type { ApprovalRequest, Choice } from '../engine/approvals';
-import type { StatusView } from '../engine/engine';
+import type { KillSwitchAnswer, KillSwitchBy, StatusView } from '../engine/engine';
 import type { LogEvent, LogPage, LogPageQuery } from '../engine/log';
 import type { PinSiteSummary, PinView } from '../engine/pins';
 import type { PolicyState } from '../engine/policy-state';
@@ -91,8 +91,13 @@ export interface SiteSummary {
   killSwitch: boolean;
   /** The parent host whose switch turns this one off, or null (off by its own switch, or on). */
   killSwitchVia: string | null;
-  /** Policy keeps this host's kill switch on (for the host or a parent host): it cannot be turned off. */
+  /**
+   * The organization keeps this host switched off (for the host or a parent host, as its policy
+   * sets or its installed rule holds): the kill switch cannot be turned off here.
+   */
   killSwitchLocked: boolean;
+  /** Who has it switched off: the person, the organization (its installed rule), both, or null (on). */
+  killSwitchBy: KillSwitchBy;
   action: SiteAction | null;
   pins: number;
   /** When a tool was last pinned on the site; null with no pins. */
@@ -130,8 +135,10 @@ export interface PageResponses {
   status: StatusView | null;
   'approval-get': ApprovalRequest | null;
   'approval-answer': boolean;
-  'kill-switch': void;
-  'kill-switch-host': { ok: boolean; error?: 'locked' | 'invalid' | 'storage' | 'policy' };
+  /** `policy`: a turn-off when the locks cannot be read (refused). */
+  'kill-switch': KillSwitchAnswer | { ok: false; error: 'policy' };
+  /** `full`: the person has the most kill switches allowed (MAX_PERSON_KILL_SWITCHES). */
+  'kill-switch-host': { ok: boolean; error?: 'locked' | 'invalid' | 'storage' | 'policy' | 'full' };
   'settings-get': SettingsGetAnswer;
   'settings-write': WriteResult;
   'settings-reset': WriteResult;

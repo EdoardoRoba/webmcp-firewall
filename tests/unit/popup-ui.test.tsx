@@ -4,9 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UNMANAGED } from '../../src/engine/policy-state';
 import type { StatusView } from '../../src/engine/engine';
 import { DEFAULT_SETTINGS } from '../../src/engine/settings';
-import { ALL_UNLOCKED } from '../../src/shared/locks';
-import type { SettingsGetAnswer } from '../../src/shared/page-api';
-import { findTabId, Popup, POPUP_IDLE_INTRO } from '../../src/ui/popup/Popup';
+import { ALL_UNLOCKED, LOCKED_TEXT } from '../../src/shared/locks';
+import type { PageResponses, SettingsGetAnswer } from '../../src/shared/page-api';
+import { findTabId, KILL_SWITCH_ALSO_YOURS, KILL_SWITCH_FAILED, KILL_SWITCH_FULL, KILL_SWITCH_NO_PAGE, Popup, POPUP_IDLE_INTRO } from '../../src/ui/popup/Popup';
 import type { FirewallApi } from '../../src/ui/shared/api';
 import { inactiveText } from '../../src/ui/shared/text';
 import { fakeApi as baseFakeApi, statusView } from '../helpers/fake-api';
@@ -18,7 +18,7 @@ function fakeApi(...given: [StatusView | undefined | Error] | []) {
   const v = given.length > 0 ? given[0] : view();
   return baseFakeApi({
     status: vi.fn(() => (v instanceof Error ? Promise.reject(v) : Promise.resolve(v as StatusView))),
-    killSwitch: vi.fn(() => Promise.resolve()),
+    killSwitch: vi.fn(() => Promise.resolve({ ok: true as const })),
   }) satisfies FirewallApi;
 }
 
@@ -230,7 +230,7 @@ describe('Popup', () => {
     ['never answers', () => new Promise<never>(() => undefined)],
     ['rejects', () => Promise.reject(new Error('gone'))],
   ] as const)('a settings read that %s leaves the status and kill switch working', async (_l, get) => {
-    const api = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), killSwitch: vi.fn(() => Promise.resolve()), settingsGet: vi.fn(get) });
+    const api = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), killSwitch: vi.fn(() => Promise.resolve({ ok: true as const })), settingsGet: vi.fn(get) });
     const reload = await mount(api);
     expect(byId('status')!.textContent).toBe('Active');
     expect(byId('scan-site')).toBeNull();
@@ -292,5 +292,84 @@ describe('Popup: decoy alert', () => {
   it('no decoy alert without a hit', async () => {
     await mount(fakeApi(view({ decoyHit: null })));
     expect(byId('decoy-alert')).toBeNull();
+  });
+});
+
+describe('Popup: the kill switch the organization sets (M3 task 5)', () => {
+  it('locked kill switch is disabled with the note', async () => {
+    const api = fakeApi(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'organization', killSwitchLocked: true }));
+    const reload = await mount(api);
+    const button = byId('kill-switch') as HTMLButtonElement;
+    expect(button.textContent).toBe('Turn kill switch off');
+    expect(button.disabled).toBe(true);
+    expect(byId('kill-switch-locked')!.textContent).toBe(LOCKED_TEXT);
+    expect(byId('kill-switch-also-yours')).toBeNull();
+    await act(async () => button.click());
+    await flush();
+    expect(api.killSwitch).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('a parent host the organization switched off: only "Set by your organization", not the dashboard sentence', async () => {
+    await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true, killSwitchVia: 'example.test', killSwitchBy: 'organization', killSwitchLocked: true })));
+    expect(byId('kill-switch-locked')!.textContent).toBe(LOCKED_TEXT);
+    expect(byId('kill-switch-via')).toBeNull();
+    expect(text()).not.toContain('Change it in the dashboard');
+    expect((byId('kill-switch') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('off by the organization and by the person: both are said', async () => {
+    await mount(fakeApi(view({ status: 'kill-switch', killSwitch: true, killSwitchBy: 'both', killSwitchLocked: true })));
+    expect(byId('kill-switch-locked')!.textContent).toBe(LOCKED_TEXT);
+    expect(byId('kill-switch-also-yours')!.textContent).toBe(KILL_SWITCH_ALSO_YOURS);
+  });
+
+  it('a lock with the site not off (the rule could not be installed): the switch can still be turned on, and no lock note', async () => {
+    await mount(fakeApi(view({ killSwitch: false, killSwitchLocked: true })));
+    expect((byId('kill-switch') as HTMLButtonElement).disabled).toBe(false);
+    expect(byId('kill-switch')!.textContent).toBe('Kill switch for this site');
+    expect(byId('kill-switch-locked')).toBeNull();
+  });
+
+  it.each([
+    ['locked', { ok: false, error: 'locked' }, LOCKED_TEXT],
+    ['no-page', { ok: false, error: 'no-page' }, KILL_SWITCH_NO_PAGE],
+    ['full', { ok: false, error: 'full' }, KILL_SWITCH_FULL],
+    ['storage', { ok: false, error: 'storage' }, KILL_SWITCH_FAILED],
+    ['policy', { ok: false, error: 'policy' }, KILL_SWITCH_FAILED],
+    ['no answer', undefined, KILL_SWITCH_FAILED],
+  ] as const)('a refused toggle shows the error and does not reload (%s)', async (_l, answer, shown) => {
+    const api = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), killSwitch: vi.fn(() => Promise.resolve(answer as PageResponses['kill-switch'] | undefined)) });
+    const reload = await mount(api);
+    expect(byId('kill-switch-error')!.textContent).toBe('');
+    await act(async () => byId('kill-switch')!.click());
+    await flush();
+    expect(api.killSwitch).toHaveBeenCalledWith(42, true);
+    expect(reload).not.toHaveBeenCalled();
+    const error = byId('kill-switch-error')!;
+    expect(error.textContent).toBe(shown);
+    expect(error.getAttribute('role')).toBe('status');
+  });
+
+  it('a toggle that rejects shows the error and does not reload', async () => {
+    const api = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), killSwitch: vi.fn(() => Promise.reject(new Error('gone'))) });
+    const reload = await mount(api);
+    await act(async () => byId('kill-switch')!.click());
+    await flush();
+    expect(reload).not.toHaveBeenCalled();
+    expect(byId('kill-switch-error')!.textContent).toBe(KILL_SWITCH_FAILED);
+  });
+
+  it('ok reloads the tab, and a later ok clears an earlier error', async () => {
+    const answers: (PageResponses['kill-switch'] | undefined)[] = [{ ok: false, error: 'storage' }, { ok: true }];
+    const api = baseFakeApi({ status: vi.fn(() => Promise.resolve(view())), killSwitch: vi.fn(() => Promise.resolve(answers.shift())) });
+    const reload = await mount(api);
+    await act(async () => byId('kill-switch')!.click());
+    await flush();
+    expect(reload).not.toHaveBeenCalled();
+    await act(async () => byId('kill-switch')!.click());
+    await flush();
+    expect(reload).toHaveBeenCalledWith(42);
+    expect(byId('kill-switch-error')!.textContent).toBe('');
   });
 });

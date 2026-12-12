@@ -775,6 +775,8 @@ export function managedPolicySource(deps: PolicySourceDeps): ManagedPolicySource
  * (Task 5: remove the policy's kill-switch rule; the log prune of an absent retention): the state is
  * of the source's current generation (not a read that started before the policy changed), it is
  * confirmed (Chrome has handed the policy over), and the managed area was read (`readError` null).
+ * Call it immediately before the call that undoes the effect, with no await between the check and
+ * that call; if the code awaits anything after the check, check again (task-5-contract.md).
  * Never throws.
  */
 export function mayUndoPolicyEffects(source: Pick<ManagedPolicySource, 'isCurrent'>, state: PolicyState): boolean {
@@ -784,6 +786,38 @@ export function mayUndoPolicyEffects(source: Pick<ManagedPolicySource, 'isCurren
     return false;
   }
 }
+
+// ---- the kill-switch sites as installed ---------------------------------------------------------
+
+/** The `killSwitchSites` issue when the organization's kill-switch rule could not be installed as the policy sets it. */
+export const KILL_SWITCH_NOT_APPLIED = 'could not be applied';
+
+/**
+ * The policy state as the person is shown it, with the kill-switch rule as Chrome holds it
+ * (preflight P7, P15). `installed`: the organization's hosts read back from the installed rule, or
+ * null when they could not be read (then nothing is added). The rule persists across browser
+ * restarts and is only shrunk after a confirmed read, so a host it holds that the state does not
+ * name (a late, failed or broken read) is still set by the organization: it is added to
+ * `killSwitchSites`. `failed`: the last apply did not install what the policy sets, so the state
+ * gains the issue `killSwitchSites: could not be applied` (`kept: 'last-valid'` when an earlier
+ * rule stays installed, else `unset`), which the popup and dashboard notice show. Pure; the result
+ * shares nothing with `state`.
+ */
+export function withKillSwitchInstalled(state: PolicyState, installed: readonly string[] | null, failed: boolean): PolicyState {
+  const wanted = state.policy.killSwitchSites ?? [];
+  const extra = installed === null ? [] : installed.filter((h) => !wanted.includes(h));
+  if (extra.length === 0 && !failed) return state;
+  const policy = structuredClone(state.policy);
+  if (extra.length > 0) policy.killSwitchSites = [...wanted, ...extra].slice(0, L.maxKillSwitchSites);
+  const issues = state.issues.map((i) => ({ ...i }));
+  if (failed && issues.length < L.maxIssues && !issues.some((i) => i.field === 'killSwitchSites' && i.error === KILL_SWITCH_NOT_APPLIED)) {
+    issues.push({ field: 'killSwitchSites', error: KILL_SWITCH_NOT_APPLIED, kept: installed !== null && installed.length > 0 ? 'last-valid' : 'unset' });
+  }
+  return { ...state, managed: state.managed || Object.keys(policy).length > 0, policy, issues };
+}
+
+/** The `policy` row's issue text for a kill-switch rule that could not be installed (`policySummary` form). */
+export const KILL_SWITCH_NOT_APPLIED_ISSUE = `killSwitchSites: ${KILL_SWITCH_NOT_APPLIED}`;
 
 // ---- what a `policy` log row records -----------------------------------------------------------
 
