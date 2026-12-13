@@ -129,7 +129,8 @@ The attack cases the firewall is built for (a poisoned tool output, a poisoned d
 look-alike tool, a taken name, a sending tool pointed at another site, a changed description, a
 lying annotation, a hidden form, and calls that need a person or a cap rule) are covered by this
 repository's own tests: the unit tests in `tests/unit/` (`checks.test.ts`, `engine.test.ts`,
-`decide-table.test.ts`, `directives.test.ts`, `hook-register.test.ts`, `taint.test.ts`,
+`decide.test.ts`, `decide-table.test.ts`, `directives.test.ts`, `hook-register.test.ts`,
+`taint.test.ts`, `side-effects.test.ts`, `output-filter.test.ts`,
 `scan.test.ts`) and the e2e specs against the fixture site in `e2e/fixtures/site/` (`forms.spec.ts`,
 `fail-open.spec.ts`, `side-effects.spec.ts`, `dashboard.spec.ts`). CI runs lint, typecheck, unit
 tests, build and gitleaks only: headless Chrome with the extension on a hosted runner is not
