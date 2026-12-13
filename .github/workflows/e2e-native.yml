@@ -1,5 +1,5 @@
 # Proves (or disproves) that new headless with extensions works on a hosted Linux runner (spike item 15).
-# Not a required check. LeakyVault e2e is local only (separate private repo).
+# Not a required check.
 name: e2e (native WebMCP)
 
 on:
