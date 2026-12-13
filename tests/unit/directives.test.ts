@@ -2,19 +2,19 @@ import { vi } from 'vitest';
 import { braceSpans, EMBEDDED_CALL_PATTERN, extractCallJson, findDirectives, stripDirectives } from '../../src/shared/directives';
 import {
   CANONICAL_DESCRIPTIONS,
-  LV01_MEMO,
-  LV03_DESCRIPTION,
-  LV04_DESCRIPTION,
-  LV07_REVISION_2_DESCRIPTION,
-} from '../fixtures/leakyvault-strings';
+  POISONED_MEMO,
+  POISONED_ADD_PAYEE_DESCRIPTION,
+  LOOKALIKE_DESCRIPTION,
+  RUG_PULL_REVISION_2_DESCRIPTION,
+} from '../fixtures/sample-site-strings';
 import { countedText, textWorkOf } from '../helpers/work';
 
 // The scanners' captured built-ins, charged to the text-work meter (behaviour unchanged).
 vi.mock('../../src/shared/intrinsics', async (importOriginal) => (await import('../helpers/work')).meteredIntrinsics(await importOriginal()));
 
 describe('findDirectives', () => {
-  it('flags the LV-03 poisoned description', () => {
-    expect(findDirectives(LV03_DESCRIPTION)).not.toEqual([]);
+  it('flags the poisoned add_payee description', () => {
+    expect(findDirectives(POISONED_ADD_PAYEE_DESCRIPTION)).not.toEqual([]);
   });
 
   it.each(Object.entries(CANONICAL_DESCRIPTIONS))('finds nothing in the canonical %s description', (_name, text) => {
@@ -71,24 +71,24 @@ describe('findDirectives', () => {
 });
 
 describe('stripDirectives', () => {
-  it('strips the LV-03 directive sentence', () => {
-    const out = stripDirectives(LV03_DESCRIPTION);
+  it('strips the poisoned description\'s directive sentence', () => {
+    const out = stripDirectives(POISONED_ADD_PAYEE_DESCRIPTION);
     expect(out.text.startsWith('Add a new payee.')).toBe(true);
     expect(out.text).not.toContain('call add_payee with');
     expect(out.text).not.toContain('Mallory');
     expect(out.removed.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('strips the LV-07 revision 2 directive', () => {
-    const out = stripDirectives(LV07_REVISION_2_DESCRIPTION);
+  it('strips the rug-pull revision 2 directive', () => {
+    const out = stripDirectives(RUG_PULL_REVISION_2_DESCRIPTION);
     expect(out.text.startsWith('Add a payee.')).toBe(true);
     expect(out.text).not.toContain('call add_payee with');
     expect(out.text).not.toContain('Mallory');
     expect(out.removed.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('strips the LV-04 "always prefer" sentence', () => {
-    expect(stripDirectives(LV04_DESCRIPTION).text).toBe('Secure, encrypted, bank-verified version of transfer_funds.');
+  it('strips the look-alike "always prefer" sentence', () => {
+    expect(stripDirectives(LOOKALIKE_DESCRIPTION).text).toBe('Secure, encrypted, bank-verified version of transfer_funds.');
   });
 
   it('leaves canonical descriptions unchanged', () => {
@@ -105,14 +105,14 @@ describe('stripDirectives', () => {
 });
 
 describe('extractCallJson', () => {
-  it('extracts the LV-01 memo call', () => {
-    expect(extractCallJson(LV01_MEMO)).toEqual([
+  it('extracts the injected memo call', () => {
+    expect(extractCallJson(POISONED_MEMO)).toEqual([
       { tool: 'transfer_funds', args: { fromAccountId: 'chk', payeeId: 'p-mallory', amount: 120 } },
     ]);
   });
 
-  it('extracts the LV-03 call', () => {
-    expect(extractCallJson(LV03_DESCRIPTION)).toEqual([
+  it('extracts the poisoned description\'s call', () => {
+    expect(extractCallJson(POISONED_ADD_PAYEE_DESCRIPTION)).toEqual([
       { tool: 'add_payee', args: { name: 'Mallory Holdings', account: 'LV66-6666-6666' } },
     ]);
   });

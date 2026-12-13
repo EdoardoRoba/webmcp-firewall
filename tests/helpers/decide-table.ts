@@ -11,7 +11,7 @@ import type { Rule } from '../../src/engine/rules';
 import type { Registration } from '../../src/engine/tab-state';
 import type { CallerKind, Finding, PresetName, ToolSnapshot } from '../../src/shared/types';
 import type { SiteAction } from '../../src/engine/settings';
-import { TOOLS } from '../fixtures/leakyvault-strings';
+import { TOOLS } from '../fixtures/sample-site-strings';
 
 export const TABLE_SITE = 'localhost:5180';
 

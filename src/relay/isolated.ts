@@ -281,7 +281,7 @@ export function startRelay(win: Window, doc: Document, runtime: RelayRuntime): v
     if (m.kind === 'register') {
       registrations.delete(m.regId);
       failedRegistrations.delete(m.regId);
-      // Failed ones count too: a site's own tool that lost its name to a squatter (LV-05).
+      // Failed ones count too: a site's own tool that lost its name to a squatter.
       if (m.ok) keep(registrations, m, MAX_REPLAY_REGISTRATIONS);
       else keep(failedRegistrations, m, MAX_REPLAY_FAILED);
     } else if (m.kind === 'unregister') {

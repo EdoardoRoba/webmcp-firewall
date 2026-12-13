@@ -8,7 +8,7 @@ import { P, bare, dict, getterIn, methodIn } from './pristine';
  * document, so it can find tools registered behind the hook's back (a realm the hook never reached,
  * e.g. a sandboxed or srcdoc frame through `window[n]`). On each `toolchange` on this document's
  * modelContext, and once at DOMContentLoaded, the hook sends `reconcile { ownToolNames }`: the names
- * of native getTools() entries whose `window` is this window (the LeakyVault listTools ownership
+ * of native getTools() entries whose `window` is this window (the listTools ownership
  * rule). The engine keys the list by the sender's documentId and compares per-tab counts by
  * (origin, name) (Task 13), so a frame realm registering on its parent raises no false alert.
  * Declarative form tools are listed by native too. `ownToolCount` is the uncapped count of own tools

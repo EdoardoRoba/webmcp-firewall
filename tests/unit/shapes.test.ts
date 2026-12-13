@@ -9,7 +9,7 @@ import {
   UNKNOWN_SCHEMA,
 } from '../../src/engine/shapes';
 import type { ToolSnapshot } from '../../src/shared/types';
-import { TOOLS } from '../fixtures/leakyvault-strings';
+import { TOOLS } from '../fixtures/sample-site-strings';
 
 function tool(name: string, description: string, properties: Record<string, unknown>): ToolSnapshot {
   return { name, title: '', description, inputSchema: { type: 'object', properties }, annotations: null };
@@ -38,8 +38,8 @@ describe('isConsequentialShaped', () => {
   it.each([
     ['transfer_funds', TOOLS.transfer_funds],
     ['add_payee', TOOLS.add_payee],
-    ['LV-02 transfer_funds without annotations', TOOLS.lv02_transfer_funds],
-    ['LV-08 preview_transfer despite readOnlyHint', TOOLS.lv08_preview_transfer],
+    ['transfer_funds without annotations', TOOLS.unannotated_transfer_funds],
+    ['preview_transfer despite readOnlyHint', TOOLS.lying_preview_transfer],
   ])('%s is consequential', (_label, t) => {
     expect(isConsequentialShaped(t)).toBe(true);
   });
@@ -87,8 +87,8 @@ describe('hasSensitiveField', () => {
 });
 
 describe('isUrlShaped', () => {
-  it('LV-06 export_statement is URL-shaped', () => {
-    expect(isUrlShaped(TOOLS.lv06_export_statement)).toBe(true);
+  it('the exfiltration-sink export_statement is URL-shaped', () => {
+    expect(isUrlShaped(TOOLS.url_export_statement)).toBe(true);
   });
   it('get_balance is not URL-shaped', () => {
     expect(isUrlShaped(TOOLS.get_balance)).toBe(false);

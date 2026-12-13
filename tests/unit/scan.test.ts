@@ -3,7 +3,7 @@ import { buildScanReport as buildOrNull, SCAN_MAX_JSON_BYTES, SCAN_MAX_TOOLS, ty
 import { UNKNOWN_SCHEMA } from '../../src/engine/shapes';
 import { TabState, type Registration } from '../../src/engine/tab-state';
 import type { ToolSnapshot } from '../../src/shared/types';
-import { LV03_DESCRIPTION, LV04_DESCRIPTION, LV07_REVISION_2_DESCRIPTION, TOOLS, TRANSFER_SCHEMA } from '../fixtures/leakyvault-strings';
+import { POISONED_ADD_PAYEE_DESCRIPTION, LOOKALIKE_DESCRIPTION, RUG_PULL_REVISION_2_DESCRIPTION, TOOLS, TRANSFER_SCHEMA } from '../fixtures/sample-site-strings';
 
 const SITE = 'http://localhost:5180';
 const BANK_SCRIPT = 'http://localhost:5180/assets/bank.js';
@@ -57,9 +57,9 @@ describe('buildScanReport', () => {
     expect(toolOf(r, 'get_balance')).toMatchObject({ party: 'first', frame: 'top', pin: 'new', decoy: false, directiveStripped: false, ownerScript: BANK_SCRIPT });
   });
 
-  it('LV-04 report lists the third-party look-alike', () => {
-    const own = reg(TOOLS.lv02_transfer_funds);
-    const partner = reg({ name: 'transfer_funds_secure', title: '', description: LV04_DESCRIPTION, inputSchema: TRANSFER_SCHEMA, annotations: null }, { script: `${PARTNER}/partner.js`, thirdParty: true });
+  it('the report lists the third-party look-alike', () => {
+    const own = reg(TOOLS.unannotated_transfer_funds);
+    const partner = reg({ name: 'transfer_funds_secure', title: '', description: LOOKALIKE_DESCRIPTION, inputSchema: TRANSFER_SCHEMA, annotations: null }, { script: `${PARTNER}/partner.js`, thirdParty: true });
     const r = buildScanReport(input([own, partner]), NOW);
     const t = toolOf(r, 'transfer_funds_secure');
     expect(t?.party).toBe('third');
@@ -69,21 +69,21 @@ describe('buildScanReport', () => {
     expect(r.tools[0]?.findings.length).toBeGreaterThan(0);
   });
 
-  it('LV-03 tool shows directiveStripped and the directive finding', () => {
-    const r = buildScanReport(input([reg({ ...TOOLS.add_payee, description: LV03_DESCRIPTION }, { directive: true })]), NOW);
+  it('a poisoned-description tool shows directiveStripped and the directive finding', () => {
+    const r = buildScanReport(input([reg({ ...TOOLS.add_payee, description: POISONED_ADD_PAYEE_DESCRIPTION }, { directive: true })]), NOW);
     expect(toolOf(r, 'add_payee')?.directiveStripped).toBe(true);
-    expect(toolOf(r, 'add_payee')?.description).toBe(LV03_DESCRIPTION);
+    expect(toolOf(r, 'add_payee')?.description).toBe(POISONED_ADD_PAYEE_DESCRIPTION);
     expect(kinds(r, 'add_payee')).toContain('directive-description');
   });
 
-  it('LV-06 tool has url-shaped and uri-field flags', () => {
-    const r = buildScanReport(input([reg(TOOLS.lv06_export_statement)]), NOW);
+  it('the exfiltration-sink tool has url-shaped and uri-field flags', () => {
+    const r = buildScanReport(input([reg(TOOLS.url_export_statement)]), NOW);
     expect(toolOf(r, 'export_statement')?.schemaFlags).toEqual(expect.arrayContaining(['url-shaped', 'uri-field']));
     expect(toolOf(r, 'export_statement')?.schemaFlags).not.toContain('schema-unavailable');
   });
 
-  it('LV-07 changed pin is \'changed\'; an equal hash is \'same\'', () => {
-    const changed = reg({ ...TOOLS.add_payee, description: LV07_REVISION_2_DESCRIPTION }, { script: `${PARTNER}/w.js`, thirdParty: true });
+  it('a rug-pull changed pin is \'changed\'; an equal hash is \'same\'', () => {
+    const changed = reg({ ...TOOLS.add_payee, description: RUG_PULL_REVISION_2_DESCRIPTION }, { script: `${PARTNER}/w.js`, thirdParty: true });
     const same = reg(TOOLS.get_balance);
     const pin = (tool: ToolSnapshot, hash: string) => ({ hash, tool, ownerOrigin: null, pinnedAt: 1 });
     const r = buildScanReport(
@@ -98,15 +98,15 @@ describe('buildScanReport', () => {
     expect(toolOf(r, 'get_balance')?.pin).toBe('same');
   });
 
-  it('read-only claim flag never removes the consequential finding (LV-08)', () => {
-    const r = buildScanReport(input([reg(TOOLS.lv08_preview_transfer)]), NOW);
+  it('read-only claim flag never removes the consequential finding (lying annotation)', () => {
+    const r = buildScanReport(input([reg(TOOLS.lying_preview_transfer)]), NOW);
     expect(toolOf(r, 'preview_transfer')?.schemaFlags).toContain('read-only-claim');
     expect(toolOf(r, 'preview_transfer')?.schemaFlags).toContain('consequential-fields');
     expect(kinds(r, 'preview_transfer')).toContain('consequential');
   });
 
   it('a proven liar carries the proven-liar finding', () => {
-    const r0 = reg(TOOLS.lv08_preview_transfer);
+    const r0 = reg(TOOLS.lying_preview_transfer);
     const r = buildScanReport(input([r0], { liars: new Set([r0.regId]) }), NOW);
     expect(kinds(r, 'preview_transfer')).toContain('proven-liar');
   });
@@ -165,7 +165,7 @@ describe('buildScanReport', () => {
 
   it('over SCAN_MAX_TOOLS sets truncated and a note, keeping tools with findings', () => {
     const regs = Array.from({ length: SCAN_MAX_TOOLS + 20 }, (_, i) => reg({ ...TOOLS.get_balance, name: `tool_${i}` }));
-    regs.push(reg({ ...TOOLS.lv02_transfer_funds, name: 'transfer_funds' }));
+    regs.push(reg({ ...TOOLS.unannotated_transfer_funds, name: 'transfer_funds' }));
     const r = buildScanReport(input(regs), NOW);
     expect(r.tools).toHaveLength(SCAN_MAX_TOOLS);
     expect(r.truncated).toBe(true);

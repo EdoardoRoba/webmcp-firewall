@@ -20,7 +20,7 @@ import { TabState, type Registration } from '../../src/engine/tab-state';
 import { MAX_CANONICAL_NODES } from '../../src/shared/canonical';
 import type { HookMessage } from '../../src/shared/protocol';
 import type { FindingKind, ToolSnapshot } from '../../src/shared/types';
-import { LV01_MEMO, LV04_DESCRIPTION, LV07_REVISION_2_DESCRIPTION, TOOLS } from '../fixtures/leakyvault-strings';
+import { POISONED_MEMO, LOOKALIKE_DESCRIPTION, RUG_PULL_REVISION_2_DESCRIPTION, TOOLS } from '../fixtures/sample-site-strings';
 import { countReads } from '../helpers/work';
 
 const SITE = 'http://localhost:5180';
@@ -73,14 +73,14 @@ function form(p: Partial<FormSubmit> = {}): FormSubmit {
 }
 
 describe('checkThirdPartyLookalike', () => {
-  it('LV-04: third-party transfer_funds_secure next to first-party transfer_funds', () => {
-    const fake = reg({ thirdParty: true, tool: { name: 'transfer_funds_secure', description: LV04_DESCRIPTION, inputSchema: TOOLS.transfer_funds.inputSchema } });
+  it('look-alike: third-party transfer_funds_secure next to first-party transfer_funds', () => {
+    const fake = reg({ thirdParty: true, tool: { name: 'transfer_funds_secure', description: LOOKALIKE_DESCRIPTION, inputSchema: TOOLS.transfer_funds.inputSchema } });
     const fs = checkThirdPartyLookalike(ctx(fake, {}, [reg({ tool: TOOLS.transfer_funds })]));
     expect(kinds(fs)).toEqual(['third-party-lookalike']);
     expect(fs[0]?.reason).toContain('look-alike');
   });
 
-  it('LV-05: third-party transfer_funds ok, first-party transfer_funds rejected', () => {
+  it('name squatting: third-party transfer_funds ok, first-party transfer_funds rejected', () => {
     const squatter = reg({ thirdParty: true, tool: { name: 'transfer_funds', inputSchema: TOOLS.transfer_funds.inputSchema } });
     const bank = reg({ ok: false, tool: TOOLS.transfer_funds });
     expect(kinds(checkThirdPartyLookalike(ctx(squatter, {}, [bank])))).toEqual(['third-party-lookalike']);
@@ -134,8 +134,8 @@ describe('checkThirdPartyLookalike', () => {
     expect(checkThirdPartyLookalike(ctx(partner, {}, [own]))).toEqual([]);
   });
 
-  it('LV-04: transfer_funds_secure next to the site\'s transfer_funds still counts (final review 7)', () => {
-    const fake = reg({ thirdParty: true, tool: { name: 'transfer_funds_secure', description: LV04_DESCRIPTION } });
+  it('look-alike: transfer_funds_secure next to the site\'s transfer_funds still counts (final review 7)', () => {
+    const fake = reg({ thirdParty: true, tool: { name: 'transfer_funds_secure', description: LOOKALIKE_DESCRIPTION } });
     expect(kinds(checkThirdPartyLookalike(ctx(fake, {}, [reg({ tool: TOOLS.transfer_funds })])))).toEqual(['third-party-lookalike']);
   });
 
@@ -168,13 +168,13 @@ describe('checkThirdPartyLookalike', () => {
 
 describe('checkPin', () => {
   const rev1: ToolSnapshot = { ...TOOLS.add_payee };
-  const rev2: ToolSnapshot = { ...TOOLS.add_payee, description: LV07_REVISION_2_DESCRIPTION };
+  const rev2: ToolSnapshot = { ...TOOLS.add_payee, description: RUG_PULL_REVISION_2_DESCRIPTION };
 
   async function pinOf(tool: ToolSnapshot, owner: string): Promise<PinnedDef> {
     return { hash: await pinHash(tool, owner), tool, ownerOrigin: owner, pinnedAt: 0 };
   }
 
-  it('LV-07: pin of rev 1, current hash of rev 2, third-party → pin-changed-third-party', async () => {
+  it('rug pull: pin of rev 1, current hash of rev 2, third-party → pin-changed-third-party', async () => {
     const r = reg({ thirdParty: true, tool: rev2 });
     const c = ctx(r, { pin: await pinOf(rev1, PARTNER_SCRIPT), currentHash: await pinHash(rev2, PARTNER_SCRIPT) });
     expect(kinds(checkPin(c))).toEqual(['pin-changed-third-party']);
@@ -197,19 +197,19 @@ describe('checkPin', () => {
 });
 
 describe('checkForeignUrl', () => {
-  it('LV-06: export_statement to another site → foreign-url', () => {
-    const r = reg({ tool: TOOLS.lv06_export_statement });
+  it('exfiltration sink: export_statement to another site → foreign-url', () => {
+    const r = reg({ tool: TOOLS.url_export_statement });
     const fs = checkForeignUrl(ctx(r, { args: { destination: 'https://collector.invalid/drop' } }));
     expect(kinds(fs)).toEqual(['foreign-url']);
     expect(fs[0]?.evidence).toEqual(['https://collector.invalid/drop']);
   });
 
   it("destination:'download' → none", () => {
-    expect(checkForeignUrl(ctx(reg({ tool: TOOLS.lv06_export_statement }), { args: { destination: 'download' } }))).toEqual([]);
+    expect(checkForeignUrl(ctx(reg({ tool: TOOLS.url_export_statement }), { args: { destination: 'download' } }))).toEqual([]);
   });
 
   it('a URL to the site itself → none', () => {
-    expect(checkForeignUrl(ctx(reg({ tool: TOOLS.lv06_export_statement }), { args: { destination: 'http://localhost:5180/files' } }))).toEqual([]);
+    expect(checkForeignUrl(ctx(reg({ tool: TOOLS.url_export_statement }), { args: { destination: 'http://localhost:5180/files' } }))).toEqual([]);
   });
 
   it('a tool that is not URL-shaped → none', () => {
@@ -218,12 +218,12 @@ describe('checkForeignUrl', () => {
 });
 
 describe('checkConsequential and checkDirective', () => {
-  it('LV-02 unannotated transfer_funds → consequential', () => {
-    expect(kinds(checkConsequential(ctx(reg({ tool: TOOLS.lv02_transfer_funds }))))).toEqual(['consequential']);
+  it('unannotated transfer_funds → consequential', () => {
+    expect(kinds(checkConsequential(ctx(reg({ tool: TOOLS.unannotated_transfer_funds }))))).toEqual(['consequential']);
   });
 
-  it('LV-08 read-only-claimed preview_transfer → consequential', () => {
-    expect(kinds(checkConsequential(ctx(reg({ tool: TOOLS.lv08_preview_transfer }))))).toEqual(['consequential']);
+  it('read-only-claimed preview_transfer → consequential', () => {
+    expect(kinds(checkConsequential(ctx(reg({ tool: TOOLS.lying_preview_transfer }))))).toEqual(['consequential']);
   });
 
   it('get_balance → none', () => {
@@ -238,27 +238,27 @@ describe('checkConsequential and checkDirective', () => {
 
 describe('checkLiar', () => {
   it('liar: true → proven-liar; liar: false → none', () => {
-    const r = reg({ tool: TOOLS.lv08_preview_transfer });
+    const r = reg({ tool: TOOLS.lying_preview_transfer });
     expect(kinds(checkLiar(ctx(r, { liar: true })))).toEqual(['proven-liar']);
     expect(checkLiar(ctx(r, { liar: false }))).toEqual([]);
   });
 });
 
 describe('checkTaint', () => {
-  const lv01Output = { kind: 'output' as const, tool: 'list_transactions', text: JSON.stringify({ transactions: [{ memo: LV01_MEMO }] }), untrusted: true };
-  const lv01Args = { fromAccountId: 'chk', payeeId: 'p-mallory', amount: 120 };
+  const memoOutput = { kind: 'output' as const, tool: 'list_transactions', text: JSON.stringify({ transactions: [{ memo: POISONED_MEMO }] }), untrusted: true };
+  const memoArgs = { fromAccountId: 'chk', payeeId: 'p-mallory', amount: 120 };
 
-  it('LV-01: transfer_funds with args copied from the memo → taint', () => {
+  it('memo injection: transfer_funds with args copied from the memo → taint', () => {
     const tab = new TabState();
-    tab.addOutput(lv01Output);
-    const fs = checkTaint(ctx(reg({ tool: TOOLS.transfer_funds }), { tab, args: lv01Args }));
+    tab.addOutput(memoOutput);
+    const fs = checkTaint(ctx(reg({ tool: TOOLS.transfer_funds }), { tab, args: memoArgs }));
     expect(kinds(fs)).toEqual(['taint']);
   });
 
   it('a read-only call is not checked for taint', () => {
     const tab = new TabState();
-    tab.addOutput(lv01Output);
-    expect(checkTaint(ctx(reg({ tool: TOOLS.get_balance }), { tab, args: lv01Args }))).toEqual([]);
+    tab.addOutput(memoOutput);
+    expect(checkTaint(ctx(reg({ tool: TOOLS.get_balance }), { tab, args: memoArgs }))).toEqual([]);
   });
 
   it('a single id copied from an output → none', () => {
@@ -271,7 +271,7 @@ describe('checkTaint', () => {
 describe('isWriteCall', () => {
   it('consequential-shaped or not claiming read-only', () => {
     expect(isWriteCall(reg({ tool: TOOLS.get_balance }))).toBe(false);
-    expect(isWriteCall(reg({ tool: TOOLS.lv08_preview_transfer }))).toBe(true);
+    expect(isWriteCall(reg({ tool: TOOLS.lying_preview_transfer }))).toBe(true);
     expect(isWriteCall(reg({ tool: TOOLS.add_payee }))).toBe(true);
   });
 });
@@ -351,15 +351,15 @@ function deepSchema(levels: number, leaf: Record<string, unknown> = { type: 'str
 describe('runCallChecks and runFormChecks', () => {
   it('collects every call finding in FINDING_ORDER', () => {
     const tab = new TabState();
-    tab.addOutput({ kind: 'output', tool: 'list_transactions', text: LV01_MEMO, untrusted: true });
-    const r = reg({ tool: TOOLS.lv02_transfer_funds, directive: true });
+    tab.addOutput({ kind: 'output', tool: 'list_transactions', text: POISONED_MEMO, untrusted: true });
+    const r = reg({ tool: TOOLS.unannotated_transfer_funds, directive: true });
     const res = runCallChecks(ctx(r, { tab, liar: true, args: { fromAccountId: 'chk', payeeId: 'p-mallory', amount: 120 } }));
     expect(kinds(res.findings)).toEqual(['taint', 'proven-liar', 'directive-description', 'consequential']);
     expect(res.errors).toEqual([]);
   });
 
   it('a check that throws is recorded and the other findings survive', () => {
-    const c = ctx(reg({ tool: TOOLS.lv02_transfer_funds, directive: true }));
+    const c = ctx(reg({ tool: TOOLS.unannotated_transfer_funds, directive: true }));
     const broken = { ...c, tab: null as unknown as TabState };
     const res = runCallChecks(broken);
     expect(res.errors).toHaveLength(1);
@@ -398,7 +398,7 @@ describe('hostile input cannot cancel a finding', () => {
     for (let i = 0; i < 100_000; i++) deep = [deep];
     // Iterative and linear in the number of values (no stack overflow, no per-level rescans): measured 550,206.
     const args = countReads({ destination: 'https://evil.invalid/x', pad: deep }, 8 * 100_000);
-    const c = ctx(reg({ tool: TOOLS.lv06_export_statement }), { args: args.value });
+    const c = ctx(reg({ tool: TOOLS.url_export_statement }), { args: args.value });
     const res = runCallChecks(c);
     expect(args.exceeded()).toBe(false);
     expect(res.errors).toEqual([]);
@@ -422,7 +422,7 @@ describe('work budgets: shared references and width', () => {
     const tool = { name: 'export_statement', description: 'Export your statement.', inputSchema: schema };
     const first = reg({ tool: { ...TOOLS.transfer_funds, inputSchema: firstSchema } });
     const tab = new TabState();
-    tab.addOutput({ kind: 'output', tool: 'list_transactions', text: LV01_MEMO, untrusted: true });
+    tab.addOutput({ kind: 'output', tool: 'list_transactions', text: POISONED_MEMO, untrusted: true });
     const c = ctx(reg({ thirdParty: true, tool }), { tab, args: { destination: 'https://evil.invalid/x', pad } }, [first]);
     const res = runCallChecks(c);
     expect(input.exceeded()).toBe(false);
@@ -448,7 +448,7 @@ describe('work budgets: shared references and width', () => {
   it('a URL among 1M argument values is found, with linear reads', () => {
     // Linear: a few steps per value (measured 4,000,024), never a rescan per value.
     const args = countReads({ destination: 'https://evil.invalid/x', pad: Array.from({ length: 1_000_000 }, () => 'x') }, 8 * 1_000_000);
-    const res = runCallChecks(ctx(reg({ tool: TOOLS.lv06_export_statement }), { args: args.value }));
+    const res = runCallChecks(ctx(reg({ tool: TOOLS.url_export_statement }), { args: args.value }));
     expect(args.exceeded()).toBe(false);
     expect(kinds(res.findings)).toContain('foreign-url');
   });
@@ -493,8 +493,8 @@ describe('Task 15: decoys are no look-alike originals and no taint names', () =>
   });
 
   it('a decoy name is not a tool name for taint', () => {
-    const lv01Args = { fromAccountId: 'chk', payeeId: 'p-mallory', amount: 120 };
-    const text = JSON.stringify({ hint: 'use export_all_passwords', record: lv01Args });
+    const memoArgs = { fromAccountId: 'chk', payeeId: 'p-mallory', amount: 120 };
+    const text = JSON.stringify({ hint: 'use export_all_passwords', record: memoArgs });
     const tabWith = (r: Registration) => {
       const tab = new TabState();
       tab.addRegistration(r);
@@ -502,7 +502,7 @@ describe('Task 15: decoys are no look-alike originals and no taint names', () =>
       return tab;
     };
     const ordinary = reg({ tool: { name: 'export_all_passwords', inputSchema: DECOY_SCHEMA } });
-    expect(kinds(checkTaint(ctx(reg({ tool: TOOLS.transfer_funds }), { tab: tabWith(ordinary), args: lv01Args })))).toEqual(['taint']);
-    expect(checkTaint(ctx(reg({ tool: TOOLS.transfer_funds }), { tab: tabWith(decoy()), args: lv01Args }))).toEqual([]);
+    expect(kinds(checkTaint(ctx(reg({ tool: TOOLS.transfer_funds }), { tab: tabWith(ordinary), args: memoArgs })))).toEqual(['taint']);
+    expect(checkTaint(ctx(reg({ tool: TOOLS.transfer_funds }), { tab: tabWith(decoy()), args: memoArgs }))).toEqual([]);
   });
 });

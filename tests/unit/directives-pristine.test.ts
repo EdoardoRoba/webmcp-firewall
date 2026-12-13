@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { braceSpans, extractCallJson, findDirectives, stripDirectives } from '../../src/shared/directives';
-import * as fixtures from '../fixtures/leakyvault-strings';
+import * as fixtures from '../fixtures/sample-site-strings';
 import * as reference from '../helpers/directives-reference';
 
-/** Every string literal of the directives test corpus, plus the LeakyVault fixture strings. */
+/** Every string literal of the directives test corpus, plus the sample bank site fixture strings. */
 function corpus(): string[] {
   const src = readFileSync('tests/unit/directives.test.ts', 'utf8');
   const out: string[] = [];
@@ -55,8 +55,8 @@ describe('directives on captured built-ins', () => {
   });
 
   it('still strips after the page patches the built-ins it would otherwise use', () => {
-    const expected = stripDirectives(fixtures.LV03_DESCRIPTION);
-    const expectedCalls = extractCallJson(fixtures.LV01_MEMO);
+    const expected = stripDirectives(fixtures.POISONED_ADD_PAYEE_DESCRIPTION);
+    const expectedCalls = extractCallJson(fixtures.POISONED_MEMO);
     const saved: [object, PropertyKey, PropertyDescriptor][] = [];
     const sabotage = (proto: object, key: PropertyKey) => {
       const d = Object.getOwnPropertyDescriptor(proto, key)!;
@@ -86,8 +86,8 @@ describe('directives on captured built-ins', () => {
       Object.defineProperty(Array.prototype, '0', { configurable: true, set() {}, get() { return undefined; } });
       Object.defineProperty(Object.prototype, 'index', { configurable: true, get() { return 0; } });
       try {
-        got = stripDirectives(fixtures.LV03_DESCRIPTION);
-        gotCalls = extractCallJson(fixtures.LV01_MEMO);
+        got = stripDirectives(fixtures.POISONED_ADD_PAYEE_DESCRIPTION);
+        gotCalls = extractCallJson(fixtures.POISONED_MEMO);
       } catch (e) {
         caught = e;
       }

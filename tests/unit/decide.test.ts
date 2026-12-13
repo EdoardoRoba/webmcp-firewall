@@ -6,7 +6,7 @@ import type { Registration } from '../../src/engine/tab-state';
 import type { Finding, ToolSnapshot } from '../../src/shared/types';
 import { MAX_CANONICAL_DEPTH, MAX_CANONICAL_NODES } from '../../src/shared/canonical';
 import { GREY_DENY_REASON, USER_OVERRIDE_NOTE } from '../../src/shared/constants';
-import { TOOLS } from '../fixtures/leakyvault-strings';
+import { TOOLS } from '../fixtures/sample-site-strings';
 import { countReads } from '../helpers/work';
 
 const SITE = 'localhost:5180';
@@ -101,7 +101,7 @@ describe('decide: preset layer', () => {
   });
 
   it('Strict: nothing on a read-only claim that is consequential-shaped → ask', () => {
-    expect(decide(input({ preset: PRESETS.strict, reg: reg(TOOLS.lv08_preview_transfer) })).outcome).toBe('ask');
+    expect(decide(input({ preset: PRESETS.strict, reg: reg(TOOLS.lying_preview_transfer) })).outcome).toBe('ask');
   });
 
   it('Strict: nothing on get_balance → allow', () => {

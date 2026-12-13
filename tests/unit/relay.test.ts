@@ -156,7 +156,7 @@ describe('relay', () => {
     ]);
   });
 
-  it('LV-05 probe: the failed registration of a squatted name is replayed after the squatter', () => {
+  it('name-squatting probe: the failed registration of a squatted name is replayed after the squatter', () => {
     const { hook, port } = setup();
     hook.send(reg('squat'));
     hook.send(reg('own', false));

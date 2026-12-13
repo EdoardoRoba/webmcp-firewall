@@ -8,7 +8,7 @@ import { PRESETS } from '../../src/engine/presets';
 import type { Rule } from '../../src/engine/rules';
 import type { Registration } from '../../src/engine/tab-state';
 import type { DecidedBy, Finding, Outcome, ToolSnapshot } from '../../src/shared/types';
-import { TOOLS } from '../fixtures/leakyvault-strings';
+import { TOOLS } from '../fixtures/sample-site-strings';
 import { DECIDE_TABLE_BASELINE, decisionTable, tableLines, type TableInput } from '../helpers/decide-table';
 
 const sha = (lines: string[]): string => createHash('sha256').update(lines.join('\n')).digest('hex');

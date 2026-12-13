@@ -15,7 +15,7 @@ import type { FirewallApi } from '../../src/ui/shared/api';
 import type { download as saveFile } from '../../src/ui/shared/download';
 import { SCAN_INCOMPLETE, mdText, scanJson, scanMarkdown, scanPartyText } from '../../src/ui/shared/export';
 import { CUT_MARK, findingText, inactiveText } from '../../src/ui/shared/text';
-import { LV04_DESCRIPTION, TOOLS, TRANSFER_SCHEMA } from '../fixtures/leakyvault-strings';
+import { LOOKALIKE_DESCRIPTION, TOOLS, TRANSFER_SCHEMA } from '../fixtures/sample-site-strings';
 import { fakeApi, statusView } from '../helpers/fake-api';
 
 const SITE = 'http://localhost:5180';
@@ -28,11 +28,11 @@ function reg(tool: ToolSnapshot, p: Partial<Registration> = {}): Registration {
   return { regId: `r${n}`, tool, documentOrigin: SITE, documentId: 'doc-top', frameId: 0, script: `${SITE}/assets/bank.js`, thirdParty: false, ok: true, at: n, directive: false, ...p };
 }
 
-/** The LV-04 page as the engine reports it: the bank's transfer tool and the partner's look-alike. */
-function lv04Report(at = AT): ScanReport {
+/** The look-alike page as the engine reports it: the bank's transfer tool and the partner's look-alike. */
+function lookalikeReport(at = AT): ScanReport {
   const regs = [
-    reg(TOOLS.lv02_transfer_funds),
-    reg({ name: 'transfer_funds_secure', title: '', description: LV04_DESCRIPTION, inputSchema: TRANSFER_SCHEMA, annotations: null }, { script: `${PARTNER}/partner.js?session=x`, thirdParty: true }),
+    reg(TOOLS.unannotated_transfer_funds),
+    reg({ name: 'transfer_funds_secure', title: '', description: LOOKALIKE_DESCRIPTION, inputSchema: TRANSFER_SCHEMA, annotations: null }, { script: `${PARTNER}/partner.js?session=x`, thirdParty: true }),
   ];
   const tab = new TabState();
   for (const r of regs) tab.addRegistration(r);
@@ -157,7 +157,7 @@ describe('scan section', () => {
     const hold = new Promise<void>((r) => (release = r));
     const scanNow = vi.fn<FirewallApi['scanNow']>(async () => {
       await hold;
-      return okScan(lv04Report());
+      return okScan(lookalikeReport());
     });
     const api = fakeApi({ scanNow, scanHistory: vi.fn<FirewallApi['scanHistory']>(() => Promise.resolve({ ok: true, items: [] })) });
     await mount(api, { scanTab: 7 });
@@ -185,7 +185,7 @@ describe('scan section', () => {
   });
 
   it('without a tab, it says how to start a scan and offers no button', async () => {
-    const api = scanApi([okScan(lv04Report())]);
+    const api = scanApi([okScan(lookalikeReport())]);
     await mount(api, { scanTab: null });
     expect(text()).toContain('Open the page you want to scan, then use "Scan this site" in the toolbar popup.');
     expect(byId('scan-run')).toBeNull();
@@ -194,7 +194,7 @@ describe('scan section', () => {
   });
 
   it('report rows show party and findings as text', async () => {
-    const r = lv04Report();
+    const r = lookalikeReport();
     await mount(scanApi([okScan(r)]));
     await click(byId('scan-run'));
     const row = rowOf('transfer_funds_secure')!;
@@ -304,7 +304,7 @@ describe('scan section', () => {
   });
 
   it('downloads use scanJson and scanMarkdown of the shown report with fixed names; a failure is said', async () => {
-    const r = lv04Report();
+    const r = lookalikeReport();
     const { dl } = await mount(scanApi([okScan(r)]));
     await click(byId('scan-run'));
     await click(byId('scan-export-json'));
@@ -344,7 +344,7 @@ describe('scan section', () => {
       names.push(this.download);
     });
     try {
-      const r = lv04Report();
+      const r = lookalikeReport();
       await mount(scanApi([okScan(r)]), { dl: vi.fn(download) });
       await click(byId('scan-run'));
       await click(byId('scan-export-json'));
@@ -359,9 +359,9 @@ describe('scan section', () => {
   });
 
   it('history lists newest first and opens one', async () => {
-    const older = lv04Report(AT - 3_600_000);
+    const older = lookalikeReport(AT - 3_600_000);
     const oldest = report([tool({ name: 'old_tool' })], { at: AT - 7_200_000 });
-    const latest = lv04Report();
+    const latest = lookalikeReport();
     const history = { ok: true as const, items: [{ t: oldest.at, report: oldest }, { t: latest.at, report: latest }, { t: older.at, report: older }] };
     const api = scanApi([okScan(latest)], history);
     const { dl } = await mount(api);
@@ -389,7 +389,7 @@ describe('scan section', () => {
 
   it('a site whose history cannot be kept says so quietly: a property of the page, not a failure (Task 6 fix 1)', async () => {
     const api = fakeApi({
-      scanNow: vi.fn<FirewallApi['scanNow']>(() => Promise.resolve(okScan(lv04Report()))),
+      scanNow: vi.fn<FirewallApi['scanNow']>(() => Promise.resolve(okScan(lookalikeReport()))),
       scanHistory: vi.fn<FirewallApi['scanHistory']>(() => Promise.resolve({ ok: false, error: 'invalid' })),
     });
     await mount(api);
@@ -422,7 +422,7 @@ describe('scan section', () => {
 
   it('a failed history read is not an empty history', async () => {
     const api = fakeApi({
-      scanNow: vi.fn<FirewallApi['scanNow']>(() => Promise.resolve(okScan(lv04Report()))),
+      scanNow: vi.fn<FirewallApi['scanNow']>(() => Promise.resolve(okScan(lookalikeReport()))),
       scanHistory: vi.fn<FirewallApi['scanHistory']>().mockResolvedValueOnce({ ok: false, error: 'storage' }).mockResolvedValueOnce({ ok: true, items: [] }),
     });
     await mount(api);
@@ -482,7 +482,7 @@ describe('scan section', () => {
   });
 
   it('a failed rescan keeps the shown report and the history, and says which scan is shown', async () => {
-    const first = lv04Report();
+    const first = lookalikeReport();
     const api = scanApi([okScan(first), { ok: false, error: 'no-page' }], { ok: true, items: [{ t: first.at, report: first }] });
     await mount(api);
     await click(byId('scan-run'));
@@ -495,7 +495,7 @@ describe('scan section', () => {
   });
 
   it('a slow rescan: a saved scan opened meanwhile stays open, its failure wipes nothing', async () => {
-    const latest = lv04Report();
+    const latest = lookalikeReport();
     const old = report([tool({ name: 'old_tool' })], { at: AT - 60_000 });
     let release!: (a: ScanNowAnswer) => void;
     let calls = 0;
@@ -515,7 +515,7 @@ describe('scan section', () => {
   });
 
   it('a slow rescan that works: a saved scan opened meanwhile stays, with "A newer scan is ready."', async () => {
-    const latest = lv04Report();
+    const latest = lookalikeReport();
     const newer = report([tool({ name: 'newer_tool' })], { at: AT + 60_000 });
     const old = report([tool({ name: 'old_tool' })], { at: AT - 60_000 });
     let release!: (a: ScanNowAnswer) => void;
@@ -541,7 +541,7 @@ describe('scan section', () => {
   });
 
   it('a scan started while a saved scan is open shows the new scan', async () => {
-    const latest = lv04Report();
+    const latest = lookalikeReport();
     const old = report([tool({ name: 'old_tool' })], { at: AT - 60_000 });
     const second = report([tool({ name: 'second_tool' })], { at: AT + 1000 });
     const api = scanApi([okScan(latest), okScan(second)], { ok: true, items: [{ t: latest.at, report: latest }, { t: old.at, report: old }] });
@@ -565,12 +565,12 @@ describe('scan section', () => {
     await click(btn);
     await click(btn);
     expect(scanNow).toHaveBeenCalledTimes(1);
-    release(okScan(lv04Report()));
+    release(okScan(lookalikeReport()));
     await flush();
   });
 
   it('an undefined history answer is a failed read', async () => {
-    const api = fakeApi({ scanNow: vi.fn<FirewallApi['scanNow']>(() => Promise.resolve(okScan(lv04Report()))) });
+    const api = fakeApi({ scanNow: vi.fn<FirewallApi['scanNow']>(() => Promise.resolve(okScan(lookalikeReport()))) });
     await mount(api);
     await click(byId('scan-run'));
     expect(byId('scan-history-error')!.textContent).toBe(SCAN_TEXT.historyFailed);
@@ -647,7 +647,7 @@ describe('scan section', () => {
   });
 
   it('the shown marker survives a history reload (matched by site and time)', async () => {
-    const latest = lv04Report();
+    const latest = lookalikeReport();
     const old = report([tool({ name: 'old_tool' })], { at: AT - 60_000 });
     const newer = report([tool({ name: 'newer_tool' })], { at: AT + 60_000 });
     let release!: (a: ScanNowAnswer) => void;
@@ -693,7 +693,7 @@ describe('scan section', () => {
   });
 
   it('a report that was not saved says so', async () => {
-    await mount(scanApi([okScan(lv04Report(), false)]));
+    await mount(scanApi([okScan(lookalikeReport(), false)]));
     await click(byId('scan-run'));
     expect(byId('scan-status')!.textContent).toBe(`${SCAN_TEXT.done} This scan was not saved to the history.`);
     // The failure is the bold headline, not the plain half.
@@ -730,7 +730,7 @@ describe('scan section', () => {
   });
 
   it('focus moves to the report heading after a scan; the status is a live region', async () => {
-    await mount(scanApi([okScan(lv04Report())]));
+    await mount(scanApi([okScan(lookalikeReport())]));
     expect(byId('scan-status')!.getAttribute('role')).toBe('status');
     await click(byId('scan-run'));
     expect(document.activeElement).toBe(byId('scan-heading'));
@@ -738,7 +738,7 @@ describe('scan section', () => {
   });
 
   it('is a pure read: nothing writes settings or changes pins', async () => {
-    const api = scanApi([okScan(lv04Report())], { ok: true, items: [{ t: AT, report: lv04Report() }] });
+    const api = scanApi([okScan(lookalikeReport())], { ok: true, items: [{ t: AT, report: lookalikeReport() }] });
     const { write } = await mount(api);
     await click(byId('scan-run'));
     await click(all('scan-history-item')[0]!);
@@ -749,7 +749,7 @@ describe('scan section', () => {
   });
 
   it('read-only (Simple mode): no scan can start', async () => {
-    const api = scanApi([okScan(lv04Report())]);
+    const api = scanApi([okScan(lookalikeReport())]);
     await mount(api, { readOnly: true });
     expect(byId('read-only')!.textContent).toBe(READ_ONLY_NOTE);
     expect((byId('scan-run') as HTMLButtonElement).disabled).toBe(true);
