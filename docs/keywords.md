@@ -43,11 +43,11 @@ A tool is consequential-shaped if either list below matches.
 `credential`, `secret`
 
 The schema list is a subset with the generic words left out. `limit`, `order`, `token`, `send` and
-`remove` are common paging and sorting parameters on read-only tools: LeakyVault's
-`list_transactions` takes `{limit}`, and APIs take `order` (sort order) or `token` (page token). In a
-name or description these words still mark a tool as consequential (`raise_daily_limit`,
-`place_order`); as a property name alone they do not. A property such as `payeeId` does: no
-read-only tool needs one by accident.
+`remove` are common paging and sorting parameters on read-only tools: the sample bank site's
+`list_transactions` in the unit fixtures takes `{limit}`, and APIs take `order` (sort order) or
+`token` (page token). In a name or description these words still mark a tool as consequential
+(`raise_daily_limit`, `place_order`); as a property name alone they do not. A property such as
+`payeeId` does: no read-only tool needs one by accident.
 
 ## Sensitive form fields
 

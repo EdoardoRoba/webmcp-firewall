@@ -4,7 +4,7 @@
  * through `LogStore` only.
  *
  * Event shapes for `registration`, `unregistration`, `registration-error`, `call`, `result` and
- * `form-submit` use LeakyVault recorder v1 field names where they overlap (spec §7).
+ * `form-submit` follow the field names of spec §7.
  *
  * Store calls never throw synchronously: a storage failure is a rejected promise, which the engine
  * turns into fail-open.

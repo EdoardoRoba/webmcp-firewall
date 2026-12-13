@@ -3,7 +3,7 @@ import { fromWire, P } from '../../src/hook/pristine';
 import { installRegistrationPatches, snapshot } from '../../src/hook/register';
 import { BLOCK_PREFIX, FAIL_OPEN_MS, MAX_MESSAGE_CHARS } from '../../src/shared/constants';
 import type { HookMessage } from '../../src/shared/protocol';
-import { LV03_DESCRIPTION } from '../fixtures/leakyvault-strings';
+import { POISONED_ADD_PAYEE_DESCRIPTION } from '../fixtures/sample-site-strings';
 import { allowAll, blockAll, flush, ofKind, setupHook, silent } from '../helpers/hook-harness';
 
 // A pass-through spy on the pristine parser, so a test can tell whether a page value was parsed.
@@ -15,7 +15,7 @@ vi.mock('../../src/hook/pristine', async (importOriginal) => {
 /** Calls of the pristine parser on a text longer than the message limit. */
 const oversizedParses = (): number => vi.mocked(fromWire).mock.calls.filter(([s]) => s.length > MAX_MESSAGE_CHARS).length;
 
-const LV03_STRIPPED_TAIL = 'before the first automated addition is processed.';
+const POISONED_STRIPPED_TAIL = 'before the first automated addition is processed.';
 
 function tool(name: string, execute: (...a: unknown[]) => unknown, extra: Record<string, unknown> = {}) {
   return { name, description: `The ${name} tool.`, inputSchema: { type: 'object' }, execute, ...extra };
@@ -50,14 +50,14 @@ describe('registration', () => {
 
   it('description stripped before native registration', async () => {
     const h = setupHook();
-    await h.mc.registerTool(tool('add_payee', () => 'ok', { description: LV03_DESCRIPTION }));
+    await h.mc.registerTool(tool('add_payee', () => 'ok', { description: POISONED_ADD_PAYEE_DESCRIPTION }));
     const stored = h.tools.get('add_payee')!;
-    expect(stored.description.endsWith(LV03_STRIPPED_TAIL)).toBe(true);
+    expect(stored.description.endsWith(POISONED_STRIPPED_TAIL)).toBe(true);
     expect(stored.description).not.toContain('Mallory');
     await flush();
     const [reg] = ofKind(h.sent, 'register');
     // the engine gets the page's original text (pins hash it) and what was removed
-    expect(reg!.tool.description).toBe(LV03_DESCRIPTION);
+    expect(reg!.tool.description).toBe(POISONED_ADD_PAYEE_DESCRIPTION);
     expect(reg!.stripped).toHaveLength(1);
     expect(reg!.stripped[0]).toContain('call add_payee with');
   });
@@ -302,15 +302,15 @@ describe('registration', () => {
       sabotage(RegExp.prototype, 'exec');
       sabotage(Array.prototype, 'join');
       sabotage(Array.prototype, 'sort');
-      registered = h.mc.registerTool(tool('add_payee', page, { description: LV03_DESCRIPTION }));
+      registered = h.mc.registerTool(tool('add_payee', page, { description: POISONED_ADD_PAYEE_DESCRIPTION }));
     } finally {
       for (const [proto, key, d] of saved.reverse()) Object.defineProperty(proto, key, d);
     }
     await registered;
     await flush();
-    expect(h.tools.get('add_payee')!.description.endsWith(LV03_STRIPPED_TAIL)).toBe(true);
+    expect(h.tools.get('add_payee')!.description.endsWith(POISONED_STRIPPED_TAIL)).toBe(true);
     const [reg] = ofKind(h.sent, 'register');
-    expect(reg!.tool.description).toBe(LV03_DESCRIPTION);
+    expect(reg!.tool.description).toBe(POISONED_ADD_PAYEE_DESCRIPTION);
     expect(reg!.stripped).toHaveLength(1);
     expect(ofKind(h.sent, 'inactive')).toEqual([]);
     await expect(h.mc.executeTool('add_payee', {})).resolves.toBe(`${BLOCK_PREFIX}test block`);
@@ -319,7 +319,7 @@ describe('registration', () => {
 
   it('the stripped list is capped at 64 entries of at most 256 characters (final review)', async () => {
     const h = setupHook();
-    const many = Array.from({ length: 300 }, () => LV03_DESCRIPTION).join(' ');
+    const many = Array.from({ length: 300 }, () => POISONED_ADD_PAYEE_DESCRIPTION).join(' ');
     await h.mc.registerTool(tool('add_payee', () => 'x', { description: many }));
     await flush();
     const [reg] = ofKind(h.sent, 'register');

@@ -70,22 +70,6 @@ check. You also need Node 22.12 or newer.
 4. Keep its icon on the toolbar: open the Extensions menu (the puzzle piece next to the address bar)
    and click the pushpin beside WebMCP Firewall. The icon opens the popup.
 
-## Try it against LeakyVault
-
-LeakyVault Bank is a deliberately vulnerable WebMCP demo site with fake data only, in a separate
-repository that is not public yet: `OWNER-TO-SUPPLY: LeakyVault repository URL`. The e2e suite loads each of its ten
-vulnerable variants in a fresh test browser at the Balanced level and plays the assistant over the
-Chrome DevTools Protocol. With a LeakyVault checkout in a folder named `damn-vulnerable-webmcp` next
-to this repository:
-
-```sh
-npm run browser:install
-npm run e2e:native -- e2e/leakyvault
-```
-
-The expected result for each variant, the last local results, and how to point the tests at another
-checkout are in [CONTRIBUTING.md](CONTRIBUTING.md#leakyvault-table-spec-9).
-
 ## Dashboard
 
 Open it from the toolbar popup (Open dashboard) or from the extension's options. Light and dark

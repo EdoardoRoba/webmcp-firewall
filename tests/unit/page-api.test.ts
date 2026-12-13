@@ -27,7 +27,7 @@ import {
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
-import { TOOLS } from '../fixtures/leakyvault-strings';
+import { TOOLS } from '../fixtures/sample-site-strings';
 import { flush } from '../helpers/flush';
 
 const SELF: ExtensionSelf = { id: 'fw-extension-id', baseUrl: 'chrome-extension://fw-extension-id/' };
@@ -495,7 +495,7 @@ describe('settings', () => {
 
   it('a call after settings-write uses the new preset (the cache is replaced before the answer)', async () => {
     const w = world();
-    await w.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    await w.send(register(TOOLS.unannotated_transfer_funds, { regId: 'r' }));
     void w.send(call('c1', 'r', TRANSFER_ARGS));
     await flush();
     expect(w.verdicts('c1')).toEqual([{ outcome: 'ask', approvalId: 'a-1' }]);
@@ -890,7 +890,7 @@ describe('sites, pins, grants', () => {
   it('pins-reset removes one tool or a whole site, and the next registration pins again', async () => {
     const w = world();
     await w.send(register(TOOLS.get_balance, { regId: 'g' }));
-    await w.send(register(TOOLS.lv02_transfer_funds, { regId: 't' }));
+    await w.send(register(TOOLS.unannotated_transfer_funds, { regId: 't' }));
     await flush();
     expect(await w.ask({ kind: 'pins-list', site: 'localhost:5180' })).toMatchObject({ ok: true, items: [{ tool: 'get_balance' }, { tool: 'transfer_funds' }] });
     expect(await w.ask({ kind: 'pins-reset', site: 'localhost:5180', tool: 'get_balance' })).toEqual({ ok: true, removed: 1 });
@@ -930,7 +930,7 @@ describe('sites, pins, grants', () => {
 
   it('grants-revoke removes the grant: the next call is asked again', async () => {
     const w = world();
-    await w.send(register(TOOLS.lv02_transfer_funds, { regId: 'r' }));
+    await w.send(register(TOOLS.unannotated_transfer_funds, { regId: 'r' }));
     void w.send(call('c1', 'r', TRANSFER_ARGS));
     await flush();
     expect(await w.ask({ kind: 'approval-get', id: 'a-1' })).toMatchObject({ approvalId: 'a-1', tool: { name: 'transfer_funds' }, argsShown: { text: expect.any(String) } });
@@ -1047,7 +1047,7 @@ describe('scans (Task 8)', () => {
   it('scan-now stores and returns; scan-history newest first', async () => {
     const w = world();
     await w.send(register(TOOLS.get_balance, { regId: 'g' }));
-    await w.send(register(TOOLS.lv02_transfer_funds, { regId: 't' }));
+    await w.send(register(TOOLS.unannotated_transfer_funds, { regId: 't' }));
     await flush();
     const first = await w.ask({ kind: 'scan-now', tabId: 7 });
     expect(first).toMatchObject({ ok: true, stored: true, report: { format: 'webmcp-firewall.scan', site: 'localhost:5180', origin: SITE, status: 'active' } });

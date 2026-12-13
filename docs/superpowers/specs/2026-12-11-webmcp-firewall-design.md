@@ -209,6 +209,8 @@ Decoys (off by default)
 
 ## 9. Testing and success criteria
 
+Superseded: the separate demo site was removed; see CHANGELOG.
+
 - Unit tests (Vitest): every check in §6, rule precedence, preset mapping, protocol timers (fake
   clocks: 3 s fail-open, heartbeats, 2-minute deny), log retention, import/export validation.
 - Extension e2e (Playwright, Chrome with the extension loaded and `#enable-webmcp-testing` on) against a

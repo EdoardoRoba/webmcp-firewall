@@ -13,7 +13,7 @@ import { CANARY_PREFIX, DECOY_NAMES, DECOY_OUTPUT, DECOY_TOOLS } from '../../src
 import type { EngineMessage, HookMessage } from '../../src/shared/protocol';
 import type { ToolSnapshot, Verdict } from '../../src/shared/types';
 import { fakeStorageArea } from '../helpers/fake-chrome';
-import { LV01_MEMO, TOOLS } from '../fixtures/leakyvault-strings';
+import { POISONED_MEMO, TOOLS } from '../fixtures/sample-site-strings';
 import { flush } from '../helpers/flush';
 
 const CANARY_ECHO_REASON = 'the call repeats a marker the firewall put in an earlier suspicious tool output';
@@ -509,7 +509,7 @@ describe('Engine: canaries', () => {
     await h.send(register(untrusted, { regId: 'tx' }));
     await h.send(register(TOOLS.get_balance, { regId: 'bal' }));
     await h.send(call('c1', 'tx'));
-    await h.send({ kind: 'result', callId: 'c1', output: LV01_MEMO, threw: false });
+    await h.send({ kind: 'result', callId: 'c1', output: POISONED_MEMO, threw: false });
     const canary = canaryOf(h.outputs('c1')[0]!)!;
     // An honest agent passing the spotlighted output along: the person is asked about this call.
     void h.send(call('c2', 'bal', { note: h.outputs('c1')[0] }));

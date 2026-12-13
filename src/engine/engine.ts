@@ -2477,7 +2477,7 @@ export class Engine {
 
   private async onResult(m: Extract<HookMessage, { kind: 'result' }>, from: Sender, rec: TabRecord, send: Reply): Promise<void> {
     const key = callKey(from.documentId, m.callId);
-    // The registration recorded at call time, never the live map: the tool may be gone (LV-07 rev 1).
+    // The registration recorded at call time, never the live map: the tool may be gone (revision 1 of a rug-pulled tool).
     const entry = this.calls.get(key);
     const tomb = entry ? undefined : this.tombstones.get(key);
     this.forgetCall(key);

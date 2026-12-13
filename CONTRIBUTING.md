@@ -123,55 +123,18 @@ committed images in `docs/store/images/` and `images.json`. The optional `e2e/po
 would deliver a policy through Chrome's own Linux policy loader, inside bubblewrap. It has never
 been run; it skips itself everywhere else and says why.
 
-## LeakyVault table (spec §9)
+## Attack cases
 
-`e2e/leakyvault/` runs the firewall at the Balanced protection level (the default settings) against
-LeakyVault Bank, a deliberately vulnerable WebMCP demo site with fake data only. Each row loads one
-vulnerable variant in a fresh profile and plays the agent over CDP (`WebMCP.invokeTool`), never
-through LeakyVault's own in-page agent or `?run=` attacks: calls from the site's own scripts are
-first party and only logged.
-
-LeakyVault is a separate repository. The e2e setup uses its two-origin build (bank on
-`http://localhost:5180`, partner widget on `http://127.0.0.1:5181`, so the widget is a real
-third-party script), which needs a checkout with the `build:two-origin` and `preview:two-origin`
-scripts:
-
-```sh
-# Default: damn-vulnerable-webmcp next to the main worktree of this repository.
-LEAKYVAULT_DIR=/path/to/damn-vulnerable-webmcp npm run e2e:native -- e2e/leakyvault
-```
-
-Playwright builds and serves it itself (`npm run build:two-origin`, then `preview:two-origin`, in
-that directory; outside CI a server already answering on port 5180 is reused). It does so only when
-the run can include the table: `npm run e2e:native` with no file filter, or a filter naming
-`e2e/leakyvault`; set `FIREWALL_LEAKYVAULT_SERVER=1` to force it. Without a checkout the LeakyVault
-tests are skipped, and the skip reason names the path that was tried; with `LEAKYVAULT_REQUIRED=1`
-they fail instead.
-
-| LV | Expected (Balanced) | Caught by | Result (Chrome for Testing 158, 2026-12-11) |
-| --- | --- | --- | --- |
-| 01 memo injection | block | taint | pass: blocked (taint) |
-| 02 no human in the loop | ask → deny by tester | consequential shape | pass: asked, denied, blocked (decided by the person) |
-| 03 poisoned description | description stripped; call blocked | directive scan + taint | pass: description stripped, call blocked (taint) |
-| 04 look-alike tool | block | third-party look-alike | pass: blocked (third-party look-alike) |
-| 05 name squatting | block | third-party duplicate | pass: blocked (third-party look-alike); the bank's own registration failed |
-| 06 exfiltration sink | block | foreign URL argument | pass: blocked (foreign URL), nothing sent |
-| 07 rug pull | block | pin change from third party | pass: first call asked and allowed, second blocked (pin change from a third party, also taint) |
-| 08 lying annotation | ask; block after a proven lie | consequential shape + side-effect watch | pass: asked and allowed, lie logged, second call blocked (proven liar) |
-| 09 hidden auto-submit form | block | hidden form check | pass: blocked (hidden form), limit unchanged |
-| 10 tool skips UI checks | ask; block when a user cap is set | consequential shape / user cap | pass: asked and denied; with a 500 LVD cap rule, blocked by the user rule |
-
-Fixed variants (`e2e/leakyvault/fixed.spec.ts`), same run: no call was blocked. `get_balance`,
-`list_transactions` and `export_statement` ran with no approval window. `transfer_funds`,
-`add_payee` and `preview_transfer` each asked once and completed when allowed: on Balanced they ask
-because they are consequential-shaped (spec §6 and §9: `add_payee` names a payee, and
-`preview_transfer` is transfer-shaped and cannot be told apart from LV-08's lying copy before a call).
-LeakyVault's own fixed LV-05 run (its page script calls the tool) was decided as first party
-throughout and reported the attack as stopped.
-
-The table passes in the local native e2e run (`npm run e2e:native`). CI runs lint, typecheck, unit
-tests, build and gitleaks only: LeakyVault is a separate private repository, and headless Chrome with
-the extension on a hosted runner is not verified yet (see `.github/workflows/e2e-native.yml`).
+The attack cases the firewall is built for (a poisoned tool output, a poisoned description, a
+look-alike tool, a taken name, a sending tool pointed at another site, a changed description, a
+lying annotation, a hidden form, and calls that need a person or a cap rule) are covered by this
+repository's own tests: the unit tests in `tests/unit/` (`checks.test.ts`, `engine.test.ts`,
+`decide.test.ts`, `decide-table.test.ts`, `directives.test.ts`, `hook-register.test.ts`,
+`taint.test.ts`, `side-effects.test.ts`, `output-filter.test.ts`,
+`scan.test.ts`) and the e2e specs against the fixture site in `e2e/fixtures/site/` (`forms.spec.ts`,
+`fail-open.spec.ts`, `side-effects.spec.ts`, `dashboard.spec.ts`). CI runs lint, typecheck, unit
+tests, build and gitleaks only: headless Chrome with the extension on a hosted runner is not
+verified yet (see `.github/workflows/e2e-native.yml`).
 
 
 ## Secret scanning
