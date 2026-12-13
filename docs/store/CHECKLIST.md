@@ -13,7 +13,7 @@ paste are in [listing.md](listing.md) and [privacy-practices.md](privacy-practic
 
 Work through the sections in this order.
 
-- [ ] 1. Decisions for the owner, including whether to make the repository public and what to do about LeakyVault.
+- [ ] 1. Decisions for the owner, including whether to make the repository public.
 - [ ] 2. Values to supply, replaced on a `feature/*` branch and merged through `develop` into `main`.
 - [ ] 3. Verify on the store.
 - [ ] 4. Developer account.
@@ -71,8 +71,7 @@ and how to undo it. The plan's own 18 decisions and 10 questions are in
 - [ ] Store category: choose the closest privacy or security category the dashboard offers (owner question 10).
 - [ ] Privacy practices: the answers say no user data is collected, because nothing leaves the computer. If the store's definitions count data handled only on the computer, tick the categories named in [privacy-practices.md](privacy-practices.md) instead.
 - [ ] Pin the release workflow's actions to full commit SHAs, or keep the major version tags (see "Owner note" in [docs/release.md](../release.md)).
-- [ ] Make the repository public, or keep it private. This is your decision alone. The privacy policy URL needs a public `PRIVACY.md`, so the store submission waits for it. Before either repository goes public, look through its whole git history, not only its latest files.
-- [ ] The LeakyVault repository's older commits name a personal email address as their author. Before making it public, decide whether to rewrite its history (for example to a noreply address) or publish it as it is.
+- [ ] Make the repository public, or keep it private. This is your decision alone. The privacy policy URL needs a public `PRIVACY.md`, so the store submission waits for it. Before it goes public, look through its whole git history, not only its latest files.
 
 ## Values to supply
 
@@ -80,8 +79,7 @@ Each placeholder in the repository, with where it is. Replace each one, except t
 URL, on a `feature/*` branch and merge it through `develop` into `main` before the Package steps,
 so the package and the texts you paste come from the same commit. Then search the files named below
 on `main` for `OWNER-TO-SUPPLY:`: only the store listing URL in `README.md` may be left, and it is
-filled after approval. A LeakyVault repository that is still private blocks the release unless the
-README's LeakyVault line is reworded so that it needs no address.
+filled after approval.
 
 - [ ] `OWNER-TO-SUPPLY: security contact` in `SECURITY.md`: a private address for vulnerability reports. Turn on GitHub private vulnerability reporting too, once the repository is public.
 - [ ] `OWNER-TO-SUPPLY: privacy contact` in `PRIVACY.md`: where people send privacy questions.
@@ -89,7 +87,6 @@ README's LeakyVault line is reworded so that it needs no address.
 - [ ] `OWNER-TO-SUPPLY: repository URL` in `listing.md` (detailed description and homepage field): the public repository's address.
 - [ ] `OWNER-TO-SUPPLY: support URL` in `listing.md`: for example the repository's issues page.
 - [ ] `OWNER-TO-SUPPLY: store listing URL` in `README.md`: the extension's store page, known after approval.
-- [ ] `OWNER-TO-SUPPLY: LeakyVault repository URL` in `README.md`: the LeakyVault repository, once it is public.
 
 ## Verify on the store
 
@@ -147,4 +144,4 @@ None of these could be checked when this page was written. Compare each with the
 - [ ] In [docs/policy.md](../policy.md), replace the made-up extension id `abcdefghijklmnopabcdefghijklmnop` with the store's id, and change the text that says there is no fixed public id yet.
 - [ ] Tag the merged commit on `main` as `v0.4.0` and push the tag yourself, then date the `CHANGELOG.md` heading ([docs/release.md](../release.md), steps 6 and 7).
 - [ ] Try a managed policy on a real managed machine (Google Admin console, macOS, Windows or Linux): delivery by Chrome has not been tested end to end. Note in [docs/policy.md](../policy.md) what you tried.
-- [ ] Record the demo: Chrome DevTools MCP driving LeakyVault as the assistant, with the firewall on (the design's success criteria ask for one recorded demo).
+- [ ] Record the demo: Chrome DevTools MCP as the assistant on the fixture site (`npx tsx e2e/fixtures/serve.ts`, then `http://localhost:5190/`), with the firewall on (the design's success criteria ask for one recorded demo).

@@ -46,6 +46,11 @@ Milestone 4: store readiness and visual design.
 - "Forget all for this site" in Settings is a red button, and is disabled for a site with
   nothing remembered.
 
+### Removed
+
+- The optional tests against the separate demo site. The attack cases they checked are covered by
+  this repository's own unit and e2e tests (see "Attack cases" in CONTRIBUTING.md).
+
 ### Fixed
 
 - The popup, dashboard and approval window text and layout, found in design review: alerts above

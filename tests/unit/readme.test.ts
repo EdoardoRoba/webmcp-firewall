@@ -118,7 +118,8 @@ describe('README.md', () => {
     expect(r).toContain('Light and dark');
     // Placeholders, in backticks, and the store link said to be not yet available.
     expect(r).toContain('`OWNER-TO-SUPPLY: store listing URL`');
-    expect(r).toContain('`OWNER-TO-SUPPLY: LeakyVault repository URL`');
+    // The separate demo site was removed: nothing points to it.
+    expect(r).not.toMatch(/leaky ?vault|damn-?vulnerable/i);
     expect(r).toMatch(/\bnot (available|published) yet\b|\bnot yet (available|published)\b/i);
     // The status names package.json's version (the CHANGELOG's first heading is pinned to it too).
     const { version } = JSON.parse(read('package.json')) as { version: string };
