@@ -9,12 +9,11 @@ problem is still there in the latest release, or on the `develop` branch.
 
 Report it privately, so that it can be fixed before it is public:
 
-- write to `OWNER-TO-SUPPLY: security contact`;
+- write to roba.edoardo@gmail.com;
 - or, once the repository has GitHub private vulnerability reporting turned on, use "Report a
   vulnerability" on the repository's Security tab.
 
-Do not open a public issue, pull request or discussion about it. If neither way is available yet, open an issue that
-asks for a private contact and gives no details.
+Do not open a public issue, pull request or discussion about it.
 
 Please include: the version (from `chrome://extensions`), the Chrome version, what you did, what you
 expected, what happened, and a page or script that shows it. Use made-up data only: no real names,

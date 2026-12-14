@@ -164,7 +164,7 @@ describe('the privacy practices', () => {
   it('answers remote code with no, and names the privacy policy', () => {
     const practices = read(PRACTICES);
     expect(paragraph(section(practices, '## Remote code'))).toMatch(/^No\. /);
-    expect(section(practices, '## Privacy policy')).toContain('`OWNER-TO-SUPPLY: privacy policy URL`');
+    expect(section(practices, '## Privacy policy')).toContain('https://github.com/EdoardoRoba/webmcp-firewall/blob/main/PRIVACY.md');
   });
 });
 
@@ -243,7 +243,7 @@ describe('PRIVACY.md', () => {
       'tool arguments',
       'Nothing is sent',
       'never writes',
-      '`OWNER-TO-SUPPLY: privacy contact`',
+      'Questions about privacy: ',
     ])
       expect(privacy, s).toContain(s);
   });
@@ -251,8 +251,8 @@ describe('PRIVACY.md', () => {
 
 describe('SECURITY.md', () => {
   const security = (): string => read(SECURITY);
-  it('names the private contact as a placeholder and promises no response time or bounty', () => {
-    expect(security()).toContain('`OWNER-TO-SUPPLY: security contact`');
+  it('names a private contact address and promises no response time or bounty', () => {
+    expect(security()).toMatch(/- write to \S+@\S+;/);
     expect(security()).toContain('tamper-evident, not tamper-proof');
     expect(security()).toContain('Do not open a public issue');
     expect(security()).not.toMatch(/\b\d+\s+(business\s+)?(hours?|days?|weeks?)\b/i);
@@ -290,7 +290,7 @@ describe('placeholders', () => {
         expect(what, `${p}: ${OWNER_TOKEN} ${what}`).toMatch(/^[A-Za-z][A-Za-z0-9-]*( [A-Za-z0-9-]+){0,4}$/);
         found.add(what);
       }
-    expect(found.size).toBeGreaterThan(3);
+    expect(found.has('store listing URL')).toBe(true);
     for (const what of found) expect(supplied, what).toMatch(new RegExp(`^- \\[ \\] \`${OWNER_TOKEN} ${what}\``, 'm'));
   });
 
@@ -337,8 +337,11 @@ describe('the new docs are plain and clean', () => {
     expect(text.includes(String.fromCodePoint(0x2014)), 'an em dash').toBe(false);
     expect(text).not.toMatch(/\/(Users|home)\/[a-z]/);
     expect(text).not.toMatch(/\bTODO\b|\bTBD\b/);
-    expect(text, 'an email address').not.toMatch(/[\w.+-]+@[\w-]+\.[\w.]+/);
-    expect(prose.includes('@'), 'an @ outside code').toBe(false);
+    // The owner's contact address is the one address allowed, and only in the two policy files.
+    const contactOk = p === PRIVACY || p === SECURITY;
+    const emails = [...text.matchAll(/[\w.+-]+@[\w-]+\.[\w.]+/g)].map((m) => m[0]);
+    expect(emails.length, 'an email address').toBe(contactOk ? 1 : 0);
+    expect(prose.split('@').length - 1, 'an @ outside code').toBe(contactOk ? 1 : 0);
     for (const m of text.matchAll(/\bagents?\b/gi)) expect(text.slice(Math.max(0, m.index - 5), m.index).toLowerCase(), 'only "user agent"').toBe('user ');
   });
 

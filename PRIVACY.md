@@ -117,4 +117,4 @@ under your organization's control.
 
 ## Changes and contact
 
-This policy is kept in the extension's source code repository, whose history shows each change. Questions about privacy: `OWNER-TO-SUPPLY: privacy contact`.
+This policy is kept in the extension's source code repository, whose history shows each change. Questions about privacy: roba.edoardo@gmail.com.

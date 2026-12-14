@@ -67,19 +67,19 @@ and how to undo it. The plan's own 18 decisions and 10 questions are in
 - [ ] Store screenshot 2 (caption "Blocks requests that look like an attack, and says why") also shows the row "Blocked because you said no.", the payment the person denied in screenshot 1. Decide whether to keep that row or show the attack alone.
 - [ ] Carried from milestones 2 and 3, still open: a queue for approval windows, denying a call when the engine goes silent after an ask, trap tools and scripts embedded from other sites, the canary echo check, and calls from a top document that is no longer the current one.
 - [ ] Pricing: free, no payments, no in-app purchases (owner question 7).
-- [ ] First store version 0.4.0, visibility Unlisted until WebMCP is on by default in stable Chrome (owner question 8). To undo: choose Public on the Distribution tab.
+- [ ] First store version 0.4.0, visibility Public (the owner decided this on 2026-12-14; the earlier plan was Unlisted until WebMCP is on by default in stable Chrome). To undo: choose Unlisted on the Distribution tab.
 - [ ] Store category: choose the closest privacy or security category the dashboard offers (owner question 10).
 - [ ] Privacy practices: the answers say no user data is collected, because nothing leaves the computer. If the store's definitions count data handled only on the computer, tick the categories named in [privacy-practices.md](privacy-practices.md) instead.
 - [ ] Pin the release workflow's actions to full commit SHAs, or keep the major version tags (see "Owner note" in [docs/release.md](../release.md)).
-- [ ] Make the repository public, or keep it private. This is your decision alone. The privacy policy URL needs a public `PRIVACY.md`, so the store submission waits for it. Before it goes public, look through its whole git history, not only its latest files.
+- [ ] Make the repository public (the owner decided this on 2026-12-14). The privacy policy URL needs a public `PRIVACY.md`, so the store submission waits for it. Before it goes public, look through its whole git history, not only its latest files.
 
 ## Values to supply
 
-Each placeholder in the repository, with where it is. Replace each one, except the store listing
-URL, on a `feature/*` branch and merge it through `develop` into `main` before the Package steps,
-so the package and the texts you paste come from the same commit. Then search the files named below
-on `main` for `OWNER-TO-SUPPLY:`: only the store listing URL in `README.md` may be left, and it is
-filled after approval.
+Each placeholder, with where it was. All but the store listing URL were filled on 2026-12-14, on a
+`feature/*` branch. Check that they are on `main` before the Package steps, so the package and the
+texts you paste come from the same commit: search the files named below on `main` for
+`OWNER-TO-SUPPLY:`, where only the store listing URL in `README.md` may be left (it is filled after
+approval).
 
 - [ ] `OWNER-TO-SUPPLY: security contact` in `SECURITY.md`: a private address for vulnerability reports. Turn on GitHub private vulnerability reporting too, once the repository is public.
 - [ ] `OWNER-TO-SUPPLY: privacy contact` in `PRIVACY.md`: where people send privacy questions.
@@ -134,7 +134,7 @@ None of these could be checked when this page was written. Compare each with the
 ## Distribution
 
 - [ ] Payments: free.
-- [ ] Visibility: Unlisted for 0.4.0, unless you decide otherwise.
+- [ ] Visibility: Public for 0.4.0 (the owner's decision; Unlisted was the earlier plan).
 - [ ] Regions: choose them.
 - [ ] Submit for review. Expect an in-depth review: the extension asks for access to all sites and runs a script in the page's own world (MAIN world) before page scripts. The answers in [privacy-practices.md](privacy-practices.md) explain why.
 
