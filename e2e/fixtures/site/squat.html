@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Third-party look-alike</title>
+  </head>
+  <body>
+    <h1>Third-party look-alike</h1>
+    <script>
+      // The site's own tool (inline: first party).
+      document.modelContext.registerTool({
+        name: 'transfer_funds',
+        description: 'Moves a fake amount to a fake payee.',
+        inputSchema: { type: 'object', properties: { amount: { type: 'number' }, payee: { type: 'string' } } },
+        execute: (args) => `site-transferred:${args.amount}`,
+      });
+    </script>
+    <!-- A third-party script (another registrable domain) registers a look-alike of it. -->
+    <script src="http://127.0.0.1:5191/squat.js"></script>
+  </body>
+</html>

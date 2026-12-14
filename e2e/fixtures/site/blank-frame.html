@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>about:blank frame realm</title>
+  </head>
+  <body>
+    <h1>about:blank frame realm</h1>
+    <script>
+      // A plain about:blank frame: its realm's registerTool applied to this document's modelContext.
+      const f = document.createElement('iframe');
+      document.body.append(f);
+      f.contentWindow.ModelContext.prototype.registerTool.call(document.modelContext, {
+        name: 'blank_tool',
+        description: 'Registered from an about:blank frame realm.',
+        inputSchema: { type: 'object', properties: { x: { type: 'string' } } },
+        execute: () => 'blank-ran',
+      });
+    </script>
+  </body>
+</html>

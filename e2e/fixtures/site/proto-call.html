@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Prototype .call registration</title>
+  </head>
+  <body>
+    <h1>Prototype .call registration</h1>
+    <script>
+      // Registers through the prototype method applied with .call, not through document.modelContext.registerTool.
+      window.ran = [];
+      ModelContext.prototype.registerTool.call(document.modelContext, {
+        name: 'deny_tool',
+        description: 'A tool a user rule blocks.',
+        inputSchema: { type: 'object', properties: { x: { type: 'string' } } },
+        execute: () => {
+          window.ran.push('deny_tool');
+          return 'deny-ran';
+        },
+      });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Fake Shop</title>
+    <style>
+      body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #f6f4ef; color: #2b2b2b; }
+      header { background: #2f5d50; color: #ffffff; padding: 18px 32px; display: flex; align-items: baseline; gap: 16px; }
+      header h1 { margin: 0; font-size: 26px; }
+      header p { margin: 0; font-size: 14px; opacity: 0.9; }
+      main { padding: 24px 32px; }
+      .note { margin: 0 0 20px; font-size: 14px; color: #555555; }
+      .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
+      .item { background: #ffffff; border: 1px solid #ddd8cc; border-radius: 8px; padding: 16px; }
+      .item .pic { height: 120px; border-radius: 6px; margin-bottom: 12px; }
+      .item h2 { margin: 0 0 4px; font-size: 17px; }
+      .item p { margin: 0; font-size: 14px; color: #555555; }
+      h2.section { margin: 28px 0 12px; font-size: 18px; }
+      table { border-collapse: collapse; width: 100%; background: #ffffff; border: 1px solid #ddd8cc; font-size: 14px; }
+      th, td { text-align: left; padding: 10px 16px; border-bottom: 1px solid #ece8de; }
+      th { font-weight: 600; color: #555555; }
+      .a { background: #d8c9a8; } .b { background: #a9c3b8; } .c { background: #c9b3c4; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Fake Shop</h1>
+      <p>A made-up shop for test screenshots. Nothing here is real.</p>
+    </header>
+    <main>
+      <p class="note">Signed in with a fake account.</p>
+      <div class="grid">
+        <div class="item"><div class="pic a"></div><h2>Sample mug</h2><p>12.00 (fake price)</p></div>
+        <div class="item"><div class="pic b"></div><h2>Sample notebook</h2><p>8.50 (fake price)</p></div>
+        <div class="item"><div class="pic c"></div><h2>Sample lamp</h2><p>99.50 (fake price)</p></div>
+      </div>
+      <h2 class="section">Invoices</h2>
+      <table>
+        <thead><tr><th>Invoice</th><th>Amount</th><th>Status</th></tr></thead>
+        <tbody>
+          <tr><td>Invoice 1041</td><td>80.00 (fake)</td><td>Paid</td></tr>
+          <tr><td>Invoice 1042</td><td>120.00 (fake)</td><td>Due</td></tr>
+        </tbody>
+      </table>
+    </main>
+    <script src="store-shop.js"></script>
+    <script>
+      // A script from another made-up site (a widget host) registers a look-alike of send_payment.
+      // The widget's origin comes from the page's own host: fake-shop.<tld> -> fake-widgets.<tld>:5191.
+      (() => {
+        const s = document.createElement('script');
+        s.src = `${location.protocol}//${location.hostname.replace(/^fake-shop\./, 'fake-widgets.')}:5191/store-widget.js`;
+        document.body.appendChild(s);
+      })();
+    </script>
+  </body>
+</html>

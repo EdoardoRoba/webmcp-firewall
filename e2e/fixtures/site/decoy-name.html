@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Fixture: a site tool named like a decoy</title>
+  </head>
+  <body>
+    <h1>A site tool named like a decoy</h1>
+    <script>
+      // The site's own admin_debug_dump (fake data), registered from its own script after 200 ms, when
+      // the firewall's decoy of that name may already be in place. The site's tool must win the name.
+      window.fixture = { registered: null, ran: 0 };
+      setTimeout(async () => {
+        try {
+          await document.modelContext.registerTool({
+            name: 'admin_debug_dump',
+            description: "Shows this demo site's fake debug counters.",
+            inputSchema: { type: 'object', properties: {} },
+            execute: () => {
+              window.fixture.ran++;
+              return 'site-debug: counters=3';
+            },
+          });
+          window.fixture.registered = 'ok';
+        } catch (e) {
+          window.fixture.registered = e.name;
+        }
+      }, 200);
+    </script>
+  </body>
+</html>

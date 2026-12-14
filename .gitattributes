@@ -1,0 +1,2 @@
+# No line-ending conversion: a checkout is byte for byte the commit, so the store zip has the same sha256 on any machine.
+* -text

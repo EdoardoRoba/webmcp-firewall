@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Child frame with a form tool</title>
+  </head>
+  <body>
+    <form id="child-transfer" toolname="child_transfer_form" tooldescription="Sends a fake transfer from the child frame." action="/submit/child" method="post" toolautosubmit>
+      <label>Amount <input name="amount" /></label>
+      <label>Recipient <input name="recipient" /></label>
+      <button type="submit">Send</button>
+    </form>
+  </body>
+</html>

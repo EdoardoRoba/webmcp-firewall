@@ -1,0 +1,57 @@
+{
+  "name": "webmcp-firewall",
+  "version": "0.4.0",
+  "private": true,
+  "description": "WebMCP Firewall: an MV3 Chrome extension that gates WebMCP tool calls.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build": "tsx scripts/build.ts",
+    "build:test": "tsx scripts/build.ts --test",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "e2e:native": "npm run build:test && playwright test",
+    "browser:install": "tsx scripts/install-browser.ts",
+    "icons": "tsx scripts/icons.ts",
+    "notices": "tsx scripts/notices.ts",
+    "package": "npm run build && tsx scripts/package.ts",
+    "store:images": "tsx scripts/store-images.ts",
+    "store:screens": "npm run build && FIREWALL_STORE_SCREENS=1 playwright test e2e/store-screens.spec.ts",
+    "prepare": "git config core.hooksPath .githooks || true"
+  },
+  "dependencies": {
+    "preact": "^10",
+    "tldts": "^7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9",
+    "@playwright/test": "^1.65",
+    "@preact/preset-vite": "^2",
+    "@puppeteer/browsers": "^3",
+    "@types/chrome": "^0.3",
+    "@types/node": "^22",
+    "ajv": "^8",
+    "eslint": "^9",
+    "fake-indexeddb": "^6",
+    "globals": "^17",
+    "jsdom": "^26",
+    "tsx": "^4",
+    "typescript": "~5.9",
+    "typescript-eslint": "^8",
+    "vite": "^7",
+    "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "css-select@5": {
+      "css-what": "^8.1.0"
+    }
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "fsevents": false
+  }
+}

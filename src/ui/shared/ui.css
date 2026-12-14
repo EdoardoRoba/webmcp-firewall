@@ -1,0 +1,1477 @@
+/* Shared styles for the popup, approval and dashboard pages (MV3 CSP: no inline styles or scripts). */
+/* Design tokens. Colours: light here, dark under prefers-color-scheme below, the same names in
+   both; every colour is #rrggbb and in a checked pair (contrast.ts UI_THEMES, UI_PAIRS). The theme
+   follows the system; color-scheme makes form controls and scrollbars follow it too. */
+:root {
+  color-scheme: light dark;
+  accent-color: var(--accent);
+  font: var(--text-md) var(--font-sans);
+  --bg: #ffffff;
+  --surface: #f5f7fa;
+  --inset: #eceff3;
+  --fg: #1a1d21;
+  --muted: #50575f;
+  --placeholder: #646b73;
+  --line: #7d858f;
+  --line-subtle: #d3d8de;
+  --accent: #1d4fa8;
+  --accent-hover: #173f87;
+  --on-accent: #ffffff;
+  --focus: #1d4fa8;
+  --danger: #b3261e;
+  --danger-hover: #8f1e18;
+  --on-danger: #ffffff;
+  --danger-bg: #fcecea;
+  --ok: #1b6e30;
+  --ok-bg: #e7f4ea;
+  --info-bg: #e8effa;
+  --grey: #5b6168;
+  --on-grey: #ffffff;
+  --grey-bg: #eceff3;
+  --locked-bg: #e9ebee;
+  --disabled-fg: #6e747b;
+  --disabled-bg: #f1f3f5;
+  /* Type: system fonts only, nothing is loaded. Sizes as size/line-height, for the font shorthand. */
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --text-xs: 12px/16px;
+  --text-sm: 13px/18px;
+  --text-md: 14px/20px;
+  --text-lg: 16px/22px;
+  --text-xl: 20px/26px;
+  --text-2xl: 24px/30px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+}
+/* The dark theme: colour variables only, every name of the light :root's colours. Inner rules are
+   indented and the closing brace is alone at column 0 (the stylesheet tests read blocks that way). */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121417;
+    --surface: #1b1f24;
+    --inset: #242931;
+    --fg: #e6e8eb;
+    --muted: #a9b0b8;
+    --placeholder: #959ca5;
+    --line: #7b838d;
+    --line-subtle: #363c44;
+    --accent: #8db4f5;
+    --accent-hover: #a9c6f7;
+    --on-accent: #0c1a33;
+    --focus: #8db4f5;
+    --danger: #f2958c;
+    --danger-hover: #f5aea7;
+    --on-danger: #2a0b08;
+    --danger-bg: #3a1d1b;
+    --ok: #7fcf95;
+    --ok-bg: #17301f;
+    --info-bg: #18263b;
+    --grey: #a2a9b1;
+    --on-grey: #121417;
+    --grey-bg: #272c33;
+    --locked-bg: #2a2f36;
+    --disabled-fg: #8a9199;
+    --disabled-bg: #1f2328;
+  }
+}
+/* Chrome's extension-page stylesheet sets body to 75%: body text takes the 14px set above. */
+body {
+  margin: 0;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+}
+::selection {
+  color: var(--on-accent);
+  background: var(--accent);
+}
+main {
+  padding: var(--space-3) var(--space-4);
+  max-width: 100%;
+  box-sizing: border-box;
+}
+main.popup {
+  width: 360px;
+}
+/* The popup's buttons share one width, so none reads as more or less important by its size (V5). */
+main.popup button {
+  display: block;
+  width: 100%;
+  margin: var(--space-2) 0 0;
+}
+main.popup .buttons button {
+  margin: 0;
+}
+/* Type: one scale (tokens above), weights 400, 600 for labels and buttons, 700 for headings. */
+h1 {
+  font: 700 var(--text-lg) var(--font-sans);
+  margin: 0 0 var(--space-2);
+}
+h2 {
+  font: 700 var(--text-md) var(--font-sans);
+  margin: var(--space-3) 0 var(--space-1);
+}
+h3,
+h4 {
+  font: 600 var(--text-md) var(--font-sans);
+  margin: var(--space-3) 0 var(--space-1);
+}
+a {
+  color: var(--accent);
+  text-underline-offset: 2px;
+}
+/* Page-provided text: never breaks the layout. */
+.value,
+code,
+pre {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+/* Code and page-written arguments: the system's monospace font, in a box of its own. */
+code {
+  font-family: var(--font-mono);
+}
+pre {
+  max-height: 200px;
+  overflow: auto;
+  margin: 0;
+  padding: var(--space-2);
+  color: var(--fg);
+  background: var(--inset);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-md);
+  font: var(--text-sm) var(--font-mono);
+}
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: var(--space-1) var(--space-2);
+  margin: 0;
+}
+.facts dt {
+  font-weight: 600;
+}
+.facts dd {
+  margin: 0;
+  min-width: 0;
+}
+.description {
+  max-height: 120px;
+  overflow: auto;
+  margin: 0;
+}
+/* Badges: a short label in a pill. The third-party badge is filled, and says so in words. */
+.badge {
+  display: inline-block;
+  padding: 2px var(--space-2);
+  color: var(--fg);
+  background: var(--inset);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-pill);
+  font: 600 var(--text-xs) var(--font-sans);
+}
+.badge.third-party {
+  color: var(--on-danger);
+  background: var(--danger);
+  border-color: var(--danger);
+  font-weight: 700;
+}
+/* An inline warning: text, never only a colour (it always has words). */
+.warn {
+  color: var(--danger);
+  font-weight: 600;
+}
+/* A scan finding that describes a tool, not a threat (consequential): its icon and words, calm. */
+.finding-calm {
+  color: var(--fg);
+  font-weight: 400;
+}
+/* Callouts: a tinted box with a border and a heavier bar on the left, and always words.
+   .alert: something is wrong or was blocked. .notice: information. .grey-box: an inactive or
+   partial state. .locked (below): set by the organization. */
+.alert,
+.notice,
+.grey-box {
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  color: var(--fg);
+  border: 1px solid;
+  border-left-width: 4px;
+  border-radius: var(--radius-md);
+}
+/* An alert's border is heavier than a notice's (2 px, the 4 px bar kept), so it differs by shape too. */
+.alert {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+  border-width: 2px;
+  border-left-width: 4px;
+}
+.alert strong:first-of-type {
+  color: var(--danger);
+}
+.notice {
+  background: var(--info-bg);
+  border-color: var(--accent);
+}
+.grey-box {
+  background: var(--grey-bg);
+  border-color: var(--grey);
+}
+.alert > :first-child,
+.notice > :first-child,
+.grey-box > :first-child {
+  margin-top: 0;
+}
+.alert > :last-child,
+.notice > :last-child,
+.grey-box > :last-child {
+  margin-bottom: 0;
+}
+/* A list as a callout: its bullets sit inside the box, clear of the bar. */
+ul.alert,
+ul.notice {
+  padding-left: calc(var(--space-3) + 1.25em);
+}
+/* A live region is in the page before it has anything to say (so screen readers hear it when it
+   does): empty, it draws nothing. Not display: none, which would take it out of the accessibility tree. */
+.notice:empty,
+.alert:empty,
+.empty-state:empty {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+/* A note inside a sentence or a list, the locked note (its .locked box is the callout), and a note
+   inside a locked control (no box inside the locked box): text only. */
+span.notice,
+.locked > .notice,
+.locked fieldset .notice {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+li.alert {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--danger);
+  font-weight: 600;
+}
+.explain {
+  font: var(--text-xs) var(--font-sans);
+  color: var(--muted);
+}
+.diff .del {
+  color: var(--danger);
+}
+.diff .add {
+  color: var(--ok);
+}
+.buttons {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+/* Buttons. Secondary by default; .primary filled with the accent; .danger outlined in red for an
+   action that removes or resets; .danger.strong filled red for its confirmation. Each has a border,
+   so it keeps its shape where the system replaces colours (forced colours). */
+button {
+  box-sizing: border-box;
+  min-height: 36px;
+  padding: var(--space-2) 14px;
+  font: 600 var(--text-md) var(--font-sans);
+  text-align: left;
+  color: var(--fg);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition: background-color 120ms, border-color 120ms;
+}
+button:hover:not(:disabled) {
+  background: var(--inset);
+}
+button.primary {
+  color: var(--on-accent);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+button.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+button.danger {
+  color: var(--danger);
+  background: var(--bg);
+  border-color: var(--danger);
+}
+button.danger:hover:not(:disabled) {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+}
+button.danger.strong {
+  color: var(--on-danger);
+  background: var(--danger);
+  border-color: var(--danger);
+}
+button.danger.strong:hover:not(:disabled) {
+  background: var(--danger-hover);
+  border-color: var(--danger-hover);
+}
+/* Approval answers: centred labels; Deny, the safe default, is the filled primary button and bold,
+   set apart by weight and fill, never by colour alone. */
+.answers {
+  max-width: 420px;
+  margin-left: auto;
+  margin-right: auto;
+}
+.answers button {
+  text-align: center;
+}
+.answers button.deny {
+  font-weight: 700;
+  color: var(--on-accent);
+  background: var(--accent);
+  border-color: var(--accent);
+  border-width: 2px;
+}
+.answers button.deny:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+button .sub {
+  display: block;
+  font: var(--text-xs) var(--font-sans);
+  color: var(--muted);
+}
+/* On a filled button the second line takes the button's own text colour (muted on the accent is 1.05:1). */
+button.primary .sub,
+button.danger.strong .sub,
+.answers button.deny .sub {
+  color: inherit;
+}
+/* Form controls: a token border of their own (the browser's inset border nearly vanishes on the
+   dark page), labels above fields (V1, V5). */
+input:not([type='checkbox']):not([type='radio']),
+select,
+textarea {
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 6px var(--space-2);
+  font: var(--text-md) var(--font-sans);
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+textarea {
+  font-family: var(--font-mono);
+}
+/* A select is as wide as its longest option unless held: never wider than its container (320 px Log). */
+select {
+  max-width: 100%;
+}
+/* The file chooser (Import rules) too: it never passes its container at 320 px. */
+input[type='file'] {
+  max-width: 100%;
+}
+/* An invalid field: a heavier red border beside its error text (the base rule above is more specific than a bare attribute). */
+input:not([type='checkbox']):not([type='radio'])[aria-invalid='true'],
+select[aria-invalid='true'],
+textarea[aria-invalid='true'] {
+  border: 2px solid var(--danger);
+}
+::placeholder {
+  color: var(--placeholder);
+  opacity: 1;
+}
+/* Checkboxes and radios drawn from the tokens, so their checked, disabled and locked states keep a
+   checked contrast in both themes (Chrome's own disabled ones nearly vanish on the dark tint). The
+   mark is a border, not a fill, so it stays when the system replaces colours. */
+input[type='checkbox'],
+input[type='radio'] {
+  appearance: none;
+  box-sizing: border-box;
+  display: inline-grid;
+  place-content: center;
+  flex: none;
+  width: 1.25em;
+  height: 1.25em;
+  margin: 0 2px;
+  vertical-align: -0.25em;
+  background: var(--bg);
+  border: 2px solid var(--line);
+  cursor: pointer;
+}
+input[type='radio'] {
+  border-radius: 50%;
+}
+input[type='checkbox'] {
+  border-radius: var(--radius-sm);
+}
+input[type='radio']::before {
+  content: '';
+  width: 0.5em;
+  height: 0.5em;
+  border: 0 solid var(--accent);
+  border-radius: 50%;
+  box-sizing: border-box;
+}
+input[type='radio']:checked {
+  border-color: var(--accent);
+}
+input[type='radio']:checked::before {
+  border-width: 0.25em;
+}
+/* The tick exists only when checked: forced colours repaint every border, a transparent one too, so
+   an unchecked box must have no border on its mark at all. Checked survives the loss of the fill in
+   forced colours: the tick (and the radio's dot) is a border, which the system draws in its text colour. */
+input[type='checkbox']::before {
+  content: '';
+  box-sizing: border-box;
+  width: 0.375em;
+  height: 0.7em;
+  margin-top: -0.12em;
+  border: 0 solid transparent;
+  transform: rotate(45deg);
+}
+input[type='checkbox']:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+input[type='checkbox']:checked::before {
+  border-color: var(--on-accent);
+  border-width: 0 0.14em 0.14em 0;
+}
+/* Disabled controls are exempt from contrast rules but stay legible (over 4:1, contrast.ts). */
+button:disabled,
+button.primary:disabled,
+button.danger:disabled,
+button.danger.strong:disabled,
+.answers button.deny:disabled,
+input:not([type='checkbox']):not([type='radio']):disabled,
+select:disabled,
+textarea:disabled {
+  color: var(--disabled-fg);
+  background: var(--disabled-bg);
+  border-color: var(--line);
+  cursor: not-allowed;
+}
+button:disabled .sub {
+  color: var(--disabled-fg);
+}
+input[type='checkbox']:disabled,
+input[type='radio']:disabled {
+  background: var(--disabled-bg);
+  border-color: var(--disabled-fg);
+  cursor: not-allowed;
+}
+input[type='radio']:disabled::before {
+  border-color: var(--disabled-fg);
+}
+input[type='checkbox']:disabled:checked {
+  background: var(--disabled-fg);
+}
+input[type='checkbox']:disabled:checked::before {
+  border-color: var(--disabled-bg);
+}
+.status.grey {
+  color: var(--grey);
+}
+.bang {
+  display: inline-block;
+  min-width: 1em;
+  text-align: center;
+  font-weight: 700;
+  color: var(--on-grey);
+  background: var(--grey);
+  border: 1px solid var(--grey);
+  border-radius: var(--radius-sm);
+}
+footer {
+  margin-top: var(--space-3);
+  font: var(--text-xs) var(--font-sans);
+  color: var(--muted);
+}
+/* Page-written text, quoted: a dashed box with a dashed bar on its left, on the code-box tint, so it
+   can pass neither for the firewall's own sections (solid bars) nor for a field to type in (a field's
+   border is solid), also in forced colours, where only the border's shape is left. */
+.boxed {
+  color: var(--fg);
+  background: var(--inset);
+  border: 1px dashed var(--line);
+  border-left: 4px dashed var(--line);
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  padding: var(--space-2) var(--space-3);
+  white-space: pre-wrap;
+}
+/* An icon (Icon.tsx): sized by its own width and height attributes, coloured by the text around it. */
+.icon {
+  display: inline-block;
+  flex: none;
+  vertical-align: -0.2em;
+}
+/* Visible focus on every control. */
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-2) 0;
+}
+.row p {
+  margin: 0;
+}
+main.dashboard {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: var(--space-5);
+}
+main.dashboard h1,
+main.approval h1 {
+  font: 700 var(--text-xl) var(--font-sans);
+}
+main.dashboard h2 {
+  font: 700 var(--text-lg) var(--font-sans);
+  margin: var(--space-2) 0 var(--space-3);
+}
+/* The tamper line closes the page, below a divider. */
+main.dashboard footer {
+  margin-top: var(--space-6);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--line-subtle);
+}
+/* Groups of controls: the same border, radius and legend everywhere (the Protection level too). */
+fieldset {
+  min-width: 0;
+  margin: var(--space-2) 0 var(--space-3);
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+/* A fieldset that only disables what is inside it: no box of its own (it would draw a box in a box). */
+fieldset.plain {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+legend {
+  padding: 0 var(--space-1);
+  font: 600 var(--text-sm) var(--font-sans);
+}
+/* ---- The dashboard shell (Task 6): the header, the mode switch and the section tabs. ---- */
+/* The header: the app's mark, the title, and the mode switch at the far end (under the title on narrow windows). */
+main.dashboard header.dash-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin: 0 0 var(--space-2);
+}
+main.dashboard header.dash-head h1 {
+  flex: 1 1 auto;
+  margin: 0;
+}
+/* The mode switch: a segmented control. Its legend is a small visible label; the radios draw nothing
+   but keep the keyboard focus, and each label is a segment that shows it. */
+fieldset.mode {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+fieldset.mode legend {
+  float: left;
+  margin: 0 var(--space-2) 0 0;
+  padding: 0;
+  font: 600 var(--text-xs) var(--font-sans);
+  color: var(--muted);
+}
+fieldset.mode label {
+  position: relative;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  font: 600 var(--text-sm) var(--font-sans);
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+fieldset.mode label:first-of-type {
+  border-radius: var(--radius-md) 0 0 var(--radius-md);
+}
+fieldset.mode label:last-of-type {
+  margin-left: -1px;
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+}
+fieldset.mode label:hover {
+  background: var(--inset);
+}
+/* The chosen mode: filled, bold, and a 2 px border, so it still stands out where the system replaces colours (P24). */
+fieldset.mode label:has(input:checked) {
+  z-index: 1;
+  padding: 0 calc(var(--space-3) - 1px);
+  font-weight: 700;
+  color: var(--on-accent);
+  background: var(--accent);
+  border: 2px solid var(--accent);
+}
+fieldset.mode label:has(input:focus-visible) {
+  z-index: 2;
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+/* Each radio lies over its whole segment, drawn as nothing (no border, no fill, no mark): a click or
+   tap lands on the radio itself, and its own focus ring falls exactly on the segment's. */
+fieldset.mode input {
+  position: absolute;
+  inset: -1px;
+  width: auto;
+  height: auto;
+  margin: 0;
+  background: transparent;
+  border: 0;
+  border-radius: inherit;
+}
+fieldset.mode input::before {
+  content: none;
+}
+fieldset.mode input:disabled {
+  background: transparent;
+}
+fieldset.mode label:has(input:checked) input {
+  inset: -2px;
+}
+/* The section tabs: the current one is marked by weight and a 3 px accent bar, not by colour alone.
+   The others reserve the bar's room in padding, not with a transparent border (forced colours draw it). */
+main.dashboard nav.tabs ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-1);
+  list-style: none;
+  margin: var(--space-3) 0 var(--space-4);
+  padding: 0;
+  border-bottom: 1px solid var(--line-subtle);
+}
+main.dashboard nav.tabs li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+main.dashboard nav.tabs a {
+  display: inline-block;
+  padding: var(--space-2) var(--space-3) 11px;
+  color: inherit;
+  text-decoration: none;
+}
+main.dashboard nav.tabs a:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+main.dashboard nav.tabs a[aria-current='page'] {
+  font-weight: 700;
+  padding-bottom: var(--space-2);
+  border-bottom: 3px solid var(--accent);
+}
+/* "Unsaved rule changes" beside its tab: on the tab's line, clear of the tab's own room. */
+main.dashboard nav.tabs .badge {
+  margin-right: var(--space-2);
+}
+/* Headings: the title, then the section (h2), then its parts (h3), each set apart by size, weight or space. */
+main.dashboard h3 {
+  font: 700 var(--text-md) var(--font-sans);
+  margin: var(--space-5) 0 var(--space-2);
+}
+main.dashboard h4 {
+  font: 600 var(--text-sm) var(--font-sans);
+  margin: var(--space-3) 0 var(--space-1);
+}
+/* A panel: one block of a section (a call's history, a scan report). Nothing boxed sits inside it but code and tables. */
+.panel {
+  margin: var(--space-3) 0;
+  padding: var(--space-4);
+  background: var(--bg);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-lg);
+}
+.panel > :first-child {
+  margin-top: 0;
+}
+.panel > :last-child {
+  margin-bottom: 0;
+}
+/* A panel's title and its Close or Back button, on one line. */
+.row.panel-head {
+  justify-content: space-between;
+  margin-top: 0;
+}
+main.dashboard .panel-head h3 {
+  margin: 0;
+}
+/* A list or a table with nothing in it: an outlined block that says so, so the page never looks broken. */
+.empty-state {
+  margin: var(--space-2) 0;
+  padding: var(--space-4);
+  color: var(--muted);
+  text-align: center;
+  border: 1px dashed var(--line-subtle);
+  border-radius: var(--radius-lg);
+}
+/* A stand-alone row of a section's main actions (Save rules, Scan): full-size buttons. */
+.row.main-actions button {
+  min-height: 36px;
+  padding-top: var(--space-2);
+  padding-bottom: var(--space-2);
+}
+/* An icon before the words of an alert's headline, a locked note or a note's first line. */
+.alert strong > .icon,
+.locked > .notice > .icon,
+.notice > p > .icon:first-child,
+li.warn > .icon:first-child,
+li.finding-calm > .icon:first-child {
+  margin-right: var(--space-1);
+}
+/* A checkbox and its words on one line, centred on each other (Trap tools, Tools on, Add to my rules). */
+main.dashboard label:has(> input[type='checkbox']) {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+main.dashboard label > input[type='checkbox'] {
+  margin: 0;
+}
+/* The Overview's recent blocks: one line each, divided. */
+ul.recent {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+ul.recent li {
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--line-subtle);
+}
+ul.recent li:first-child {
+  border-top: 1px solid var(--line-subtle);
+}
+/* A control locked by policy: disabled, greyed by a tint, a border and the note, never by fading its text (Locked.tsx). */
+.locked {
+  color: var(--fg);
+  background: var(--locked-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  margin: var(--space-2) 0;
+}
+.locked fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.locked > .notice {
+  margin-top: var(--space-2);
+  font-weight: 600;
+}
+/* The same control unlocked: its wrapper takes no room, so the layout is the control's own. */
+.lockable {
+  display: contents;
+}
+/* Tables: a quiet outline, head cells on the card tint, rows divided by a decorative line. */
+table.sites,
+table.log {
+  border-collapse: collapse;
+  width: 100%;
+  font: var(--text-sm) var(--font-sans);
+  border: 1px solid var(--line-subtle);
+}
+table.sites th,
+table.sites td,
+table.log th,
+table.log td {
+  text-align: left;
+  vertical-align: top;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--line-subtle);
+}
+/* Cells line up on their first line of text, so a compact button's label sits on the row's text line. */
+table.sites td,
+table.log td,
+table.sites th[scope='row'],
+table.log th[scope='row'] {
+  vertical-align: baseline;
+}
+table.sites th[scope='col'],
+table.log th[scope='col'] {
+  color: var(--fg);
+  background: var(--surface);
+  font-weight: 600;
+}
+table.sites th[scope='row'] {
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+/* The Advanced log: page-written cells wrap and never widen the table. */
+table.log {
+  table-layout: fixed;
+}
+table.log th,
+table.log td,
+table.scan caption {
+  overflow-wrap: anywhere;
+}
+table.scan caption {
+  text-align: left;
+  padding: var(--space-2) 0;
+  font: 700 var(--text-md) var(--font-sans);
+}
+table.log th[scope='row'] {
+  font-weight: 400;
+}
+form.log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-2) var(--space-4);
+  margin: var(--space-2) 0;
+}
+form.log-filters label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  font: 600 var(--text-sm) var(--font-sans);
+}
+/* Lists inside table cells: no indent or bullets, so narrow cells keep their words whole (V3). */
+ul.plain {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+ul.plain li + li {
+  margin-top: var(--space-1);
+}
+/* Protection levels: a card each, the description under the name (V4), side by side where they fit.
+   The chosen one: a 2 px accent border, the info tint and a bold name; the radio stays visible. */
+fieldset.levels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+  padding: 0;
+  border: 0;
+}
+fieldset.levels legend {
+  margin: 0 0 var(--space-2);
+  padding: 0;
+  font: 700 var(--text-md) var(--font-sans);
+}
+fieldset.levels > .notice {
+  flex: 1 1 100%;
+  margin: 0;
+}
+fieldset.levels > label.choice {
+  flex: 1 1 12em;
+}
+/* A choice that cannot be changed (locked, read-only, busy) says so at the pointer. */
+fieldset:disabled label.choice,
+fieldset.mode:disabled label {
+  cursor: not-allowed;
+}
+label.choice {
+  box-sizing: border-box;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  cursor: pointer;
+}
+label.choice:has(input:checked) {
+  padding: calc(var(--space-3) - 1px);
+  background: var(--info-bg);
+  border: 2px solid var(--accent);
+}
+label.choice:has(input:checked) .name {
+  font-weight: 700;
+}
+label.choice input {
+  margin: 1px 0 0;
+}
+.name {
+  display: block;
+}
+label.choice .sub {
+  display: block;
+  font: var(--text-xs) var(--font-sans);
+  color: var(--muted);
+}
+/* Forms: each label above its field (V1, V5). */
+/* Labels' tops line up (Site, Tool and the taller Arguments box); the button sits at the bottom. */
+form.fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-2) var(--space-4);
+  margin: var(--space-2) 0;
+}
+form.fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  font: 600 var(--text-sm) var(--font-sans);
+}
+/* A button beside 32 px fields is 32 px too, so their tops and bottoms line up. */
+form.fields > button {
+  align-self: flex-end;
+}
+form.fields button,
+.row button,
+.field button {
+  min-height: 32px;
+  padding-top: var(--space-1);
+  padding-bottom: var(--space-1);
+}
+form.rule-editor {
+  flex-direction: column;
+  align-items: stretch;
+  max-width: 36em;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3);
+}
+form.rule-editor h4 {
+  margin: 0;
+}
+form.rule-editor input,
+form.rule-editor textarea {
+  box-sizing: border-box;
+  width: 100%;
+}
+form.rule-editor select {
+  align-self: flex-start;
+}
+form.rule-editor p,
+form.rule-editor .row {
+  margin: 0;
+}
+form.log-filters input[type='text'] {
+  width: 15em;
+  max-width: 100%;
+}
+form.log-filters input,
+form.log-filters select {
+  min-height: 2em;
+  box-sizing: border-box;
+}
+/* A rule's warning: a block across the whole table, under its rule (V1). */
+table.log tbody tr:has(+ tr.warning-row) > * {
+  border-bottom: 0;
+}
+tr.warning-row p.alert {
+  margin: 0 0 var(--space-1);
+}
+table.log td.actions button {
+  margin: 0 0 var(--space-1);
+}
+/* A rule's Change cell: Edit and Delete, then Move up and Move down, two compact rows in a narrow column. */
+.rule-actions {
+  display: grid;
+  grid-template-columns: repeat(2, max-content);
+  gap: var(--space-1);
+}
+table.log td.actions .rule-actions button {
+  margin: 0;
+}
+/* Buttons inside a table row: smaller, so a column of actions keeps each label on one line (still 32 px tall). */
+table.sites button:not(.link),
+table.log button:not(.link) {
+  min-height: 32px;
+  padding: var(--space-1) 10px;
+  font-size: 13px;
+}
+/* Log times open the entry: they look like links, and stay buttons (V5), 24 px tall at least. */
+button.link {
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+button.link:hover:not(:disabled) {
+  background: none;
+  text-decoration-thickness: 2px;
+}
+button.link:disabled {
+  color: var(--disabled-fg);
+  text-decoration: none;
+}
+/* A stacked cell's column name (StackCell.tsx): seen only in the narrow card layout below, where
+   the table head is out of sight; aria-hidden, as the column header names the cell to a screen reader. */
+.cell-label {
+  display: none;
+}
+/* Narrow windows: each table row becomes a card with its column names, so no cell is squeezed
+   into breaking words (V2, V3). Site names keep their words whole and wrap only when too long. */
+@media (max-width: 480px) {
+  table.stack,
+  table.stack tbody,
+  table.stack tr,
+  table.stack th,
+  table.stack td,
+  table.stack caption {
+    display: block;
+    width: auto;
+  }
+  table.stack {
+    border: 0;
+  }
+  table.stack thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  table.stack tr {
+    margin: 0 0 var(--space-2);
+    padding: var(--space-3);
+    border: 1px solid var(--line-subtle);
+    border-radius: var(--radius-lg);
+  }
+  table.stack tr:has(+ tr.warning-row) {
+    margin-bottom: 0;
+    padding-bottom: var(--space-1);
+    border-bottom: 0;
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+  table.stack tr.warning-row {
+    padding-top: 0;
+    border-top: 0;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+  table.stack th,
+  table.stack td {
+    border: 0;
+    padding: 2px 0;
+    overflow-wrap: break-word;
+  }
+  /* A cell with nothing but its label (StackCell sets data-empty): collapsed out of sight, but
+     kept in the accessibility tree, so the row keeps its cells under their column headers. */
+  table.stack td[data-empty] {
+    height: 0;
+    overflow: hidden;
+    padding: 0;
+    border: 0;
+    clip-path: inset(50%);
+  }
+  dd {
+    margin-left: var(--space-3);
+  }
+  table.stack .cell-label {
+    display: inline;
+    font-weight: 600;
+  }
+  main.dashboard {
+    padding: var(--space-3);
+  }
+  /* The mode switch under the title; the tabs closer together. */
+  main.dashboard header.dash-head fieldset.mode {
+    flex-basis: 100%;
+  }
+  main.dashboard nav.tabs a {
+    padding-left: var(--space-2);
+    padding-right: var(--space-2);
+  }
+  /* In a rule's card, its four buttons on as few lines as fit. */
+  .rule-actions {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  /* The Policy section's fields stack like the table cards: each name above its value (PolicyView.tsx). */
+  dl.policy-facts {
+    display: block;
+  }
+  dl.policy-facts > div {
+    border-bottom: 1px solid var(--line-subtle);
+    padding: 6px 0;
+  }
+}
+/* The Policy section's fields: one name and value per row, kept together. */
+dl.policy-facts > div {
+  display: contents;
+}
+@media (max-width: 480px) {
+  dl.policy-facts > div {
+    display: block;
+  }
+}
+dt {
+  font-weight: 600;
+}
+/* The Sites choice help: each choice's name, then what it does, on the spacing scale (no browser
+   indent); two columns where there is room. */
+dl#site-action-help {
+  margin: var(--space-2) 0 var(--space-4);
+}
+dl#site-action-help > div + div {
+  margin-top: var(--space-2);
+}
+dl#site-action-help dt {
+  color: var(--fg);
+}
+dl#site-action-help dd {
+  margin: 0;
+}
+@media (min-width: 481px) {
+  dl#site-action-help > div {
+    display: grid;
+    grid-template-columns: 9em 1fr;
+    gap: var(--space-4);
+  }
+}
+/* Scan: every column has a share, enough for its words (no word broken mid-way at 960 px); the
+   Findings column gets the most, so its sentences wrap at words (V3). Rules: a narrow
+   number column and room for the Change buttons in two rows. The Owner script column has room for a
+   host and breaks after a `/` (its cell puts the break chances there). */
+@media (min-width: 481px) {
+  table.scan th:nth-child(1) {
+    width: 13%;
+  }
+  table.scan th:nth-child(2) {
+    width: 15%;
+  }
+  table.scan th:nth-child(3) {
+    width: 9%;
+  }
+  table.scan th:nth-child(4) {
+    width: 18%;
+  }
+  table.scan th:nth-child(5) {
+    width: 12%;
+  }
+  table.scan th:nth-child(6) {
+    width: 20%;
+  }
+  table.scan th:nth-child(7) {
+    width: 13%;
+  }
+  table.rules th:first-child {
+    width: 2.5em;
+  }
+  table.rules th:last-child {
+    width: 15em;
+  }
+}
+/* The organization's kill-switch hosts, listed under their field. */
+dl.policy-facts ul {
+  margin: 0;
+  padding-left: 1.2em;
+}
+/* Forced colours (Windows contrast themes): the system draws every colour, so shape carries the
+   rest. Every filled component already has a border; the filled primary and Deny get a heavier
+   one, so they stay set apart when their fill is gone. No colour is named here. */
+@media (forced-colors: active) {
+  button.primary,
+  button.danger.strong,
+  .answers button.deny {
+    border-width: 3px;
+  }
+}
+/* Motion: only the buttons' colour change moves; nothing does when the system asks for less. */
+@media (prefers-reduced-motion: reduce) {
+  button {
+    transition: none;
+  }
+}
+/* ---- The popup (Task 4): the heading mark, the status block and its counts. Popup-only rules. ---- */
+/* The app mark (AppMark.tsx): the app icon's shape in the theme's accent. */
+.app-mark {
+  flex: none;
+}
+.app-mark .shield {
+  fill: var(--accent);
+}
+.app-mark .bar {
+  fill: var(--on-accent);
+}
+main.popup h1.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+/* The status block: a card with the state's icon, its words in weight, the explanation and the
+   counts. Grey states (inactive, kill switch) are the grey box, with its heavier left bar. */
+main.popup .status-block {
+  margin: var(--space-3) 0;
+  padding: var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-lg);
+}
+main.popup .status-block.grey-box {
+  background: var(--grey-bg);
+  border-color: var(--grey);
+  border-left-width: 4px;
+}
+main.popup .status-block > :first-child {
+  margin-top: 0;
+}
+main.popup .status-block > :last-child {
+  margin-bottom: 0;
+}
+main.popup .status-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+main.popup .status-head .status {
+  margin: 0;
+  font: 600 var(--text-lg) var(--font-sans);
+}
+main.popup .status-icon {
+  display: flex;
+  padding-top: 1px;
+}
+main.popup .status-block[data-state='active'] .status-icon {
+  color: var(--ok);
+}
+main.popup .status-block[data-state='idle'] .status-icon {
+  color: var(--accent);
+}
+main.popup .status-block[data-state='inactive'] .status-icon,
+main.popup .status-block[data-state='kill-switch'] .status-icon {
+  color: var(--grey);
+}
+main.popup .status-block .explain {
+  margin: var(--space-1) 0 0;
+}
+/* The counts: one tile per number, its label above it; a fifth (Cancelled) wraps to its own row. */
+main.popup dl.stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-3) 0 0;
+}
+main.popup dl.stats > div {
+  box-sizing: border-box;
+  flex: 1 1 64px;
+  padding: var(--space-1) var(--space-2);
+  background: var(--bg);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-md);
+}
+main.popup dl.stats dt {
+  font: var(--text-xs) var(--font-sans);
+  color: var(--muted);
+}
+main.popup dl.stats dd {
+  margin: 0;
+  font: 700 var(--text-xl) var(--font-sans);
+}
+/* An alert's headline starts with the alert icon, a little apart from its words. */
+main.popup .alert strong > .icon {
+  margin-right: var(--space-1);
+}
+/* ---- The approval window (Task 5). Everything a page controls is shown in its own place, after
+   the firewall's own words, and cannot reach the choices. ---- */
+main.approval .approval-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-3);
+}
+main.approval .approval-head .icon {
+  color: var(--accent);
+}
+main.approval .approval-head h1 {
+  margin: 0;
+}
+/* Who and what: a card, labels in the left column. */
+main.approval .facts {
+  align-items: baseline;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+main.approval .facts dt {
+  font: 600 var(--text-sm) var(--font-sans);
+  color: var(--muted);
+}
+/* At 200% zoom the window is about 220 px wide: each label goes above its value. */
+@media (max-width: 360px) {
+  main.approval .facts {
+    grid-template-columns: 1fr;
+  }
+}
+/* The site and the tool: large, monospace, left to right whatever the page wrote. A long name
+   wraps inside its row; marks stacked on a letter are clipped to the row, so they cannot draw over
+   the row above or the label beside it. */
+.identity {
+  font: 700 var(--text-lg) var(--font-mono);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+  overflow: hidden;
+}
+.identity .warn {
+  margin: var(--space-1) 0 0;
+  font: 600 var(--text-sm) var(--font-sans);
+}
+/* A fact about this call that is not a warning (the organization's policy, a sandboxed frame). */
+.identity .note {
+  margin: var(--space-1) 0 0;
+  font: 600 var(--text-sm) var(--font-sans);
+  color: var(--fg);
+}
+.identity .note .icon {
+  margin-right: var(--space-1);
+}
+/* A page-written script address: its origin (the real domain) in full and in weight, then the
+   rest of it, cut by length in Approval.tsx. Nothing here scrolls or is capped. */
+main.approval .address .origin {
+  font-weight: 700;
+}
+main.approval pre {
+  max-height: 40vh;
+}
+main.approval .description {
+  max-height: 20vh;
+}
+/* The choices stay at the bottom of the window however long the page text above them is. A control
+   or scroller brought into view by the keyboard stops above the bar (its height with 3 buttons, the
+   countdown and the policy-changed note: 288 px), never under it. */
+@media (min-height: 481px) {
+  html:has(main.approval) {
+    scroll-padding-bottom: calc(var(--space-6) * 9);
+  }
+}
+.answer-bar {
+  position: sticky;
+  bottom: 0;
+  margin-top: var(--space-4);
+  padding: var(--space-3) 0;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+/* A window too short for the bar and anything above it: the bar scrolls with the page. */
+@media (max-height: 480px) {
+  .answer-bar {
+    position: static;
+  }
+}
+.answer-bar .answers {
+  margin-top: var(--space-2);
+}
+.answer-bar > .notice {
+  margin-bottom: 0;
+}
+.countdown {
+  margin: 0;
+  font: var(--text-sm) var(--font-sans);
+  color: var(--muted);
+  text-align: center;
+}
+.countdown span {
+  font-weight: 700;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+/* ---- The welcome page and the empty states (Task 7). Welcome-only rules are under main.welcome. ---- */
+/* An empty list's block: its sentence as the title, then what will appear there. */
+.empty-state > p {
+  margin: 0;
+}
+.empty-state > .empty-title {
+  font-weight: 600;
+  color: var(--fg);
+}
+.empty-state > .empty-title + .explain {
+  margin-top: var(--space-1);
+}
+/* The welcome page: one centred column, the app mark above the title, each list a panel. */
+main.welcome {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-4);
+}
+main.welcome .welcome-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+  text-align: center;
+}
+main.welcome h1 {
+  font: 700 var(--text-2xl) var(--font-sans);
+  margin: 0;
+}
+main.welcome .welcome-intro {
+  margin: var(--space-4) 0 var(--space-5);
+  font: var(--text-lg) var(--font-sans);
+}
+main.welcome h2 {
+  font: 700 var(--text-lg) var(--font-sans);
+  margin: 0 0 var(--space-2);
+}
+main.welcome .panel ul {
+  margin: 0;
+  padding-left: 1.25em;
+}
+main.welcome .panel li + li {
+  margin-top: var(--space-1);
+}
+main.welcome .panel ul + .explain {
+  margin-top: var(--space-3);
+}
+main.welcome .row.main-actions {
+  justify-content: center;
+  margin-top: var(--space-5);
+}
+/* Settings that cannot be used: the alert comes first, right under the title. */
+main.welcome .welcome-head + .alert {
+  margin-top: var(--space-4);
+}
+main.welcome .panel > .notice {
+  margin: var(--space-2) 0 0;
+}
+/* The level set by the organization: the locked box holds the level's name, then its note. */
+main.welcome .locked > p {
+  margin: 0;
+}
+main.welcome .locked > .notice {
+  margin-top: var(--space-1);
+}

@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Timer writes</title>
+  </head>
+  <body>
+    <h1>Timer writes</h1>
+    <script>
+      // A page timer that writes storage all the time. Its writes are not the read-only tool's.
+      let n = 0;
+      setInterval(() => localStorage.setItem('tick', String(++n)), 5);
+    </script>
+    <script src="tools.js" data-tools="get_status,count_visit"></script>
+  </body>
+</html>

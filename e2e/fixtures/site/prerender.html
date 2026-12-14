@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Fixture prerender</title>
+    <script type="speculationrules">
+      { "prerender": [{ "source": "list", "urls": ["tools.html"] }] }
+    </script>
+  </head>
+  <body>
+    <h1>Fixture prerender</h1>
+    <a id="go" href="tools.html">tools</a>
+    <script>
+      // State of the visible page, which the activation of the prerendered tools.html must reset.
+      document.modelContext?.registerTool({
+        name: 'visible_tool',
+        description: 'A tool of the page that starts the prerender.',
+        inputSchema: { type: 'object', properties: {} },
+        execute: () => 'visible',
+      });
+    </script>
+  </body>
+</html>

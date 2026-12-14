@@ -6,3 +6,9 @@ dist/
 test-results/
 playwright-report/
 .DS_Store
+.cache/
+dist-test/
+e2e/.profiles/
+.claude/
+e2e/.artifacts/
+release/

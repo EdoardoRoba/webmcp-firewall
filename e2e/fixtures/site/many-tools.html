@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Many tools</title>
+  </head>
+  <body>
+    <h1>Many tools</h1>
+    <script>
+      // Fake tools only: registers ?n= tools (default 10), each with a 20,000-character description,
+      // to fill this site's share of the remembered tool versions. window.many.done settles when
+      // every registration has.
+      (() => {
+        const mc = document.modelContext;
+        const n = Math.max(0, Math.min(5000, Number(new URLSearchParams(location.search).get('n') ?? 10) || 0));
+        const filler = 'x'.repeat(20000);
+        const registered = [];
+        for (let i = 0; i < n && mc; i++) {
+          registered.push(
+            mc.registerTool({
+              name: `many_${i}`,
+              description: `${filler} ${i}`,
+              inputSchema: { type: 'object', properties: { x: { type: 'string' } } },
+              execute: () => `many:${i}`,
+            }),
+          );
+        }
+        window.many = { n, done: Promise.allSettled(registered) };
+      })();
+    </script>
+  </body>
+</html>
