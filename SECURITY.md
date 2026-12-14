@@ -9,7 +9,7 @@ problem is still there in the latest release, or on the `develop` branch.
 
 Report it privately, so that it can be fixed before it is public:
 
-- write to `OWNER-TO-SUPPLY: security contact`;
+- write to roba.edoardo@gmail.com;
 - or, once the repository has GitHub private vulnerability reporting turned on, use "Report a
   vulnerability" on the repository's Security tab.
 

@@ -96,5 +96,5 @@ Tick all three:
 
 ## Privacy policy
 
-Privacy policy URL: `OWNER-TO-SUPPLY: privacy policy URL` (the address of [PRIVACY.md](../../PRIVACY.md)
+Privacy policy URL: https://github.com/EdoardoRoba/webmcp-firewall/blob/main/PRIVACY.md (the address of [PRIVACY.md](../../PRIVACY.md)
 on the public repository).

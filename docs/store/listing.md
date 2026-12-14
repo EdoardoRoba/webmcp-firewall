@@ -59,7 +59,7 @@ Through Chrome's managed policy for extensions, an organization can set the prot
 
 Free and open source
 WebMCP Firewall is free, with no payments, under the Apache-2.0 licence. The source code:
-OWNER-TO-SUPPLY: repository URL
+https://github.com/EdoardoRoba/webmcp-firewall
 
 Limits
 - It judges tools by how they look. A read-only tool whose name contains a word like "order" is asked about at Balanced, and a payment tool whose name, description and inputs use none of those words is not.
@@ -98,5 +98,5 @@ assistants use". No marquee tile is made.
 
 ## Other fields
 
-- Homepage URL: `OWNER-TO-SUPPLY: repository URL`
-- Support URL: `OWNER-TO-SUPPLY: support URL`
+- Homepage URL: https://github.com/EdoardoRoba/webmcp-firewall
+- Support URL: https://github.com/EdoardoRoba/webmcp-firewall/issues
