@@ -251,7 +251,7 @@ describe('PRIVACY.md', () => {
 
 describe('SECURITY.md', () => {
   const security = (): string => read(SECURITY);
-  it('names the private contact as a placeholder and promises no response time or bounty', () => {
+  it('names a private contact address and promises no response time or bounty', () => {
     expect(security()).toMatch(/- write to \S+@\S+;/);
     expect(security()).toContain('tamper-evident, not tamper-proof');
     expect(security()).toContain('Do not open a public issue');
@@ -290,7 +290,7 @@ describe('placeholders', () => {
         expect(what, `${p}: ${OWNER_TOKEN} ${what}`).toMatch(/^[A-Za-z][A-Za-z0-9-]*( [A-Za-z0-9-]+){0,4}$/);
         found.add(what);
       }
-    expect(found.size).toBeGreaterThan(0);
+    expect(found.has('store listing URL')).toBe(true);
     for (const what of found) expect(supplied, what).toMatch(new RegExp(`^- \\[ \\] \`${OWNER_TOKEN} ${what}\``, 'm'));
   });
 

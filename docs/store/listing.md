@@ -20,9 +20,7 @@ WebMCP Firewall has one purpose: to check the calls that AI assistants and scrip
 
 ## Detailed description
 
-Paste the text inside the block. The line `OWNER-TO-SUPPLY: repository URL` is replaced with the
-public repository's address in this file before the release ([CHECKLIST.md](CHECKLIST.md), "Values
-to supply"); if it is still there, do that first. The two files it names are
+Paste the text inside the block. The two files it names are
 [docs/policy.md](../policy.md) and the [Known limits](../limits.md) page, docs/limits.md.
 
 ```text
